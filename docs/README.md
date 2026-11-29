@@ -10,10 +10,18 @@ directly in `mk/tests.mk`.
 
 ## Verify
 
-**There is no `test` target yet.** That is a declared gap, not a clean bill: a real
-gate needs a headless applet host that loads a fixture `.wet` file, renders it, and
-asserts the resulting pixels and hit-test rects. The parent's `test_wet_applet` loads
-a shipped applet and asserts the tree shape, which is weaker.
+`make test` builds and runs two suites: `test_wet` (76 checks: geometry, layout,
+input routing, and every draw primitive asserted against a recording backend) and
+`test_wet_lua` (45 checks: script-driven construction, `wet.find` proxies,
+handlers, error isolation). Conditions: Windows 11 / gcc 16.1.0 (`make test CC=gcc`),
+2026-11-29, 0 failures.
+
+The remaining declared gap is narrower than "no test target": there is still no
+**fixture host** that loads a standalone `.wet` file and asserts pixels end to end.
+The current suites build their trees in C or in inline Lua, so a regression that
+renders the wrong thing in the right place is invisible to them.
+
+See `docs/net-parity.md` for what ".NET replacement" can and cannot mean here.
 
 ## Docs
 
