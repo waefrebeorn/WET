@@ -141,7 +141,7 @@ See `WET.md` in the WuBuOS repository for the integration notes.
 
 - **Layer:** WET applet runtime (shell surfaces as data)
 - **Build:** `make`
-- **Verify:** `NO test target yet -- a real one needs a headless applet host that renders a fixture and asserts pixel output`
+- **Verify:** `make test` -- three headless suites, all green: `test_wet` (76 checks, geometry and draw calls), `test_wet_lua` (45, the Lua binding), `test_wet_fb` (22, real pixels and hit-testing through an in-memory framebuffer). The framebuffer gate replaced the discarding VBE shim for rendering assertions: `hosted/vbe_fb.c` rasterises, so a test can read back the colour of any pixel the framework painted.
 - **Docs:** no `docs/` yet -- the parent's `docs/compendium/04-roadmap/submodule-standard.md` is the front door
 - **Provenance:** own C11; no vendored third-party source without a note
 

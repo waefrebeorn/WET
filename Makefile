@@ -31,7 +31,7 @@ WUA_SRCS := $(WUA)/wb_lv_arena.c $(WUA)/wb_lv_coro.c $(WUA)/wb_lv_eval.c \
 FRAMEWORK := wet_widget.c wet_layout.c wet_render.c wet_controls.c \
              wet_app.c wet_input.c wet_backend_vbe.c
 
-TESTS := build/test_wet$(EXE) build/test_wet_lua$(EXE)
+TESTS := build/test_wet$(EXE) build/test_wet_lua$(EXE) build/test_wet_fb$(EXE)
 
 .PHONY: all test check clean
 all: $(TESTS)
@@ -48,9 +48,15 @@ build/test_wet_lua$(EXE): wet_lua_test.c wet_lua.c $(FRAMEWORK) \
                           hosted/vbe_shim.c $(WUA_SRCS) | build
 	$(CC) $(CFLAGS) -I. -Ihosted -I$(WUA) $^ $(LDLIBS) -o $@
 
+# Headless rendering gate: an in-memory framebuffer instead of the discarding
+# shim, so pixels and hit-testing can be asserted (README's open item).
+build/test_wet_fb$(EXE): hosted/wet_fb_test.c $(FRAMEWORK) hosted/vbe_fb.c | build
+	$(CC) $(CFLAGS) -I. -Ihosted $^ $(LDLIBS) -o $@
+
 test check: $(TESTS)
 	./build/test_wet$(EXE)
 	./build/test_wet_lua$(EXE)
+	./build/test_wet_fb$(EXE)
 
 clean:
 	rm -rf build
