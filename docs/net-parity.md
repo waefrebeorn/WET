@@ -729,6 +729,16 @@ which type it is), the other is *memory* (there is no byte-addressable storage t
 through). Neither is a parser gap: type identity and the argument list are carried now, and
 `IsAssignableFrom` walks the real interface graph.
 
+Measured, so the next attempt starts from evidence rather than a guess: the refusing site is
+`GenericEqualityComparer<T>::GetHashCode` (row 14985) `il_0012`, the canonical
+`constrained. !0 callvirt Object::GetHashCode` with `!0 = int32`. The stack slot there is a raw
+`ILV_I4` -- a value, not a managed pointer -- so the prefix's contract ("`this` is the pointer")
+is not what the offset actually has. Boxing the value with the bound primitive's element kind
+gets past that site (traced) but a later call then pops the box as a reference and the run dies
+with an unhandled `NullReferenceException`, so the box was reverted rather than shipped. The
+open question is a design one: whether dispatch should accept a by-value `this` for a boxed
+primitive, or whether every `constrained. !T` call must go through the box's own method.
+
 `collections.cs` was the last refusal and it took four separate obstacles to clear; each one is
 recorded here because each was a *wrong answer waiting to happen*, not just a missing feature:
 
