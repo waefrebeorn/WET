@@ -596,12 +596,30 @@ gate red. Two failure modes are worse than a stated gap: deleting the probe hide
 a permanently red gate teaches everyone to ignore red. The runner also prints `STALE` for an
 entry that no longer disagrees, so the list cannot rot: an entry has to be earned each run.
 
-The entry is `WideProbes.BoxedDoubleProbe`: shortest-round-trip Double formatting is a real
-algorithm (Ryu/Grisu) and a `%g` would print something that parses back to a different value.
-The interpreter refuses by name rather than rounding.
+It is empty: every probe agrees with the CLR. Two entries were earned and then retired, and the
+runner's `STALE` report is what forced each retirement -- a listed gap that stops disagreeing
+has to be deleted, so the file cannot accumulate stale excuses.
 
-That entry used to be `BoxedIntProbe`, until the integer formatter was implemented (see below);
-the runner's `STALE` report is what forces the list to be re-earned instead of accumulating.
+### Double formatting is G15, and it was measured, not assumed
+
+`Double.ToString()` in .NET Framework is the G15 format, not shortest-round-trip. A console
+program against the CLR itself produced the ground truth:
+
+    2.5                  -> "2.5"                    0.1        -> "0.1"
+    1.0/3                -> "0.333333333333333"      1e20       -> "1E+20"
+    1e-5                 -> "1E-05"                  12345.6789 -> "12345.6789"
+    double.Epsilon       -> "4.94065645841247E-324"  double.Max -> "1.79769313486232E+308"
+    -0.0                 -> "0"      (NOT "-0")      999999999999999.0 -> "999999999999999"
+    1234567890123456.0   -> "1.23456789012346E+15"
+
+`%.15G` is the same algorithm; the differences were its spelling of the specials and its
+"-0", and both are handled. Twelve probes pin the shape down (fraction, repeating decimal,
+both exponent thresholds, epsilon, MaxValue, -0.0, NaN, an integral value, 1e15, and
+999999999999999 where the exponent form does NOT switch on).
+
+Infinity is deliberately absent from the probes: the CLR prints it through the current
+culture (`∞` on this box), so a probe asserting its length would measure the host's locale
+rather than the runtime.
 
 ### Boxed and direct primitive ToString
 

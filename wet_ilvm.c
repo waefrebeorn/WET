@@ -571,9 +571,33 @@ static int fmt_prim(wet_ilvm *vm, wet_rt *rt, int pri, wet_ilv v, wet_ilv *out) 
         return 1;
     }
     if (pri == PRI_R4 || pri == PRI_R8) {
-        fail(vm, "ToString on a boxed floating-point value needs shortest-round-trip formatting, "
-                 "which this interpreter does not implement (refusing rather than rounding)");
-        return 0;
+        /* .NET Framework's Double.ToString() is the "G15" format: 15 significant digits,
+         * exponent form when the decimal exponent is >= 15 or < -4, mantissa with trailing
+         * zeros removed, exponent as E[+-]dd+. printf's %.15G is the same algorithm; the
+         * differences are its spelling of the specials (NAN/INF) and its "-0", and those are
+         * normalised below. The values were taken from the CLR itself, not from the spec:
+         * 0.1 -> "0.1", 1/3 -> "0.333333333333333", 1e20 -> "1E+20", 1e-5 -> "1E-05",
+         * double.Epsilon -> "4.94065645841247E-324", -0.0 -> "0" (NOT "-0"). */
+        double d = (pri == PRI_R4) ? (double)(float)as_d(&v) : as_d(&v);
+        if (d != d) { const char *s = "NaN"; int64_t u[3] = { 'N', 'a', 'N' };
+                      (void)s; *out = mk_str(vm, rt, u, 3); return 1; }
+        if (d > 1.7976931348623157e308) {
+            int64_t u[8] = { 'I', 'n', 'f', 'i', 'n', 'i', 't', 'y' };
+            *out = mk_str(vm, rt, u, 8);
+            return 1;
+        }
+        if (d < -1.7976931348623157e308) {
+            int64_t u[9] = { '-', 'I', 'n', 'f', 'i', 'n', 'i', 't', 'y' };
+            *out = mk_str(vm, rt, u, 9);
+            return 1;
+        }
+        if (d == 0.0) { int64_t u = '0'; *out = mk_str(vm, rt, &u, 1); return 1; }
+        len = snprintf(buf, sizeof buf, "%.15G", d);
+        if (len <= 0) { fail(vm, "ToString produced no digits"); return 0; }
+        int64_t u[40];
+        for (int i = 0; i < len && i < 40; i++) u[i] = (unsigned char)buf[i];
+        *out = mk_str(vm, rt, u, len);
+        return 1;
     }
     if (pri == PRI_U1 || pri == PRI_U2 || pri == PRI_U4 || pri == PRI_U8) {
         unsigned long long u = (unsigned long long)(unsigned long long)as_i(&v);
@@ -616,6 +640,7 @@ static int i_prim_tostring(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv 
 PRIM_TS(i32, PRI_I4)  PRIM_TS(i64, PRI_I8)  PRIM_TS(u32, PRI_U4)  PRIM_TS(u64, PRI_U8)
 PRIM_TS(i8,  PRI_I1)  PRIM_TS(u8,  PRI_U1)  PRIM_TS(i16, PRI_I2)  PRIM_TS(u16, PRI_U2)
 PRIM_TS(bool, PRI_BOOL)  PRIM_TS(ch, PRI_CHAR)
+PRIM_TS(dbl, PRI_R8)     PRIM_TS(flt, PRI_R4)
 #undef PRIM_TS
 
 static int i_obj_tostring(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
@@ -710,6 +735,8 @@ static const wet_intrin g_intrin[] = {
     {"System.UInt16", "ToString", 0, 1, i_u16_tostring},
     {"System.Boolean", "ToString", 0, 1, i_bool_tostring},
     {"System.Char", "ToString", 0, 1, i_ch_tostring},
+    {"System.Double", "ToString", 0, 1, i_dbl_tostring},
+    {"System.Single", "ToString", 0, 1, i_flt_tostring},
     {"System.Runtime.CompilerServices.RuntimeHelpers", "InitializeArray", 2, 0, i_init_array},
 };
 

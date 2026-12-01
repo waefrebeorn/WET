@@ -5,4 +5,6 @@
 # without a note would train everyone to ignore a red gate. One line per gap, with the
 # reason. Remove the line the moment the probe agrees -- the runner reports a STALE entry
 # that no longer disagrees, so the list cannot quietly rot.
-WideProbes.BoxedDoubleProbe  shortest-round-trip Double formatting is a real algorithm (Ryu/Grisu); the interpreter refuses by name rather than printing a "%g" approximation
+# (empty: every probe agrees with the CLR. Formatting a Double used to be listed here; %.15G
+#  with the CLR's spelling of the specials and its -0.0 rule closed it, and DblEpsProbe /
+#  DblMaxProbe / DblNegZeroProbe are the probes that keep it honest.)

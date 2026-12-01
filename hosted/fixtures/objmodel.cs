@@ -896,13 +896,28 @@ public static class WideProbes
         return b.ToString().Length * 100 + s.ToString().Length;
     }
 
-    /* REFUSED BY DESIGN: shortest-round-trip double formatting is not implemented, and a
-     * "%g" would be a wrong answer dressed as a right one -- kept as a stated known gap */
+    /* a boxed double formats through the same G15 path as a direct call */
     public static int BoxedDoubleProbe()
     {
         object o = 2.5;
         return o.ToString().Length;
     }
+
+    /* .NET Framework's Double.ToString() is G15, and these are the shapes that pin it down:
+     * a fraction, a repeating decimal (15 significant digits), both exponent thresholds, the
+     * smallest and largest finite values, and -0.0 printing "0". */
+    public static int DblFracProbe()  { double d = 2.5;            return d.ToString().Length * 100 + (d.ToString()[2] - '0'); }
+    public static int DblThirdProbe() { double d = 1.0 / 3.0;      return d.ToString().Length; }
+    public static int DblBigProbe()   { double d = 1e20;           return d.ToString().Length * 100 + (d.ToString()[0] - '0'); }
+    public static int DblSmallProbe() { double d = 1e-5;           return d.ToString().Length * 100 + (d.ToString()[2] - '0'); }
+    public static int DblFrac2Probe() { double d = 12345.6789;     return d.ToString().Length; }
+    public static int DblEpsProbe()   { double d = double.Epsilon; return d.ToString().Length; }
+    public static int DblMaxProbe()   { double d = double.MaxValue;return d.ToString().Length; }
+    public static int DblNegZeroProbe(){ double d = -0.0;          return d.ToString().Length; }
+    public static int DblNaNProbe()   { double d = double.NaN;     return d.ToString().Length; }
+    public static int DblIntProbe()   { double d = 1.0;            return d.ToString().Length; }
+    public static int DblP15Probe()   { double d = 1e15;           return d.ToString().Length; }
+    public static int DblNear15Probe(){ double d = 999999999999999.0; return d.ToString().Length; }
 
     /* a direct call, no box: `(12345).ToString()` is `call instance string
      * System.Int32::ToString()`, a MemberRef on an external type */
