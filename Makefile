@@ -32,7 +32,7 @@ FRAMEWORK := wet_widget.c wet_layout.c wet_render.c wet_controls.c \
              wet_app.c wet_input.c wet_backend_vbe.c
 
 TESTS := build/test_wet$(EXE) build/test_wet_lua$(EXE) build/test_wet_fb$(EXE) \
-         build/test_wet_netmeta$(EXE) build/test_wet_cil$(EXE)
+         build/test_wet_netmeta$(EXE) build/test_wet_cil$(EXE) build/test_wet_sig$(EXE)
 
 .PHONY: all test check clean
 all: $(TESTS)
@@ -63,12 +63,17 @@ build/test_wet_netmeta$(EXE): hosted/wet_netmeta_test.c wet_netmeta.c | build
 build/test_wet_cil$(EXE): hosted/wet_cil_test.c wet_cil.c wet_netmeta.c | build
 	$(CC) $(CFLAGS) -I. $^ $(LDLIBS) -o $@
 
+# Signature blobs: every MethodDefSig and LocalVarSig in a real assembly.
+build/test_wet_sig$(EXE): hosted/wet_sig_test.c wet_sig.c wet_netmeta.c | build
+	$(CC) $(CFLAGS) -I. $^ $(LDLIBS) -o $@
+
 test check: $(TESTS)
 	./build/test_wet$(EXE)
 	./build/test_wet_lua$(EXE)
 	./build/test_wet_fb$(EXE)
 	./build/test_wet_netmeta$(EXE)
 	./build/test_wet_cil$(EXE)
+	./build/test_wet_sig$(EXE)
 
 clean:
 	rm -rf build

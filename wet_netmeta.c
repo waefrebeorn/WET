@@ -382,6 +382,58 @@ static void copy_name(char *dst, size_t cap, const char *src) {
 
 /* ---- public API ----------------------------------------------------------------- */
 
+int wet_netmeta_blob(const uint8_t *buf, size_t len, uint32_t idx, const uint8_t **out,
+                     size_t *outlen) {
+    netimg img;
+    const char *why = "ok";
+    if (!out || !outlen || !net_load(buf, len, &img, &why)) return 0;
+    const deftables *d = &img.d;
+    if (!d->blob || idx == 0 || idx >= d->blobsz) return 0;
+    {
+        const uint8_t *p = d->blob + idx;
+        size_t left = d->blobsz - idx;
+        uint32_t lenv = 0;
+        size_t used = 0;
+        uint8_t b0 = p[0];
+        if ((b0 & 0x80) == 0) { lenv = b0; used = 1; }
+        else if ((b0 & 0xC0) == 0x80 && left >= 2) {
+            lenv = ((uint32_t)(b0 & 0x3F) << 8) | p[1]; used = 2;
+        } else if ((b0 & 0xE0) == 0xC0 && left >= 4) {
+            lenv = ((uint32_t)(b0 & 0x1F) << 24) | ((uint32_t)p[1] << 16) |
+                   ((uint32_t)p[2] << 8) | p[3];
+            used = 4;
+        } else return 0;
+        if (used + lenv > left) return 0;
+        *out = p + used;
+        *outlen = lenv;
+        return 1;
+    }
+}
+
+int wet_netmeta_param_sequence(const uint8_t *buf, size_t len, uint32_t row, uint32_t *seq) {
+    netimg img;
+    const char *why = "ok";
+    if (!row || !seq || !net_load(buf, len, &img, &why)) return 0;
+    const deftables *d = &img.d;
+    if (row > d->nrows[T_PARAM] || !d->rowsize[T_PARAM]) return 0;
+    size_t o = d->off[T_PARAM] + (size_t)(row - 1) * d->rowsize[T_PARAM];
+    return rd_u16(img.tbl, img.tblsz, o + 2, seq);   /* Flags(2) Sequence(2) Name(str) */
+}
+
+int wet_netmeta_standalonesig_blob(const uint8_t *buf, size_t len, uint32_t row,
+                                   const uint8_t **out, size_t *outlen) {
+    netimg img;
+    const char *why = "ok";
+    if (!row || !net_load(buf, len, &img, &why)) return 0;
+    const deftables *d = &img.d;
+    if (row > d->nrows[T_STANDALONESIG] || !d->rowsize[T_STANDALONESIG]) return 0;
+    size_t o = d->off[T_STANDALONESIG] + (size_t)(row - 1) * d->rowsize[T_STANDALONESIG];
+    int ok = 1;
+    uint32_t idx = rd_idx(img.tbl, img.tblsz, o, d->wide_blob, &ok);
+    if (!ok) return 0;
+    return wet_netmeta_blob(buf, len, idx, out, outlen);
+}
+
 int wet_netmeta_rva_to_off(const uint8_t *buf, size_t len, uint32_t rva, size_t *out) {
     if (!buf || !out) return 0;
     uint32_t lfanew = 0, nsec = 0, optsz = 0, magic = 0;
@@ -561,6 +613,24 @@ int wet_netmeta_methods(const uint8_t *buf, size_t len, const wet_netmeta_type *
         (void)rd_u16(img.tbl, img.tblsz, o + 6, &m->flags);
         uint32_t nameidx = rd_idx(img.tbl, img.tblsz, o + 8, d->wide_str, &ok);
         if (!ok) return -1;
+        /* ParamList: RVA(4) ImplFlags(2) Flags(2) Name(str) Signature(blob) ParamList(tab) */
+        size_t strwid = d->wide_str ? 4u : 2u;
+        size_t blobwid = d->wide_blob ? 4u : 2u;
+        size_t pwid = idxsz(d, T_PARAM);
+        uint32_t pfirst = rd_idx(img.tbl, img.tblsz, o + 8 + strwid + blobwid, pwid == 4, &ok);
+        if (!ok) return -1;
+        uint32_t pnext;
+        if (row < d->nrows[T_METHODDEF]) {
+            int ok2 = 1;
+            pnext = rd_idx(img.tbl, img.tblsz, o + rs + 8 + strwid + blobwid, pwid == 4, &ok2);
+            if (!ok2) return -1;
+        } else {
+            pnext = d->nrows[T_PARAM] + 1;
+        }
+        m->sig_idx = rd_idx(img.tbl, img.tblsz, o + 8 + strwid, d->wide_blob, &ok);
+        if (!ok) return -1;
+        m->param_first = pfirst;
+        m->param_last = (pnext > pfirst) ? pnext - 1 : 0;
         m->row = row;
         copy_name(m->name, sizeof m->name, heap_str(&img, nameidx));
         n++;

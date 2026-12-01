@@ -43,6 +43,8 @@ typedef struct {
     uint32_t rva;                 /* 0 = abstract, no IL body */
     uint32_t flags;               /* MethodAttributes */
     uint32_t impl_flags;          /* MethodImplAttributes */
+    uint32_t param_first, param_last;   /* Param rows owned by this method */
+    uint32_t sig_idx;                   /* #Blob index of the MethodDefSig */
     char name[WET_NET_NAME_MAX];
 } wet_netmeta_method;
 
@@ -58,6 +60,18 @@ int wet_netmeta_methods(const uint8_t *buf, size_t len, const wet_netmeta_type *
 
 /* Map an RVA to a file offset through the section table. Returns 1 on success. */
 int wet_netmeta_rva_to_off(const uint8_t *buf, size_t len, uint32_t rva, size_t *out);
+
+/* A blob from the #Blob heap by index: compressed length, then bytes (II.24.2.4). */
+int wet_netmeta_blob(const uint8_t *buf, size_t len, uint32_t idx, const uint8_t **out,
+                     size_t *outlen);
+
+/* Param.Sequence for a Param row: 0 means the row describes the RETURN value, 1..n are
+ * the parameters in order (II.22). Returns 1 on success. */
+int wet_netmeta_param_sequence(const uint8_t *buf, size_t len, uint32_t row, uint32_t *seq);
+
+/* The blob of a StandAloneSig row (0x11). Returns 1 on success. */
+int wet_netmeta_standalonesig_blob(const uint8_t *buf, size_t len, uint32_t row,
+                                   const uint8_t **out, size_t *outlen);
 
 /* A NUL-terminated string from the #Strings heap, or "" when out of range. */
 const char *wet_netmeta_heap_string(const uint8_t *buf, size_t len, uint32_t idx);

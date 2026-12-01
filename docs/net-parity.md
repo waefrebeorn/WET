@@ -174,3 +174,31 @@ earlier "instructions" were artefacts of the desync.
 Regenerating that table is a scripted step, not a hand edit: operand widths are exactly the
 kind of thing a human transcribes wrongly.
 
+## Sense B, third slice: signatures, cross-checked against the Param table
+
+`wet_sig.c` decodes compressed integers and the recursive Type grammar (II.23.2), so a
+method's parameters, return type and locals are known rather than guessed. On mscorlib 4.8:
+
+    signatures=26489 params=34005 generic=399 decode_failures=0 count_mismatches=0
+    fat_bodies=8317 local_sigs=7026 locals=20844 max_locals=42 local_failures=0
+    === wet_sig: 11 pass, 0 fail ===
+
+The check that makes this evidence rather than a smoke test: ECMA-335 II.22 says a Param row
+exists for each parameter, so for every method the signature's ParamCount must equal the
+number of Param rows its ParamList range owns. Those numbers come from different places --
+one from the #Blob heap, the other from a table range -- so agreement is not a tautology.
+178 methods disagreed until the rule for `Sequence == 0` was applied: that row describes the
+RETURN value, not a parameter.
+
+The bug this slice existed to find: **TypeDefOrRef inside a signature is a compressed value
+with two tag bits (II.23.2.8), not a raw 4-byte metadata token.** Reading it as 4 bytes
+desynchronised every signature that mentioned a named type:
+
+    12,523 of 26,489 signatures failed to decode
+    4,300 of 8,317 local signatures failed
+
+With the compressed read: zero failures, and 10,000+ local variables now decode. A
+signature stream is unforgiving in the same way the opcode stream is -- one wrong width and
+everything after it is noise -- which is why the count cross-check is worth more than the
+"it parsed" result.
+
