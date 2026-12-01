@@ -61,6 +61,12 @@ typedef struct {
      * pushed immediately before the call and popped immediately after it returns. */
     struct { uint32_t t[4]; int n; } gbind[WET_ILVM_GENSTACK];
     int ngbind;
+    /* The DECLARED parameter types of the intrinsic call in flight, from the call site's own
+     * signature. The intrinsic table matches on (type, name, parameter count), so without this a
+     * `bool` and an `int` argument are indistinguishable -- WriteLine(true) would print 1. The
+     * call site fills this immediately before invoking an intrinsic. */
+    char cparam[8][64];
+    int ncparam;
 } wet_ilvm;
 
 /* Register another assembly whose types and methods calls may resolve into. Image 0 is the

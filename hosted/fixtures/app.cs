@@ -47,6 +47,17 @@ class Boxed
     public override string ToString() { return "box(" + Value.ToString() + ")"; }
 }
 
+// a type initialiser: the CLR runs .cctor before the first static access, and a field it has
+// not assigned yet reads as its TYPE's zero (int 0), never as "nothing"
+static class Counter2
+{
+    static int seeded = 41;
+    static int unset;
+    static Counter2() { seeded = seeded + 1; }
+    public static int Seeded() { return seeded; }
+    public static int Unset() { return unset; }
+}
+
 static class Program
 {
     static int Fib(int n)
@@ -127,8 +138,20 @@ static class Program
         Console.WriteLine("index=" + Index(word, 2).ToString());
         Console.WriteLine("index=" + Index(word, 40).ToString());
 
+        // the type initialiser runs once, and an unassigned static reads as 0
+        Console.WriteLine("seeded=" + Counter2.Seeded().ToString());
+        Console.WriteLine("unset=" + Counter2.Unset().ToString());
+        Console.WriteLine("seeded again=" + Counter2.Seeded().ToString());
+
         double d = 1.0 / 3.0;
         Console.WriteLine("third=" + d.ToString());
+        // the overloads whose arguments share one ILV_I4 slot: bool and char must print as
+        // True/False and as a character, not as 1 and 88
+        Console.WriteLine(true);
+        Console.WriteLine(false);
+        Console.WriteLine('x');
+        Console.WriteLine(12345);
+        Console.WriteLine(2.5);
         Console.Write("no");
         Console.Write("newline");
         Console.WriteLine();

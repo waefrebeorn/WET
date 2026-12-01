@@ -176,11 +176,40 @@ typedef struct {
     int16_t  *fslot;            /* [nfields+1] slot inside its declaring type */
     uint32_t *fdecl;            /* [nfields+1] declaring TypeDef row */
     uint8_t  *fstatic;          /* [nfields+1] 1 = static */
+    uint8_t  *fkind;            /* [nfields+1] ILV_* kind of the declared field type, so an
+                                 * unassigned field reads as a TYPED zero instead of VOID */
     int8_t   *isval;            /* [ntypes+1] value type (derives from ValueType/Enum) */
+    uint8_t  *cinited;          /* [ntypes+1] 1 = .cctor has run */
+    uint8_t  *cinit_busy;       /* [ntypes+1] 1 while its .cctor runs (recursion guard) */
     wet_ilv **statics;          /* [ntypes+1] static storage, allocated on first use */
     wobj    **heap;             /* everything allocated, freed by wet_ilvm_free */
     int       nheap, capheap;
 } wet_rt;
+
+/* The ILV_* kind a field's declared type occupies on the evaluation stack. A field slot starts
+ * zeroed, and a zeroed slot whose kind is ILV_VOID makes `call f()` look like it returned
+ * nothing: `static int v; ... return v;` popped an empty stack. The type is in the field's own
+ * signature, so read it once here rather than guessing at the point of use. */
+static int field_kind_of(wet_ilvm *vm, uint32_t sig_idx) {
+    const uint8_t *b = NULL;
+    size_t n = 0;
+    if (!wet_netmeta_blob(vm->buf, vm->len, sig_idx, &b, &n) || n < 2) return ILV_VOID;
+    wet_sig r;
+    memset(&r, 0, sizeof r);
+    r.p = b;
+    r.n = n;
+    r.i = 1;                                  /* skip the FIELD (0x06) byte */
+    char nm[WET_SIG_NAME_MAX];
+    if (!wet_sig_type(&r, nm, sizeof nm, 0)) return ILV_VOID;
+    if (!strcmp(nm, "int64") || !strcmp(nm, "uint64")) return ILV_I8;
+    if (!strcmp(nm, "float32") || !strcmp(nm, "float64")) return ILV_R8;
+    if (!strcmp(nm, "bool") || !strcmp(nm, "char") || !strcmp(nm, "int8") ||
+        !strcmp(nm, "uint8") || !strcmp(nm, "int16") || !strcmp(nm, "uint16") ||
+        !strcmp(nm, "int32") || !strcmp(nm, "uint32"))
+        return ILV_I4;
+    if (!strncmp(nm, "valuetype", 9)) return ILV_VOID;   /* a struct's zero, left to its own code */
+    return ILV_REF;                                      /* class, string, array, object */
+}
 
 static int rt_build(wet_ilvm *vm, wet_rt *rt) {
     wet_netmeta m;
@@ -196,10 +225,14 @@ static int rt_build(wet_ilvm *vm, wet_rt *rt) {
     rt->fslot = (int16_t *)calloc(nf, sizeof *rt->fslot);
     rt->fdecl = (uint32_t *)calloc(nf, sizeof *rt->fdecl);
     rt->fstatic = (uint8_t *)calloc(nf, sizeof *rt->fstatic);
+    rt->fkind = (uint8_t *)calloc(nf, sizeof *rt->fkind);
     rt->isval = (int8_t *)calloc(nt, sizeof *rt->isval);
+    rt->cinited = (uint8_t *)calloc(nt, sizeof *rt->cinited);
+    rt->cinit_busy = (uint8_t *)calloc(nt, sizeof *rt->cinit_busy);
     rt->statics = (wet_ilv **)calloc(nt, sizeof *rt->statics);
     if (!rt->types || !rt->ext || !rt->ninst || !rt->nstat || !rt->bslot || !rt->fslot ||
-        !rt->fdecl || !rt->fstatic || !rt->isval || !rt->statics)
+        !rt->fdecl || !rt->fstatic || !rt->fkind || !rt->isval || !rt->statics ||
+        !rt->cinited || !rt->cinit_busy)
         return 0;
     for (size_t i = 0; i < nt; i++) rt->bslot[i] = -1;
 
@@ -221,6 +254,7 @@ static int rt_build(wet_ilvm *vm, wet_rt *rt) {
             if (n <= 0) break;
             for (int k = 0; k < n; k++) {
                 int is_static = (fs[k].flags & 0x0010) != 0;
+                rt->fkind[fs[k].row] = (uint8_t)field_kind_of(vm, fs[k].sig_idx);
                 rt->fdecl[fs[k].row] = row;
                 rt->fstatic[fs[k].row] = (uint8_t)is_static;
                 rt->fslot[fs[k].row] = (int16_t)(is_static ? stat++ : inst++);
@@ -705,17 +739,18 @@ PRIM_TS(dbl, PRI_R8)     PRIM_TS(flt, PRI_R4)
  * WriteLine(true) cannot be told apart here; the program gate is what catches a fixture that
  * leans on that ambiguity, because the CLR's own output is the oracle.
  */
+static void put_unit(unsigned long u) {
+    if (u < 0x80) putchar((int)u);
+    else if (u < 0x800) { putchar((int)(0xC0 | (u >> 6))); putchar((int)(0x80 | (u & 0x3F))); }
+    else if (u < 0x10000) {
+        putchar((int)(0xE0 | (u >> 12)));
+        putchar((int)(0x80 | ((u >> 6) & 0x3F)));
+        putchar((int)(0x80 | (u & 0x3F)));
+    } else putchar('?');
+}
+
 static void put_units(const wobj *o) {
-    for (int32_t i = 0; i < o->n; i++) {
-        unsigned long u = (unsigned long)o->v[i].i;
-        if (u < 0x80) putchar((int)u);
-        else if (u < 0x800) { putchar((int)(0xC0 | (u >> 6))); putchar((int)(0x80 | (u & 0x3F))); }
-        else if (u < 0x10000) {
-            putchar((int)(0xE0 | (u >> 12)));
-            putchar((int)(0x80 | ((u >> 6) & 0x3F)));
-            putchar((int)(0x80 | (u & 0x3F)));
-        } else putchar('?');
-    }
+    for (int32_t i = 0; i < o->n; i++) put_unit((unsigned long)o->v[i].i);
 }
 
 static int i_console_out(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out, int nl) {
@@ -726,7 +761,19 @@ static int i_console_out(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *o
         return 1;
     }
     wet_ilv v = a[0];
-    if (is_str(&v)) put_units(obj_of(&v));
+    /* The DECLARED parameter type, not the value's kind: `WriteLine(true)` and `WriteLine(1)`
+     * both arrive as ILV_I4, and printing "1" for a bool is a wrong answer the compiler cannot
+     * see. The call site records the signature just before the intrinsic runs. */
+    const char *pt = (vm->ncparam >= 1) ? vm->cparam[0] : "";
+    if (!strcmp(pt, "bool")) {
+        printf("%s", as_i(&v) ? "True" : "False");
+    } else if (!strcmp(pt, "char")) {
+        put_unit((unsigned long)(uint16_t)as_i(&v));
+    } else if (!strcmp(pt, "object") || !strcmp(pt, "class System.Object")) {
+        fail(vm, "Console.Write(object) needs the argument's ToString, which this intrinsic "
+                 "does not dispatch");
+        return 0;
+    } else if (is_str(&v)) put_units(obj_of(&v));
     else if (v.kind == ILV_I4) printf("%d", (int)(int32_t)v.i);
     else if (v.kind == ILV_I8) printf("%lld", (long long)v.i);
     else if (v.kind == ILV_R8) {
@@ -899,6 +946,14 @@ static const wet_intrin g_intrin[] = {
     {"System.Single", "ToString", 0, 1, i_flt_tostring},
     {"System.Runtime.CompilerServices.RuntimeHelpers", "InitializeArray", 2, 0, i_init_array},
 };
+
+/* Record the call site's declared parameter types for the intrinsic about to run. */
+static void set_cparams(wet_ilvm *vm, const wet_sig_method *sg) {
+    vm->ncparam = (int)sg->nparams;
+    if (vm->ncparam > 8) vm->ncparam = 8;
+    for (int i = 0; i < vm->ncparam; i++)
+        snprintf(vm->cparam[i], sizeof vm->cparam[i], "%s", sg->params[i]);
+}
 
 static int intrin_find(const char *type, const char *method, int nparams) {
     for (size_t i = 0; i < sizeof g_intrin / sizeof g_intrin[0]; i++) {
@@ -1448,12 +1503,41 @@ static int field_slot(wet_ilvm *vm, wet_rt *rt, uint32_t frow) {
     return base_slots(rt, rt->fdecl[frow]) + rt->fslot[frow];
 }
 
+/* Run a type's .cctor once, before its first static field access or instance creation.
+ *
+ * Without this, `static int v = 42;` read as 0: a SILENT WRONG VALUE, the one failure the rules
+ * in this repo exist to forbid. The CLR's exact timing (beforefieldinit permits it any time
+ * before the first static field access) is wider than running it at first access, so running it
+ * here is a subset of legal behaviours, not a different one. A .cctor that touches its own
+ * statics re-enters through the same type, so `cinit_busy` marks the type while it runs -- the
+ * CLR sees a partially initialised type in that case, not a second run. */
+static int ensure_type_init(wet_ilvm *vm, wet_rt *rt, uint32_t trow) {
+    if (!trow || trow > rt->ntypes) return 1;
+    if (rt->cinited[trow] || rt->cinit_busy[trow]) return 1;
+    wet_netmeta_method ms[256];
+    int nm = wet_netmeta_methods(vm->buf, vm->len, &rt->types[trow - 1], ms, 256);
+    for (int k = 0; k < nm; k++) {
+        if (strcmp(ms[k].name, ".cctor") || !ms[k].rva) continue;
+        rt->cinit_busy[trow] = 1;
+        wet_ilv rv;
+        memset(&rv, 0, sizeof rv);
+        int rr = run_in_image(vm, vm->cur, ms[k].row, NULL, 0, &rv);
+        rt->cinit_busy[trow] = 0;
+        rt->cinited[trow] = 1;
+        if (rr != 1) return 0;               /* refused, or threw: the reason is in vm->error */
+        return 1;
+    }
+    rt->cinited[trow] = 1;                   /* nothing to run */
+    return 1;
+}
+
 static wet_ilv *static_slot(wet_ilvm *vm, wet_rt *rt, uint32_t frow) {
     if (!frow || frow > rt->nfields || !rt->fdecl[frow]) {
         fail(vm, "field token does not resolve to a field of this assembly");
         return NULL;
     }
     if (!rt->fstatic[frow]) { fail(vm, "static access to an instance field"); return NULL; }
+    if (!ensure_type_init(vm, rt, rt->fdecl[frow])) return NULL;
     wet_ilv *st = statics_of(rt, rt->fdecl[frow]);
     if (!st) { fail(vm, "the declaring type has no static field storage"); return NULL; }
     return &st[rt->fslot[frow]];
@@ -1652,6 +1736,7 @@ static int do_call(wet_ilvm *vm, frame *f, uint32_t token, wet_ilv *out) {
     memset(&rv, 0, sizeof rv);
     if (c.intrin >= 2) {                       /* a native method the runtime owns */
         const wet_intrin *it = &g_intrin[c.intrin - 2];
+        set_cparams(vm, &sg);
         int ir = it->fn(vm, rt, argv, np, &rv);
         if (ir < 0) return 0;                  /* refused, with vm->error naming the reason */
         if (ir == 2) return 2;                 /* the intrinsic raised: caller's frame handles it */
@@ -2270,6 +2355,7 @@ static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_i
                     f.sp -= np + 1;
                     wet_ilv rv;
                     memset(&rv, 0, sizeof rv);
+                    set_cparams(vm, &c.sig);
                     int ir = g_intrin[c.intrin - 2].fn(vm, rt, argv, np + 1, &rv);
                     if (ir < 0) { ok = 0; break; }
                     if (ir == 2) {                       /* the intrinsic raised */
@@ -2298,6 +2384,7 @@ static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_i
                     f.sp -= np + 1;
                     wet_ilv srv;
                     memset(&srv, 0, sizeof srv);
+                    set_cparams(vm, &c.sig);
                     int irs = g_intrin[sid - 2].fn(vm, rt, sargv, np + 1, &srv);
                     if (irs < 0) { ok = 0; break; }
                     if (irs == 2) {                      /* the intrinsic raised */
@@ -2434,7 +2521,12 @@ static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_i
                     fail(vm, "NullReferenceException (ldfld on a null reference)");
                     ok = 0; break;
                 }
-                if (direct) { f.st[f.sp - 1] = copy_val(vm, rt, *direct); break; }
+                if (direct) {
+                    wet_ilv dv = copy_val(vm, rt, *direct);
+                    if (dv.kind == ILV_VOID) dv.kind = (uint8_t)rt->fkind[in.token & 0x00FFFFFFu];
+                    f.st[f.sp - 1] = dv;
+                    break;
+                }
                 if (slot >= o->n) { fail(vm, "ldfld outside the object's field slots"); ok = 0; break; }
                 f.st[f.sp - 1] = copy_val(vm, rt, o->v[slot]);
                 break;
@@ -2470,7 +2562,10 @@ static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_i
                 if (((in.token >> 24) & 0xFF) != 0x04) { fail(vm, "ldsfld with a non-FieldDef token"); ok = 0; break; }
                 wet_ilv *cell = static_slot(vm, rt, in.token & 0x00FFFFFFu);
                 if (!cell) { ok = 0; break; }
-                f.st[f.sp++] = copy_val(vm, rt, *cell);
+                wet_ilv sv = copy_val(vm, rt, *cell);
+                /* a never-assigned static reads as its type's zero, not as "nothing" */
+                if (sv.kind == ILV_VOID) sv.kind = (uint8_t)rt->fkind[in.token & 0x00FFFFFFu];
+                f.st[f.sp++] = sv;
                 break;
             }
             case 0x80: {                                                       /* stsfld */

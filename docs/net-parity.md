@@ -613,6 +613,40 @@ with ONE argument that is a `string[]` (the `params` overload) -- the array's el
 sources, not the argument. A non-string argument is refused by name rather than stringified
 to "".
 
+### The measured boundary
+
+Ten small programs, each compiled and run twice, are how the edge of this surface was mapped
+rather than guessed at:
+
+  agree   checked { int.MaxValue + 1 } caught as OverflowException
+  agree   foreach over int[]                      agree   params int[]
+  agree   a class with a static initialiser       agree   an unassigned static (reads 0)
+  refuse  s.Substring / s.IndexOf / s.ToUpper     "no intrinsic covers this String method"
+  refuse  string.Format("{0}-{1}", 7, "x")        "no method with this name and arity"
+  refuse  int? (Nullable<int>)                    same
+  refuse  int[,] (a 2-D array)                    "newobj delegate: ... ldvirtftn ... not modelled"
+  refuse  List<int>, StringBuilder                "newobj on a type outside this assembly"
+
+The last two are the real frontier: an OBJECT whose type lives in another assembly needs that
+assembly's image loaded and its IL run (`wet_ilvm_add_image` exists, and the coverage tool runs
+mscorlib bodies), which is a much larger step than another intrinsic. The two static-field
+failures were converted from refusals into agreement in the same session -- see below.
+
+### Type initialisers, and a zero that was not a zero
+
+`static int v = 42; ... return v;` returned NOTHING: the frame popped an empty stack, because a
+field slot starts zeroed and a zeroed slot's kind is ILV_VOID, so `call V()` looked like a call
+to a void method. Zeroing was not the bug; zeroing without a TYPE was. `rt->fkind` now records
+each field's declared kind from its own signature, and an unassigned field reads as its type's
+zero (int 0, reference null).
+
+And `.cctor` was never run at all: `static int seeded = 41; ... static Counter2() { seeded = 41
++ 1; }` printed 0. A silent wrong value, the one thing this repo's rules forbid outright.
+`ensure_type_init` runs the type's `.cctor` before its first static field access or instance
+creation, with a `cinit_busy` recursion guard for a .cctor that touches its own statics. The
+program gate now prints `seeded=42`, `unset=0`, `seeded again=42` -- the initialiser ran once,
+and the unassigned field is a typed zero.
+
 ### Known gaps are stated, not deleted
 
 `hosted/fixtures/known-gaps.txt` lists probes that disagree with the CLR for a reason that is
