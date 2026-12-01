@@ -258,3 +258,39 @@ The verification boundary is now stated rather than implied: every body in the a
 verifies from offset 0 along all control flow, including every catch, finally and fault
 handler. It does not verify filter clauses (none present) and it does not execute IL.
 
+## Sense B, sixth slice: the interpreter runs real mscorlib methods
+
+`wet_ilvm.c` is a stack machine over the opcode subset arithmetic helpers are written in:
+constants, arguments, locals, integer and double arithmetic, comparisons, every branch form,
+`switch`, `dup`/`pop`, and recursive `call` into other methods of the same assembly.
+
+    ok   Math.Abs -> 7 (expected 7)
+    ok   Math.Abs -> 1234567890123 (expected 1234567890123)
+    ok   Math.Min -> 3 (expected 3)
+    ok   Math.Max -> 9 (expected 9)
+    ok   Math.Min -> -5 (expected -5)
+    ok   Math.Sign -> -1 / 0 / 1
+    ok   Math.Min -> -5  Math.Max -> 2      (the int64 overloads)
+    ran=10 matched=10 skipped=1
+    === wet_ilvm: 13 pass, 0 fail ===
+
+Oracle, the same ten calls in the CLR:
+
+    [Math]::Abs(-7); [Math]::Abs([int64]' -1234567890123 '); [Math]::Min(3,9); [Math]::Max(3,9);
+    [Math]::Min(-5,2); [Math]::Sign(-42); [Math]::Sign(0); [Math]::Sign(42);
+    [Math]::Min([int64]-5,[int64]2); [Math]::Max([int64]-5,[int64]2)
+    -> 7  1234567890123  3  9  -5  -1  0  1  -5  2
+
+The one skip is `Math.Abs(double)`: it has no body in this assembly (native), and the
+interpreter says so instead of inventing a value. That distinction is asserted: a method it
+cannot run must fail with a reason.
+
+Implementation notes that matter for correctness:
+
+* I4 values are kept sign-extended from 32 bits and every int32 operation re-masks. Doing the
+  arithmetic in int64 throughout would make `Math.Abs(int.MinValue)` and any `blt` on
+  negative numbers disagree with the CLR.
+* the argument-to-overload match goes through the SIGNATURE (`int32` vs `int64` vs `float64`),
+  because `Math.Abs` exists three times in this type and picking by name alone silently runs
+  the wrong one.
+

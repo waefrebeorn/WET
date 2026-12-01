@@ -1,0 +1,41 @@
+/* wet_ilvm.h -- a minimal CIL interpreter.
+ *
+ * The sixth slice of "sense B" and the first that RUNS code rather than reading it: a
+ * stack machine over the opcode subset that arithmetic helpers in the BCL are written in,
+ * with recursive `call` into other methods of the same assembly.
+ *
+ * This is deliberately not a JIT, not a GC, and not the whole instruction set. It exists to
+ * turn "the metadata parses" into "a real method from a real assembly computes the value
+ * the CLR computes".
+ */
+#ifndef WET_ILVM_H
+#define WET_ILVM_H
+
+#include "wet_cil.h"
+#include "wet_netmeta.h"
+
+#include <stddef.h>
+#include <stdint.h>
+
+typedef enum { ILV_VOID = 0, ILV_I4, ILV_I8, ILV_R8 } wet_ilv_kind;
+
+typedef struct {
+    wet_ilv_kind kind;
+    int64_t i;          /* I4 values are kept sign-extended from 32 bits */
+    double d;
+} wet_ilv;
+
+typedef struct {
+    const uint8_t *buf;
+    size_t len;
+    int depth;              /* call depth, for recursion guard */
+    int budget;             /* instructions remaining, so a loop cannot hang a test */
+    const char *error;      /* set when the run stops */
+} wet_ilvm;
+
+/* Execute a MethodDef row with the given arguments. Returns 1 on success; on failure
+ * `vm->error` names the reason ("unsupported opcode 0x..", "budget", ...). */
+int wet_ilvm_call(wet_ilvm *vm, uint32_t method_row, const wet_ilv *args, int nargs,
+                  wet_ilv *result);
+
+#endif /* WET_ILVM_H */
