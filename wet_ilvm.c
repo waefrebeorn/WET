@@ -341,6 +341,7 @@ static int img_switch(wet_ilvm *vm, int idx);
 static wet_rt *rt_for(wet_ilvm *vm, int img);
 static int type_row_of_name(wet_ilvm *vm, const char *tns, const char *tnm, uint32_t *row_out,
                             int *img_out, char *why, size_t whycap);
+static int open_type_of_token(wet_ilvm *vm, uint32_t tok, uint32_t *row, int *img);
 
 static int32_t own_slots(wet_ilvm *vm, uint32_t trow) {
     wet_netmeta_type t;
@@ -1950,8 +1951,23 @@ static int iface_target(wet_ilvm *vm, uint32_t tok, uint32_t *row, int *img, uin
     const uint8_t *tb = NULL;
     size_t tn = 0;
     if (!wet_netmeta_typespec_blob(vm->buf, vm->len, idx, &tb, &tn) || tn < 2) return 0;
+    if (tb[0] == 0x11 || tb[0] == 0x12) {
+        /* A TypeSpec that is just a class/valuetype handle and carries no arguments: `IList`
+         * (the non-generic interface) is written this way in an InterfaceImpl row. */
+        size_t o0 = 1;
+        uint32_t c0 = 0;
+        if (!rd_cu(tb, tn, &o0, &c0)) return 0;
+        int k0 = (int)(c0 & 3);
+        if (k0 == 0) { *row = c0 >> 2; *img = vm->cur; return 1; }
+        if (k0 == 1) return type_row_of_typeref(vm, c0 >> 2, row, img, why, sizeof why);
+        return 0;
+    }
     if (tb[0] != 0x15) return 0;                      /* not an instantiation */
     size_t o = 1;
+    /* The class of a GENERICINST is a FULL type: `0x11 VALUETYPE` or `0x12 CLASS`, and only then
+     * the compressed coded token. Reading the token straight after 0x15 took that form byte for
+     * the token (0x12 -> tag 2) and refused every `IEquatable`1<!0>` in Int32's interface list. */
+    if (o < tn && (tb[o] == 0x11 || tb[o] == 0x12)) o++;
     uint32_t coded = 0;
     if (!rd_cu(tb, tn, &o, &coded)) return 0;
     int ck = (int)(coded & 3);
@@ -1969,6 +1985,17 @@ static int iface_target(wet_ilvm *vm, uint32_t tok, uint32_t *row, int *img, uin
     if (argc > 4) return 0;
     for (uint32_t i = 0; i < argc; i++) {
         int8_t ai = 0;
+        if (o < tn && (tb[o] == 0x13 || tb[o] == 0x1E)) {
+            /* `ICollection`1<!0>`: the interface's argument is the DECLARING type's parameter.
+             * It is not "unnameable" -- the walk substitutes the instantiation's own argument for
+             * it -- so it is recorded as a variable rather than refused. */
+            uint8_t var = tb[o++];
+            uint32_t vi = 0;
+            if (!rd_cu(tb, tn, &o, &vi)) return 0;
+            args[i] = (var == 0x13 ? 0xFE000000u : 0xFD000000u) | (vi & 0x00FFFFFFu);
+            aimgs[i] = (int8_t)vm->cur;
+            continue;
+        }
         args[i] = decode_type_arg(vm, tb, tn, &o, &ai);
         aimgs[i] = ai;
         if (!args[i]) return 0;
@@ -2000,7 +2027,22 @@ static int tok_is(wet_ilvm *vm, wobj *tt, uint32_t row, int img, const uint32_t 
 /* Walk `from`'s type graph asking whether it is `to`: the type itself, one of its interfaces, or
  * one of its base types' interfaces. Returns 1 yes, 0 no, -1 "cannot tell" (a graph edge this
  * runtime cannot name), so an undecidable answer is never reported as false. */
-static int assignable_walk(wet_ilvm *vm, wobj *to, uint32_t row, int img, int depth) {
+/* `targs` are the instantiation arguments of the type being walked: an interface written
+ * `ICollection`1<!0>` says "ICollection of whatever this type's parameter is", so comparing it
+ * against `List<int>` needs `!0` replaced by `int32` before the comparison means anything. */
+static void subst_vars(uint32_t *args, int8_t *aimgs, int n, const uint32_t *targs,
+                       const int8_t *taimgs, int nt) {
+    for (int i = 0; i < n; i++) {
+        if ((args[i] >> 24) != 0xFE) continue;          /* not a type variable */
+        uint32_t vi = args[i] & 0x00FFFFFFu;
+        if ((int)vi >= nt || !targs) continue;
+        args[i] = targs[vi];
+        aimgs[i] = taimgs ? taimgs[vi] : aimgs[i];
+    }
+}
+
+static int assignable_walk(wet_ilvm *vm, wobj *to, uint32_t row, int img, int depth,
+                           const uint32_t *targs, const int8_t *taimgs, int nt) {
     if (depth > 8) return -1;
     int save = vm->cur;
     if (img != save) {
@@ -2009,12 +2051,19 @@ static int assignable_walk(wet_ilvm *vm, wobj *to, uint32_t row, int img, int de
     }
     int rc = 0;
     uint32_t toks[64];
-    int nt = wet_netmeta_interfaces(vm->buf, vm->len, row, toks, 64);
-    for (int i = 0; i < nt && rc == 0; i++) {
+    int niface = wet_netmeta_interfaces(vm->buf, vm->len, row, toks, 64);
+    for (int i = 0; i < niface && rc == 0; i++) {
         uint32_t irow = 0, iargs[4];
         int8_t iaimgs[4];
         int iimg = vm->cur, ina = 0;
-        if (!iface_target(vm, toks[i], &irow, &iimg, iargs, iaimgs, &ina)) { rc = -1; break; }
+        if (!iface_target(vm, toks[i], &irow, &iimg, iargs, iaimgs, &ina)) {
+            if (getenv("WET_TRACE"))
+                fprintf(stderr, "[assign] cannot name interface token 0x%08X of type row %u (img %d)\n",
+                        (unsigned)toks[i], (unsigned)row, img);
+            rc = -1;
+            break;
+        }
+        subst_vars(iargs, iaimgs, ina, targs, taimgs, nt);
         rc = tok_is(vm, to, irow, iimg, iargs, iaimgs, ina);
     }
     if (rc == 0) {
@@ -2026,8 +2075,9 @@ static int assignable_walk(wet_ilvm *vm, wobj *to, uint32_t row, int img, int de
             if (!iface_target(vm, etok, &erow, &eimg, eargs, eaimgs, &ena)) rc = -1;
             else if (!ena) {
                 rc = tok_is(vm, to, erow, eimg, NULL, NULL, 0);
-                if (rc == 0 && (int)eimg == vm->cur) rc = assignable_walk(vm, to, erow, eimg, depth + 1);
+                if (rc == 0) rc = assignable_walk(vm, to, erow, eimg, depth + 1, NULL, NULL, 0);
             } else {
+                subst_vars(eargs, eaimgs, ena, targs, taimgs, nt);
                 rc = tok_is(vm, to, erow, eimg, eargs, eaimgs, ena);
             }
         }
@@ -2056,7 +2106,18 @@ static int i_type_isassignable(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_
     if (to->type_row == from->type_row && to->img == from->img && !to->pri && !from->pri) {
         rc = 1;
     } else {
-        rc = assignable_walk(vm, to, from->type_row, (int)from->img, 0);
+        uint32_t fargs[4];
+        int8_t faimgs[4];
+        int fna = 0;
+        if (from->pri) {
+            fna = (int)from->n / 2;
+            if (fna > 4) fna = 4;
+            for (int i = 0; i < fna; i++) {
+                fargs[i] = (uint32_t)from->v[2 * i].i;
+                faimgs[i] = (int8_t)from->v[2 * i + 1].i;
+            }
+        }
+        rc = assignable_walk(vm, to, from->type_row, (int)from->img, 0, fargs, faimgs, fna);
     }
     if (rc < 0) {
         fail(vm, "Type.IsAssignableFrom: this type's graph names a type this runtime cannot "
@@ -2748,6 +2809,197 @@ static int i_dbl_parse(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out
     return 1;
 }
 
+/* ---- multicast delegates ----------------------------------------------------------
+ * `a += handler` compiles to `Delegate.Combine(a, handler)`, an InternalCall in mscorlib with no
+ * IL to run, and an event's invocation list is exactly that. A single delegate is the
+ * WOBJ_DELEGATE (target, method, image); a MULTICAST one is an array of them, marked in `ek`, so
+ * Combine and Remove are list operations and Invoke walks the list -- the last delegate's value is
+ * the result, as in the CLR. */
+#define DELEGATE_LIST_EK 0xFDu
+
+static int dl_is_list(const wobj *o) {
+    return o && o->kind == WOBJ_ARR && o->ek == DELEGATE_LIST_EK;
+}
+
+static int dl_is_delegate(const wet_ilv *v) {
+    wobj *o = obj_of(v);
+    return o && o->kind == WOBJ_DELEGATE;
+}
+
+/* The delegates in `dv`, flattened: a single delegate is one entry, a list is its elements. */
+static int dl_flatten(wet_ilv dv, wet_ilv **out, int *n) {
+    wobj *o = obj_of(&dv);
+    int total = dl_is_list(o) ? o->n : (o && o->kind == WOBJ_DELEGATE ? 1 : 0);
+    wet_ilv *buf = total > 0 ? (wet_ilv *)malloc((size_t)total * sizeof *buf) : NULL;
+    if (total > 0 && !buf) return 0;
+    int k = 0;
+    if (dl_is_list(o)) {
+        for (int i = 0; i < o->n; i++) buf[k++] = o->v[i];
+    } else if (o && o->kind == WOBJ_DELEGATE) {
+        buf[k++] = dv;
+    }
+    *out = buf;
+    *n = k;
+    return 1;
+}
+
+/* Two delegates are the same when they carry the same method in the same image over the same
+ * target -- Delegate.Equals' rule, which is what an event's `-=` relies on. */
+static int dl_same(const wet_ilv *a, const wet_ilv *b) {
+    wobj *x = obj_of(a), *y = obj_of(b);
+    if (!x || !y || x->kind != WOBJ_DELEGATE || y->kind != WOBJ_DELEGATE) return 0;
+    if (x->n != y->n || x->img != y->img || x->ek != y->ek) return 0;
+    wobj *xt = obj_of(&x->v[0]), *yt = obj_of(&y->v[0]);
+    return xt == yt;
+}
+
+/* `ArraySortHelper<T>.CreateArraySortHelper`: the CLR builds the closed helper through
+ * RuntimeTypeHandle.Instantiate -- reflection-based generic instantiation, which this runtime does
+ * not model because it does not need it: a generic instance here IS the open type's row, and the
+ * type arguments travel with the call. So the helper is made directly, and mscorlib's own
+ * IntrospectiveSort (the IL this object's methods run) does the sorting. */
+/* An instance of an OPEN generic row. The CLR closes the generic through reflection
+ * (`RuntimeTypeHandle.Instantiate`, `CreateInstanceForAnotherGenericParameter`); this runtime
+ * does not need the closure: an instance of `GenericEqualityComparer`1` here IS a row, and the
+ * type argument travels with every call made on it. */
+static int make_instance_of_row(wet_ilvm *vm, wet_rt *rt, uint32_t row, int img, wet_ilv *out) {
+    wet_rt *rtx = rt;
+    int save = vm->cur;
+    if (img != save) {
+        vm->img[save].rt = vm->rt;
+        if (!img_switch(vm, img)) { fail(vm, "cannot switch image"); return 0; }
+        rtx = rt_get(vm);
+    }
+    wobj *o = obj_new(vm, rtx, WOBJ_OBJ, row, base_slots(vm, rtx, img, row), 0);
+    if (img != save) { vm->img[img].rt = vm->rt; img_switch(vm, save); }
+    if (!o) { fail(vm, "out of memory"); return 0; }
+    o->img = (uint8_t)img;
+    *out = ref_of(o);
+    return 1;
+}
+
+static int i_create_sort_helper(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)a; (void)n;
+    uint32_t row = 0;
+    int img = vm->cur;
+    if (!type_row_of_name(vm, "System.Collections.Generic", "GenericArraySortHelper`1", &row, &img,
+                          NULL, 0)) {
+        fail(vm, "ArraySortHelper<T>.CreateArraySortHelper: mscorlib has no "
+                 "GenericArraySortHelper`1 to build");
+        return 0;
+    }
+    return make_instance_of_row(vm, rt, row, img, out);
+}
+
+/* `RuntimeType.CreateInstanceForAnotherGenericParameter(RuntimeType t, RuntimeType arg)`: the
+ * CLR's way of saying `new t<arg>()` while the generic definition is only known at run time.
+ * The FIRST argument names the open definition, so its row is the instance's type. */
+static int i_create_for_generic_param(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    if (n < 2) { fail(vm, "CreateInstanceForAnotherGenericParameter without two arguments"); return 0; }
+    wobj *tt = obj_of(&a[0]);
+    if (!tt || tt->ek != 0xFF || !tt->type_row) {
+        fail(vm, "CreateInstanceForAnotherGenericParameter on something that is not a type");
+        return 0;
+    }
+    return make_instance_of_row(vm, rt, tt->type_row, (int)tt->img, out);
+}
+
+/* `Interlocked.CompareExchange<T>(ref T loc, T value, T comparand)`: a compare-and-swap on a
+ * location the caller hands over as a managed pointer. This runtime runs ONE thread, so the
+ * operation is exactly the read-compare-write the CLR's lock makes atomic -- the answer is the
+ * value the location held, and the store happens only when that value was the comparand. */
+static int i_interlocked_cas(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)rt;
+    if (n < 3) { fail(vm, "Interlocked.CompareExchange without three arguments"); return 0; }
+    wet_ilv *loc = cell_of(&a[0]);
+    if (!loc) {
+        fail(vm, "Interlocked.CompareExchange on something that is not a location");
+        return 0;
+    }
+    wet_ilv old = *loc;
+    /* A location that has never been written is a zeroed cell, and a zeroed cell has kind 0 --
+     * which the caller reads as `void` and then pushes NOTHING, so the next stloc ran off the
+     * stack. A null REFERENCE is what the CLR returns here. */
+    if (!old.kind) { memset(&old, 0, sizeof old); old.kind = ILV_REF; }
+    wobj *oo = obj_of(&old), *co = obj_of(&a[2]);
+    int same = (oo && co) ? (oo == co) : (as_i(&old) == as_i(&a[2]));
+    if (same) *loc = a[1];
+    *out = old;
+    return 1;
+}
+
+static int i_del_combine(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    if (n < 2) { fail(vm, "Delegate.Combine without two arguments"); return 0; }
+    wet_ilv *xa = NULL, *xb = NULL;
+    int na = 0, nb = 0;
+    if (!dl_flatten(a[0], &xa, &na) || !dl_flatten(a[1], &xb, &nb)) {
+        free(xa); free(xb);
+        fail(vm, "out of memory");
+        return 0;
+    }
+    int total = na + nb;
+    if (total == 0) {
+        free(xa); free(xb);
+        memset(out, 0, sizeof *out);
+        out->kind = ILV_REF;
+        return 1;
+    }
+    if (total == 1) {
+        *out = na ? xa[0] : xb[0];
+        free(xa); free(xb);
+        return 1;
+    }
+    wobj *arr = obj_new(vm, rt, WOBJ_ARR, 0, total, DELEGATE_LIST_EK);
+    if (!arr) { free(xa); free(xb); fail(vm, "out of memory"); return 0; }
+    for (int i = 0; i < na; i++) arr->v[i] = xa[i];
+    for (int i = 0; i < nb; i++) arr->v[na + i] = xb[i];
+    free(xa); free(xb);
+    *out = ref_of(arr);
+    return 1;
+}
+
+static int i_del_remove(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    if (n < 2) { fail(vm, "Delegate.Remove without two arguments"); return 0; }
+    wet_ilv *xa = NULL, *xb = NULL;
+    int na = 0, nb = 0;
+    if (!dl_flatten(a[0], &xa, &na) || !dl_flatten(a[1], &xb, &nb)) {
+        free(xa); free(xb);
+        fail(vm, "out of memory");
+        return 0;
+    }
+    /* Remove the LAST occurrence of each delegate of `b`, which is what a removal from an
+     * invocation list means (the tail of a list is the most recently added handler). */
+    char *gone = (char *)calloc((size_t)(na > 0 ? na : 1), 1);
+    if (!gone) { free(xa); free(xb); fail(vm, "out of memory"); return 0; }
+    for (int i = 0; i < nb; i++) {
+        for (int k = na - 1; k >= 0; k--) {
+            if (gone[k] || !dl_same(&xa[k], &xb[i])) continue;
+            gone[k] = 1;
+            break;
+        }
+    }
+    int kept = 0;
+    for (int k = 0; k < na; k++) if (!gone[k]) kept++;
+    if (kept == 0) {
+        free(gone); free(xa); free(xb);
+        memset(out, 0, sizeof *out);
+        out->kind = ILV_REF;
+        return 1;
+    }
+    if (kept == 1) {
+        for (int k = 0; k < na; k++) if (!gone[k]) { *out = xa[k]; break; }
+        free(gone); free(xa); free(xb);
+        return 1;
+    }
+    wobj *arr = obj_new(vm, rt, WOBJ_ARR, 0, kept, DELEGATE_LIST_EK);
+    if (!arr) { free(gone); free(xa); free(xb); fail(vm, "out of memory"); return 0; }
+    int w = 0;
+    for (int k = 0; k < na; k++) if (!gone[k]) arr->v[w++] = xa[k];
+    free(gone); free(xa); free(xb);
+    *out = ref_of(arr);
+    return 1;
+}
+
 /* `(42).ToString("X2")`: Int32's own IL goes through Number.FormatInt32 and a NumberFormatInfo,
  * a culture object this runtime does not have. The specifier itself is answered here instead. */
 static int i_num_tostring_fmt(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
@@ -2942,6 +3194,18 @@ static int enum_is_row(wet_ilvm *vm, uint32_t trow) {
     char nm[WET_NET_NAME_MAX];
     return etok && wet_netmeta_token_name(vm->buf, vm->len, etok, nm, sizeof nm) &&
            !strcmp(nm, "System.Enum");
+}
+
+/* The same question asked of a type row in a NAMED image. A box made by a constrained call over
+ * the program's own `enum Color` carries (row 2, image 0) while mscorlib's IL is running, so
+ * testing its row against mscorlib's tables asked about a different type entirely. */
+static int enum_is_row_in(wet_ilvm *vm, int img, uint32_t trow) {
+    if (img < 0 || img >= vm->nimg) return 0;
+    int save = vm->cur;
+    if (img != save && !img_switch(vm, img)) return 0;
+    int answer = enum_is_row(vm, trow);
+    if (img != save) { vm->img[img].rt = vm->rt; img_switch(vm, save); }
+    return answer;
 }
 
 /* Enum.ToString's four formats, as the BCL defines them: D decimal, X hex, G the name (decomposed
@@ -3643,6 +3907,13 @@ static const wet_intrin g_intrin[] = {
     {"System.String", "get_Length", 0, 1, i_str_length, 0},
     {"System.String", "IsAscii", 0, 1, i_str_isascii, 0},
     {"System.String", "get_Chars", 1, 1, i_str_chars, 0},
+    {"System.Collections.Generic.ArraySortHelper`1", "CreateArraySortHelper", 0, 0,
+     i_create_sort_helper, 1},
+    {"System.RuntimeTypeHandle", "CreateInstanceForAnotherGenericParameter", 2, 0,
+     i_create_for_generic_param, 1},
+    {"System.Threading.Interlocked", "CompareExchange", 3, 0, i_interlocked_cas, 1},
+    {"System.Delegate", "Combine", 2, 0, i_del_combine, 1},
+    {"System.Delegate", "Remove", 2, 0, i_del_remove, 1},
     {"System.String", "Format", 2, 0, i_str_format, 0},
     {"System.String", "Format", 3, 0, i_str_format, 0},
     {"System.String", "Format", 4, 0, i_str_format, 0},
@@ -3991,6 +4262,32 @@ static uint32_t decode_type_arg(wet_ilvm *vm, const uint8_t *tb, size_t tn, size
 /* Find a method on a TypeDef row by NAME and arity in a given image (with a body). Used where
  * the caller has no call-site signature to match -- a comparer for a program type calls that
  * type's `CompareTo(T)` by contract, not by a metadata token. */
+/* Does the type at (img,row) derive, at any depth, from the type named `target`? The base chain
+ * can cross images, and a base is a TypeDef token in the same image or a TypeRef by name. */
+static int type_derives_from(wet_ilvm *vm, int img, uint32_t row, const char *target) {
+    int save = vm->cur;
+    int cur = img;
+    uint32_t r = row;
+    int answer = 0;
+    for (int depth = 0; depth < 32 && r && !answer; depth++) {
+        /* A walk that leaves the image switched resolves the CALLER's next token against the
+         * wrong tables: that is how `Action both = a + b;` turned the following
+         * Interlocked.CompareExchange<Action> into a MemberRef of mscorlib's row 64. */
+        if (cur < 0 || cur >= vm->nimg || !img_switch(vm, cur)) break;
+        char fq[2 * WET_NET_NAME_MAX + 2];
+        if (!wet_netmeta_token_name(vm->buf, vm->len, 0x02000000u | r, fq, sizeof fq)) break;
+        if (!strcmp(fq, target)) { answer = 1; break; }
+        uint32_t etok = wet_netmeta_type_extends_token(vm->buf, vm->len, r);
+        if (!etok) break;
+        uint32_t r2 = 0;
+        int i2 = cur;
+        if (!open_type_of_token(vm, etok, &r2, &i2)) break;
+        r = r2; cur = i2;
+    }
+    if (save != vm->cur && save >= 0 && save < vm->nimg) img_switch(vm, save);
+    return answer;
+}
+
 static int find_method_in_image_by_name(wet_ilvm *vm, int img, uint32_t tyrow, const char *mname,
                                         int nparams, uint32_t *row_out, int *img_out,
                                         char *why, size_t whycap) {
@@ -4115,6 +4412,10 @@ static int method_on_row_in_image(wet_ilvm *vm, int idx, uint32_t tyrow, const c
                     !wet_sig_parse_method(blob, blen, &sg))
                     continue;
                 if ((int)sg.nparams != nparams) continue;
+                /* The call site's own signature says which parameters are references, and a
+                 * generic declaration's `!0` matches either kind. That is what tells
+                 * `List`1::.ctor(IEnumerable`1<!0>)` from `List`1::.ctor(int capacity)` when the
+                 * argument is a reference. */
                 if (!ms[k].rva) {
                     if (why && whycap)
                         snprintf(why, whycap, "%s.%s row %u is declared native (InternalCall/"
@@ -4180,8 +4481,189 @@ static int gen_param_type_name(wet_ilvm *vm, const char *rendered, char *out, si
  * struct, and the signature comparison cannot match a return type that names `!0` the way the
  * instantiation does. It is only safe because it demands a UNIQUE candidate -- two methods of
  * the same name and arity on one type is an ambiguity this refuses rather than guesses at. */
+/* Is this parsed parameter type a REFERENCE? -1 means "a type variable", which names whatever
+ * the instantiation binds and therefore matches either kind. */
+static int sig_param_ref(const char *p) {
+    static const char *vals[] = { "int8", "uint8", "int16", "uint16", "int32", "uint32", "int64",
+                                  "uint64", "native int", "native uint", "float32", "float64",
+                                  "bool", "char", "typedref", NULL };
+    if (!p || !p[0]) return -1;
+    if (p[0] == '!') return -1;                 /* a type variable: names whatever is bound */
+    if (!strncmp(p, "class", 5)) return 1;      /* `class TypeRef#5` and `class#5<!0>` */
+    if (!strncmp(p, "valuetype", 9)) return 0;
+    if (!strncmp(p, "object", 6) || !strncmp(p, "string", 6)) return 1;
+    for (int i = 0; vals[i]; i++)
+        if (!strcmp(p, vals[i])) return 0;
+    size_t l = strlen(p);
+    if (l >= 2 && !strcmp(p + l - 2, "[]")) return 1;
+    return 1;                                   /* a plain type name is a reference */
+}
+
+/* A signature match that does not insist on the exact type NAMES: `new List<int>(nums)` calls
+ * mscorlib's `List`1::.ctor(IEnumerable`1<!0>)`, whose parameter names an interface the argument
+ * implements but does not name. Only the ARITY and which parameters are references are compared,
+ * so this answers exactly when the overload set is not ambiguous -- a second match is a refusal,
+ * never a pick. */
+static int sig_loose_same(const wet_sig_method *a, const wet_sig_method *b) {
+    if (a->nparams != b->nparams) return 0;
+    if ((a->cc & 0x20) != (b->cc & 0x20)) return 0;
+    for (size_t i = 0; i < a->nparams && i < b->nparams; i++) {
+        int x = sig_param_ref(a->params[i]), y = sig_param_ref(b->params[i]);
+        if (x < 0 || y < 0) continue;
+        if (x != y) return 0;
+    }
+    return 1;
+}
+
+/* The full name a type token names, whatever table it lives in: a TypeDef here, a TypeRef in
+ * another assembly, or a TypeSpec whose class is one of those. The generic ARGUMENTS are dropped
+ * (`ICollection`1<!0>` and `ICollection`1<string>` compare equal): an interface is identified by
+ * its open definition. */
+static int type_name_of_token(wet_ilvm *vm, uint32_t tok, char *out, size_t cap) {
+    out[0] = 0;
+    uint32_t tbl = (tok >> 24) & 0xFF, r = tok & 0x00FFFFFFu;
+    if (tbl == 0x02) return wet_netmeta_token_name(vm->buf, vm->len, tok, out, cap);
+    if (tbl == 0x01) {
+        char ns[WET_NET_NAME_MAX], nm[WET_NET_NAME_MAX];
+        if (!wet_netmeta_typeref_name(vm->buf, vm->len, r, ns, sizeof ns, nm, sizeof nm)) return 0;
+        snprintf(out, cap, "%s%s%s", ns, ns[0] ? "." : "", nm);
+        return 1;
+    }
+    if (tbl == 0x1B) {
+        const uint8_t *sb = NULL;
+        size_t sl = 0;
+        if (!wet_netmeta_typespec_blob(vm->buf, vm->len, r, &sb, &sl) || sl < 2) return 0;
+        size_t o = 0;
+        if (sb[o] == 0x15) o++;
+        if (sb[o] != 0x11 && sb[o] != 0x12) return 0;
+        o++;
+        uint8_t b0 = sb[o];
+        uint32_t coded = 0;
+        if ((b0 & 0x80) == 0) coded = b0;
+        else if ((b0 & 0xC0) == 0x80 && o + 1 < sl) coded = (uint32_t)((b0 & 0x3F) << 8) | sb[o + 1];
+        else if (o + 3 < sl)
+            coded = (uint32_t)((b0 & 0x1F) << 24) | ((uint32_t)sb[o + 1] << 16) |
+                    ((uint32_t)sb[o + 2] << 8) | sb[o + 3];
+        else return 0;
+        uint32_t ck = coded & 3u, cr = coded >> 2;
+        return type_name_of_token(vm, (ck == 1 ? 0x01000000u : 0x02000000u) | cr, out, cap);
+    }
+    return 0;
+}
+
+/* Does the type at (img,row) list `fq` among its interfaces? An interface is matched by its open
+ * name, and the walk follows the base chain -- `List<string>` is an ICollection<string> because
+ * List`1 says so, and a derived class inherits its base's interfaces. */
+static int type_implements(wet_ilvm *vm, int img, uint32_t row, const char *fq) {
+    int save = vm->cur;
+    int cur = img;
+    uint32_t r = row;
+    int answer = 0;
+    for (int depth = 0; depth < 16 && r && !answer; depth++) {
+        if (cur < 0 || cur >= vm->nimg || !img_switch(vm, cur)) break;
+        uint32_t toks[64];
+        int n = wet_netmeta_interfaces(vm->buf, vm->len, r, toks, 64);
+        if (getenv("WET_TRACE"))
+            fprintf(stderr, "[impl] type row %u in image %d declares %d interface(s) looking for '%s'\n",
+                    (unsigned)r, cur, n, fq);
+        for (int i = 0; i < n && !answer; i++) {
+            char nm[2 * WET_NET_NAME_MAX + 2];
+            if (!type_name_of_token(vm, toks[i], nm, sizeof nm)) {
+                if (getenv("WET_TRACE"))
+                    fprintf(stderr, "[impl]   token 0x%08X has no name\n", (unsigned)toks[i]);
+                continue;
+            }
+            if (getenv("WET_TRACE")) fprintf(stderr, "[impl]   name '%s'\n", nm);
+            char *lt = strchr(nm, '<');
+            if (lt) *lt = 0;
+            if (!strcmp(nm, fq)) answer = 1;
+        }
+        if (answer) break;
+        uint32_t etok = wet_netmeta_type_extends_token(vm->buf, vm->len, r);
+        if (!etok) break;
+        if ((etok >> 24) == 0x02u) { r = etok & 0x00FFFFFFu; continue; }
+        if ((etok >> 24) == 0x01u) {
+            char ns2[WET_NET_NAME_MAX], nm2[WET_NET_NAME_MAX];
+            uint32_t r2 = 0;
+            int i2 = cur;
+            if (!wet_netmeta_typeref_name(vm->buf, vm->len, etok & 0x00FFFFFFu, ns2, sizeof ns2,
+                                          nm2, sizeof nm2))
+                break;
+            if (!type_row_of_name(vm, ns2, nm2, &r2, &i2, NULL, 0)) break;
+            r = r2; cur = i2;
+            continue;
+        }
+        break;
+    }
+    if (save != vm->cur && save >= 0 && save < vm->nimg) img_switch(vm, save);
+    return answer;
+}
+
+/* (row, image) a type token names when what matters is the OPEN type: a TypeDef here, a TypeRef
+ * by name, or a TypeSpec's class part. The base of `GenericEqualityComparer`1` is written
+ * `EqualityComparer`1<!0>` -- a TypeSpec -- and a walk that only understood TypeDef/TypeRef
+ * stopped there and answered "not an instance of EqualityComparer`1". */
+static int open_type_of_token(wet_ilvm *vm, uint32_t tok, uint32_t *row, int *img) {
+    uint32_t tbl = (tok >> 24) & 0xFF, r = tok & 0x00FFFFFFu;
+    if (tbl == 0x02) { *row = r; *img = vm->cur; return 1; }
+    if (tbl == 0x01) {
+        char ns[WET_NET_NAME_MAX], nm[WET_NET_NAME_MAX];
+        char why[128];
+        why[0] = 0;
+        if (!wet_netmeta_typeref_name(vm->buf, vm->len, r, ns, sizeof ns, nm, sizeof nm)) return 0;
+        return type_row_of_name(vm, ns, nm, row, img, why, sizeof why);
+    }
+    if (tbl == 0x1B) {
+        const uint8_t *sb = NULL;
+        size_t sl = 0;
+        if (!wet_netmeta_typespec_blob(vm->buf, vm->len, r, &sb, &sl) || sl < 2) return 0;
+        size_t o = 0;
+        if (sb[o] == 0x15) o++;
+        if (o >= sl || (sb[o] != 0x11 && sb[o] != 0x12)) return 0;
+        o++;
+        uint8_t b0 = sb[o];
+        uint32_t coded = 0;
+        if ((b0 & 0x80) == 0) coded = b0;
+        else if ((b0 & 0xC0) == 0x80 && o + 1 < sl) coded = (uint32_t)((b0 & 0x3F) << 8) | sb[o + 1];
+        else if (o + 3 < sl)
+            coded = (uint32_t)((b0 & 0x1F) << 24) | ((uint32_t)sb[o + 1] << 16) |
+                    ((uint32_t)sb[o + 2] << 8) | sb[o + 3];
+        else return 0;
+        uint32_t ck = coded & 3u, cr = coded >> 2;
+        return open_type_of_token(vm, (ck == 1 ? 0x01000000u : 0x02000000u) | cr, row, img);
+    }
+    return 0;
+}
+
+/* Is this object an instance of the type that name describes? Its own type, any base, or any
+ * interface the chain implements. */
+static int obj_fits_name(wet_ilvm *vm, wobj *o, const char *fq) {
+    if (!o || !fq[0]) return 0;
+    if (!strcmp(fq, "System.Object")) return 1;
+    int save = vm->cur;
+    int img = (int)o->img;
+    uint32_t r = o->type_row;
+    int answer = 0;
+    for (int depth = 0; depth < 16 && r && !answer; depth++) {
+        if (img < 0 || img >= vm->nimg || !img_switch(vm, img)) break;
+        char nm[2 * WET_NET_NAME_MAX + 2];
+        if (!wet_netmeta_token_name(vm->buf, vm->len, 0x02000000u | r, nm, sizeof nm)) break;
+        if (!strcmp(nm, fq)) { answer = 1; break; }
+        if (type_implements(vm, img, r, fq)) { answer = 1; break; }
+        uint32_t etok = wet_netmeta_type_extends_token(vm->buf, vm->len, r);
+        if (!etok) break;
+        uint32_t r2 = 0;
+        int i2 = img;
+        if (!open_type_of_token(vm, etok, &r2, &i2)) break;
+        r = r2; img = i2;
+    }
+    if (save != vm->cur && save >= 0 && save < vm->nimg) img_switch(vm, save);
+    return answer;
+}
+
 static int find_loose_in_image(wet_ilvm *vm, int idx, const char *ns, const char *name,
                                const char *mname, int nparams, const char *p0,
+                               const wet_sig_method *csig,
                                uint32_t *owner, uint32_t *row,
                                char *why, size_t whycap) {
     if (idx == vm->cur || idx < 0 || idx >= vm->nimg) return 0;
@@ -4209,6 +4691,7 @@ static int find_loose_in_image(wet_ilvm *vm, int idx, const char *ns, const char
                     !wet_sig_parse_method(blob, blen, &sg))
                     continue;
                 if ((int)sg.nparams != nparams) continue;
+                if (csig && !sig_loose_same(csig, &sg)) continue;
                 /* One parameter, two overloads: the parameter TYPE decides, when the call site
                  * states it. `List<T>.Sort(IComparer<T>)` and `Sort(Comparison<T>)` are the case
                  * that matters -- both take one argument and both are reached through `List<T>`. */
@@ -4465,7 +4948,7 @@ static wet_ilv *statics_of(wet_rt *rt, uint32_t t) {
  * handles are modelled -- `valuetype <TypeDefOrRef>` and `class <TypeDefOrRef>` -- because a
  * binding for `!!U` would need a substitution map this interpreter does not build. Refusing
  * by name beats binding the wrong type. */
-static int parse_geninst(const uint8_t *b, size_t n, uint32_t *out, int *nout) {
+static int parse_geninst(wet_ilvm *vm, const uint8_t *b, size_t n, uint32_t *out, int *nout) {
     /* ELEMENT_TYPE_* values used here (II.23.1.16); wet_sig.h keeps its enum private. */
     enum { ET_VALUETYPE = 0x11, ET_CLASS = 0x12 };
     if (!b || !out || !nout) return 0;
@@ -4501,6 +4984,18 @@ static int parse_geninst(const uint8_t *b, size_t n, uint32_t *out, int *nout) {
             uint32_t vi = 0;
             if (!wet_sig_compressed(&r, &vi)) return 0;
             out[k++] = (e == 0x13 ? 0xFE000000u : 0xFD000000u) | (vi & 0x00FFFFFFu);
+            continue;
+        }
+        if (e == 0x15) {
+            /* A generic INSTANTIATION as a generic argument: `Interlocked.CompareExchange<
+             * Action<int>>` binds a MethodSpec whose single argument is written `15 12 09 01 08`.
+             * The instantiation has no token of its own, so it is recorded and named 0xF0|index
+             * exactly as a type argument anywhere else is. */
+            r.i--;
+            int8_t gim = (int8_t)vm->cur;
+            out[k] = decode_type_arg(vm, b, n, &r.i, &gim);
+            if (!out[k]) return 0;
+            k++;
             continue;
         }
         if (e != ET_VALUETYPE && e != ET_CLASS) {
@@ -4628,6 +5123,8 @@ static int sig_same(const wet_sig_method *a, const wet_sig_method *b) {
 }
 
 static int resolve_call(wet_ilvm *vm, wet_rt *rt, uint32_t token, call_t *out) {
+    if (getenv("WET_TRACE"))
+        fprintf(stderr, "[rcall] token=0x%08X cur=%d\n", (unsigned)token, vm->cur);
     uint32_t table = (token >> 24) & 0xFF, row = token & 0x00FFFFFFu;
     memset(out, 0, sizeof *out);
     out->ctok = token;
@@ -4920,7 +5417,7 @@ static int resolve_call(wet_ilvm *vm, wet_rt *rt, uint32_t token, call_t *out) {
                                 (void)gen_param_type_name(vm, out->sig.params[0], p0name,
                                                           sizeof p0name);
                             if (find_loose_in_image(vm, k, gns, gnm, nm, (int)out->sig.nparams,
-                                                    p0name[0] ? p0name : NULL,
+                                                    p0name[0] ? p0name : NULL, &out->sig,
                                                     &gowner, &grow2, gwhy, sizeof gwhy)) {
                                 out->owner = gowner;
                                 out->row = grow2;
@@ -5019,13 +5516,15 @@ static int resolve_call(wet_ilvm *vm, wet_rt *rt, uint32_t token, call_t *out) {
         uint32_t mtok = 0;
         const uint8_t *inst = NULL;
         size_t ilen = 0;
-        if (trace) fprintf(stderr, "[resolve] MethodSpec row=%u\n", row);
+        if (trace) fprintf(stderr, "[resolve] MethodSpec row=%u token=0x%08X [%zu]\n", row,
+                           (unsigned)token, vm->len);
         if (!wet_netmeta_methodspec(vm->buf, vm->len, row, &mtok, &inst, &ilen)) {
             fail(vm, "MethodSpec row not readable");
             return 0;
         }
+        if (trace) fprintf(stderr, "[resolve] MethodSpec -> method token 0x%08X\n", (unsigned)mtok);
         if (!resolve_call(vm, rt, mtok, out)) return 0;
-        if (!parse_geninst(inst, ilen, out->mv, &out->nmv)) {
+        if (!parse_geninst(vm, inst, ilen, out->mv, &out->nmv)) {
             fail(vm, "generic method instantiation names an argument this interpreter does not model "
                      "(only concrete valuetype/class handles are bound)");
             return 0;
@@ -6379,6 +6878,9 @@ static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_i
                      * value type whose layout this runtime knows exactly, so a constrained call on
                      * it boxes instead of refusing. 0 = no primitive is named here. */
                     int cprim = 0;
+                    /* Which image `crow` belongs to, when the constrained value type lives
+                     * outside the image whose IL is running: the box made below has to carry it. */
+                    int crow_img = -1;
                     uint32_t cta[4];
                     int8_t ctaimg[4];
                     int cnta = 0;
@@ -6484,12 +6986,31 @@ static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_i
                                     break;
                                 }
                             } else if ((vtok >> 24) == 0x02u) {
-                                if ((int)vimg == vm->cur) crow = vtok & 0xFFFFFFu;
-                                else {
-                                    fail(vm, "constrained. !0 names a value type in another image, "
-                                             "whose method row this interpreter does not follow");
-                                    ok = 0;
-                                    break;
+                                /* A value type from ANOTHER image: `!0` bound to the program's
+                                 * own `enum Color`. Its methods live in that image, so ask there
+                                 * first; when the type inherits the method (every enum's
+                                 * CompareTo is System.Enum's) the call boxes the value and the
+                                 * box has to remember which image its row belongs to. */
+                                crow = vtok & 0xFFFFFFu;
+                                crow_img = (int)vimg;
+                                if ((int)vimg != vm->cur) {
+                                    int npq = (int)c.sig.nparams;
+                                    uint32_t xrow = 0;
+                                    int ximg = (int)vimg;
+                                    if (dispatch_in_image(vm, &c, crow, (int)vimg, &xrow, &ximg) &&
+                                        xrow) {
+                                        c_ximg = ximg;
+                                        c_xrow = xrow;
+                                        crow = 0;
+                                        if (getenv("WET_TRACE"))
+                                            fprintf(stderr, "[constrained] value type row %u in "
+                                                    "image %d declares '%s' row %u\n", (unsigned)
+                                                    (vtok & 0xFFFFFFu), (int)vimg, c.name, xrow);
+                                    } else {
+                                        /* inherited: the box keeps the value type's own row, and
+                                         * the inherited method runs on it */
+                                        vm->error = NULL;
+                                    }
                                 }
                             } else if (cell->kind == ILV_REF || cell->kind == ILV_VOID) {
                                 *rslot = *cell;                   /* no instantiation in flight */
@@ -6627,6 +7148,7 @@ static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_i
                         }
                         wobj *box = obj_new(vm, rt, WOBJ_BOX, crow, 1, (uint8_t)inner.kind);
                         if (box && cprim) box->pri = (uint8_t)cprim;   /* a primitive: no TypeDef row */
+                        if (box && crow_img >= 0) box->img = (uint8_t)crow_img;
                         if (!box) { fail(vm, "out of memory"); ok = 0; break; }
                         box->v[0] = copy_val(vm, rt, inner);
                         f.st[f.sp - npb - 1] = ref_of(box);
@@ -6879,6 +7401,44 @@ static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_i
                     if (strcmp(c.sig.ret, "void")) f.st[f.sp++] = irv;
                     break;
                 }
+                if (dl_is_list(o)) {
+                    /* An event's invocation list: every delegate in order, the LAST one's value is
+                     * the result, and null-only lists are never created (Combine drops them). */
+                    wet_ilv lrv;
+                    memset(&lrv, 0, sizeof lrv);
+                    int dead = 0;
+                    for (int li = 0; li < o->n && !dead; li++) {
+                        wobj *d = obj_of(&o->v[li]);
+                        if (!d || d->kind != WOBJ_DELEGATE) {
+                            fail(vm, "a multicast delegate holds something that is not a delegate");
+                            ok = 0;
+                            dead = 1;
+                            break;
+                        }
+                        wet_ilv dargv[17];
+                        int dn = 0;
+                        if (obj_of(&d->v[0])) dargv[dn++] = d->v[0];
+                        for (int i = 0; i < np; i++) dargv[dn + i] = f.st[f.sp - np + i];
+                        dn += np;
+                        int pushed = gen_push(vm, c.mv, c.mimg, c.nmv);
+                        int rr = run_in_image(vm, (int)d->img, (uint32_t)d->n, dargv, dn, &lrv);
+                        if (pushed) gen_pop(vm);
+                        if (rr == 2) {
+                            f.sp -= np + 1;
+                            uint32_t npc = pc;
+                            int h = eh_throw(vm, rt, &f, pc, vm->exc_value, &npc);
+                            if (h < 0) { ok = 0; dead = 1; break; }
+                            if (h == 0) { esc = vm->exc_value; ok = 3; dead = 1; break; }
+                            pc = npc;
+                            continue;
+                        }
+                        if (!rr) { ok = 0; dead = 1; break; }
+                    }
+                    if (!ok) break;
+                    f.sp -= np + 1;
+                    if (strcmp(c.sig.ret, "void")) f.st[f.sp++] = lrv;
+                    break;
+                }
                 if (o->kind == WOBJ_DELEGATE) {
                     wet_ilv dargv[17];
                     int dn = 0;
@@ -6951,7 +7511,8 @@ static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_i
                  * is true, `Green.GetHashCode()` is 5), and its Equals is Object's, which is a
                  * native call this runtime does not have. Two boxes of the SAME enum type are
                  * equal exactly when their values are; a box of another type is not equal. */
-                if (o->kind == WOBJ_BOX && !o->pri && o->type_row && enum_is_row(vm, o->type_row)) {
+                if (o->kind == WOBJ_BOX && !o->pri && o->type_row &&
+                    enum_is_row_in(vm, (int)o->img, o->type_row)) {
                     if (np == 0 && !strcmp(c.name, "GetHashCode")) {
                         f.sp -= np + 1;
                         push_i4(&f, (int32_t)as_i(&o->v[0]));
@@ -6961,7 +7522,8 @@ static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_i
                         wet_ilv other = f.st[f.sp - 1];
                         wobj *bo = obj_of(&other);
                         int eq = 0;
-                        if (bo && bo->kind == WOBJ_BOX && bo->type_row == o->type_row)
+                        if (bo && bo->kind == WOBJ_BOX && bo->type_row == o->type_row &&
+                            bo->img == o->img)
                             eq = (as_i(&o->v[0]) == as_i(&bo->v[0])) ? 1 : 0;
                         f.sp -= np + 1;
                         push_i4(&f, eq);
@@ -6970,12 +7532,21 @@ static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_i
                     if (np == 1 && !strcmp(c.name, "CompareTo")) {
                         wet_ilv other = f.st[f.sp - 1];
                         wobj *bo = obj_of(&other);
-                        if (!bo || bo->kind != WOBJ_BOX || bo->type_row != o->type_row) {
+                        int64_t y = 0;
+                        if (bo && bo->kind == WOBJ_BOX && bo->type_row == o->type_row &&
+                            bo->img == o->img)
+                            y = as_i(&bo->v[0]);
+                        else if (!bo && (other.kind == ILV_I4 || other.kind == ILV_I8 ||
+                                         other.kind == ILV_R8))
+                            /* `IComparable<T>.CompareTo(T other)` takes the VALUE: after
+                             * `constrained. !0` the argument is the enum's scalar, not a box. */
+                            y = as_i(&other);
+                        else {
                             fail(vm, "Enum.CompareTo with an argument that is not the same enum type");
                             ok = 0;
                             break;
                         }
-                        int64_t x = as_i(&o->v[0]), y = as_i(&bo->v[0]);
+                        int64_t x = as_i(&o->v[0]);
                         f.sp -= np + 1;
                         push_i4(&f, x < y ? -1 : x > y ? 1 : 0);
                         break;
@@ -6999,6 +7570,13 @@ static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_i
                         int eq = 0;
                         if (bo && bo->kind == WOBJ_BOX && bo->pri == o->pri && !bo->type_row)
                             eq = prim_equal(o->pri, &o->v[0], &bo->v[0]);
+                        else if (!bo && (other.kind == ILV_I4 || other.kind == ILV_I8 ||
+                                         other.kind == ILV_R8))
+                            /* `constrained. !0 callvirt object::Equals(object)` inside a generic
+                             * method: the receiver is boxed by the constraint, the ARGUMENT is not
+                             * -- it arrives as the scalar itself. Accepting only a box made
+                             * `EqualityComparer<int>.Default.Equals(5,5)` answer False. */
+                            eq = prim_equal(o->pri, &o->v[0], &other);
                         f.sp -= np + 1;
                         push_i4(&f, eq ? 1 : 0);
                         break;
@@ -7491,6 +8069,9 @@ static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_i
             }
             case 0x74: case 0x75: {                                            /* castclass, isinst */
                 uint32_t tbl = (in.token >> 24) & 0xFF, r = in.token & 0x00FFFFFFu;
+                if (getenv("WET_TRACE"))
+                    fprintf(stderr, "[cast] op=0x%02X token=0x%08X tbl=0x%02X r=%u\n", op,
+                            (unsigned)in.token, (unsigned)tbl, (unsigned)r);
                 if (tbl != 0x02) {
                     /* isinst/castclass against a framework type. A BOXED PRIMITIVE knows exactly
                      * what it is -- `pri` -- so `o is int` after `object o = someInt;` is an
@@ -7516,6 +8097,115 @@ static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_i
                         fail(vm, "castclass of a non-reference value");
                         ok = 0;
                         break;
+                    } else if (bo && (bo->kind == WOBJ_DELEGATE || dl_is_list(bo))) {
+                        /* A delegate cast back to its own delegate type: `Action both = a + b;`
+                         * is `Delegate.Combine` followed by `castclass Action`. Every delegate
+                         * this runtime builds came from `newobj <TDelegate>::.ctor`, so the class
+                         * the cast names derives from MulticastDelegate -- asked of the metadata
+                         * rather than assumed from the name. */
+                        char fq[2 * WET_NET_NAME_MAX + 2];
+                        fq[0] = 0;
+                        if (tbl == 0x01) {
+                            char ns3[WET_NET_NAME_MAX], nm3[WET_NET_NAME_MAX];
+                            if (wet_netmeta_typeref_name(vm->buf, vm->len, r, ns3, sizeof ns3, nm3,
+                                                         sizeof nm3))
+                                snprintf(fq, sizeof fq, "%s%s%s", ns3, ns3[0] ? "." : "", nm3);
+                        } else if (tbl == 0x02) {
+                            wet_netmeta_token_name(vm->buf, vm->len, in.token, fq, sizeof fq);
+                        } else if (tbl == 0x1B) {
+                            /* A delegate used in a cast is written as a TypeSpec row: `12 <coded>`
+                             * for `Action`, or `15 12 <coded> <argc> <arg>*` for `Action<int>`. */
+                            const uint8_t *sb = NULL;
+                            size_t sl = 0;
+                            if (wet_netmeta_typespec_blob(vm->buf, vm->len, r, &sb, &sl) && sl >= 2) {
+                                size_t so = 0;
+                                if (sb[so] == 0x15) so++;
+                                uint8_t sform = sb[so++];
+                                if (sform == 0x11 || sform == 0x12) {
+                                    uint32_t coded3 = 0;
+                                    size_t so2 = so;
+                                    /* compressed TypeDefOrRef: 2-bit tag in the LOW bits */
+                                    if (so2 < sl) {
+                                        uint8_t b0 = sb[so2];
+                                        if ((b0 & 0x80) == 0) { coded3 = b0; so2 += 1; }
+                                        else if ((b0 & 0xC0) == 0x80 && so2 + 1 < sl) {
+                                            coded3 = (uint32_t)((b0 & 0x3F) << 8) | sb[so2 + 1];
+                                            so2 += 2;
+                                        } else if (so2 + 3 < sl) {
+                                            coded3 = (uint32_t)((b0 & 0x1F) << 24) |
+                                                     ((uint32_t)sb[so2 + 1] << 16) |
+                                                     ((uint32_t)sb[so2 + 2] << 8) | sb[so2 + 3];
+                                            so2 += 4;
+                                        }
+                                    }
+                                    uint32_t ck = coded3 & 3u, cr = coded3 >> 2;
+                                    if (ck == 1) {
+                                        char ns3[WET_NET_NAME_MAX], nm3[WET_NET_NAME_MAX];
+                                        if (wet_netmeta_typeref_name(vm->buf, vm->len, cr, ns3,
+                                                                     sizeof ns3, nm3, sizeof nm3))
+                                            snprintf(fq, sizeof fq, "%s%s%s", ns3,
+                                                     ns3[0] ? "." : "", nm3);
+                                    } else if (ck == 0) {
+                                        wet_netmeta_token_name(vm->buf, vm->len,
+                                                               0x02000000u | cr, fq, sizeof fq);
+                                    }
+                                }
+                            }
+                        }
+                        if (!strcmp(fq, "System.Delegate") || !strcmp(fq, "System.MulticastDelegate"))
+                            bfit = 1;
+                        else if (fq[0]) {
+                            const char *dot = strrchr(fq, '.');
+                            char ns4[WET_NET_NAME_MAX] = "", nm4[WET_NET_NAME_MAX];
+                            if (dot) {
+                                size_t nl = (size_t)(dot - fq);
+                                if (nl >= sizeof ns4) nl = sizeof ns4 - 1;
+                                memcpy(ns4, fq, nl);
+                                ns4[nl] = 0;
+                                snprintf(nm4, sizeof nm4, "%s", dot + 1);
+                            } else snprintf(nm4, sizeof nm4, "%s", fq);
+                            uint32_t dr3 = 0;
+                            int dim3 = vm->cur;
+                            if (type_row_of_name(vm, ns4, nm4, &dr3, &dim3, NULL, 0))
+                                bfit = type_derives_from(vm, dim3, dr3, "System.MulticastDelegate");
+                        }
+                        if (!bfit) {
+                            char dw2[300];
+                            snprintf(dw2, sizeof dw2,
+                                     "castclass/isinst of a delegate to a type that is not a "
+                                     "delegate type (token 0x%08X name '%s')",
+                                     (unsigned)in.token, fq);
+                            fail(vm, dw2);
+                            ok = 0;
+                            break;
+                        }
+                    } else if (bo && bo->type_row) {
+                        /* An ordinary object cast to a framework type: ask the metadata. The
+                         * object's own type row names it, its base chain names what it extends,
+                         * and its InterfaceImpl rows name what it implements -- so
+                         * `(ICollection<T>)list` inside mscorlib's own List<T> copy constructor
+                         * has an answer, and `(IDisposable)somethingElse` still does not. */
+                        char fq2[2 * WET_NET_NAME_MAX + 2];
+                        if (type_name_of_token(vm, in.token, fq2, sizeof fq2) && fq2[0]) {
+                            char *lt = strchr(fq2, '<');
+                            if (lt) *lt = 0;
+                            if (obj_fits_name(vm, bo, fq2)) bfit = 1;
+                        }
+                        if (!bfit) {
+                            char dw3[400];
+                            char own3[128] = "?";
+                            if (bo->type_row && bo->img == (uint8_t)vm->cur)
+                                wet_netmeta_token_name(vm->buf, vm->len,
+                                                       0x02000000u | bo->type_row, own3,
+                                                       sizeof own3);
+                            snprintf(dw3, sizeof dw3,
+                                     "castclass/isinst: object kind=%d type='%s' img=%u row=%u -> "
+                                     "'%s' (token 0x%08X)", (int)bo->kind, own3, (unsigned)bo->img,
+                                     (unsigned)bo->type_row, fq2, (unsigned)in.token);
+                            fail(vm, dw3);
+                            ok = 0;
+                            break;
+                        }
                     } else if (bo) {
                         fail(vm, "castclass/isinst on a type outside this assembly (the value is "
                                  "not a boxed primitive, so its type cannot be compared)");
@@ -7576,6 +8266,26 @@ static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_i
                     int8_t imx = (int8_t)vm->cur;
                     if (wet_netmeta_typespec_blob(vm->buf, vm->len, r, &tbx, &tbnx) && tbnx > 0) {
                         uint32_t tx = decode_type_arg(vm, tbx, tbnx, &ox, &imx);
+                        if (!tx && (tbx[0] == 0x13 || tbx[0] == 0x1E) && vm->ntarg > 0) {
+                            /* `box !0` inside a generic method: the parameter's binding is the
+                             * only thing that says whether a box is needed at all. Without the
+                             * substitution `EqualityComparer<int>.Default.Equals(5,5)` boxed the
+                             * second 5 anyway and answered False. Only a PRIMITIVE binding is
+                             * taken from here -- it answers exactly one question, "is this a
+                             * reference or a scalar", and a named value type keeps the boxing
+                             * path it had, so the enum boxes in another image still lay out the
+                             * way the rest of the interpreter expects. */
+                            size_t ov2 = 1;
+                            uint32_t vi = 0;
+                            int fr = vm->ntarg - 1;
+                            if (rd_cu(tbx, tbnx, &ov2, &vi) && vi < (uint32_t)vm->targ[fr].n &&
+                                (vm->targ[fr].t[vi] >> 24) == 0xFFu)
+                                tx = vm->targ[fr].t[vi];
+                        }
+                        if (getenv("WET_TRACE"))
+                            fprintf(stderr, "[box] spec row=%u blob0=0x%02X tx=0x%08X ntarg=%d n0=%d\n",
+                                    r, ox ? tbx[0] : 0xFF, (unsigned)tx, vm->ntarg,
+                                    vm->targ[0].n);
                         if ((tx >> 24) == 0xFFu) {
                             uint8_t pe = (uint8_t)(tx & 0xFF);
                             if (pe == 0x0E || pe == 0x1C || pe == 0x14 || pe == 0x1D) {
@@ -7641,7 +8351,17 @@ static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_i
                         int8_t im2 = (int8_t)vm->cur;
                         if (wet_netmeta_typespec_blob(vm->buf, vm->len, r, &tb2, &tbn2) && tbn2 > 0) {
                             uint32_t t2 = decode_type_arg(vm, tb2, tbn2, &o2, &im2);
-                            if ((t2 >> 24) == 0xFFu) b->pri = (uint8_t)pri_of_elem((uint8_t)(t2 & 0xFF));
+                            if ((t2 >> 24) == 0xFFu)
+                                b->pri = (uint8_t)pri_of_elem((uint8_t)(t2 & 0xFF));
+                            else if ((t2 >> 24) == 0x02u) {
+                                /* A named value type from the binding: `box !0` on the program's
+                                 * own `Color` must produce a box whose type is Color in the
+                                 * PROGRAM's image, or `Enum.CompareTo` cannot tell it from a box
+                                 * of another enum and refuses -- and a refused sort is a wrong
+                                 * answer where the CLR has one. */
+                                b->type_row = t2 & 0x00FFFFFFu;
+                                b->img = (uint8_t)im2;
+                            }
                         }
                     }
                 }

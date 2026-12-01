@@ -1400,3 +1400,51 @@ Measured: probes **98 agree / 0 differ**, unit tests unchanged (wet_ilvm 50, wet
 checks), corpus **22 programs: 19 same, 0 differ, 3 refused** -- `format_culture.cs` (N/P/C),
 `queue.cs` (culture collation) and `sb.cs` (object layout). `exceptions.cs`, `structs.cs`,
 `generics.cs` and `linq.cs` all agree line for line.
+
+## Interfaces, the sort helper, and the box that remembered the wrong image
+
+**`InterfaceImpl.Class` is a plain TypeDef index, not a coded one (II.22.23).** Reading it as
+TypeDefOrRef shifted every row right by its own 2-bit tag, so the types that *appeared* to declare
+interfaces were the ones whose row number happened to be four times another's, and
+`List`1` -- the one that matters -- reported none. `(ICollection<T>)list` inside mscorlib's own copy
+constructor then had nothing to stand on. After the fix `List`1` declares its eight interfaces,
+including the four generic ones written as TypeSpecs.
+
+**`IsAssignableFrom` had to learn three things at once.** An interface a type lists is written
+`ICollection`1<!0>`: the argument is the DECLARING type's parameter, so it is recorded as a variable
+and substituted with the instantiation's own argument before the comparison means anything (without
+it `List<int>` was not an `ICollection<int>`, and mscorlib's copy constructor took the slow path
+through `IEnumerable`). A TypeSpec that is a bare `0x11/0x12` handle -- the non-generic `IList` -- is
+a type too. And the class inside a GENERICINST is a FULL type: `0x15 0x12 <token>`, exactly the trap
+from the previous addendum, this time inside an InterfaceImpl row, where reading the form byte as the
+token (0x12 -> tag 2) refused every `IEquatable`1<!0>` in Int32's interface list.
+
+**The BCL builds its sort helper through reflection, and does not need to here.**
+`ArraySortHelper<T>.CreateArraySortHelper` closes `GenericArraySortHelper<>` with
+`RuntimeTypeHandle::Instantiate` -- a native call this interpreter does not model, and one it does
+not need: an instance of a generic row IS that row here, and the type arguments travel with the call.
+The helper is built directly, and mscorlib's own IntrospectiveSort -- real IL -- does the sorting.
+`RuntimeTypeHandle::CreateInstanceForAnotherGenericParameter` answers the same way, which is what
+makes `EqualityComparer<int>.Default` and `Comparer<T>.Default` stop asking for the CLR's
+reflection-built comparers.
+
+**`constrained. !0` over a value type in ANOTHER image is a call, not a refusal.** `Array.Sort(
+Color[])` sorts through `GenericArraySortHelper<Color>`, whose swap does
+`constrained. !0 callvirt IComparable<T>::CompareTo` with `!0` bound to the program's own enum. The
+type's methods live in the program image, so they are looked up and run there; when the type
+inherits the method (every enum's CompareTo is System.Enum's) the value is boxed, and the box carries
+the image its row belongs to -- without that, `Enum.CompareTo` compared a Color box against an
+mscorlib row and refused a sort the CLR answers.
+
+**A constrained call boxes the receiver, not the argument.** `EqualityComparer<int>.Default.Equals(5,5)`
+answered False because the second 5 arrived as the scalar the signature promises and the boxed-Equals
+branch only accepted a box. That one False broke every `Dictionary<int,...>` lookup -- a key it had
+just stored could not be found -- and it was reported as a wrong value, not a refusal, which is the
+worse kind of disagreement. The same shape fixed `box !0` on a primitive binding: the box is skipped
+exactly when the binding says the value is already a reference.
+
+Measured after this slice: probes **98 agree / 0 differ**, unit tests unchanged (wet_ilvm 50,
+wet_netmeta 41, wet 76 checks, all suites 0 failed), corpus **27 programs: 24 same, 0 differ,
+3 refused** -- `format_culture.cs` (N/P/C), `queue.cs` (`Comparer<string>.Default` reaches
+`Thread.CurrentThread.CurrentCulture`), `sb.cs` (`OffsetToStringData`). New fixtures `dict.cs` and
+`hash.cs` agree line for line, and so does `linq2.cs`, which is what opened this slice.

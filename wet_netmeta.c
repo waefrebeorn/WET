@@ -640,7 +640,11 @@ int wet_netmeta_interfaces(const uint8_t *buf, size_t len, uint32_t class_row,
     const deftables *d = &img->d;
     if (!d->nrows[T_INTERFACEIMPL] || !d->rowsize[T_INTERFACEIMPL]) return 0;
     size_t rowsz = d->rowsize[T_INTERFACEIMPL];
-    int wclass = codedsz(d, &CODED_TYPEREF_OR_DEF) == 4;
+    /* The Class column is a plain TypeDef index, NOT a coded one (II.22.23). Reading it as
+     * TypeDefOrRef shifted every row right by its own 2-bit tag: the types that appeared to
+     * declare interfaces were the ones whose row number happened to be the 4x of another, and
+     * `List`1` -- the one that matters -- reported none at all. */
+    int wclass = idxsz(d, T_TYPEDEF) == 4;
     int wiface = codedsz(d, &CODED_TYPEREF_OR_DEF) == 4;
     int n = 0;
     for (uint32_t r = 1; r <= d->nrows[T_INTERFACEIMPL]; r++) {
@@ -648,7 +652,7 @@ int wet_netmeta_interfaces(const uint8_t *buf, size_t len, uint32_t class_row,
         int ok = 1;
         uint32_t cls = rd_idx(img->tbl, img->tblsz, o, wclass, &ok);
         if (!ok) return n;
-        if ((cls & 3u) != 0 || (cls >> 2) != class_row) continue;
+        if (cls != class_row) continue;
         uint32_t iface = rd_idx(img->tbl, img->tblsz, o + (wclass ? 4 : 2), wiface, &ok);
         if (!ok) return n;
         /* TypeDefOrRefOrSpec: tag 0 a TypeDef here, 1 a TypeRef, 2 a TypeSpec. */

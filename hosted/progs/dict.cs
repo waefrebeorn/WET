@@ -1,20 +1,36 @@
 using System;
 using System.Collections.Generic;
-class Program {
-    static void Main() {
-        var d = new Dictionary<int, string>();
-        for (int i = 0; i < 5; i++) d[i] = "v" + i.ToString();
-        Console.WriteLine("count=" + d.Count.ToString());
-        Console.WriteLine("d3=" + d[3]);
-        Console.WriteLine("has2=" + d.ContainsKey(2).ToString());
-        Console.WriteLine("has9=" + d.ContainsKey(9).ToString());
-        string got;
-        Console.WriteLine("try=" + d.TryGetValue(4, out got).ToString() + ":" + got);
-        d[3] = "changed";
-        Console.WriteLine("d3b=" + d[3]);
-        int sum = 0;
-        foreach (KeyValuePair<int, string> kv in d) sum += kv.Key;
-        Console.WriteLine("sumkeys=" + sum.ToString());
-        Console.WriteLine("remove=" + d.Remove(2).ToString() + " count=" + d.Count.ToString());
+
+class Program
+{
+    static void Main()
+    {
+        var m = new Dictionary<int, string>();
+        Console.WriteLine("empty=" + m.Count);
+        m[5] = "five";
+        Console.WriteLine("after add Count=" + m.Count + " has=" + m.ContainsKey(5));
+        m[3] = "three";
+        m[9] = "nine";
+        Console.WriteLine("Count=" + m.Count);
+        Console.WriteLine("get5=" + m[5]);
+        string v9;
+        bool got9 = m.TryGetValue(9, out v9);
+        Console.WriteLine("try9=" + got9 + ":" + v9);
+        Console.WriteLine("miss=" + m.ContainsKey(4));
+        m[5] = "FIVE";
+        Console.WriteLine("updated=" + m[5] + " Count=" + m.Count);
+
+        var s = new Dictionary<string, int>();
+        s["alpha"] = 1;
+        s["bravo"] = 2;
+        Console.WriteLine("s=" + s.Count + " alpha=" + s["alpha"] + " bravo=" + s["bravo"]);
+
+        int total = 0;
+        foreach (var kv in m) total += kv.Value.Length;
+        Console.WriteLine("total=" + total);
+
+        var keys = new List<int>(m.Keys);
+        keys.Sort();
+        Console.WriteLine("keys=" + string.Join(",", keys.ToArray()));
     }
 }
