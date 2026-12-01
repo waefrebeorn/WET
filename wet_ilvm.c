@@ -2439,6 +2439,209 @@ static int fmt_prim(wet_ilvm *vm, wet_rt *rt, int pri, wet_ilv v, wet_ilv *out) 
  * one the differential gate compares against -- for `{0:C2}` that is "$12.50" against "¤12.50".
  */
 
+
+/* ---- the ambient culture -------------------------------------------------------------
+ * N, P and C are not functions of the value: they insert the culture's group separator, its
+ * percent or currency symbol, and the decimal digit count and SIGN PLACEMENT the culture names by
+ * an index. Every one of those is a locale value, and the CLR reads them from the same Windows
+ * calls this does (GetLocaleInfoEx with LOCALE_INEGNUMBER, LOCALE_IPOSITIVEPERCENT,
+ * LOCALE_INEGATIVEPERCENT, LOCALE_ICURRENCY, LOCALE_INEGCURR and the S* strings). So this is not
+ * an approximation of the CLR's culture -- it is the same source. With no locale (a kernel build
+ * on a target without one) the struct stays empty and the three formats keep refusing.
+ */
+#if defined(_WIN32)
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#ifndef LOCALE_IPOSITIVEPERCENT
+#define LOCALE_IPOSITIVEPERCENT 0x00000075   /* the CLR reads this even though the SDK omits it */
+#endif
+#ifndef LOCALE_INEGATIVEPERCENT
+#define LOCALE_INEGATIVEPERCENT 0x00000074
+#endif
+
+static void loc_str(unsigned lctype, char *out, size_t cap) {
+    wchar_t w[64];
+    out[0] = 0;
+    if (GetLocaleInfoEx(LOCALE_NAME_USER_DEFAULT, lctype, w, 64) > 0) {
+        int n = WideCharToMultiByte(CP_UTF8, 0, w, -1, out, (int)cap - 1, NULL, NULL);
+        if (n > 0) out[n - 1] = 0;
+    }
+}
+
+static int loc_int(unsigned lctype, int dflt) {
+    wchar_t w[32];
+    if (GetLocaleInfoEx(LOCALE_NAME_USER_DEFAULT, lctype, w, 32) <= 0) return dflt;
+    return _wtoi(w);
+}
+
+/* "3;0" or "3;2;0": the sizes of the digit groups, largest place first, terminated by 0. */
+static void loc_groups(unsigned lctype, int *out, int *n) {
+    char t[64];
+    loc_str(lctype, t, sizeof t);
+    *n = 0;
+    for (char *q = t; *q && *n < 8;) {
+        int v = atoi(q);
+        if (v <= 0) break;
+        out[(*n)++] = v;
+        while (*q && *q != ';') q++;
+        if (*q == ';') q++;
+    }
+    if (*n == 0) { out[0] = 3; *n = 1; }
+}
+
+static void wet_culture_from_host(wet_culture *c) {
+    memset(c, 0, sizeof *c);
+    loc_str(LOCALE_SDECIMAL, c->dec, sizeof c->dec);
+    loc_str(LOCALE_STHOUSAND, c->grp, sizeof c->grp);
+    loc_str(LOCALE_SNEGATIVESIGN, c->negsign, sizeof c->negsign);
+    loc_str(LOCALE_SPOSITIVESIGN, c->posign, sizeof c->posign);
+    loc_str(LOCALE_SPERCENT, c->pct, sizeof c->pct);
+    loc_str(LOCALE_SCURRENCY, c->cur, sizeof c->cur);
+    loc_str(LOCALE_SMONDECIMALSEP, c->curdec, sizeof c->curdec);
+    loc_str(LOCALE_SMONTHOUSANDSEP, c->curgrp, sizeof c->curgrp);
+    loc_groups(LOCALE_SGROUPING, c->groups, &c->ngroups);
+    loc_groups(LOCALE_SMONGROUPING, c->curgroups, &c->ncurgroups);
+    c->negpat = loc_int(LOCALE_INEGNUMBER, 1);
+    c->ppospat = loc_int(LOCALE_IPOSITIVEPERCENT, 1);
+    c->pnegpat = loc_int(LOCALE_INEGATIVEPERCENT, 1);
+    c->cpospat = loc_int(LOCALE_ICURRENCY, 0);
+    c->cnegpat = loc_int(LOCALE_INEGCURR, 0);
+    c->curdigits = loc_int(LOCALE_ICURRDIGITS, 2);
+    if (!c->dec[0]) { snprintf(c->dec, sizeof c->dec, "."); }
+    if (!c->curdec[0]) snprintf(c->curdec, sizeof c->curdec, "%s", c->dec);
+    if (!c->grp[0]) c->grp[0] = 0;
+    if (!c->curgrp[0]) snprintf(c->curgrp, sizeof c->curgrp, "%s", c->grp);
+    if (!c->pct[0]) snprintf(c->pct, sizeof c->pct, "%%");
+    c->got = 1;
+}
+#else
+static void wet_culture_from_host(wet_culture *c) { memset(c, 0, sizeof *c); }
+#endif
+
+/* Insert group separators into the integer part. .NET's rule: the first (least significant) group
+ * has `groups[0]` digits and every group after it has `groups[last]` -- which is why an Indian
+ * "3;2" gives 12,34,567 and an en-US "3" gives 12,345,678. */
+static int group_digits(const char *in, int intlen, const int *groups, int ng, const char *sep,
+                        char *out, size_t cap) {
+    if (ng <= 0 || groups[0] <= 0 || !sep || !sep[0]) {
+        if ((size_t)intlen + 1 > cap) return 0;
+        memcpy(out, in, (size_t)intlen);
+        out[intlen] = 0;
+        return 1;
+    }
+    int last = groups[ng - 1];
+    size_t o = 0;
+    int placed = 0, gi = 0, limit = groups[0];
+    size_t sl = strlen(sep);
+    for (int i = intlen - 1; i >= 0; i--) {
+        if (placed == limit) {
+            if (o + sl + 2 > cap) return 0;
+            memcpy(out + o, sep, sl);
+            o += sl;
+            placed = 0;
+            gi++;
+            limit = gi < ng ? groups[gi] : last;
+        }
+        if (o + 2 > cap) return 0;
+        out[o++] = in[i];
+        placed++;
+    }
+    out[o] = 0;
+    for (size_t a = 0, b = o ? o - 1 : 0; a < b; a++, b--) {
+        char t = out[a];
+        out[a] = out[b];
+        out[b] = t;
+    }
+    return 1;
+}
+
+/* The culture's templates, written the way the CLR's NumberFormatInfo documents them: 'n' is the
+ * number, '$' the currency symbol, '%' the percent symbol, '-' the culture's negative sign. */
+static const char *const tmpl_neg_num[5] = { "(n)", "-n", "- n", "n-", "n -" };
+static const char *const tmpl_pct_pos[4] = { "n %", "n%", "%n", "% n" };
+static const char *const tmpl_pct_neg[12] = { "-n %", "-n%", "-%n", "%n-", "% -n", "-% n",
+                                              "n-%", "n%-", "n %-", "-n %", "-% n", "% n-" };
+static const char *const tmpl_cur_pos[4] = { "$n", "n$", "$ n", "n $" };
+static const char *const tmpl_cur_neg[16] = {
+    "($n)", "-$n", "$-n", "$n-", "(n$)", "-n$", "n-$", "n$-",
+    "-n $", "-$ n", "n $-", "$ n-", "$ -n", "n- $", "($ n)", "(n $)"
+};
+
+static int fill_template(const wet_culture *c, const char *tmpl, const char *num, char *out,
+                         size_t cap) {
+    size_t o = 0;
+    for (const char *t = tmpl; *t; t++) {
+        const char *ins = NULL;
+        char one[2] = { *t, 0 };
+        if (*t == 'n') ins = num;
+        else if (*t == '$') ins = c->cur;
+        else if (*t == '%') ins = c->pct;
+        else if (*t == '-') ins = c->negsign[0] ? c->negsign : "-";
+        else ins = one;
+        size_t l = strlen(ins);
+        if (o + l + 1 > cap) return 0;
+        memcpy(out + o, ins, l);
+        o += l;
+    }
+    out[o] = 0;
+    return 1;
+}
+
+/* The F digits of |value| arrive here as "1234.56" with '.' as the separator, and leave as the
+ * culture's own answer: grouped, with its decimal separator, and wrapped in the sign or symbol
+ * placement the culture names by index. */
+static int fmt_culture(wet_ilvm *vm, wet_rt *rt, char deco, const char *num, int nl, int neg,
+                       wet_ilv *out) {
+    const wet_culture *c = &vm->cul;
+    int dot = -1;
+    for (int i = 0; i < nl; i++) if (num[i] == '.') { dot = i; break; }
+    int il = dot < 0 ? nl : dot;
+    const char *fr = dot < 0 ? "" : num + dot + 1;
+
+    char grouped[256];
+    const int *gs = deco == 'C' ? c->curgroups : c->groups;
+    int gn = deco == 'C' ? c->ncurgroups : c->ngroups;
+    const char *sep = deco == 'C' ? c->curgrp : c->grp;
+    if (!group_digits(num, il, gs, gn, sep, grouped, sizeof grouped)) {
+        fail(vm, "a formatted number longer than this runtime's buffer");
+        return 0;
+    }
+    char number[512];
+    /* A precision of 0 leaves no decimal separator at all -- "N0" of 1234.5 is "1,235", not
+     * "1,235.". */
+    {
+        const char *dsep = deco == 'C' ? c->curdec : c->dec;
+        int w = *fr ? snprintf(number, sizeof number, "%s%s%s", grouped, dsep, fr)
+                    : snprintf(number, sizeof number, "%s", grouped);
+        if (w < 0 || w >= (int)sizeof number) {
+            fail(vm, "a formatted number longer than this runtime's buffer");
+            return 0;
+        }
+    }
+    char body[768];
+    int ok;
+    if (deco == 'N')
+        ok = neg ? fill_template(c, tmpl_neg_num[c->negpat >= 0 && c->negpat < 5 ? c->negpat : 1],
+                                 number, body, sizeof body)
+                 : (snprintf(body, sizeof body, "%s", number), 1);
+    else if (deco == 'P')
+        ok = neg ? fill_template(c, tmpl_pct_neg[c->pnegpat >= 0 && c->pnegpat < 12 ? c->pnegpat : 1],
+                                 number, body, sizeof body)
+                 : fill_template(c, tmpl_pct_pos[c->ppospat >= 0 && c->ppospat < 4 ? c->ppospat : 1],
+                                 number, body, sizeof body);
+    else
+        ok = neg ? fill_template(c, tmpl_cur_neg[c->cnegpat >= 0 && c->cnegpat < 16 ? c->cnegpat : 0],
+                                 number, body, sizeof body)
+                 : fill_template(c, tmpl_cur_pos[c->cpospat >= 0 && c->cpospat < 4 ? c->cpospat : 0],
+                                 number, body, sizeof body);
+    if (!ok) { fail(vm, "a formatted number longer than this runtime's buffer"); return 0; }
+    int64_t u[768];
+    int bl = (int)strlen(body);
+    for (int i = 0; i < bl; i++) u[i] = (unsigned char)body[i];
+    *out = mk_str(vm, rt, u, bl);
+    return 1;
+}
+
 /* The decimal digits of |d| to 30 significant digits, and its decimal exponent. */
 static void dbl_digits(double d, char *dig, int *nd, int *e10) {
     char t[64];
@@ -2456,11 +2659,13 @@ static void dbl_digits(double d, char *dig, int *nd, int *e10) {
 static void round_sig(char *dig, int *nd, int *e10, int sig) {
     if (sig >= *nd) return;
     if (sig <= 0) {
-        /* The value is below half a unit in the last place we keep. */
+        /* Nothing significant survives: the value either rounds to zero or carries into the place
+         * just ABOVE the rounding position, which is 10^(e10 - sig + 1). Leaving the exponent
+         * alone here made "F3" of 0.0005 print "1.000" -- one unit where a thousandth belongs. */
         int up = (sig == 0 && dig[0] >= '5');
         dig[0] = up ? '1' : '0';
         *nd = 1;
-        *e10 = up ? -(0) : -(0);            /* the caller decides the place */
+        if (up) *e10 = *e10 - sig + 1;
         return;
     }
     int carry = (dig[sig] >= '5');
@@ -2521,16 +2726,28 @@ static int num_format(wet_ilvm *vm, wet_rt *rt, const wet_ilv *vin, const char *
     char L = (letter >= 'a' && letter <= 'z') ? (char)(letter - 32) : letter;
     char buf[512];
     int bl = 0;
+    /* N, P and C are the culture's formats. The host supplies the culture from the OS locale --
+     * the same calls the CLR reads -- so these are answered from the same source rather than
+     * guessed. With no culture at all they still refuse: an invariant answer would be right for
+     * an invariant process and wrong for the en-US one the differential gate compares against. */
+    char deco = 0;
     if (L == 'N' || L == 'P' || L == 'C') {
-        char why[256];
-        snprintf(why, sizeof why,
-                 "String.Format: the '%c' format is culture-dependent -- it inserts the culture's "
-                 "group separator, multiplies by 100, or prints the currency symbol, and this "
-                 "runtime has no culture. D, X, F, E and G are implemented; %c is refused rather "
-                 "than answered invariantly, which would disagree with a culture-aware process",
-                 L, L);
-        fail(vm, why);
-        return 0;
+        if (!vm->cul.got) wet_culture_from_host(&vm->cul);
+        if (!vm->cul.got) {
+            fail(vm, "String.Format: a culture-dependent format on a runtime with no host locale");
+            return 0;
+        }
+        deco = L;
+        if (L == 'P') {
+            double x = isdbl ? as_d(&v) : (double)as_i(&v);
+            v.kind = ILV_R8;
+            v.d = x * 100.0;                    /* P scales BEFORE it rounds: 0.257 -> 25.70% */
+            isint = 0;
+            isdbl = 1;
+        }
+        if (prec < 0) prec = (L == 'C') ? vm->cul.curdigits : 2;
+        L = 'F';
+        letter = 'F';
     }
     if (L == 'D' || L == 'X') {
         if (!isint) {
@@ -2594,6 +2811,10 @@ static int num_format(wet_ilvm *vm, wet_rt *rt, const wet_ilv *vin, const char *
             }
         }
         buf[bl] = 0;
+        if (deco) {
+            if (!fmt_culture(vm, rt, deco, buf, bl, neg, out)) return 0;
+            return 1;
+        }
         /* A value that rounds away entirely still keeps its minus sign in .NET only when it is
          * not zero afterwards, so "-0.00" cannot appear from a negative input that rounds to 0. */
         goto sign;

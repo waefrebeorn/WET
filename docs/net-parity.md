@@ -1480,3 +1480,35 @@ Measured after this slice: probes **98 agree / 0 differ**, unit tests unchanged 
 failed), corpus **27 programs: 26 same, 0 differ, 1 refused** -- `format_culture.cs`, where the CLR
 answer is a culture object this runtime does not have. `sb.cs`, `queue.cs`, `dict.cs`, `hash.cs`
 and `linq2.cs` all agree line for line.
+
+## N, P and C: the culture is the host's, not a guess
+
+**Every refusal left in the corpus is now closed: 27 programs, 27 identical, 0 differ, 0 refused.**
+
+The three standard numeric formats were refused because they are not functions of the value --
+they insert the culture's group separator, multiply by 100, print the currency symbol, and place
+the sign by index. The refusal was right while there was no culture; hardcoding an invariant one
+would have been the approximation, "¤12.50" against the CLR's "$12.50".
+
+What made them answerable is that the culture is not the CLR's private data. `GetLocaleInfoEx`
+reports LOCALE_SDECIMAL, LOCALE_STHOUSAND, LOCALE_SNEGATIVESIGN, LOCALE_SGROUPING, LOCALE_SPERCENT,
+LOCALE_SCURRENCY, LOCALE_ICURRDIGITS, LOCALE_ICURRENCY, LOCALE_INEGCURR, LOCALE_INEGNUMBER, and --
+though the SDK headers omit them -- LOCALE_IPOSITIVEPERCENT (0x75) and LOCALE_INEGATIVEPERCENT
+(0x74), which are exactly the indices the CLR reads for PercentPositivePattern and
+PercentNegativePattern. Both sides read the same calls, so the answer is the same answer, not a
+similar one. `wet_culture` carries those values, filled lazily by the host; a build with no locale
+(no `_WIN32`) leaves `got` false and N/P/C still refuse by name.
+
+The templates are written the way NumberFormatInfo documents them -- `"($n)"`, `"n %"`, `"-n $"` --
+so the pattern index selects a string instead of a branch, and P scales *before* it rounds, which
+is why 0.257 prints -25.70% and not -25.69%.
+
+**The fixture found a rounding bug older than itself.** `round_sig` handled "nothing significant
+survives" by leaving the decimal exponent untouched, on the theory that the caller would fix the
+place. No caller did: `F3` of 0.0005 printed "1.000", one unit where a thousandth belongs. Rounding
+up past the leading digit lands at 10^(e10 - sig + 1); that is now computed in the one place that
+knows it. The corpus had never asked for a value that rounds away to nothing at a precision finer
+than its own exponent.
+
+Measured: corpus **27 same / 0 differ / 0 refused**, probes **98 agree / 0 differ**, all nine unit
+suites 0 failed.

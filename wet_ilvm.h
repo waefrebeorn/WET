@@ -28,6 +28,37 @@ typedef struct {
 
 #define WET_ILVM_IMAGES 4
 
+/* The ambient culture's NUMBER FORMATTING, filled by the host from the OS locale -- the same
+ * source the CLR reads through GetLocaleInfoEx. `got` false means the host supplied none, and
+ * the culture-dependent formats (N, P, C) keep refusing rather than answering invariantly: an
+ * invariant answer is right for an invariant process and wrong for the en-US one the differential
+ * gate compares against.
+ *
+ * The pattern indices are the ones the CLR reads from the same calls:
+ *   LOCALE_INEGNUMBER (0x1010), LOCALE_IPOSITIVEPERCENT (0x75), LOCALE_INEGATIVEPERCENT (0x74),
+ *   LOCALE_ICURRENCY (0x1B), LOCALE_INEGCURR (0x1C). */
+typedef struct {
+    int got;
+    char dec[8];            /* NumberDecimalSeparator */
+    char grp[8];            /* NumberGroupSeparator */
+    char negsign[8];        /* NegativeSign */
+    char posign[8];         /* PositiveSign */
+    char pct[8];            /* PercentSymbol */
+    char cur[16];           /* CurrencySymbol */
+    char curdec[8];         /* CurrencyDecimalSeparator */
+    char curgrp[8];         /* CurrencyGroupSeparator */
+    int groups[8];          /* NumberGroupSizes, most significant first */
+    int ngroups;
+    int curgroups[8];
+    int ncurgroups;
+    int negpat;             /* NumberNegativePattern 0..4 */
+    int ppospat;            /* PercentPositivePattern 0..3 */
+    int pnegpat;            /* PercentNegativePattern 0..11 */
+    int cpospat;            /* CurrencyPositivePattern 0..3 */
+    int cnegpat;            /* CurrencyNegativePattern 0..15 */
+    int curdigits;          /* CurrencyDecimalDigits */
+} wet_culture;
+
 /* One loaded assembly. The interpreter keeps the CURRENT image's buffer, length and runtime
  * tables in wet_ilvm itself and swaps them at a cross-image call boundary: a call runs to
  * completion before returning, so a frame never observes a different image mid-instruction. */
@@ -56,6 +87,7 @@ typedef struct {
     wet_ilvm_image img[WET_ILVM_IMAGES];
     int nimg;
     int cur;
+    wet_culture cul;        /* the host's number formatting, filled on first use */
     /* Generic method instantiations in flight, outermost first. A MethodSpec call binds the
      * callee's `!!T`s here; the callee's `constrained. !!T` reads the top frame's binding.
      * A stack, not a field on the frame, because run_in_image recurses in C: the binding is
