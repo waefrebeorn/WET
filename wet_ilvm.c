@@ -3998,6 +3998,12 @@ static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_i
             case 0x25: NEED(1); f.st[f.sp] = f.st[f.sp - 1]; f.sp++; break;    /* dup      */
             case 0x26: NEED(1); f.sp--; break;                                 /* pop      */
             case 0x28: {                                                       /* call     */
+                /* A `constrained.` prefix modifies exactly ONE instruction. A `call`
+                 * does not consume it, so it must not survive into the next
+                 * callvirt: Dictionary.Insert has no prefix at all, yet a stale
+                 * one from an earlier method made every callvirt after it try to
+                 * treat a plain reference receiver as a type parameter. */
+                constrained_tok = 0;
                 wet_ilv rv;
                 int rr = do_call(vm, &f, in.token, &rv);
                 if (trace_on()) fprintf(stderr, "[call] row=%u il_%04X tok=%u rr=%d sp=%d\n", row, pc,
