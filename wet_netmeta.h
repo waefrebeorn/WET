@@ -69,6 +69,10 @@ int wet_netmeta_types(const uint8_t *buf, size_t len, wet_netmeta_type *out, int
 int wet_netmeta_methods(const uint8_t *buf, size_t len, const wet_netmeta_type *type,
                         wet_netmeta_method *out, int max);
 
+/* FieldRVA for a Field row: the RVA of that field's initial data blob. 1 on success, 0 when the
+ * field has no blob (most fields do not) or the table is missing. */
+int wet_netmeta_field_rva(const uint8_t *buf, size_t len, uint32_t field_row, uint32_t *rva);
+
 /* Map an RVA to a file offset through the section table. Returns 1 on success. */
 int wet_netmeta_rva_to_off(const uint8_t *buf, size_t len, uint32_t rva, size_t *out);
 

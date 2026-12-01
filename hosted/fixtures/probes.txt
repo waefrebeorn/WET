@@ -43,3 +43,12 @@ own IdentityProbes InternProbe
 own IdentityProbes BoxIdentityProbe
 bcl BclProbes AbsProbe
 bcl BclProbes MinProbe
+own DelegateProbes StaticProbe
+own DelegateProbes InstanceProbe
+own InterfaceProbes DispatchProbe
+own InterfaceProbes BoxedDispatchProbe
+own FlowProbes ForeachArrayProbe
+bcl FlowProbes UsingProbe
+own FlowProbes StructToStringProbe
+own ConstrainedProbes OverrideProbe
+own ConstrainedProbes GenericProbe

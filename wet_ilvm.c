@@ -126,7 +126,11 @@ static int method_by_row(wet_ilvm *vm, uint32_t row, wet_netmeta_method *m) {
  * needs one is refused by name instead of being laid out wrongly.
  */
 
-enum { WOBJ_OBJ = 1, WOBJ_ARR, WOBJ_STR, WOBJ_BOX, WOBJ_VAL };
+enum { WOBJ_OBJ = 1, WOBJ_ARR, WOBJ_STR, WOBJ_BOX, WOBJ_VAL, WOBJ_DELEGATE };
+/* A delegate is the (target, method) pair and nothing else: the CLR's Delegate::.ctor is
+ * InternalCall, so there is no IL to run and no fields to lay out. `n` holds the MethodDef row,
+ * `img` the image it belongs to, and `v[0]` the target -- null for a static method, which is
+ * also how the call site knows whether to pass `this`. */
 
 typedef struct {
     uint8_t  kind;
@@ -546,6 +550,49 @@ typedef struct {
     int (*fn)(wet_ilvm *, wet_rt *, wet_ilv *argv, int nargs, wet_ilv *out);
 } wet_intrin;
 
+/* RuntimeHelpers.InitializeArray(Array, RuntimeFieldHandle): copy a FieldRVA blob into an
+ * already-allocated array. This is what `new int[]{1,2,3,4}` compiles to (ldtoken + this call),
+ * so without it no literal array of more than a few elements can exist. The blob's length is
+ * not in metadata; the array's own length times its element size is what the CLR copies. */
+static int i_init_array(wet_ilvm *vm, wet_rt *rt, wet_ilv *argv, int nargs, wet_ilv *out) {
+    (void)rt; (void)nargs; (void)out;
+    wobj *arr = obj_of(&argv[0]);
+    if (!arr || arr->kind != WOBJ_ARR) {
+        vm->error = "RuntimeHelpers.InitializeArray on a value that is not an array";
+        return 0;
+    }
+    uint32_t tok = (uint32_t)argv[1].i;
+    if ((tok >> 24) != 0x04) {
+        vm->error = "RuntimeHelpers.InitializeArray was given a handle that is not a Field token";
+        return 0;
+    }
+    uint32_t rva = 0;
+    if (!wet_netmeta_field_rva(vm->buf, vm->len, tok & 0xFFFFFFu, &rva)) {
+        vm->error = "RuntimeHelpers.InitializeArray: the field token has no FieldRVA blob";
+        return 0;
+    }
+    size_t off = 0;
+    if (!wet_netmeta_rva_to_off(vm->buf, vm->len, rva, &off)) {
+        vm->error = "RuntimeHelpers.InitializeArray: the FieldRVA does not map to a file offset";
+        return 0;
+    }
+    int esz = arr->ek == ILV_I4 ? 4 : (arr->ek == ILV_I8 || arr->ek == ILV_R8) ? 8 : 0;
+    if (!esz) {
+        vm->error = "RuntimeHelpers.InitializeArray: only primitive element kinds are modelled";
+        return 0;
+    }
+    if (off + (size_t)arr->n * (size_t)esz > vm->len) {
+        vm->error = "RuntimeHelpers.InitializeArray: the blob runs past the end of the image";
+        return 0;
+    }
+    for (int i = 0; i < arr->n; i++) {
+        memset(&arr->v[i], 0, sizeof arr->v[i]);
+        memcpy(&arr->v[i].i, vm->buf + off + (size_t)i * (size_t)esz, (size_t)esz);
+        arr->v[i].kind = arr->ek;
+    }
+    return 1;
+}
+
 static const wet_intrin g_intrin[] = {
     {"System.String", "get_Length", 0, 1, i_str_length},
     {"System.String", "get_Chars", 1, 1, i_str_chars},
@@ -558,6 +605,7 @@ static const wet_intrin g_intrin[] = {
     {"System.String", "Substring", 2, 1, i_str_substring},
     {"System.String", "ToString", 0, 1, i_str_self},
     {"System.Object", "ToString", 0, 1, i_obj_tostring},
+    {"System.Runtime.CompilerServices.RuntimeHelpers", "InitializeArray", 2, 0, i_init_array},
 };
 
 static int intrin_find(const char *type, const char *method, int nparams) {
@@ -793,7 +841,14 @@ static int resolve_call(wet_ilvm *vm, wet_rt *rt, uint32_t token, call_t *out) {
          * A refusal that names the actual obstacle is the only useful answer. */
         if (trace) fprintf(stderr, "[resolve]   unresolved: parent kind 0x%02X owner=%u row=%u intrin=%d\n",
                            (unsigned)((class_tok >> 24) & 0xFF), out->owner, out->row, out->intrin);
+        /* A `.ctor` on a TypeSpec parent is allowed through: `newobj Func<int,int>::.ctor` names
+         * a generic instantiation, and the delegate construction is modelled, so the refusal
+         * belongs to the caller (newobj). `Invoke` gets the same treatment: callvirt checks the
+         * receiver for a delegate before it dispatches, so a non-delegate receiver still fails,
+         * with the dispatch's own message. Every other member on a TypeSpec keeps the explicit
+         * refusal below. */
         if (((class_tok >> 24) & 0xFF) != 0x01 && ((class_tok >> 24) & 0xFF) != 0x02 &&
+            strcmp(nm, ".ctor") && strcmp(nm, "Invoke") &&
             !out->owner && !out->row && out->intrin < 2) {
             char why[WET_NET_NAME_MAX * 2];
             snprintf(why, sizeof why, "call to member '%s' names a type token kind 0x%02X "
@@ -1207,6 +1262,10 @@ static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_i
     }
 
     uint32_t pc = 0;
+    /* `constrained. <typeTok>` applies to the NEXT callvirt/call (ECMA-335 III.2.1). The prefix
+     * is remembered here and consumed by the call; a prefix that never gets a call is a decode
+     * error, not something to carry into the following instruction. */
+    uint32_t constrained_tok = 0;
     wet_ilv ret;
     memset(&ret, 0, sizeof ret);
     wet_ilv esc;
@@ -1545,6 +1604,83 @@ static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_i
             case 0x6F: {                                                       /* callvirt */
                 call_t c;
                 if (!resolve_call(vm, rt, in.token, &c)) { ok = 0; break; }
+                /* `constrained. T callvirt M`: no boxing when T is a value type and M is declared
+                 * ON T -- the managed pointer on the stack is `this` directly. Without this,
+                 * `p.ToString()` on a struct (and every generic method over a struct) boxes
+                 * first and the call needs a reference the stack does not hold. */
+                if (constrained_tok) {
+                    uint32_t ctype = constrained_tok;
+                    constrained_tok = 0;
+                    uint32_t crow = (ctype >> 24) == 2 ? (ctype & 0xFFFFFFu) : 0;
+                    /* Does the constrained type itself provide the called method? The IL token
+                     * names the method on Object/the interface (`object::ToString`), so ask the
+                     * value type's own chain: a hit that lands back in THIS image is T's own
+                     * override and can be called directly. A hit in another image is the
+                     * inherited method, which needs the box. */
+                    uint32_t ctarget = 0;
+                    int cimg = (int)c.img;
+                    /* NOTE: no `!c.intrin` guard here. `object::ToString` HAS an intrinsic
+                     * entry, and letting that entry preempt the search is wrong for this
+                     * prefix: ECMA-335 resolves the constrained call to T's override FIRST,
+                     * and the intrinsic only applies when T does not provide one. */
+                    int cfound = crow
+                                     ? dispatch_in_image(vm, &c, crow, (int)c.img, &ctarget, &cimg)
+                                     : 0;
+                    if (getenv("WET_TRACE"))
+                        fprintf(stderr, "[constrained] type_tok=0x%08X row=%u cur=%d cfound=%d "
+                                "cimg=%d ctarget=%u method=%s owner=%u row(of method)=%u\n",
+                                ctype, crow, vm->cur, cfound, cimg, ctarget, c.name, c.owner, c.row);
+                    if (!cfound || cimg != vm->cur) { vm->error = NULL; cfound = 0; }
+                    if (cfound && ctarget) {
+                        int npc0 = (int)c.sig.nparams;
+                        if (npc0 + 1 > 16) { fail(vm, "constrained. call with more than 16 arguments"); ok = 0; break; }
+                        if (f.sp < npc0 + 1) { fail(vm, "constrained. call with too few arguments"); ok = 0; break; }
+                        wet_ilv cargv[17];
+                        for (int i = 0; i < npc0 + 1; i++) cargv[i] = f.st[f.sp - npc0 - 1 + i];
+                        f.sp -= npc0 + 1;
+                        wet_ilv crv;
+                        memset(&crv, 0, sizeof crv);
+                        int rr = run_in_image(vm, (int)c.img, ctarget, cargv, npc0 + 1, &crv);
+                        if (rr == 2) {
+                            uint32_t npc = pc;
+                            int h = eh_throw(vm, rt, &f, pc, vm->exc_value, &npc);
+                            if (h < 0) { ok = 0; break; }
+                            if (h == 0) { esc = vm->exc_value; ok = 3; break; }
+                            pc = npc;
+                            continue;
+                        }
+                        if (!rr) { ok = 0; break; }
+                        if (strcmp(c.sig.ret, "void")) f.st[f.sp++] = crv;
+                        break;
+                    }
+                    /* T does not declare the method, so `constrained. T callvirt
+                     * object::ToString()` is the BOXING case: the value must be copied into a
+                     * box and the inherited method called on it. Replace the receiver slot with
+                     * that box and let the normal callvirt path run -- its intrinsic dispatch
+                     * for Object::ToString then sees a box whose type is T, which is exactly
+                     * what the CLR prints. */
+                    if (crow) {
+                        int npb = (int)c.sig.nparams;
+                        if (f.sp < npb + 1) { fail(vm, "constrained. box: stack underflow"); ok = 0; break; }
+                        wet_ilv recv = f.st[f.sp - npb - 1];
+                        wet_ilv inner = recv;
+                        if (recv.kind == ILV_ADDR) {
+                            wet_ilv *cellp = cell_of(&recv);
+                            if (!cellp) {
+                                fail(vm, "constrained. box: the receiver is a managed pointer to "
+                                         "storage this interpreter does not model");
+                                ok = 0;
+                                break;
+                            }
+                            inner = *cellp;
+                        }
+                        wobj *box = obj_new(vm, rt, WOBJ_BOX, crow, 1, (uint8_t)inner.kind);
+                        if (!box) { fail(vm, "out of memory"); ok = 0; break; }
+                        box->v[0] = copy_val(vm, rt, inner);
+                        f.st[f.sp - npb - 1] = ref_of(box);
+                    }
+                    /* a reference type: the constrained prefix is a no-op, fall through */
+                }
                 if (c.intrin == 1) { f.sp -= (int)c.sig.nparams + 1; break; }   /* Object::.ctor() */
                 int np = (int)c.sig.nparams;
                 if (np + 1 > 16) { fail(vm, "callvirt with more than 16 arguments"); ok = 0; break; }
@@ -1552,6 +1688,30 @@ static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_i
                 wet_ilv self = f.st[f.sp - np - 1];
                 wobj *o = obj_of(&self);
                 if (!o) { fail(vm, "NullReferenceException (callvirt on null or a non-reference)"); ok = 0; break; }
+                /* Invoke on a delegate: the callee is the method the delegate carries, and the
+                 * `this` it expects is the delegate's target -- nothing for a static method. */
+                if (o->kind == WOBJ_DELEGATE) {
+                    wet_ilv dargv[17];
+                    int dn = 0;
+                    if (obj_of(&o->v[0])) dargv[dn++] = o->v[0];   /* instance: target is `this` */
+                    for (int i = 0; i < np; i++) dargv[dn + i] = f.st[f.sp - np + i];
+                    dn += np;
+                    f.sp -= np + 1;
+                    wet_ilv drv;
+                    memset(&drv, 0, sizeof drv);
+                    int rr = run_in_image(vm, (int)o->img, (uint32_t)o->n, dargv, dn, &drv);
+                    if (rr == 2) {
+                        uint32_t npc = pc;
+                        int h = eh_throw(vm, rt, &f, pc, vm->exc_value, &npc);
+                        if (h < 0) { ok = 0; break; }
+                        if (h == 0) { esc = vm->exc_value; ok = 3; break; }
+                        pc = npc;
+                        continue;
+                    }
+                    if (!rr) { ok = 0; break; }
+                    if (strcmp(c.sig.ret, "void")) f.st[f.sp++] = drv;
+                    break;
+                }
                 if (c.intrin >= 2) {                        /* a native method on any receiver */
                     wet_ilv argv[17];
                     for (int i = 0; i < np + 1; i++) argv[i] = f.st[f.sp - np - 1 + i];
@@ -1606,6 +1766,26 @@ static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_i
                 call_t c;
                 if (!resolve_call(vm, rt, in.token, &c)) { ok = 0; break; }
                 if (c.intrin) { fail(vm, "newobj of System.Object's own constructor"); ok = 0; break; }
+                /* `Func<int,int> f = Twice;` is ldnull/ldftn + newobj Func`2::.ctor(object,
+                 * native int). The ctor is InternalCall in mscorlib, so the object it would
+                 * build is exactly the pair on the stack. */
+                if (!c.owner && !strcmp(c.name, ".ctor") && c.sig.nparams == 2) {
+                    uint32_t ftok = (uint32_t)f.st[f.sp - 1].i;
+                    if ((ftok >> 24) != 0x06) {
+                        fail(vm, "newobj delegate: the method handle is not a MethodDef token "
+                                 "from this image (ldvirtftn and MemberRef targets are not "
+                                 "modelled)");
+                        ok = 0;
+                        break;
+                    }
+                    wobj *d = obj_new(vm, rt, WOBJ_DELEGATE, 0, (int32_t)(ftok & 0xFFFFFFu), 0);
+                    if (!d) { fail(vm, "out of memory"); ok = 0; break; }
+                    d->v[0] = f.st[f.sp - 2];        /* target; null for a static method */
+                    d->img = (uint8_t)vm->cur;
+                    f.sp -= 2;
+                    f.st[f.sp++] = ref_of(d);
+                    break;
+                }
                 if (!c.owner) { fail(vm, "newobj on a type outside this assembly"); ok = 0; break; }
                 if (c.img != vm->cur) {
                     /* Allocating an object means its fields live in one image's type table; a
@@ -1933,8 +2113,17 @@ static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_i
                 arr->v[idx] = v;
                 break;
             }
-            case 0xD0: case 0xC6:                                             /* ldtoken mkrefany */
-                fail(vm, "runtime handles (ldtoken) and typed references (mkrefany) are not modelled");
+            case 0xD0: {                                                       /* ldtoken */
+                /* A Field token's handle is the token itself: the only consumer modelled is
+                 * RuntimeHelpers.InitializeArray, which reads the FieldRVA through it. A type or
+                 * method handle would need a handle object the VM does not have. */
+                if (((in.token >> 24) & 0xFF) == 0x04) { push_i4(&f, (int64_t)in.token); break; }
+                fail(vm, "ldtoken of a type or method token is not modelled (only Field handles)");
+                ok = 0;
+                break;
+            }
+            case 0xC6:                                                        /* mkrefany */
+                fail(vm, "typed references (mkrefany) are not modelled");
                 ok = 0;
                 break;
             default:
@@ -2029,9 +2218,11 @@ static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_i
                 pc = npc;
                 continue;
             }
+            case 0x06:                                                        /* ldftn */
+                push_i4(&f, (int64_t)in.token);
+                break;
             case 0x16:                                                        /* constrained. */
-                fail(vm, "constrained. calls target value types, which are not modelled");
-                ok = 0;
+                constrained_tok = in.token;
                 break;
             case 0x0F:                                                        /* localloc */
                 fail(vm, "localloc is not modelled");

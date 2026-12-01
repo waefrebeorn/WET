@@ -572,3 +572,145 @@ public static class CheckedProbes
         catch (System.Exception) { return 44; }
     }
 }
+
+/* ---- delegates ---------------------------------------------------------------------
+ * A delegate is an object holding (target, method). `Func<int,int> f = Twice;` compiles to
+ * ldftn + newobj Func`2::.ctor, and `f(42)` to callvirt Func`2::Invoke -- a call the
+ * interpreter cannot resolve from this image alone, because the ctor and Invoke live in
+ * mscorlib (a second image, and in the CLR they are InternalCall).
+ */
+public static class DelegateProbes
+{
+    private static int Twice(int x) { return x * 2; }
+
+    /* ldftn on a static method, then Invoke */
+    public static int StaticProbe()
+    {
+        System.Func<int, int> f = Twice;
+        return f(42);
+    }
+
+    /* a delegate over an INSTANCE method: the delegate carries the target object and Invoke
+     * must pass it as `this`; Point::Sum ignores its argument, so the value comes from the
+     * captured target (20 + 22) */
+    public static int InstanceProbe()
+    {
+        Point p = new Point(20, 22);
+        System.Func<int> f = p.Sum;
+        return f();
+    }
+}
+
+/* ---- interfaces ---------------------------------------------------------------------
+ * callvirt against an Interface MethodDef is resolved through the type's interface map, not
+ * by name on the class: the same interface token must land on different methods for
+ * different concrete types.
+ */
+public interface IShape
+{
+    int Area();
+}
+
+public class Sq : IShape
+{
+    public int S;
+    public Sq(int s) { S = s; }
+    public int Area() { return S * S; }
+}
+
+public class Rect : IShape
+{
+    public int W;
+    public int H;
+    public Rect(int w, int h) { W = w; H = h; }
+    public int Area() { return W * H; }
+}
+
+public static class InterfaceProbes
+{
+    /* 5*5 + 8*11 */
+    public static int DispatchProbe()
+    {
+        IShape a = new Sq(5);
+        IShape b = new Rect(8, 11);
+        return a.Area() + b.Area();
+    }
+
+    /* an interface reference to a STRUCT: the value is boxed, and the call must reach the
+     * boxed copy (3*3) */
+    public static int BoxedDispatchProbe()
+    {
+        IShape s = new Sq(3);
+        return s.Area();
+    }
+}
+
+/* ---- foreach, using, and a virtual call through object ------------------------------ */
+public class Res : System.IDisposable
+{
+    public static int Disposed;
+    public int Id;
+    public Res(int id) { Id = id; }
+    public void Dispose() { Disposed = Disposed + Id; }
+}
+
+public static class FlowProbes
+{
+    /* foreach over an int[] is a plain indexed loop: ldlen + ldelem.i4 */
+    public static int ForeachArrayProbe()
+    {
+        int[] a = new int[] { 1, 2, 3, 4 };
+        int s = 0;
+        foreach (int v in a) s = s + v * 10;
+        return s;
+    }
+
+    /* `using` is try/finally around a callvirt to IDisposable::Dispose; the finally must run
+     * and the call must reach Res::Dispose, which accumulates into a static field */
+    public static int UsingProbe()
+    {
+        Res.Disposed = 0;
+        using (Res r = new Res(9)) { Res.Disposed = Res.Disposed + 1; }
+        return Res.Disposed;
+    }
+
+    /* ToString through a virtual call on a struct boxes the value first */
+    public static int StructToStringProbe()
+    {
+        Pt p = new Pt(6, 7);
+        return p.ToString().Length;
+    }
+}
+
+/* A struct that OVERRIDES ToString: `t.ToString()` then compiles to
+ * `constrained. Tagged; callvirt object::ToString()`, and the ECMA-335 rule is that the call
+ * goes straight to Tagged::ToString with the address as `this` -- no boxing. */
+public struct Tagged
+{
+    public int V;
+    public Tagged(int v) { V = v; }
+    public override string ToString() { return V > 0 ? "pos" : "neg"; }
+}
+
+public static class ConstrainedProbes
+{
+    /* constrained. Tagged + callvirt object::ToString reaches Tagged::ToString directly;
+     * "pos" has length 3 */
+    public static int OverrideProbe()
+    {
+        Tagged t = new Tagged(7);
+        return t.ToString().Length;
+    }
+
+    /* a generic method over a value type: `T.ToString()` inside the method body is
+     * `constrained. !!T callvirt object::ToString()` */
+    public static int GenericProbe()
+    {
+        return Show<Tagged>(new Tagged(-1));
+    }
+
+    private static int Show<T>(T v)
+    {
+        return v.ToString().Length;
+    }
+}

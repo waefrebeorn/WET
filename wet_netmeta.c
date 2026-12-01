@@ -539,6 +539,30 @@ int wet_netmeta_standalonesig_blob(const uint8_t *buf, size_t len, uint32_t row,
     return wet_netmeta_blob(buf, len, idx, out, outlen);
 }
 
+/* FieldRVA (table 0x1D) is the only place a field's initial data is described: one row per
+ * field that has a blob in the image, keyed by Field row and not necessarily dense. A compiler
+ * puts array initialisers here -- `new int[]{1,2,3,4}` is `ldtoken <blob field>` +
+ * RuntimeHelpers.InitializeArray -- so without this lookup a program cannot build a literal
+ * array at all. */
+int wet_netmeta_field_rva(const uint8_t *buf, size_t len, uint32_t field_row, uint32_t *rva) {
+    const netimg *img = NULL;
+    const char *why = "ok";
+    if (!rva || !field_row || !(img = net_load(buf, len, &why))) return 0;
+    const deftables *d = &img->d;
+    if (!d->nrows[T_FIELD_RVA] || !d->rowsize[T_FIELD_RVA]) return 0;
+    size_t rs = d->rowsize[T_FIELD_RVA];
+    int fwide = idxsz(d, T_FIELD) == 4;
+    for (uint32_t row = 1; row <= d->nrows[T_FIELD_RVA]; row++) {
+        size_t o = d->off[T_FIELD_RVA] + (size_t)(row - 1) * rs;
+        int ok = 1;
+        uint32_t fr = rd_idx(img->tbl, img->tblsz, o + 4, fwide, &ok);
+        if (!ok) return 0;
+        if (fr != field_row) continue;
+        return rd_u32(img->tbl, img->tblsz, o, rva);
+    }
+    return 0;
+}
+
 int wet_netmeta_rva_to_off(const uint8_t *buf, size_t len, uint32_t rva, size_t *out) {
     if (!buf || !out) return 0;
     uint32_t lfanew = 0, nsec = 0, optsz = 0, magic = 0;
