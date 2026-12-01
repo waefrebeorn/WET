@@ -388,3 +388,21 @@ public static class StructProbes
         return p.Sum();
     }
 }
+
+/* ---- calls into another assembly ---------------------------------------------------
+ * These compile to `call` against a MemberRef whose parent is a TypeRef into mscorlib. A
+ * one-image interpreter refuses them; with mscorlib registered as a second image they resolve
+ * to a MethodDef with IL and this interpreter runs mscorlib's own code.
+ */
+public static class BclProbes
+{
+    public static int AbsProbe()
+    {
+        return System.Math.Abs(-7) + System.Math.Abs(5);
+    }
+
+    public static int MinProbe()
+    {
+        return System.Math.Min(11, 4) * 100 + System.Math.Max(11, 4);
+    }
+}

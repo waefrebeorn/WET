@@ -84,6 +84,81 @@ static int call_closed(const unsigned char *body, uint32_t nrows_methoddef, uint
     return body[row] != 0;
 }
 
+/* ---- the second image ------------------------------------------------------------
+ * With mscorlib registered as a reference image, a `call` through a MemberRef stops being
+ * external the moment the named type and method exist there with an IL body. That is a
+ * different question from `call_closed`, so it gets its own number and its own name.
+ */
+static char **g_refidx;
+static int g_nrefidx;
+
+static int ref_cmp(const void *a, const void *b) {
+    return strcmp(*(const char *const *)a, *(const char *const *)b);
+}
+
+static void ref_index_build(const unsigned char *rbuf, size_t rlen) {
+    wet_netmeta rm;
+    if (!wet_netmeta_parse(rbuf, rlen, &rm)) return;
+    int cap = (int)rm.nrows_typedef + 8;
+    wet_netmeta_type *rt = (wet_netmeta_type *)calloc((size_t)cap, sizeof *rt);
+    if (!rt) return;
+    int nt = wet_netmeta_types(rbuf, rlen, rt, cap);
+    int max = (int)rm.nrows_methoddef + 1;
+    g_refidx = (char **)calloc((size_t)max, sizeof *g_refidx);
+    if (!g_refidx) { free(rt); return; }
+    for (int i = 0; i < nt && g_nrefidx < max; i++) {
+        wet_netmeta_method ms[256];
+        int nm = wet_netmeta_methods(rbuf, rlen, &rt[i], ms, 256);
+        for (int k = 0; k < nm && g_nrefidx < max; k++) {
+            if (!ms[k].rva) continue;
+            char one[WET_NET_NAME_MAX * 2 + WET_NET_NAME_MAX + 2];
+            snprintf(one, sizeof one, "%s.%s|%s", rt[i].ns, rt[i].name, ms[k].name);
+            g_refidx[g_nrefidx] = strdup(one);
+            if (g_refidx[g_nrefidx]) g_nrefidx++;
+        }
+    }
+    qsort(g_refidx, (size_t)g_nrefidx, sizeof *g_refidx, ref_cmp);
+    {
+        int nulls = 0, firstnull = -1;
+        for (int i = 0; i < g_nrefidx; i++)
+            if (!g_refidx[i]) { nulls++; if (firstnull < 0) firstnull = i; }
+        if (getenv("WET_TRACE"))
+            fprintf(stderr, "[refidx] max=%d built=%d nulls=%d first_null=%d first='%s'\n", max,
+                    g_nrefidx, nulls, firstnull, g_nrefidx ? g_refidx[0] : "");
+    }
+    free(rt);
+}
+
+static int ref_has(const char *type, const char *method) {
+    if (!g_refidx || !g_nrefidx) return 0;
+    char key[WET_NET_NAME_MAX * 2 + WET_NET_NAME_MAX + 2];
+    snprintf(key, sizeof key, "%s|%s", type, method);
+    /* bsearch hands the comparator (key, element) and qsort hands it (element, element), so the
+     * key argument must be a char** like every element -- passing &key made the comparator read
+     * the first eight characters of the string as a pointer. */
+    const char *kp = key;
+    return bsearch(&kp, g_refidx, (size_t)g_nrefidx, sizeof *g_refidx, ref_cmp) != NULL;
+}
+
+/* 1 when this call token can be closed by the reference image: a MemberRef whose parent is a
+ * TypeRef naming a type that has this method with an IL body there. */
+static int call_two_image(const unsigned char *buf, size_t len, uint32_t token) {
+    if (((token >> 24) & 0xFF) != 0x0A) return 0;
+    uint32_t class_tok = 0, sig_idx = 0;
+    char nm[WET_NET_NAME_MAX];
+    if (!wet_netmeta_memberref(buf, len, token & 0x00FFFFFFu, &class_tok, nm, sizeof nm, &sig_idx))
+        return 0;
+    if (((class_tok >> 24) & 0xFF) != 0x01) return 0;
+    char tns[WET_NET_NAME_MAX], tnm[WET_NET_NAME_MAX];
+    if (!wet_netmeta_typeref_name(buf, len, class_tok & 0x00FFFFFFu, tns, sizeof tns, tnm,
+                                  sizeof tnm))
+        return 0;
+    char full[WET_NET_NAME_MAX * 2];
+    if (tns[0]) snprintf(full, sizeof full, "%s.%s", tns, tnm);
+    else snprintf(full, sizeof full, "%s", tnm);
+    return ref_has(full, nm);
+}
+
 int main(int argc, char **argv) {
     const char *path = (argc > 1) ? argv[1]
                                   : "C:/Windows/Microsoft.NET/Framework64/v4.0.30319/mscorlib.dll";
@@ -110,8 +185,15 @@ int main(int argc, char **argv) {
     }
 
     /* blockers[0x10000] would be 64k counters; the opcode space is 256 + 256 */
+    /* the reference image: argv[2], or mscorlib when the target is not mscorlib itself */
+    if (argc > 2) {
+        size_t rlen = 0;
+        unsigned char *rbuf = slurp(argv[2], &rlen);
+        if (rbuf) { ref_index_build(rbuf, rlen); free(rbuf); }
+    }
+
     static unsigned int blocker[2][256];
-    unsigned int bodies = 0, runnable = 0, closed = 0, total_insns = 0;
+    unsigned int bodies = 0, runnable = 0, closed = 0, closed2 = 0, total_insns = 0;
     for (int i = 0; i < nt; i++) {
         if (!types[i].methods_last) continue;
         wet_netmeta_method ms[256];
@@ -122,7 +204,7 @@ int main(int argc, char **argv) {
             if (!wet_cil_body_info(buf, len, ms[k].rva, &body)) continue;
             bodies++;
             uint32_t off = 0;
-            int clean = 1, calls_closed = 1;
+            int clean = 1, calls_closed = 1, calls_2img = 1;
             unsigned char seen[2][256];
             memset(seen, 0, sizeof seen);
             while (off < body.code_size) {
@@ -136,13 +218,17 @@ int main(int argc, char **argv) {
                     seen[row][in.op] = 1;
                 }
                 if (in.kind == WET_CIL_TOKEN && !in.prefix &&
-                    (in.op == 0x28 || in.op == 0x6F || in.op == 0x73) &&
-                    !call_closed(bodybit, m.nrows_methoddef, in.token))
-                    calls_closed = 0;
+                    (in.op == 0x28 || in.op == 0x6F || in.op == 0x73)) {
+                    if (!call_closed(bodybit, m.nrows_methoddef, in.token)) calls_closed = 0;
+                    if (!call_closed(bodybit, m.nrows_methoddef, in.token) &&
+                        !call_two_image(buf, len, in.token))
+                        calls_2img = 0;
+                }
                 off += (uint32_t)sz;
             }
             if (clean) runnable++;
             if (clean && calls_closed) closed++;
+            if (clean && calls_2img) closed2++;
             else {
                 for (int r = 0; r < 2; r++)
                     for (int o = 0; o < 256; o++)
@@ -158,6 +244,10 @@ int main(int argc, char **argv) {
     printf("  opcode_clean  = every opcode in the body is one the interpreter implements\n");
     printf("  call_closed   = opcode_clean AND every call/callvirt/newobj target is a MethodDef\n");
     printf("                  with an IL body in this image (no MemberRef, no native body)\n");
+    printf("bodies=%u call_2img=%u (%.2f%%)  -- call_closed OR the MemberRef names a type+method\n",
+           bodies, closed2, bodies ? 100.0 * closed2 / bodies : 0.0);
+    printf("   that exists with an IL body in the reference image (%s)\n",
+           argc > 2 ? argv[2] : "(no reference image given)");
 
     /* rank the blockers */
     typedef struct { int row, op; unsigned int n; } blk;

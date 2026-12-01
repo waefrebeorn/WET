@@ -33,9 +33,10 @@ offset. `WET_TRACE=1` in the environment prints the call/dispatch/stop trace.
 
 ## Deliberate boundaries (do not "fix" by guessing)
 
-* **One assembly.** A `MemberRef` whose parent is a TypeRef/TypeSpec is refused: no cross-assembly
-  metadata, no generic instantiation. `System.Object::.ctor()` is the single exception, because the
-  CLI defines it as a no-op and every constructor calls it.
+* **Up to four images, one at a time.** A `MemberRef` with a TypeRef parent resolves by name into
+  another registered image (`wet_ilvm_add_image`), and the call runs there. `newobj` of a
+  cross-image type is still refused: object storage is per-image. `System.Object::.ctor()` stays
+  the one intrinsic no-op.
 * **Structs yes, inline structs no.** A struct value is a `WOBJ_VAL` whose slots are its fields,
   copied at every load and store; `newobj`/`initobj`/`sizeof`/`box`/`unbox.any` work on them.
   What is NOT modelled is inline byte storage, so a struct that must live at a fixed address
@@ -46,12 +47,13 @@ offset. `WET_TRACE=1` in the environment prints the call/dispatch/stop trace.
 
 ## The next three slices, in the order the counts support
 
-0. **The image boundary, before any more opcodes.** Every remaining opcode blocker
-   (`ldtoken`, `constrained.`, `ldftn`) is consumed by a call into another assembly, and
-   `call_closed` -- 66.10% -- is the fraction of bodies whose calls all land in this image.
-   Loading mscorlib as a second image (per-image `rt` cache and buffer, `MemberRef` with a
-   `TypeRef` parent resolved by name into the other image) is worth more than the next three
-   opcode slices together. Measure bodies that become *runnable*, not opcode-clean.
+0. **DONE: the image boundary.** `wet_ilvm_add_image` registers another assembly and calls
+   resolve into it. Measured: an app assembly goes 78.57% -> 97.62% call-resolvable, mscorlib
+   stays at 66.10% because *its* remaining calls are internal calls with no IL body anywhere.
+   The next wall is therefore **intrinsics**, not images: `[MethodImpl(InternalCall)]` methods
+   (`System.String`, `System.Array`, `Buffer`, most of `Math`'s heavy paths) have no IL to run.
+   An intrinsic table is a table of invented behaviour and has to be justified method by
+   method against the CLR -- so it belongs behind a gate that proves each one.
 
 1. **Runtime handles** -- `ldtoken` 788, `ldftn` 152, `ldvirtftn` 10. Needs a handle value kind and
   something for a method pointer to mean. Most uses feed `Type.GetTypeFromHandle` / delegates, which

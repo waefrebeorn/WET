@@ -517,3 +517,37 @@ printing the method name, pc, sp and the operand's kind found it in one run.
 consumed by a call into *another assembly*, which a one-image interpreter cannot make. The gating
 constraint is no longer the opcode set. It is the image boundary: `call_closed` (66.10%) is the
 number that says what fraction of bodies could run even with every opcode implemented.
+
+## Sense B, eleventh slice: a second image, and what it actually buys
+
+The previous slice ended with a claim: the opcode set is no longer the binding constraint, the
+image boundary is. This slice tests that claim by removing the boundary.
+
+**Mechanism.** `wet_ilvm` holds up to four images. `vm->buf/len/rt` remain the CURRENT image;
+a call into another assembly swaps them, runs the callee to completion and swaps back, with each
+image keeping its own lazily built type/field cache. A frame captured its own buffer when it
+started, so nothing it does can observe another image. Resolution: a `MemberRef` whose parent is
+a `TypeRef` is looked up by namespace+name in each other image, then the method by name and
+signature; when both are found the call target becomes a `MethodDef` in *that* image.
+
+**The probes are the CLR's numbers.** `Math.Abs(-7) + Math.Abs(5)` = 12 and
+`Math.Min(11,4)*100 + Math.Max(11,4)` = 411, both computed by mscorlib's own IL running inside
+this interpreter. `Math.Abs` calls `Math.AbsHelper`; the trace showed the inner call resolving
+through a MethodDef token and failing until a token's default image became "the current one"
+rather than 0 -- a token only means something inside the image it came from.
+
+**Measured, and this is the part worth keeping:**
+
+| assembly | bodies | opcode_clean | call_closed | call_2img |
+|---|---|---|---|---|
+| `objmodel.dll` (an app) | 42 | 100.00% | 78.57% | **97.62%** |
+| `mscorlib.dll` (the BCL) | 25252 | 94.96% | 66.10% | 66.10% |
+
+`call_2img` counts a call as closed when the `MemberRef` names a type and method that exist with
+an IL body in the reference image. For an **application assembly** the second image closes almost
+everything: 78.57% -> 97.62%. For **mscorlib itself** it changes nothing at all, because
+mscorlib's remaining calls are `[MethodImpl(InternalCall)]` methods that have no IL body in any
+managed assembly. Two different walls, and only one of them is an image boundary.
+
+**Still refused, with a reason:** `newobj` of a type outside the current image (object storage is
+per-image), and `constrained.`/`ldtoken`/`ldftn` as before.

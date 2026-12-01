@@ -389,6 +389,61 @@ int main(int argc, char **argv) {
         }
     }
 
+    /* ---- two images: a call into mscorlib resolves to a MethodDef and runs its IL ---- */
+    {
+        printf("--- cross-image calls (mscorlib as a second image)\n");
+        size_t alen = 0, rlen = 0;
+        uint8_t *abuf = slurp((argc > 2) ? argv[2] : "build/objmodel.dll", &alen);
+        uint8_t *rbuf = slurp(path, &rlen);   /* the reference assembly is argv[1] */
+        if (!abuf || !rbuf) {
+            ck(0, "the fixture and a reference assembly are both readable");
+        } else {
+            wet_netmeta am;
+            int acap = 0, ant = 0;
+            wet_netmeta_type *ats = NULL;
+            if (wet_netmeta_parse(abuf, alen, &am)) {
+                acap = (int)am.nrows_typedef + 8;
+                ats = (wet_netmeta_type *)calloc((size_t)acap, sizeof *ats);
+                if (ats) ant = wet_netmeta_types(abuf, alen, ats, acap);
+            }
+            wet_ilvm xvm;
+            memset(&xvm, 0, sizeof xvm);
+            xvm.buf = abuf;
+            xvm.len = alen;
+            int idx = wet_ilvm_add_image(&xvm, rbuf, rlen);
+            ck(idx >= 1, "mscorlib registers as a second image");
+            struct { const char *type, *name; int64_t want; const char *why; } x[] = {
+                {"BclProbes", "AbsProbe", 12, "Math.Abs(-7)+Math.Abs(5) runs mscorlib's IL"},
+                {"BclProbes", "MinProbe", 411, "Math.Min/Max likewise, 411"},
+            };
+            for (size_t i = 0; ats && i < sizeof x / sizeof x[0]; i++) {
+                uint32_t row = 0;
+                for (int t = 0; t < ant && !row; t++) {
+                    if (strcmp(ats[t].name, x[i].type)) continue;
+                    wet_netmeta_method ms[64];
+                    int nm = wet_netmeta_methods(abuf, alen, &ats[t], ms, 64);
+                    for (int k = 0; k < nm; k++)
+                        if (!strcmp(ms[k].name, x[i].name)) { row = ms[k].row; break; }
+                }
+                if (!row) { printf("  (skip) %s not in the fixture\n", x[i].name); continue; }
+                wet_ilv rv;
+                memset(&rv, 0, sizeof rv);
+                xvm.error = NULL;
+                xvm.depth = 0;
+                xvm.budget = 2000000;
+                int r = wet_ilvm_call(&xvm, row, NULL, 0, &rv);
+                int good = r && rv.i == x[i].want;
+                printf("  %s %-10s -> %lld (%s)%s\n", good ? "ok  " : "WRONG", x[i].name,
+                       (long long)rv.i, x[i].why, r ? "" : "  [failed]");
+                ck(good, x[i].why);
+            }
+            wet_ilvm_free(&xvm);
+            free(ats);
+            free(abuf);
+            free(rbuf);
+        }
+    }
+
     wet_ilvm_free(&vm);
     free(types);
     free(buf);

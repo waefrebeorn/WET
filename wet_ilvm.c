@@ -133,6 +133,7 @@ typedef struct {
     uint8_t  ek;        /* array element kind / boxed value kind */
     uint32_t type_row;  /* runtime TypeDef row (0 for a string) */
     int32_t  n;         /* field slots / array length / character count */
+    uint8_t  img;       /* which loaded image type_row belongs to */
     wet_ilv  v[1];
 } wobj;
 
@@ -253,6 +254,7 @@ static wobj *obj_new(wet_ilvm *vm, wet_rt *rt, int kind, uint32_t type_row, int3
     o->ek = ek;
     o->type_row = type_row;
     o->n = n;
+    o->img = (uint8_t)(vm ? vm->cur : 0);
     if (rt->nheap == rt->capheap) {
         int cap = rt->capheap ? rt->capheap * 2 : 64;
         wobj **h = (wobj **)realloc(rt->heap, (size_t)cap * sizeof *h);
@@ -261,7 +263,6 @@ static wobj *obj_new(wet_ilvm *vm, wet_rt *rt, int kind, uint32_t type_row, int3
         rt->capheap = cap;
     }
     rt->heap[rt->nheap++] = o;
-    (void)vm;
     return o;
 }
 
@@ -355,6 +356,99 @@ static int resolve_obj(wet_ilvm *vm, wet_rt *rt, wet_ilv *v, uint32_t owner, wob
     return 1;
 }
 
+
+static int sig_same(const wet_sig_method *a, const wet_sig_method *b);
+static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_ilv *result);
+
+/* ---- images ---------------------------------------------------------------------
+ * The interpreter runs one image at a time. `vm->buf/len/rt` are the CURRENT image; a call into
+ * another assembly swaps them, runs the callee to completion and swaps back. A frame captured
+ * its own buffer when it started, so nothing it does afterwards can observe another image.
+ */
+
+static void img_seed(wet_ilvm *vm) {
+    if (vm->nimg) return;
+    vm->img[0].buf = vm->buf;
+    vm->img[0].len = vm->len;
+    vm->img[0].rt = vm->rt;
+    vm->nimg = 1;
+    vm->cur = 0;
+}
+
+int wet_ilvm_add_image(wet_ilvm *vm, const uint8_t *buf, size_t len) {
+    if (!vm || !buf || !len) return -1;
+    img_seed(vm);
+    if (vm->nimg >= WET_ILVM_IMAGES) return -1;
+    vm->img[vm->nimg].buf = buf;
+    vm->img[vm->nimg].len = len;
+    vm->img[vm->nimg].rt = NULL;
+    return vm->nimg++;
+}
+
+static int img_switch(wet_ilvm *vm, int idx) {
+    if (idx < 0 || idx >= vm->nimg) return 0;
+    vm->img[vm->cur].rt = vm->rt;
+    vm->cur = idx;
+    vm->buf = vm->img[idx].buf;
+    vm->len = vm->img[idx].len;
+    vm->rt = vm->img[idx].rt;
+    return 1;
+}
+
+/* Resolve a type by namespace and name in another image, then a method on it by name and
+ * signature. Returns 1 and fills owner/row when both are found there. */
+static int find_in_image(wet_ilvm *vm, int idx, const char *ns, const char *name,
+                         const char *mname, const wet_sig_method *sig, uint32_t *owner,
+                         uint32_t *row) {
+    if (idx == vm->cur || idx < 0 || idx >= vm->nimg) return 0;
+    int save = vm->cur;
+    vm->img[save].rt = vm->rt;
+    if (!img_switch(vm, idx)) return 0;
+    int found = 0;
+    wet_netmeta m;
+    if (wet_netmeta_parse(vm->buf, vm->len, &m)) {
+        int cap = (int)m.nrows_typedef + 4;
+        wet_netmeta_type *ts = (wet_netmeta_type *)calloc((size_t)cap, sizeof *ts);
+        int nt = ts ? wet_netmeta_types(vm->buf, vm->len, ts, cap) : 0;
+        for (int i = 0; i < nt && !found; i++) {
+            if (strcmp(ts[i].name, name) || (ns[0] && strcmp(ts[i].ns, ns))) continue;
+            wet_netmeta_method ms[256];
+            int nm = wet_netmeta_methods(vm->buf, vm->len, &ts[i], ms, 256);
+            for (int k = 0; k < nm && !found; k++) {
+                if (strcmp(ms[k].name, mname)) continue;
+                const uint8_t *blob = NULL;
+                size_t blen = 0;
+                wet_sig_method sg;
+                if (!wet_netmeta_blob(vm->buf, vm->len, ms[k].sig_idx, &blob, &blen) ||
+                    !wet_sig_parse_method(blob, blen, &sg))
+                    continue;
+                if (!sig_same(&sg, sig)) continue;
+                if (!ms[k].rva) continue;                 /* abstract/native: no IL to run */
+                *owner = ts[i].row;
+                *row = ms[k].row;
+                found = 1;
+            }
+        }
+        free(ts);
+    }
+    vm->img[idx].rt = vm->rt;
+    img_switch(vm, save);
+    return found;
+}
+
+/* Run a method that lives in image `idx`, leaving the caller's image current afterwards. */
+static int run_in_image(wet_ilvm *vm, int idx, uint32_t row, const wet_ilv *argv, int np,
+                        wet_ilv *rv) {
+    if (idx == vm->cur) return run(vm, row, argv, np, rv);
+    int save = vm->cur;
+    vm->img[save].rt = vm->rt;
+    if (!img_switch(vm, idx)) { fail(vm, "no such image"); return 0; }
+    int rr = run(vm, row, argv, np, rv);
+    vm->img[idx].rt = vm->rt;
+    img_switch(vm, save);
+    return rr;
+}
+
 /* A type's static storage, zeroed on first use (CLI statics start zeroed). */
 static wet_ilv *statics_of(wet_rt *rt, uint32_t t) {
     if (t == 0 || t > rt->ntypes) return NULL;
@@ -370,6 +464,7 @@ static wet_ilv *statics_of(wet_rt *rt, uint32_t t) {
 typedef struct {
     uint32_t row;                    /* MethodDef row, 0 when only a name is known */
     uint32_t owner;                  /* declaring TypeDef row, 0 when external */
+    int      img;                    /* image the target row belongs to */
     int      intrin;                 /* 1 = a runtime-provided no-op (see below) */
     char     name[WET_NET_NAME_MAX];
     wet_sig_method sig;
@@ -387,6 +482,10 @@ static int sig_same(const wet_sig_method *a, const wet_sig_method *b) {
 static int resolve_call(wet_ilvm *vm, wet_rt *rt, uint32_t token, call_t *out) {
     uint32_t table = (token >> 24) & 0xFF, row = token & 0x00FFFFFFu;
     memset(out, 0, sizeof *out);
+    /* A token is only meaningful inside the image it came from, so the default target image is
+     * the current one -- not 0. Without this a MethodDef call inside mscorlib ran its row
+     * number against the caller's image and reported "method row not found". */
+    out->img = vm->cur;
     int trace = getenv("WET_TRACE") != NULL;
     if (table == 0x06) {
         wet_netmeta_method m;
@@ -440,6 +539,23 @@ static int resolve_call(wet_ilvm *vm, wet_rt *rt, uint32_t token, call_t *out) {
                 out->sig.nparams == 0) {
                 out->intrin = 1;
                 out->owner = 0;
+                return 1;
+            }
+            /* Another image: resolve the named type there and the method on it. This is the
+             * whole point of registering a second assembly -- `call Math.Abs` stops being an
+             * external method and becomes a MethodDef with IL that this interpreter runs. */
+            if (have) {
+                for (int k = 0; k < vm->nimg; k++) {
+                    uint32_t owner = 0, row = 0;
+                    if (!find_in_image(vm, k, tns, tnm, nm, &out->sig, &owner, &row)) continue;
+                    out->owner = owner;
+                    out->row = row;
+                    out->img = k;
+                    if (trace)
+                        fprintf(stderr, "[resolve]   found in image %d: type %u row %u\n", k,
+                                owner, row);
+                    return 1;
+                }
             }
         }
         return 1;
@@ -491,6 +607,27 @@ static int dispatch_once(wet_ilvm *vm, wet_rt *rt, const call_t *c, uint32_t rty
         t = rt->ext[t];
     }
     return 0;
+}
+
+static int dispatch_method(wet_ilvm *vm, wet_rt *rt, const call_t *c, uint32_t rtype,
+                           uint32_t *row);
+
+/* Dispatch in the image the runtime type belongs to: an object made by mscorlib's IL has a
+ * type row that only means something in mscorlib's metadata. */
+static int dispatch_in_image(wet_ilvm *vm, const call_t *c, uint32_t rtype, int img,
+                             uint32_t *row) {
+    if (img < 0 || img >= vm->nimg || img == vm->cur) {
+        wet_rt *rt = rt_get(vm);
+        return rt ? dispatch_method(vm, rt, c, rtype, row) : 0;
+    }
+    int save = vm->cur;
+    vm->img[save].rt = vm->rt;
+    if (!img_switch(vm, img)) return 0;
+    wet_rt *rt = rt_get(vm);
+    int ok = rt ? dispatch_method(vm, rt, c, rtype, row) : 0;
+    vm->img[img].rt = vm->rt;
+    img_switch(vm, save);
+    return ok;
 }
 
 static int dispatch_method(wet_ilvm *vm, wet_rt *rt, const call_t *c, uint32_t rtype,
@@ -674,7 +811,7 @@ static int do_call(wet_ilvm *vm, frame *f, uint32_t token, wet_ilv *out) {
     f->sp -= np;
     wet_ilv rv;
     memset(&rv, 0, sizeof rv);
-    int rr = run(vm, row, argv, np, &rv);
+    int rr = run_in_image(vm, c.img, row, argv, np, &rv);
     if (rr == 2) return 2;                  /* an exception left the callee */
     if (!rr) return 0;
     if (strcmp(sg.ret, "void")) *out = rv; else memset(out, 0, sizeof *out);
@@ -1018,13 +1155,13 @@ static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_i
                     break;
                 }
                 uint32_t target = 0;
-                if (!dispatch_method(vm, rt, &c, o->type_row, &target)) { ok = 0; break; }
+                if (!dispatch_in_image(vm, &c, o->type_row, o->img, &target)) { ok = 0; break; }
                 wet_ilv argv[17];
                 for (int i = 0; i < np + 1; i++) argv[i] = f.st[f.sp - np - 1 + i];
                 f.sp -= np + 1;
                 wet_ilv rv;
                 memset(&rv, 0, sizeof rv);
-                int rr = run(vm, target, argv, np + 1, &rv);
+                int rr = run_in_image(vm, o->img, target, argv, np + 1, &rv);
                 if (rr == 2) {
                     uint32_t npc = pc;
                     int h = eh_throw(vm, rt, &f, pc, vm->exc_value, &npc);
@@ -1042,6 +1179,14 @@ static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_i
                 if (!resolve_call(vm, rt, in.token, &c)) { ok = 0; break; }
                 if (c.intrin) { fail(vm, "newobj of System.Object's own constructor"); ok = 0; break; }
                 if (!c.owner) { fail(vm, "newobj on a type outside this assembly"); ok = 0; break; }
+                if (c.img != vm->cur) {
+                    /* Allocating an object means its fields live in one image's type table; a
+                     * cross-image newobj needs per-image object storage, which this does not
+                     * do yet. Calling INTO another image works; creating its objects does not. */
+                    fail(vm, "newobj of a type outside this image: object storage is per-image");
+                    ok = 0;
+                    break;
+                }
                 int np = (int)c.sig.nparams;
                 if (np + 1 > 16) { fail(vm, "newobj with more than 16 arguments"); ok = 0; break; }
                 if (f.sp < np) { fail(vm, "newobj with too few arguments on the stack"); ok = 0; break; }

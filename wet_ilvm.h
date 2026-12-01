@@ -26,6 +26,17 @@ typedef struct {
     double d;
 } wet_ilv;
 
+#define WET_ILVM_IMAGES 4
+
+/* One loaded assembly. The interpreter keeps the CURRENT image's buffer, length and runtime
+ * tables in wet_ilvm itself and swaps them at a cross-image call boundary: a call runs to
+ * completion before returning, so a frame never observes a different image mid-instruction. */
+typedef struct {
+    const uint8_t *buf;
+    size_t len;
+    void *rt;               /* that image's lazily built type/field cache */
+} wet_ilvm_image;
+
 typedef struct {
     const uint8_t *buf;
     size_t len;
@@ -35,7 +46,16 @@ typedef struct {
     void *rt;               /* lazily built field/type cache (see wet_ilvm.c) + heap */
     int exc_escaped;        /* an exception left a frame: the value is in exc_value */
     wet_ilv exc_value;
+    wet_ilvm_image img[WET_ILVM_IMAGES];
+    int nimg;
+    int cur;
 } wet_ilvm;
+
+/* Register another assembly whose types and methods calls may resolve into. Image 0 is the
+ * one the vm was initialised with. Returns the image index (>= 1), or -1 when full.
+ * Without this, a `call` into another assembly is refused -- which is the honest boundary
+ * for a one-image interpreter, not a limitation to paper over. */
+int wet_ilvm_add_image(wet_ilvm *vm, const uint8_t *buf, size_t len);
 
 /* Execute a MethodDef row with the given arguments. Returns 1 on success; on failure
  * `vm->error` names the reason ("unsupported opcode 0x..", "budget", ...). */
