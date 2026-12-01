@@ -149,6 +149,18 @@ int wet_netmeta_fields(const uint8_t *buf, size_t len, const wet_netmeta_type *t
  * image. Only the TypeDef tag resolves: an external base would need another assembly. */
 uint32_t wet_netmeta_type_extends(const uint8_t *buf, size_t len, uint32_t typedef_row);
 
+/* One TypeDef row by number (the list form reads every row; an enum's literal table needs one). */
+int wet_netmeta_type_row(const uint8_t *buf, size_t len, uint32_t row, wet_netmeta_type *out);
+
+/* A Field's integer constant from table 0x0B. Returns 1 and the value; enum literals are the
+ * only place a name and a value live in the same place. */
+int wet_netmeta_field_constant(const uint8_t *buf, size_t len, uint32_t field_row, uint8_t *etype,
+                               int64_t *value);
+
+/* Does the TypeDef carry a CustomAttribute of this full type name (e.g. "System.FlagsAttribute")? */
+int wet_netmeta_type_has_attr(const uint8_t *buf, size_t len, uint32_t typedef_row,
+                              const char *attr_name);
+
 /* TypeDef layout kind: 0 = auto, 1 = sequential, 2 = explicit (TypeAttributes LayoutMask). */
 int wet_netmeta_layout_kind(const uint8_t *buf, size_t len, uint32_t typedef_row);
 

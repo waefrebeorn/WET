@@ -60,7 +60,11 @@ typedef struct {
      * callee's `!!T`s here; the callee's `constrained. !!T` reads the top frame's binding.
      * A stack, not a field on the frame, because run_in_image recurses in C: the binding is
      * pushed immediately before the call and popped immediately after it returns. */
-    struct { uint32_t t[4]; int n; } gbind[WET_ILVM_GENSTACK];
+    /* Each binding carries the IMAGE its token indexes. A method's `!!T` is a row number that
+     * only means something in the image that wrote it: `Array.Sort<Color>` is a MethodSpec in the
+     * program, and mscorlib forwarding that `!!0` into `Comparer<T>.Default` must not re-tag Color
+     * as mscorlib row 2 (an anonymous type). */
+    struct { uint32_t t[4]; int8_t img[4]; int n; } gbind[WET_ILVM_GENSTACK];
     int ngbind;
     /* A call on a generic TYPE's instantiation (`Dictionary<int,string>::Add`): the type's
      * ARGUMENTS, which is what `!0` means inside a method that declares none of its own. Kept

@@ -687,6 +687,27 @@ static int i_str_length(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *ou
  * answer is one code unit; out of range the CLR raises IndexOutOfRangeException, which a C#
  * catch clause can see -- so this RAISES instead of refusing, the difference between a program
  * that recovers and one that stops. */
+/* System.String::IsAscii has no IL: it is the runtime's fast path, and String.Compare asks it
+ * before deciding how to collate. It is exactly answerable here -- every character below 0x80 --
+ * and answering it is not the same as deciding the collation that follows. */
+static int i_str_isascii(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)rt;
+    if (n < 1) { fail(vm, "String.IsAscii without a receiver"); return 0; }
+    out->kind = ILV_I4;
+    out->i = 0;
+    out->d = 0;
+    if (!is_str(&a[0])) {                    /* null: the framework treats it as ASCII */
+        out->i = 1;
+        return 1;
+    }
+    wobj *s = obj_of(&a[0]);
+    int okv = 1;
+    for (int i = 0; i < s->n; i++)
+        if ((int64_t)s->v[i].i >= 0x80) { okv = 0; break; }
+    out->i = okv;
+    return 1;
+}
+
 static int i_str_chars(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     (void)n;
     if (!is_str(&a[0])) return intrin_raise(vm, rt, "System.NullReferenceException");
@@ -2305,12 +2326,219 @@ static int call_tostring_override(wet_ilvm *vm, wet_rt *rt, uint32_t type_row, w
     return 0;
 }
 
+/* ---- enums ---------------------------------------------------------------------- */
+
+typedef struct {
+    char name[WET_NET_NAME_MAX];
+    int64_t val;
+} enum_lit;
+
+#define WET_ENUM_MAXLITS 128
+
+/* An enum's literal names and values, from metadata: the FieldDef rows of the type whose
+ * Constant row exists. Nothing here is culture-dependent and nothing is guessed -- these are the
+ * very names the compiler wrote, which is why `Color.Green.ToString()` must answer "Green". */
+static int enum_literals(wet_ilvm *vm, uint32_t trow, enum_lit *lits, int cap, int *n) {
+    wet_netmeta_type t;
+    if (!wet_netmeta_type_row(vm->buf, vm->len, trow, &t)) return 0;
+    wet_netmeta_field flds[WET_ENUM_MAXLITS];
+    int nf = wet_netmeta_fields(vm->buf, vm->len, &t, flds, cap);
+    if (nf < 0) return 0;
+    int k = 0;
+    for (int i = 0; i < nf; i++) {
+        if (!(flds[i].flags & 0x0040)) continue;          /* not a literal */
+        int64_t v = 0;
+        if (!wet_netmeta_field_constant(vm->buf, vm->len, flds[i].row, NULL, &v)) continue;
+        snprintf(lits[k].name, sizeof lits[k].name, "%s", flds[i].name);
+        lits[k].val = v;
+        k++;
+    }
+    *n = k;
+    return 1;
+}
+
+static int enum_is_row(wet_ilvm *vm, uint32_t trow) {
+    uint32_t etok = wet_netmeta_type_extends_token(vm->buf, vm->len, trow);
+    char nm[WET_NET_NAME_MAX];
+    return etok && wet_netmeta_token_name(vm->buf, vm->len, etok, nm, sizeof nm) &&
+           !strcmp(nm, "System.Enum");
+}
+
+/* Enum.ToString's four formats, as the BCL defines them: D decimal, X hex, G the name (decomposed
+ * into `[Flags]` names when the type carries FlagsAttribute), F the same decomposition without
+ * asking. A value with no matching literal is the number, in the requested base -- that is not an
+ * approximation, it is what the framework does. */
+static int enum_tostring(wet_ilvm *vm, wet_rt *rt, uint32_t trow, int64_t val, char fmt, wet_ilv *out) {
+    char buf[1024];
+    int bl = 0;
+    char f = (fmt >= 'A' && fmt <= 'Z') ? (char)(fmt + 32) : fmt;
+    if (f == 'd') {
+        snprintf(buf, sizeof buf, "%lld", (long long)val);
+        bl = (int)strlen(buf);
+    } else if (f == 'x') {
+        snprintf(buf, sizeof buf, "%llX", (unsigned long long)val);
+        bl = (int)strlen(buf);
+    } else {
+        enum_lit lits[WET_ENUM_MAXLITS];
+        int nl = 0;
+        if (!enum_literals(vm, trow, lits, WET_ENUM_MAXLITS, &nl)) {
+            if (f != 'g' && f != 'f') {
+                fail(vm, "Enum.ToString: this format specifier is not one of D, X, G, F");
+                return 0;
+            }
+            snprintf(buf, sizeof buf, "%lld", (long long)val);
+            bl = (int)strlen(buf);
+        } else {
+            int flagsmode = (f == 'f');
+            if (!flagsmode)
+                flagsmode = wet_netmeta_type_has_attr(vm->buf, vm->len, trow, "System.FlagsAttribute");
+            if (!flagsmode) {
+                int found = 0;
+                for (int i = 0; i < nl; i++)
+                    if (lits[i].val == val) {
+                        snprintf(buf, sizeof buf, "%s", lits[i].name);
+                        bl = (int)strlen(buf);
+                        found = 1;
+                        break;
+                    }
+                if (!found) {
+                    snprintf(buf, sizeof buf, "%lld", (long long)val);
+                    bl = (int)strlen(buf);
+                }
+            } else {
+                /* An exact match wins before any decomposition: `All = Read|Write|Exec` is a
+                 * literal of its own, and the framework answers "All", not "Read, Write, Exec". */
+                int exact = 0;
+                for (int i = 0; i < nl; i++)
+                    if (lits[i].val == val) {
+                        snprintf(buf, sizeof buf, "%s", lits[i].name);
+                        bl = (int)strlen(buf);
+                        exact = 1;
+                        break;
+                    }
+                if (exact) goto have_name;
+                uint64_t left = (uint64_t)val;
+                /* Single-bit literals, smallest first; a combined literal (All = 7) is skipped
+                 * here and only used for an exact match, which is the BCL's order too. */
+                for (int bit = 0; bit < 64; bit++) {
+                    uint64_t m = 1ULL << bit;
+                    if (!(left & m)) continue;
+                    int hit = 0;
+                    for (int i = 0; i < nl; i++)
+                        if ((uint64_t)lits[i].val == m) {
+                            int w = snprintf(buf + bl, sizeof buf - (size_t)bl, "%s%s",
+                                             bl ? ", " : "", lits[i].name);
+                            if (w < 0 || bl + w >= (int)sizeof buf) {
+                                fail(vm, "Enum.ToString: the combined name is too long to build");
+                                return 0;
+                            }
+                            bl += w;
+                            left &= ~m;
+                            hit = 1;
+                            break;
+                        }
+                    if (!hit) continue;                 /* no name for this bit: keep it in `left` */
+                }
+                if (left) {
+                    int w = snprintf(buf + bl, sizeof buf - (size_t)bl, "%s%lld", bl ? ", " : "",
+                                     (long long)(int64_t)left);
+                    if (w < 0 || bl + w >= (int)sizeof buf) {
+                        fail(vm, "Enum.ToString: the combined name is too long to build");
+                        return 0;
+                    }
+                    bl += w;
+                }
+                if (!bl) {                              /* value 0 with no zero-named literal */
+                    int found = 0;
+                    for (int i = 0; i < nl; i++)
+                        if (lits[i].val == 0) {
+                            snprintf(buf, sizeof buf, "%s", lits[i].name);
+                            bl = (int)strlen(buf);
+                            found = 1;
+                            break;
+                        }
+                    if (!found) { snprintf(buf, sizeof buf, "0"); bl = 1; }
+                }
+            }
+        }
+    }
+have_name:
+    int64_t u[1024];
+    for (int i = 0; i < bl; i++) u[i] = (unsigned char)buf[i];
+    *out = mk_str(vm, rt, u, bl);
+    return 1;
+}
+
+/* The enum a boxed value is: its type row, when that row derives from System.Enum. */
+static int box_enum_row(wet_ilvm *vm, const wobj *o, uint32_t *trow) {
+    if (!o || o->kind != WOBJ_BOX || !o->type_row) return 0;
+    if (!enum_is_row(vm, o->type_row)) return 0;
+    *trow = o->type_row;
+    return 1;
+}
+
+/* Enum.CompareTo(object): the underlying values' order when the argument is the same enum type,
+ * greater-than-null when it is null, and ArgumentException otherwise -- Enum's own IL forwards to
+ * InternalCompareTo, a native call with no body to run. */
+static int i_enum_compareto(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    if (n < 2) { fail(vm, "Enum.CompareTo without an argument"); return 0; }
+    wobj *o = obj_of(&a[0]);
+    if (!o || o->kind != WOBJ_BOX || !o->type_row || !enum_is_row(vm, o->type_row)) {
+        fail(vm, "Enum.CompareTo on a value whose enum type is not known here");
+        return 0;
+    }
+    wobj *bo = obj_of(&a[1]);
+    int64_t x = as_i(&o->v[0]), y = 0;
+    if (!bo && as_i(&a[1]) == 0) y = 0;                       /* null is less than any value */
+    else if (bo && bo->kind == WOBJ_BOX && bo->type_row == o->type_row) y = as_i(&bo->v[0]);
+    else if (!bo && (a[1].kind == ILV_I4 || a[1].kind == ILV_I8)) y = as_i(&a[1]);
+    else return intrin_raise(vm, rt, "System.ArgumentException");
+    out->kind = ILV_I4;
+    out->i = x < y ? -1 : x > y ? 1 : 0;
+    out->d = 0;
+    return 1;
+}
+
+static int i_enum_tostring(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)n;
+    wobj *o = obj_of(&a[0]);
+    uint32_t trow = 0;
+    if (o && o->kind == WOBJ_BOX && o->type_row && enum_is_row(vm, o->type_row)) {
+        trow = o->type_row;
+        return enum_tostring(vm, rt, trow, as_i(&o->v[0]), 'G', out);
+    }
+    fail(vm, "Enum.ToString on a value whose enum type is not known here");
+    return 0;
+}
+
+static int i_enum_tostring_fmt(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    if (n < 2) { fail(vm, "Enum.ToString(format) without a format"); return 0; }
+    wobj *o = obj_of(&a[0]);
+    if (!o || o->kind != WOBJ_BOX || !o->type_row || !enum_is_row(vm, o->type_row)) {
+        fail(vm, "Enum.ToString(format) on a value whose enum type is not known here");
+        return 0;
+    }
+    int sl = str_len(&a[1]);
+    if (sl != 1) {
+        if (sl == 0) return i_enum_tostring(vm, rt, a, n, out);
+        fail(vm, "Enum.ToString: only the single-letter formats D, X, G and F are implemented");
+        return 0;
+    }
+    wobj *fs = obj_of(&a[1]);
+    char f = (char)(fs->v[0].i & 0xFF);
+    return enum_tostring(vm, rt, o->type_row, as_i(&o->v[0]), f, out);
+}
+
 static int i_obj_tostring(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     (void)n;
     wobj *o = obj_of(&a[0]);
     if (!o) { fail(vm, "NullReferenceException (ToString on null)"); return 0; }
     if (o->kind == WOBJ_STR) { *out = a[0]; return 1; }   /* String overrides it: identity */
     if (o->kind == WOBJ_BOX && o->pri) return fmt_prim(vm, rt, o->pri, o->v[0], out);
+    {
+        uint32_t erow = 0;
+        if (box_enum_row(vm, o, &erow)) return enum_tostring(vm, rt, erow, as_i(&o->v[0]), 'G', out);
+    }
     if (o->type_row) {
         int tr = call_tostring_override(vm, rt, o->type_row, a[0], out);
         if (tr < 0) return 0;
@@ -2495,6 +2723,10 @@ static wobj *default_comparer(wet_ilvm *vm, wet_rt *rt, uint32_t tok, int pri) {
     wobj *c = obj_new(vm, rt, WOBJ_CMP, 0, 1, pri ? 0 : 1);
     if (!c) { fail(vm, "out of memory"); return NULL; }
     c->pri = (uint8_t)pri;
+    /* The token is an index into the IMAGE it came from. Comparing later happens inside
+     * mscorlib's Sort, whose current image is not that one -- resolving the token there named
+     * '<>f__AnonymousType0`1', mscorlib's row 2, for the program's Color. */
+    c->img = (int16_t)vm->cur;
     memset(&c->v[0], 0, sizeof c->v[0]);
     c->v[0].kind = ILV_I4;
     c->v[0].i = (int64_t)tok;
@@ -2508,6 +2740,32 @@ static wobj *default_comparer(wet_ilvm *vm, wet_rt *rt, uint32_t tok, int pri) {
     return c;
 }
 
+/* The type a deferred comparer was built for, and whether that type is an enum. The token names
+ * a row in the image that asked for the comparer, so the question is asked there. */
+static int comparer_enum_row(wet_ilvm *vm, const wobj *c, uint32_t *row) {
+    if (((uint32_t)c->v[0].i >> 24) != 0x02u) return 0;      /* only a TypeDef can be walked */
+    int save = vm->cur, img = c->img;
+    if (img < 0 || img >= vm->nimg) return 0;
+    if (img == save) {
+        uint32_t r0 = (uint32_t)c->v[0].i & 0xFFFFFFu;
+        if (!enum_is_row(vm, r0)) return 0;
+        *row = r0;
+        return 1;
+    }
+    vm->img[save].rt = vm->rt;
+    if (!img_switch(vm, img)) return 0;
+    wet_rt *rt2 = rt_get(vm);
+    int ise = 0;
+    if (rt2 && ((uint32_t)c->v[0].i & 0xFFFFFFu) <= rt2->ntypes &&
+        enum_is_row(vm, (uint32_t)c->v[0].i & 0xFFFFFFu)) {
+        *row = (uint32_t)c->v[0].i & 0xFFFFFFu;
+        ise = 1;
+    }
+    vm->img[img].rt = vm->rt;
+    img_switch(vm, save);
+    return ise;
+}
+
 static int i_comparer_default(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     (void)a;
     if (n != 0) { fail(vm, "Comparer<T>.Default takes no arguments"); return 0; }
@@ -2517,6 +2775,11 @@ static int i_comparer_default(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_i
         return 0;
     }
     uint32_t tok = vm->targ[vm->ntarg - 1].t[0];
+    /* The token indexes the image that SUPPLIED the instantiation, which is not necessarily the
+     * image running the getter: `Array.Sort(colors)` reaches Comparer<Color>.Default from inside
+     * mscorlib, where row 2 is an anonymous type. The argument's own image is recorded with it. */
+    int tok_img = vm->targ[vm->ntarg - 1].img[0];
+    if (tok_img < 0) tok_img = vm->cur;
     int pri = 0;
     if ((tok >> 24) == 0xFFu) {
         switch (tok & 0xFFu) {
@@ -2528,6 +2791,7 @@ static int i_comparer_default(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_i
     }
     wobj *c = default_comparer(vm, rt, tok, pri);
     if (!c) return 0;
+    c->img = (int16_t)tok_img;
     *out = ref_of(c);
     if (getenv("WET_TRACE")) fprintf(stderr, "[comparer] default tok=0x%08X pri=%d\n", tok, pri);
     return 1;
@@ -2752,7 +3016,11 @@ static const wet_intrin g_intrin[] = {
     {"System.Array", "GetLength", 1, 1, i_arr_getlength, 0},
     {"System.Array", "get_Length", 0, 1, i_arr_length, 0},
     {"System.String", "FastAllocateString", 1, 0, i_str_fastalloc, 0},
+    {"System.Enum", "ToString", 0, 1, i_enum_tostring, 1},
+    {"System.Enum", "CompareTo", 1, 1, i_enum_compareto, 1},
+    {"System.Enum", "ToString", 1, 1, i_enum_tostring_fmt, 1},
     {"System.String", "get_Length", 0, 1, i_str_length, 0},
+    {"System.String", "IsAscii", 0, 1, i_str_isascii, 0},
     {"System.String", "get_Chars", 1, 1, i_str_chars, 0},
     {"System.String", "Format", 2, 0, i_str_format, 0},
     {"System.String", "Format", 3, 0, i_str_format, 0},
@@ -2927,6 +3195,70 @@ static wet_rt *rt_for(wet_ilvm *vm, int img) {
  * element type, 0x02000000|row a TypeDef row whose image lands in `*img`. An argument this
  * runtime cannot name -- a nested instantiation, an array, a byref -- comes back 0, and `!T` for
  * it refuses by name rather than inventing a type. */
+/* Is this token a TypeSpec naming System.Nullable`1<...>? If so, its single type argument is the
+ * one that matters, because `box Nullable<T>` is not a box of the struct at all: the CLI says a
+ * nullable with a value boxes as the VALUE, and a nullable with no value boxes as a null
+ * reference. `object o = a;` on `int? a = 5` is a boxed int32, and `o.ToString()` must answer
+ * "5" -- the struct's own ToString would answer "5" too, but `o is int` would be false and the
+ * hash would be the struct's. */
+static int nullable_spec(wet_ilvm *vm, uint32_t token, uint32_t *inner, int8_t *inner_img) {
+    if (((token >> 24) & 0xFF) != 0x1B) return 0;
+    const uint8_t *tb = NULL;
+    size_t tbn = 0;
+    if (!wet_netmeta_typespec_blob(vm->buf, vm->len, token & 0xFFFFFFu, &tb, &tbn)) return 0;
+    if (tbn < 2 || tb[0] != 0x15 || (tb[1] != 0x11 && tb[1] != 0x12)) return 0;
+    size_t o = 2;
+    uint32_t ctok = 0;
+    if (!rd_cu(tb, tbn, &o, &ctok)) return 0;
+    /* A compressed TypeDefOrRef is a 2-bit tag and a 30-bit row (II.23.2.8), NOT a token:
+     * tag 0 = TypeDef, 1 = TypeRef, 2 = TypeSpec in the LOW TWO BITS, the row above them, and
+     * the token tables they mean are 0x02, 0x01 and 0x1B. Reading the tag from the high bits
+     * looked up TypeDef row 0x25 and matched nothing, so every `box Nullable<T>` fell through to
+     * the struct box. */
+    uint32_t tag = ctok & 0x3u, row = ctok >> 2;
+    if (!row || tag > 2) return 0;
+    uint32_t full = ((tag == 0 ? 0x02u : tag == 1 ? 0x01u : 0x1Bu) << 24) | row;
+    char nm[WET_NET_NAME_MAX];
+    if (!wet_netmeta_token_name(vm->buf, vm->len, full, nm, sizeof nm)) return 0;
+    if (strcmp(nm, "System.Nullable`1")) return 0;
+    uint32_t argc = 0;
+    if (!rd_cu(tb, tbn, &o, &argc) || argc != 1) return 0;
+    int8_t im = (int8_t)vm->cur;
+    uint32_t t = decode_type_arg(vm, tb, tbn, &o, &im);
+    if (!t) return 0;
+    *inner = t;
+    *inner_img = im;
+    return 1;
+}
+
+/* The type arguments of a GENERICINST TypeSpec: [0x15][VALUETYPE|CLASS][tok][argc][args...].
+ * `constrained. Nullable`1<int32>` needs them as the instantiation in flight, because the method it
+ * dispatches to (Nullable`1::ToString) opens with `constrained. !0` -- inside the generic type, and
+ * with nothing pushed, that prefix has no layout to name and the call is refused. */
+static int genericinst_args(wet_ilvm *vm, const uint8_t *tb, size_t tn, uint32_t *t, int8_t *img,
+                            int max, int *n) {
+    *n = 0;
+    if (tn < 2 || tb[0] != 0x15) return 0;
+    size_t o = 1;
+    if (tb[o] != 0x11 && tb[o] != 0x12) return 0;
+    o++;
+    uint32_t tok = 0;
+    if (!rd_cu(tb, tn, &o, &tok)) return 0;
+    (void)tok;
+    uint32_t argc = 0;
+    if (!rd_cu(tb, tn, &o, &argc)) return 0;
+    if ((int)argc > max) return 0;
+    for (uint32_t i = 0; i < argc; i++) {
+        int8_t im = (int8_t)vm->cur;
+        uint32_t a = decode_type_arg(vm, tb, tn, &o, &im);
+        if (!a) return 0;
+        t[i] = a;
+        img[i] = im;
+    }
+    *n = (int)argc;
+    return 1;
+}
+
 static uint32_t decode_type_arg(wet_ilvm *vm, const uint8_t *tb, size_t tn, size_t *o, int8_t *img) {
     *img = (int8_t)vm->cur;
     if (*o >= tn) return 0;
@@ -2968,8 +3300,10 @@ static uint32_t decode_type_arg(wet_ilvm *vm, const uint8_t *tb, size_t tn, size
             *img = vm->targ[vm->ntarg - 1].img[idx2];
             return vm->targ[vm->ntarg - 1].t[idx2];
         }
-        if (e == 0x1E && vm->ngbind > 0 && (int)idx2 < vm->gbind[vm->ngbind - 1].n)
+        if (e == 0x1E && vm->ngbind > 0 && (int)idx2 < vm->gbind[vm->ngbind - 1].n) {
+            *img = vm->gbind[vm->ngbind - 1].img[idx2];
             return vm->gbind[vm->ngbind - 1].t[idx2];
+        }
         return 0;
     }
     default:
@@ -3501,11 +3835,13 @@ static void targ_pop(wet_ilvm *vm) {
     if (vm && vm->ntarg > 0) vm->ntarg--;
 }
 
-static int gen_push(wet_ilvm *vm, const uint32_t *t, int n) {
+static int gen_push(wet_ilvm *vm, const uint32_t *t, const int8_t *img, int n) {
     if (!vm || n <= 0 || vm->ngbind >= WET_ILVM_GENSTACK) return 0;
     vm->gbind[vm->ngbind].n = n;
     memset(vm->gbind[vm->ngbind].t, 0, sizeof vm->gbind[vm->ngbind].t);
     memcpy(vm->gbind[vm->ngbind].t, t, sizeof(uint32_t) * (size_t)n);
+    for (int i = 0; i < n && i < 4; i++)
+        vm->gbind[vm->ngbind].img[i] = img ? img[i] : (int8_t)vm->cur;
     vm->ngbind++;
     if (getenv("WET_TRACE")) fprintf(stderr, "[gbind] push n=%d depth now %d\n", n, vm->ngbind);
     return 1;
@@ -3528,6 +3864,7 @@ typedef struct {
     /* A MethodSpec call: the generic arguments the callee runs under. Resolved type tokens
      * (0x02 TypeDef / 0x01 TypeRef), not type names -- `constrained. !!T` needs the handle. */
     uint32_t mv[4];
+    int8_t   mimg[4];                /* image each mv token indexes */
     int      nmv;
     /* An ARRAY type named through a TypeSpec: `new int[2,3]` calls
      * `int32[0...,0...]::.ctor(int32,int32)`, and `m[i,j]` calls `::Get`/`::Set` on the same
@@ -3984,6 +4321,7 @@ static int resolve_call(wet_ilvm *vm, wet_rt *rt, uint32_t token, call_t *out) {
                      "(only concrete valuetype/class handles are bound)");
             return 0;
         }
+        for (int mi = 0; mi < out->nmv; mi++) out->mimg[mi] = (int8_t)vm->cur;
         for (int mi = 0; mi < out->nmv; mi++) {
             uint32_t a = out->mv[mi];
             int var = 0, kidx2 = (int)(a & 0x00FFFFFFu);
@@ -3998,7 +4336,12 @@ static int resolve_call(wet_ilvm *vm, wet_rt *rt, uint32_t token, call_t *out) {
             } else if (var == 2 && vm->ngbind > 0) {
                 src = vm->gbind[vm->ngbind - 1].t; nsrc = (int)vm->gbind[vm->ngbind - 1].n;
             }
-            if (src && kidx2 < nsrc) got = src[kidx2];
+            if (src && kidx2 < nsrc) {
+                got = src[kidx2];
+                /* The forwarded token keeps the image it was written in. */
+                out->mimg[mi] = (var == 1) ? vm->targ[vm->ntarg - 1].img[kidx2]
+                                           : vm->gbind[vm->ngbind - 1].img[kidx2];
+            }
             if (!got) {
                 fail(vm, var == 1
                     ? "generic method instantiation forwards !T but the type in flight has no "
@@ -4246,6 +4589,29 @@ static uint8_t elem_size(wet_ilvm *vm, uint32_t token) {
     }
 }
 
+/* The element kind an ENUM's underlying type has, from its `value__` field's signature. An
+ * enum is a value type whose storage is that field, so `Color[]` is an array of int32 cells, not
+ * an array of references: `newarr Color` used to allocate a REF array, and `{ Blue, Red, Green }`
+ * -- where csc skips storing the default Red -- left element 1 reading as a null REFERENCE. */
+static uint8_t enum_underlying_kind(wet_ilvm *vm, uint32_t trow) {
+    wet_netmeta_type t;
+    if (!wet_netmeta_type_row(vm->buf, vm->len, trow, &t)) return 0;
+    wet_netmeta_field flds[64];
+    int nf = wet_netmeta_fields(vm->buf, vm->len, &t, flds, 64);
+    for (int i = 0; i < nf; i++) {
+        if (strcmp(flds[i].name, "value__")) continue;
+        const uint8_t *b = NULL;
+        size_t n = 0;
+        if (!wet_netmeta_blob(vm->buf, vm->len, flds[i].sig_idx, &b, &n) || n < 2) return 0;
+        size_t o = 1;                                   /* 0x06 = FIELD */
+        int save = vm->cur;
+        uint8_t ek = sig_elem_kind(vm, b, n, &o);
+        (void)save;
+        return ek;
+    }
+    return 0;
+}
+
 static uint8_t elem_kind(wet_ilvm *vm, uint32_t token) {
     char nm[WET_NET_NAME_MAX];
     if (!wet_netmeta_token_name(vm->buf, vm->len, token, nm, sizeof nm)) return ILV_REF;
@@ -4256,6 +4622,13 @@ static uint8_t elem_kind(wet_ilvm *vm, uint32_t token) {
         return ILV_I4;
     if (!strcmp(nm, "System.Int64") || !strcmp(nm, "System.UInt64")) return ILV_I8;
     if (!strcmp(nm, "System.Double") || !strcmp(nm, "System.Single")) return ILV_R8;
+    if ((token >> 24) == 0x02u) {                   /* a TypeDef: an enum's storage is value__ */
+        uint32_t erow = token & 0xFFFFFFu;
+        if (enum_is_row(vm, erow)) {
+            uint8_t ek = enum_underlying_kind(vm, erow);
+            if (ek) return ek;
+        }
+    }
     return ILV_REF;
 }
 
@@ -4529,7 +4902,14 @@ static int do_call(wet_ilvm *vm, frame *f, uint32_t token, wet_ilv *out) {
      * receiver on the stack and shifted every argument -- inside a constructor that meant
      * `this` was the first ARGUMENT, so the base ctor wrote through a null pointer. */
     int np = (int)sg.nparams + ((sg.cc & 0x20) ? 1 : 0);
-    if (f->sp < np) { fail(vm, "call with too few arguments on the stack"); return 0; }
+    if (f->sp < np) {
+        char why[200];
+        snprintf(why, sizeof why,
+                 "call with too few arguments on the stack (need %d = %u declared%s, have %d)",
+                 np, (unsigned)sg.nparams, (sg.cc & 0x20) ? " + this" : "", f->sp);
+        fail(vm, why);
+        return 0;
+    }
     wet_ilv argv[16];
     if (np > 16) { fail(vm, "call with more than 16 arguments"); return 0; }
     for (int i = 0; i < np; i++) argv[i] = f->st[f->sp - np + i];
@@ -4624,7 +5004,7 @@ static int do_call(wet_ilvm *vm, frame *f, uint32_t token, wet_ilv *out) {
         }
         if (!dispatch_in_image(vm, &c, drtype, drimg, &row, &dimg)) return 0;
     }
-    int pushed = gen_push(vm, c.mv, c.nmv); /* a MethodSpec call binds the callee's !!T's */
+    int pushed = gen_push(vm, c.mv, c.mimg, c.nmv); /* a MethodSpec call binds the callee's !!T's */
     int tpushed = targ_push(vm, c.ta, c.taimg, c.nta);   /* and its instantiation binds the !T's */
     int rr = run_in_image(vm, dimg, row, argv, np, &rv);
     if (tpushed) targ_pop(vm);
@@ -4811,9 +5191,10 @@ static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_i
                  * treat a plain reference receiver as a type parameter. */
                 constrained_tok = 0;
                 wet_ilv rv;
+                int sp_before = f.sp;
                 int rr = do_call(vm, &f, in.token, &rv);
-                if (trace_on()) fprintf(stderr, "[call] row=%u il_%04X tok=%u rr=%d sp=%d\n", row, pc,
-                                        in.token, rr, f.sp);
+                if (trace_on()) fprintf(stderr, "[call] row=%u il_%04X tok=%u rr=%d sp=%d->%d\n", row, pc,
+                                        in.token, rr, sp_before, f.sp);
                 if (rr == 2) {                                  /* the callee threw out */
                     uint32_t npc = pc;
                     int h = eh_throw(vm, rt, &f, pc, vm->exc_value, &npc);
@@ -5233,6 +5614,9 @@ static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_i
                      * value type whose layout this runtime knows exactly, so a constrained call on
                      * it boxes instead of refusing. 0 = no primitive is named here. */
                     int cprim = 0;
+                    uint32_t cta[4];
+                    int8_t ctaimg[4];
+                    int cnta = 0;
                     /* `constrained. !!T` names its type through a TypeSpec whose signature is
                      * ELEMENT_TYPE_MVAR: there is no TypeDef row in the token, so the row has to
                      * come from the generic binding the caller pushed. Without this the prefix
@@ -5251,6 +5635,7 @@ static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_i
                             break;
                         }
                         if (tb[0] == 0x15) {
+                            genericinst_args(vm, tb, tbn, cta, ctaimg, 4, &cnta);
                             /* `foreach` over a List<T> constrains its enumerator:
                              * `constrained. List`1/Enumerator<int32> callvirt MoveNext()`. The
                              * enumerator is a generic VALUE type in another image, and its
@@ -5345,8 +5730,15 @@ static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_i
                                 *rslot = *cell;                   /* no instantiation in flight */
                                 crow = 0;
                             } else {
-                                fail(vm, "constrained. !0 holds a value type at runtime and no "
-                                         "instantiation is in flight to name its layout");
+                                {
+                                    char w9[220];
+                                    snprintf(w9, sizeof w9,
+                                             "constrained. !0 holds a value type at runtime and no "
+                                             "instantiation is in flight to name its layout "
+                                             "(ntarg=%d vtok=0x%08X cellkind=%d name=%s)",
+                                             vm->ntarg, vtok, (int)cell->kind, c.name);
+                                    fail(vm, w9);
+                                }
                                 ok = 0;
                                 break;
                             }
@@ -5430,8 +5822,10 @@ static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_i
                         f.sp -= npc0 + 1;
                         wet_ilv crv;
                         memset(&crv, 0, sizeof crv);
-                        int pushed = gen_push(vm, c.mv, c.nmv);
+                        int pushed = gen_push(vm, c.mv, c.mimg, c.nmv);
+                        int tpushed2 = cnta ? targ_push(vm, cta, ctaimg, cnta) : 0;
                         int rr = run_in_image(vm, (int)c.img, ctarget, cargv, npc0 + 1, &crv);
+                        if (tpushed2) targ_pop(vm);
                         if (pushed) gen_pop(vm);
                         if (rr == 2) {
                             uint32_t npc = pc;
@@ -5526,8 +5920,51 @@ static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_i
                     /* Comparer<T>.Default's singleton: identity (what mscorlib compares) is exact,
                      * the order is not, so the refusal belongs here, on the call that would need
                      * one, and it names the type the getter was asked about. */
+                    uint32_t erow = 0;
+                    if (np == 2 && !strcmp(c.name, "Compare") && comparer_enum_row(vm, o, &erow)) {
+                        /* An enum's IComparable<T>.CompareTo compares the underlying values, and
+                         * that is what GenericComparer<T> does with it -- so for an enum the order
+                         * IS exact, and the comparer can answer instead of refusing. */
+                        /* The arguments are the enum values: boxed when they came through
+                         * `Compare(object,object)`-shaped code, bare cells when the caller passed
+                         * the value type directly. Both are the same number. */
+                        int64_t a1 = 0, a2 = 0;
+                        {
+                            const wet_ilv *xs[2] = { &f.st[f.sp - 2], &f.st[f.sp - 1] };
+                            int64_t *outs[2] = { &a1, &a2 };
+                            for (int ai2 = 0; ai2 < 2; ai2++) {
+                                wobj *bo2 = obj_of(xs[ai2]);
+                                if (bo2 && bo2->kind == WOBJ_BOX) *outs[ai2] = as_i(&bo2->v[0]);
+                                else if (!bo2 && (xs[ai2]->kind == ILV_I4 || xs[ai2]->kind == ILV_I8))
+                                    *outs[ai2] = as_i(xs[ai2]);
+                                else {
+                                    fail(vm, "Comparer<Enum>.Compare got an argument that is "
+                                             "neither a boxed enum nor an integer value");
+                                    ok = 0;
+                                }
+                            }
+                            if (!ok) break;
+                        }
+                        f.sp -= np + 1;
+                        push_i4(&f, a1 < a2 ? -1 : a1 > a2 ? 1 : 0);
+                        break;
+                    }
                     char tn[2 * WET_NET_NAME_MAX], dm[640];
-                    type_token_name(rt, (uint32_t)o->v[0].i, tn, sizeof tn);
+                    tn[0] = 0;
+                    {
+                        int save = vm->cur, cimg = o->img;
+                        if (cimg >= 0 && cimg < vm->nimg && cimg != save) {
+                            vm->img[save].rt = vm->rt;
+                            if (img_switch(vm, cimg)) {
+                                wet_rt *rt3 = rt_get(vm);
+                                if (rt3) type_token_name(rt3, (uint32_t)o->v[0].i, tn, sizeof tn);
+                                vm->img[cimg].rt = vm->rt;
+                                img_switch(vm, save);
+                            }
+                        } else {
+                            type_token_name(rt, (uint32_t)o->v[0].i, tn, sizeof tn);
+                        }
+                    }
                     if (!strcmp(tn, "System.String"))
                         snprintf(dm, sizeof dm,
                                  "Comparer<string>.Default.%.60s compares with String.CompareTo, "
@@ -5627,7 +6064,7 @@ static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_i
                     f.sp -= np + 1;
                     wet_ilv drv;
                     memset(&drv, 0, sizeof drv);
-                    int pushed = gen_push(vm, c.mv, c.nmv);
+                    int pushed = gen_push(vm, c.mv, c.mimg, c.nmv);
                     int rr = run_in_image(vm, (int)o->img, (uint32_t)o->n, dargv, dn, &drv);
                     if (pushed) gen_pop(vm);
                     if (rr == 2) {
@@ -5685,6 +6122,41 @@ static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_i
                  * made by `box int32` or by a constrained call has no TypeDef row (the token was a
                  * primitive), so before this it fell to the STRING branch below and answered with
                  * String's FNV hash over the box's own slots -- a wrong number, not a refusal. */
+                /* An ENUM box answers the same way, and for the same reason: the CLR's
+                 * `Enum` compares and hashes the underlying value (`Color.Green == (Color)5`
+                 * is true, `Green.GetHashCode()` is 5), and its Equals is Object's, which is a
+                 * native call this runtime does not have. Two boxes of the SAME enum type are
+                 * equal exactly when their values are; a box of another type is not equal. */
+                if (o->kind == WOBJ_BOX && !o->pri && o->type_row && enum_is_row(vm, o->type_row)) {
+                    if (np == 0 && !strcmp(c.name, "GetHashCode")) {
+                        f.sp -= np + 1;
+                        push_i4(&f, (int32_t)as_i(&o->v[0]));
+                        break;
+                    }
+                    if (np == 1 && !strcmp(c.name, "Equals")) {
+                        wet_ilv other = f.st[f.sp - 1];
+                        wobj *bo = obj_of(&other);
+                        int eq = 0;
+                        if (bo && bo->kind == WOBJ_BOX && bo->type_row == o->type_row)
+                            eq = (as_i(&o->v[0]) == as_i(&bo->v[0])) ? 1 : 0;
+                        f.sp -= np + 1;
+                        push_i4(&f, eq);
+                        break;
+                    }
+                    if (np == 1 && !strcmp(c.name, "CompareTo")) {
+                        wet_ilv other = f.st[f.sp - 1];
+                        wobj *bo = obj_of(&other);
+                        if (!bo || bo->kind != WOBJ_BOX || bo->type_row != o->type_row) {
+                            fail(vm, "Enum.CompareTo with an argument that is not the same enum type");
+                            ok = 0;
+                            break;
+                        }
+                        int64_t x = as_i(&o->v[0]), y = as_i(&bo->v[0]);
+                        f.sp -= np + 1;
+                        push_i4(&f, x < y ? -1 : x > y ? 1 : 0);
+                        break;
+                    }
+                }
                 if (o->kind == WOBJ_BOX && o->pri && !o->type_row) {
                     if (np == 0 && !strcmp(c.name, "GetHashCode")) {
                         int32_t h = 0;
@@ -5778,7 +6250,7 @@ static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_i
                 f.sp -= np + 1;
                 wet_ilv rv;
                 memset(&rv, 0, sizeof rv);
-                int pushed = gen_push(vm, c.mv, c.nmv);
+                int pushed = gen_push(vm, c.mv, c.mimg, c.nmv);
                 int tpushed = targ_push(vm, c.ta, c.taimg, c.nta);
                 int rr = run_in_image(vm, timg, target, argv, np + 1, &rv);
                 if (tpushed) targ_pop(vm);
@@ -5889,7 +6361,7 @@ static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_i
                 memset(&rv, 0, sizeof rv);
                 /* The constructor runs under the SAME bindings a call would carry: the arguments
                  * of `new Dictionary<int,string>()` are what `!0` means inside its own IL. */
-                int npushed = gen_push(vm, c.mv, c.nmv);
+                int npushed = gen_push(vm, c.mv, c.mimg, c.nmv);
                 int tps = targ_push(vm, c.ta, c.taimg, c.nta);
                 int rr = run_in_image(vm, cimg, ctor, argv, np + 1, &rv);
                 if (tps) targ_pop(vm);
@@ -5949,7 +6421,17 @@ static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_i
                     break;
                 }
                 if (slot >= o->n) { fail(vm, "ldfld outside the object's field slots"); ok = 0; break; }
-                f.st[f.sp - 1] = copy_val(vm, rt, o->v[slot]);
+                {
+                    /* A field that has never been written reads as a ZERO OF ITS DECLARED KIND,
+                     * not as nothing. `int? b = null;` zeroes the local, the first `ldarg.0 /
+                     * ldfld hasValue` materialises the struct with empty cells, and answering
+                     * ILV_VOID pushed no value at all: the caller's stack lost one slot and the
+                     * next three-argument Concat was refused for "too few arguments", two lines
+                     * after the real mistake. The `direct` path above already did this. */
+                    wet_ilv dv = copy_val(vm, rt, o->v[slot]);
+                    if (dv.kind == ILV_VOID) dv.kind = (uint8_t)rt->fkind[frow];
+                    f.st[f.sp - 1] = dv;
+                }
                 break;
             }
             case 0x7D: {                                                       /* stfld */
@@ -6150,7 +6632,42 @@ static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_i
             }
             case 0x74: case 0x75: {                                            /* castclass, isinst */
                 uint32_t tbl = (in.token >> 24) & 0xFF, r = in.token & 0x00FFFFFFu;
-                if (tbl != 0x02) { fail(vm, "castclass/isinst on a type outside this assembly"); ok = 0; break; }
+                if (tbl != 0x02) {
+                    /* isinst/castclass against a framework type. A BOXED PRIMITIVE knows exactly
+                     * what it is -- `pri` -- so `o is int` after `object o = someInt;` is an
+                     * exact answer, not a guess: compare the primitive the token names with the
+                     * one inside the box. A null answers null either way. A box that is not a
+                     * primitive, or an object whose type lives in another image, still has no
+                     * answer here and is refused rather than approximated. */
+                    NEED(1);
+                    wet_ilv bv = f.st[f.sp - 1];
+                    wobj *bo = obj_of(&bv);
+                    int bfit = 0;
+                    if (bo && bo->kind == WOBJ_BOX && bo->pri) {
+                        char bn[WET_NET_NAME_MAX];
+                        if (wet_netmeta_token_name(vm->buf, vm->len, in.token, bn, sizeof bn)) {
+                            if (!strcmp(bn, "System.Object")) bfit = 1;
+                            else bfit = (prim_of_name(bn) == bo->pri);
+                        }
+                    } else if (!bo && as_i(&bv) == 0) {
+                        /* a null reference (ldnull pushes a zero, not an ILV_REF): isinst gives
+                         * null and castclass gives null. */
+                        bfit = 0;
+                    } else if (!bo && bv.kind != ILV_REF) {
+                        fail(vm, "castclass of a non-reference value");
+                        ok = 0;
+                        break;
+                    } else if (bo) {
+                        fail(vm, "castclass/isinst on a type outside this assembly (the value is "
+                                 "not a boxed primitive, so its type cannot be compared)");
+                        ok = 0;
+                        break;
+                    }
+                    if (op == 0x74) f.st[f.sp - 1] = bv;
+                    else if (!bfit) { f.st[f.sp - 1].kind = ILV_REF; f.st[f.sp - 1].i = 0;
+                                      f.st[f.sp - 1].d = 0; }
+                    break;
+                }
                 NEED(1);
                 wet_ilv v = f.st[f.sp - 1];
                 wobj *o = obj_of(&v);
@@ -6207,6 +6724,46 @@ static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_i
                                 break;
                             }
                         }
+                    }
+                }
+                /* `box Nullable<T>`: the value decides. A nullable with no value is a null
+                 * reference; one with a value boxes the INNER value, which is why
+                 * `object o = a; o is int` is true and `o.GetHashCode()` is Int32's. */
+                {
+                    uint32_t inner_tok = 0;
+                    int8_t inner_img = 0;
+                    if (nullable_spec(vm, in.token, &inner_tok, &inner_img)) {
+                        wet_ilv nv = v;
+                        if (nv.kind == ILV_ADDR) {
+                            wet_ilv *cp = cell_of(&nv);
+                            if (cp) nv = *cp;
+                        }
+                        wobj *st = obj_of(&nv);
+                        if (!st || st->kind != WOBJ_VAL || st->n < 2) {
+                            fail(vm, "box Nullable<T>: the value is not a nullable this "
+                                     "interpreter laid out");
+                            ok = 0;
+                            break;
+                        }
+                        if (!as_i(&st->v[0])) {          /* hasValue == false: a null reference */
+                            f.st[f.sp].kind = ILV_I4;
+                            f.st[f.sp].i = 0;
+                            f.st[f.sp].d = 0;
+                            f.sp++;
+                            break;
+                        }
+                        wet_ilv inner = copy_val(vm, rt, st->v[1]);
+                        if (inner.kind == ILV_REF) {      /* Nullable<string>: the string itself */
+                            f.st[f.sp++] = inner;
+                            break;
+                        }
+                        wobj *ib = obj_new(vm, rt, WOBJ_BOX, 0, 1, (uint8_t)inner.kind);
+                        if (!ib) { fail(vm, "out of memory"); ok = 0; break; }
+                        if ((inner_tok >> 24) == 0xFFu)
+                            ib->pri = (uint8_t)pri_of_elem((uint8_t)(inner_tok & 0xFF));
+                        ib->v[0] = inner;
+                        f.st[f.sp++] = ref_of(ib);
+                        break;
                     }
                 }
                 wobj *b = obj_new(vm, rt, WOBJ_BOX, tbl == 0x02 ? r : 0, 1, (uint8_t)v.kind);
@@ -6303,6 +6860,14 @@ static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_i
                     continue;
                 }
                 wet_ilv v = arr->v[idx];
+                /* `{ Blue, Red, Green }` does not store Red: the compiler knows a fresh array is
+                 * zeroed. An unwritten slot is a ZERO OF THE ELEMENT TYPE, not "nothing" and not
+                 * a null reference. */
+                if (v.kind == ILV_VOID && (arr->ek == ILV_I4 || arr->ek == ILV_I8 || arr->ek == ILV_R8)) {
+                    v.kind = (uint8_t)arr->ek;
+                    v.i = 0;
+                    v.d = 0;
+                }
                 int64_t x = as_i(&v);
                 switch (op) {
                 case 0x90: push_i4(&f, (int64_t)(int8_t)x); break;

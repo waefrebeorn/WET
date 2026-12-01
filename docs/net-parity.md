@@ -1224,3 +1224,68 @@ table per image; that is the next real piece of work, not a tweak.
 
 Measured: probes **98 agree / 0 differ**, unit tests **50 pass / 0 fail**, corpus **15 -> 13 same,
 0 differ, 2 refused** (`queue.cs` culture, `sb.cs` object-layout offsets).
+
+## Addendum: nullable, enums, and the metadata tables that hold a name and a value
+
+Four programs were added to the corpus (`nullable.cs`, `enums.cs`, `iterators.cs`,
+`formatting.cs`) and the first two now run to the byte. Between them they named seven defects, five
+of them silent.
+
+**A field that was never written is a ZERO OF ITS DECLARED KIND, not nothing.** `int? b = null;`
+zeroes the local; the first `ldarg.0 / ldfld hasValue` materialises the struct through its address,
+and the cell it reads has no kind yet. Answering `ILV_VOID` pushed no value at all, so the caller's
+stack lost one slot and the NEXT three-argument `Concat` was refused as "too few arguments" -- two
+IL offsets after the real mistake, which is why the refusal pointed at `String.Concat`. The `ldfld`
+path now fills the gap from the field's declared kind, as its `direct` path already did.
+
+**`constrained. !0` inside a GENERIC TYPE has an instantiation, and it comes from the constrained
+token.** `Nullable<int>::ToString` opens with `constrained. !0 callvirt Object::ToString()`; the
+`!0` is the type's own parameter, and the call that entered it was resolved through a TypeSpec
+(`Nullable<int32>`) whose arguments were never pushed. `constrained.` now parses the TypeSpec's
+GENERICINST and pushes its arguments as the instantiation in flight, so `!0` has a layout to name.
+
+**`box Nullable<T>` is not a box of the struct.** The CLI's rule: a nullable WITH a value boxes the
+value, and a nullable with NO value boxes a null reference. `object o = a;` on `int? a = 5` is a
+boxed int32 -- `o is int` is true and `o.GetHashCode()` is Int32's. Answering with the struct
+instead made `ToString` report a type row mscorlib could not find. The TypeSpec check also had to
+learn that a compressed TypeDefOrRef is a **2-bit tag in the LOW bits** and a 30-bit row above them
+(tag 0 = TypeDef, 1 = TypeRef, 2 = TypeSpec → tables 0x02, 0x01, 0x1B); reading the tag from the top
+byte looked up TypeDef row 0x25 and matched nothing.
+
+**`isinst`/`castclass` against a framework primitive is exact for a boxed primitive.** `o is int`
+compiles to `isinst int32`, a TypeRef outside this assembly, which used to refuse. A box already
+knows which primitive it holds (`pri`), so the answer is a comparison, not a guess. A null answers
+null either way; a box that is NOT a primitive still refuses.
+
+**An enum's names live in two tables nothing else in the runtime reads.** The FieldDef rows give the
+names and the `Constant` table (0x0B) gives the values; `Color.Green.ToString()` is neither
+computable nor a guess once both are read. Two traps: the Constant row is **6 bytes here for a
+reason** -- `Type` occupies two columns in `table_rowsizes()` (a padding byte after the element
+type), so `Parent` is at `o+2` and `Value` at `o+2+pw`, and reading `Parent` at `o+1` gives 0x0800
+for Field row 2 and matches nothing; and `[Flags]` is a CustomAttribute whose ctor is a **MemberRef**
+with tag 3 in a 3-bit coded index, resolved by name in the image that declared it.
+
+**Enum semantics are the underlying value's.** `ToString` implements D, X, G and F: G is the exact
+literal name, or the `[Flags]` decomposition with `", "` between names -- and an EXACT literal wins
+before any decomposition, which is why `All = Read|Write|Exec` prints `All` and not
+`Read, Write, Exec`. `Equals`, `GetHashCode` and `CompareTo` answer with the value, because
+`Object::Equals` forwards to a native `InternalEquals` and `Enum::CompareTo` to
+`InternalCompareTo`, neither of which has IL to run.
+
+**A type token means a row in the image that WROTE it.** `Array.Sort(colors)` reaches
+`Comparer<Color>.Default` from inside mscorlib, and the program's `Color` (row 2 there) was being
+resolved as mscorlib row 2, an anonymous type -- so the comparer refused, naming a type the program
+never mentioned. Generic method bindings (`gbind`) now carry the image of each token, and a
+forwarded `!!T` keeps it.
+
+**`Color[]` is an array of int32 cells.** `newarr Color` allocated a REFERENCE array, because an
+enum's TypeDef name is not a primitive name; its storage is its `value__` field, so the element kind
+now comes from that field's signature. And `{ Blue, Red, Green }` does not store `Red`: csc knows a
+fresh array is zeroed and skips the default. An unwritten slot therefore reads as a ZERO OF THE
+ELEMENT TYPE -- as a null reference it made `Comparer<Color>` receive `null` for `Red`.
+
+Measured: probe corpus unchanged at **98 agree / 0 differ**, unit tests **wet_netmeta 41 pass / 0
+fail**, **wet_ilvm 50 pass / 0 fail**, and the program corpus **19 programs: 15 same, 0 differ, 4
+refused** (`formatting.cs` specifiers, `iterators.cs` thread InternalCall, `queue.cs` culture,
+`sb.cs` object-layout offsets) -- up from 13 same and 6 refused. `enums.cs` and `nullable.cs` now
+agree line for line.

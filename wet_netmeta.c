@@ -1013,6 +1013,79 @@ int wet_netmeta_resource_string(const uint8_t *buf, size_t len, const char *key,
     return 0;
 }
 
+/* One TypeDef row, by row number. wet_netmeta_types() walks them all, which is fine for a
+ * program image and wasteful for mscorlib; an enum's own literal table needs exactly one row,
+ * and reading 4,000 of them to find it would make `Color.Red.ToString()` cost more than the
+ * program. FieldList and MethodList are ranges delimited by the NEXT row's first index, so the
+ * last row ends at the table's end. */
+static int type_row_fill(const netimg *img, const deftables *d, uint32_t row, wet_netmeta_type *t) {
+    size_t rs = d->rowsize[T_TYPEDEF];
+    size_t strwid = d->wide_str ? 4u : 2u;
+    size_t codewid = codedsz(d, &CODED_TYPEREF_OR_DEF);
+    size_t methwid = idxsz(d, T_METHODDEF);
+    size_t fldwid = idxsz(d, T_FIELD);          /* FieldList sits before MethodList */
+    size_t o = d->off[T_TYPEDEF] + (size_t)(row - 1) * rs;
+    int ok = 1;
+    uint32_t flags = 0;
+    if (!rd_u32(img->tbl, img->tblsz, o, &flags)) return 0;
+    uint32_t nameidx = rd_idx(img->tbl, img->tblsz, o + 4, d->wide_str, &ok);
+    uint32_t nsidx = rd_idx(img->tbl, img->tblsz, o + 4 + strwid, d->wide_str, &ok);
+    uint32_t first = rd_idx(img->tbl, img->tblsz, o + 4 + 2 * strwid + codewid + fldwid,
+                            methwid == 4, &ok);
+    if (!ok) return 0;
+    /* Extends(coded) sits between Namespace and FieldList; FieldList is the column
+     * right before MethodList, at the offset used for `first` above minus fldwid. */
+    uint32_t ffirst = rd_idx(img->tbl, img->tblsz, o + 4 + 2 * strwid + codewid,
+                             fldwid == 4, &ok);
+    if (!ok) return 0;
+    uint32_t fnextfirst, nextfirst;
+    if (row < d->nrows[T_TYPEDEF]) {
+        fnextfirst = rd_idx(img->tbl, img->tblsz, o + rs + 4 + 2 * strwid + codewid,
+                            fldwid == 4, &ok);
+        if (!ok) return 0;
+        nextfirst = rd_idx(img->tbl, img->tblsz, o + rs + 4 + 2 * strwid + codewid + fldwid,
+                           methwid == 4, &ok);
+        if (!ok) return 0;
+    } else {
+        fnextfirst = d->nrows[T_FIELD] + 1;
+        nextfirst = d->nrows[T_METHODDEF] + 1;
+    }
+    memset(t, 0, sizeof *t);
+    t->row = row;
+    t->flags = flags;
+    copy_name(t->ns, sizeof t->ns, heap_str(img, nsidx));
+    copy_name(t->name, sizeof t->name, heap_str(img, nameidx));
+    t->methods_first = first;
+    t->methods_last = (nextfirst > first) ? nextfirst - 1 : 0;
+    t->fields_first = ffirst;
+    t->fields_last = (fnextfirst > ffirst) ? fnextfirst - 1 : 0;
+    return 1;
+}
+
+int wet_netmeta_type_row(const uint8_t *buf, size_t len, uint32_t row, wet_netmeta_type *out) {
+    const netimg *img = NULL;
+    const char *why = "ok";
+    if (!out || !row || !(img = net_load(buf, len, &why))) return 0;
+    const deftables *d = &img->d;
+    if (!d->nrows[T_TYPEDEF] || !d->rowsize[T_TYPEDEF]) return 0;
+    if (row > d->nrows[T_TYPEDEF]) return 0;
+    if (!type_row_fill(img, d, row, out)) return 0;
+    /* NestedClass is the only place a nested type's enclosing type is named. */
+    if (d->nrows[T_NESTEDCLASS] && d->rowsize[T_NESTEDCLASS]) {
+        size_t nrs = d->rowsize[T_NESTEDCLASS];
+        size_t twid = idxsz(d, T_TYPEDEF);
+        for (uint32_t r = 1; r <= d->nrows[T_NESTEDCLASS]; r++) {
+            size_t o = d->off[T_NESTEDCLASS] + (size_t)(r - 1) * nrs;
+            int ok = 1;
+            uint32_t nested = rd_idx(img->tbl, img->tblsz, o, twid == 4, &ok);
+            uint32_t encl = rd_idx(img->tbl, img->tblsz, o + twid, twid == 4, &ok);
+            if (!ok) break;
+            if (nested == row) { out->enclosing = encl; break; }
+        }
+    }
+    return 1;
+}
+
 int wet_netmeta_types(const uint8_t *buf, size_t len, wet_netmeta_type *out, int max) {
     const netimg *img = NULL;
     const char *why = "ok";
@@ -1020,55 +1093,10 @@ int wet_netmeta_types(const uint8_t *buf, size_t len, wet_netmeta_type *out, int
     const deftables *d = &img->d;
     if (!d->nrows[T_TYPEDEF] || !d->rowsize[T_TYPEDEF]) return 0;
 
-    size_t rs = d->rowsize[T_TYPEDEF];
-    size_t strwid = d->wide_str ? 4u : 2u;
-    size_t codewid = codedsz(d, &CODED_TYPEREF_OR_DEF);
-    size_t methwid = idxsz(d, T_METHODDEF);
-    size_t fldwid = idxsz(d, T_FIELD);          /* FieldList sits before MethodList */
     int n = 0;
     for (uint32_t row = 1; row <= d->nrows[T_TYPEDEF] && n < max; row++) {
-        size_t o = d->off[T_TYPEDEF] + (size_t)(row - 1) * rs;
-        int ok = 1;
-        uint32_t flags = 0;
-        if (!rd_u32(img->tbl, img->tblsz, o, &flags)) continue;
-        uint32_t nameidx = rd_idx(img->tbl, img->tblsz, o + 4, d->wide_str, &ok);
-        uint32_t nsidx = rd_idx(img->tbl, img->tblsz, o + 4 + strwid, d->wide_str, &ok);
-        uint32_t first = rd_idx(img->tbl, img->tblsz, o + 4 + 2 * strwid + codewid + fldwid,
-                                methwid == 4, &ok);
-        if (!ok) return -1;
-        /* Extends(coded) sits between Namespace and FieldList; FieldList is the column
-         * right before MethodList, at the offset used for `first` above minus fldwid. */
-        uint32_t ffirst = rd_idx(img->tbl, img->tblsz, o + 4 + 2 * strwid + codewid,
-                                 fldwid == 4, &ok);
-        if (!ok) return -1;
-        uint32_t fnextfirst;
-        if (row < d->nrows[T_TYPEDEF]) {
-            int ok2 = 1;
-            fnextfirst = rd_idx(img->tbl, img->tblsz, o + rs + 4 + 2 * strwid + codewid,
-                                fldwid == 4, &ok2);
-            if (!ok2) return -1;
-        } else {
-            fnextfirst = d->nrows[T_FIELD] + 1;
-        }
-        uint32_t nextfirst;
-        if (row < d->nrows[T_TYPEDEF]) {
-            int ok2 = 1;
-            nextfirst = rd_idx(img->tbl, img->tblsz, o + rs + 4 + 2 * strwid + codewid + fldwid,
-                               methwid == 4, &ok2);
-            if (!ok2) return -1;
-        } else {
-            nextfirst = d->nrows[T_METHODDEF] + 1;
-        }
-        wet_netmeta_type *t = &out[n++];
-        memset(t, 0, sizeof *t);
-        t->row = row;
-        t->flags = flags;
-        copy_name(t->ns, sizeof t->ns, heap_str(img, nsidx));
-        copy_name(t->name, sizeof t->name, heap_str(img, nameidx));
-        t->methods_first = first;
-        t->methods_last = (nextfirst > first) ? nextfirst - 1 : 0;
-        t->fields_first = ffirst;
-        t->fields_last = (fnextfirst > ffirst) ? fnextfirst - 1 : 0;
+        if (!type_row_fill(img, d, row, &out[n])) return -1;
+        n++;
     }
 
     /* NestedClass (0x29): NestedClass(tab), EnclosingClass(tab). Metadata gives a nested
@@ -1089,6 +1117,109 @@ int wet_netmeta_types(const uint8_t *buf, size_t len, wet_netmeta_type *out, int
         }
     }
     return n;
+}
+
+
+/* A Field's constant (table 0x0B): Type(u1), Parent(HasConstant coded), Value(blob). An enum's
+ * literal values live here and nowhere else -- a `[Flags]` enum's names are just static literal
+ * fields, and `Color.Green.ToString()` cannot be answered without this table. Only integer
+ * constants are read: an enum's underlying type is one of the integer primitives, and a float
+ * or string constant would not be an enum literal. */
+int wet_netmeta_field_constant(const uint8_t *buf, size_t len, uint32_t field_row, uint8_t *etype,
+                               int64_t *value) {
+    const netimg *img = NULL;
+    const char *why = "ok";
+    if (!field_row || !value || !(img = net_load(buf, len, &why))) return 0;
+    const deftables *d = &img->d;
+    if (!d->nrows[T_CONSTANT] || !d->rowsize[T_CONSTANT]) return 0;
+    size_t rs = d->rowsize[T_CONSTANT];
+    size_t pw = codedsz(d, &CODED_HASCONSTANT);
+    int bw = d->wide_blob ? 4 : 2;
+    for (uint32_t row = 1; row <= d->nrows[T_CONSTANT]; row++) {
+        size_t o = d->off[T_CONSTANT] + (size_t)(row - 1) * rs;
+        uint32_t ty32 = 0;
+        if (!rd_u8(img->tbl, img->tblsz, o, &ty32)) return 0;
+        uint8_t ty = (uint8_t)ty32;
+        int ok = 1;
+        /* Type occupies TWO bytes in the row (a byte of padding after the element type),
+         * then Parent, then Value -- the same widths table_rowsizes() computes, which is why
+         * the offsets agree: Constant rowsize here is 6 = 2 + 2 + 2. Reading Parent at o+1
+         * found 0x0800 for Field row 2 and no constant ever matched its field. */
+        uint32_t parent = rd_idx(img->tbl, img->tblsz, o + 2, pw == 4, &ok);
+        if (!ok) return 0;
+        if ((parent & 0x3u) != 0 || (parent >> 2) != field_row) continue;
+        uint32_t bidx = rd_idx(img->tbl, img->tblsz, o + 2 + pw, bw == 4, &ok);
+        if (!ok) return 0;
+        const uint8_t *bp = NULL;
+        size_t bn = 0;
+        if (!wet_netmeta_blob(buf, len, bidx, &bp, &bn) || !bp || !bn) return 0;
+        int64_t v = 0;
+        switch (ty) {
+        case 0x02: case 0x04: case 0x05:                     /* BOOLEAN, I1, U1 */
+            if (bn < 1) return 0;
+            v = (ty == 0x04) ? (int8_t)bp[0] : (int64_t)bp[0];
+            break;
+        case 0x03: case 0x06: case 0x07:                     /* CHAR, I2, U2 */
+            if (bn < 2) return 0;
+            v = (ty == 0x06) ? (int16_t)(bp[0] | (bp[1] << 8))
+                             : (int64_t)(uint16_t)(bp[0] | (bp[1] << 8));
+            break;
+        case 0x08: case 0x09:                                /* I4, U4 */
+            if (bn < 4) return 0;
+            v = (ty == 0x08) ? (int32_t)((uint32_t)bp[0] | ((uint32_t)bp[1] << 8) |
+                                         ((uint32_t)bp[2] << 16) | ((uint32_t)bp[3] << 24))
+                             : (int64_t)((uint32_t)bp[0] | ((uint32_t)bp[1] << 8) |
+                                         ((uint32_t)bp[2] << 16) | ((uint32_t)bp[3] << 24));
+            break;
+        case 0x0A: case 0x0B: {                              /* I8, U8 */
+            if (bn < 8) return 0;
+            uint64_t u = 0;
+            for (int i = 7; i >= 0; i--) u = (u << 8) | bp[i];
+            v = (int64_t)u;
+            break;
+        }
+        default:
+            return 0;                                        /* not an integer literal */
+        }
+        if (etype) *etype = ty;
+        *value = v;
+        return 1;
+    }
+    return 0;
+}
+
+/* Does a TypeDef carry an attribute whose type has this full name? Only a MEMBERREF ctor can be
+ * resolved by name here (a MethodDef ctor belongs to a type that would have to be looked up in
+ * reverse); `[Flags]` comes from mscorlib and is always a MemberRef. */
+int wet_netmeta_type_has_attr(const uint8_t *buf, size_t len, uint32_t typedef_row,
+                              const char *attr_name) {
+    const netimg *img = NULL;
+    const char *why = "ok";
+    if (!typedef_row || !attr_name || !(img = net_load(buf, len, &why))) return 0;
+    const deftables *d = &img->d;
+    if (!d->nrows[T_CUSTOMATTRIBUTE] || !d->rowsize[T_CUSTOMATTRIBUTE]) return 0;
+    size_t rs = d->rowsize[T_CUSTOMATTRIBUTE];
+    size_t pw = hca_wid(d);
+    size_t tw = codedsz(d, &CODED_CUSTOMATTRIBUTETYPE);
+    for (uint32_t row = 1; row <= d->nrows[T_CUSTOMATTRIBUTE]; row++) {
+        size_t o = d->off[T_CUSTOMATTRIBUTE] + (size_t)(row - 1) * rs;
+        int ok = 1;
+        uint32_t parent = rd_idx(img->tbl, img->tblsz, o, pw == 4, &ok);
+        uint32_t ctor = rd_idx(img->tbl, img->tblsz, o + pw, tw == 4, &ok);
+        if (!ok) return 0;
+        /* HasCustomAttribute: 5 tag bits; tag 3 = TypeDef. */
+        if ((parent & 0x1Fu) != 3 || (parent >> 5) != typedef_row) continue;
+        /* CustomAttributeType: 3 tag bits; tag 3 = MemberRef, tag 2 = MethodDef. */
+        uint32_t tag = ctor & 0x7u, ctor_row = ctor >> 3;
+        if (tag != 3 || !ctor_row) continue;
+        uint32_t ctok = 0, sig = 0;
+        char nm[WET_NET_NAME_MAX];
+        if (!wet_netmeta_memberref(buf, len, ctor_row, &ctok, nm, sizeof nm, &sig)) continue;
+        char tn[WET_NET_NAME_MAX];
+        if (!wet_netmeta_token_name(buf, len, ctok, tn, sizeof tn)) continue;
+        if (!strcmp(tn, attr_name)) return 1;
+    }
+    return 0;
 }
 
 int wet_netmeta_methods(const uint8_t *buf, size_t len, const wet_netmeta_type *type,
