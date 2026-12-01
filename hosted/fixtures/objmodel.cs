@@ -509,3 +509,31 @@ public static class LoopProbes
         return s;
     }
 }
+
+/* Reference identity. The runtime interns string literals -- two `ldstr` of the same text hand
+ * back the same object -- while every box is a new object. Both directions are probes because a
+ * reimplementation that "fixes" boxing identity passes the first and fails the second.
+ */
+public static class IdentityProbes
+{
+    public static int InternProbe()
+    {
+        string a = "intern-me";
+        string b = FromLoop();
+        return object.ReferenceEquals(a, b) ? 1 : 0;
+    }
+
+    private static string FromLoop()
+    {
+        string s = null;
+        for (int i = 0; i < 3; i++) s = "intern-me";
+        return s;
+    }
+
+    public static int BoxIdentityProbe()
+    {
+        object a = 5;
+        object b = 5;
+        return object.ReferenceEquals(a, b) ? 1 : 0;
+    }
+}

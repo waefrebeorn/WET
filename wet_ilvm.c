@@ -137,6 +137,30 @@ typedef struct {
     wet_ilv  v[1];
 } wobj;
 
+/* ---- string interning ---------------------------------------------------------------
+ * The CLR keeps one object per distinct string literal, so reference equality on literals holds
+ * across methods and across repeated executions of the same ldstr. The pool is process-wide,
+ * like the CLR's, rather than per-VM: two VMs in one process share literals there too.
+ */
+#define INTERNMAX 512
+static wobj *g_intern[INTERNMAX];
+static int g_nintern;
+
+static wobj *intern_lookup(const uint16_t *u, int n) {
+    for (int i = 0; i < g_nintern; i++) {
+        wobj *o = g_intern[i];
+        if (o->n != n) continue;
+        int k = 0;
+        while (k < n && (int)o->v[k].i == (int)u[k]) k++;
+        if (k == n) return o;
+    }
+    return NULL;
+}
+
+static void intern_add(wobj *o) {
+    if (g_nintern < INTERNMAX) g_intern[g_nintern++] = o;
+}
+
 typedef struct {
     uint32_t ntypes, nfields;
     wet_netmeta_type *types;    /* [ntypes]           */
@@ -1488,12 +1512,20 @@ static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_i
                 int n = wet_netmeta_us_string(vm->buf, vm->len, in.token & 0x00FFFFFFu, u16, 1024);
                 if (n < 0) { fail(vm, "ldstr with an unreadable #US index"); ok = 0; break; }
                 if (n == 1024) { fail(vm, "ldstr literal longer than the 1024-character buffer"); ok = 0; break; }
-                wobj *s = obj_new(vm, rt, WOBJ_STR, 0, n, 0);
-                if (!s) { fail(vm, "out of memory"); ok = 0; break; }
-                for (int i = 0; i < n; i++) {
-                    s->v[i].kind = ILV_I4;
-                    s->v[i].i = u16[i];
-                    s->v[i].d = 0;
+                /* String literals are interned: the CLR hands back the SAME object for the same
+                 * text, so ReferenceEquals("x", "x") is true even across methods and across
+                 * repeated executions of one ldstr. Allocating per execution made it false --
+                 * measured as IdentityProbes.InternProbe = 0 against the CLR's 1. */
+                wobj *s = intern_lookup(u16, n);
+                if (!s) {
+                    s = obj_new(vm, rt, WOBJ_STR, 0, n, 0);
+                    if (!s) { fail(vm, "out of memory"); ok = 0; break; }
+                    for (int i = 0; i < n; i++) {
+                        s->v[i].kind = ILV_I4;
+                        s->v[i].i = u16[i];
+                        s->v[i].d = 0;
+                    }
+                    intern_add(s);
                 }
                 f.st[f.sp++] = ref_of(s);
                 break;
