@@ -37,6 +37,7 @@ TESTS := build/test_wet$(EXE) build/test_wet_lua$(EXE) build/test_wet_fb$(EXE) \
 # The object-model fixture: compiled with the .NET Framework's own C# compiler so the
 # interpreter and the CLR execute the SAME IL (docs/net-parity.md).
 CSC ?= C:/Windows/Microsoft.NET/Framework64/v4.0.30319/csc.exe
+ILASM ?= C:/Windows/Microsoft.NET/Framework64/v4.0.30319/ilasm.exe
 
 .PHONY: all test check clean fixture
 all: $(TESTS) fixture
@@ -83,7 +84,7 @@ build/test_wet_ilvm$(EXE): hosted/wet_ilvm_test.c wet_ilvm.c wet_cil.c wet_sig.c
 # running cwd's angle, so the build happens in the fixture directory: passing it a
 # "hosted/fixtures/x.cs" path from the repo root made it look for "x.cs" in the root.
 # Not a gate on its own -- test_wet_ilvm asserts its values -- but `make fixture` builds it.
-fixture: build/objmodel.dll
+fixture: build/objmodel.dll build/throwfix.dll
 build/objmodel.dll: hosted/fixtures/objmodel.cs | build
 	@if [ ! -f "$(CSC)" ]; then \
 	  echo "note: $(CSC) not found -- the object-model fixture cannot be built;"; \
@@ -91,6 +92,12 @@ build/objmodel.dll: hosted/fixtures/objmodel.cs | build
 	  exit 1; \
 	fi
 	cd hosted/fixtures && "$(CSC)" -nologo -t:library -optimize+ -out:../../build/objmodel.dll objmodel.cs
+
+# The throw half: C# cannot emit `throw` of a non-Exception, so this one is IL, assembled by
+# ilasm. The CLR refuses to run it, so the gate checks it against ECMA-335, not the CLR.
+build/throwfix.dll: hosted/fixtures/throw.il | build
+	@if [ ! -f "$(ILASM)" ]; then echo "note: $(ILASM) not found"; exit 1; fi
+	cd hosted/fixtures && "$(ILASM)" /nologo /dll /output=../../build/throwfix.dll throw.il
 
 # Not a gate: the honest coverage measurement. Reports how many method bodies in a real
 # assembly the interpreter can run, and which opcodes block the rest.

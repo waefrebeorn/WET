@@ -41,6 +41,7 @@ static int implemented(uint8_t prefix, uint8_t op) {
         case 0x01: case 0x02: case 0x03: case 0x04: case 0x05:
         case 0x09: case 0x0C: case 0x0E:
         case 0x12: case 0x13: case 0x14:      /* unaligned. volatile. tail. -- markers */
+        case 0x1A:                            /* rethrow */
             return 1;
         default: return 0;
         }
@@ -58,6 +59,8 @@ static int implemented(uint8_t prefix, uint8_t op) {
     if (op == 0x6F || op == 0x72 || op == 0x73 || op == 0x74 || op == 0x75) return 1;
     if (op == 0x7B || op == 0x7D || op == 0x7E || op == 0x80) return 1;
     if (op == 0x8C || op == 0x8D || op == 0x8E) return 1;
+    /* exception handling: throw, endfinally, leave / leave.s */
+    if (op == 0x7A || op == 0xDC || op == 0xDD || op == 0xDE) return 1;
     if (op >= 0x90 && op <= 0xA5) return 1;
     return 0;
 }

@@ -33,6 +33,8 @@ typedef struct {
     int budget;             /* instructions remaining, so a loop cannot hang a test */
     const char *error;      /* set when the run stops */
     void *rt;               /* lazily built field/type cache (see wet_ilvm.c) + heap */
+    int exc_escaped;        /* an exception left a frame: the value is in exc_value */
+    wet_ilv exc_value;
 } wet_ilvm;
 
 /* Execute a MethodDef row with the given arguments. Returns 1 on success; on failure

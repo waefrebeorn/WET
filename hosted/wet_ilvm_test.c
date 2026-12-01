@@ -273,6 +273,114 @@ int main(int argc, char **argv) {
         }
     }
 
+    /* ---- exception handling: try/finally against the CLR, throw against ECMA-335 ---- */
+    {
+        static const struct { const char *type, *name; int64_t want; } eh[] = {
+            {"EhProbes", "FinallyProbe", 5},        /* leave runs the finally, returns 5 */
+            {"EhProbes", "FinallyLoopProbe", 6},    /* three iterations, six increments  */
+            {"EhProbes", "NestedFinallyProbe", 133},/* inner finally first: 1 12 13 133 */
+        };
+        size_t flen = 0;
+        uint8_t *fbuf = slurp((argc > 2) ? argv[2] : "build/objmodel.dll", &flen);
+        printf("--- exception handling (CLR oracle)\n");
+        if (!fbuf) {
+            ck(0, "the EH fixture is readable (run `make fixture`)");
+        } else {
+            wet_netmeta fm;
+            int fcap = 0, fnt = 0;
+            wet_netmeta_type *ftypes = NULL;
+            if (wet_netmeta_parse(fbuf, flen, &fm)) {
+                fcap = (int)fm.nrows_typedef + 8;
+                ftypes = (wet_netmeta_type *)calloc((size_t)fcap, sizeof *ftypes);
+                if (ftypes) fnt = wet_netmeta_types(fbuf, flen, ftypes, fcap);
+            }
+            wet_ilvm fvm;
+            memset(&fvm, 0, sizeof fvm);
+            fvm.buf = fbuf;
+            fvm.len = flen;
+            int ran = 0, matched = 0;
+            for (size_t i = 0; ftypes && i < sizeof eh / sizeof eh[0]; i++) {
+                uint32_t row = 0;
+                for (int t = 0; t < fnt && !row; t++) {
+                    if (strcmp(ftypes[t].name, eh[i].type)) continue;
+                    wet_netmeta_method ms[64];
+                    int nm = wet_netmeta_methods(fbuf, flen, &ftypes[t], ms, 64);
+                    for (int k = 0; k < nm; k++)
+                        if (!strcmp(ms[k].name, eh[i].name)) { row = ms[k].row; break; }
+                }
+                if (!row) { printf("  (skip) %s: not in the fixture\n", eh[i].name); continue; }
+                wet_ilv rv;
+                memset(&rv, 0, sizeof rv);
+                fvm.error = NULL;
+                fvm.depth = 0;
+                fvm.budget = 500000;
+                int r = wet_ilvm_call(&fvm, row, NULL, 0, &rv);
+                ran++;
+                int good = r && rv.i == eh[i].want;
+                if (good) matched++;
+                printf("  %s %-19s -> %lld (CLR: %lld)%s\n", good ? "ok  " : "WRONG", eh[i].name,
+                       (long long)rv.i, (long long)eh[i].want, r ? "" : "  [failed]");
+                if (!good) fails++;
+                checks++;
+            }
+            ck(matched == ran, "every try/finally probe returns the value the CLR returns");
+            wet_ilvm_free(&fvm);
+            free(ftypes);
+            free(fbuf);
+        }
+
+        /* The throw half: authored in IL because C# will not emit `throw` of a non-Exception,
+         * and every exception type is in another assembly. No CLR oracle is possible, so the
+         * assertions are the ECMA-335 rules: the handler receives the object, and a finally
+         * runs during the unwind before the catch. */
+        size_t tlen = 0;
+        uint8_t *tbuf = slurp((argc > 3) ? argv[3] : "build/throwfix.dll", &tlen);
+        printf("--- exception handling (ECMA-335 rules, no CLR oracle)\n");
+        if (!tbuf) {
+            ck(0, "the throw fixture is readable (run `make fixture`)");
+        } else {
+            wet_netmeta tm;
+            int tcap = 0, tnt = 0;
+            wet_netmeta_type *ttypes = NULL;
+            if (wet_netmeta_parse(tbuf, tlen, &tm)) {
+                tcap = (int)tm.nrows_typedef + 8;
+                ttypes = (wet_netmeta_type *)calloc((size_t)tcap, sizeof *ttypes);
+                if (ttypes) tnt = wet_netmeta_types(tbuf, tlen, ttypes, tcap);
+            }
+            wet_ilvm tvm;
+            memset(&tvm, 0, sizeof tvm);
+            tvm.buf = tbuf;
+            tvm.len = tlen;
+            struct { const char *name; int64_t want; const char *rule; } th[] = {
+                {"ThrowProbe", 7, "a catch handler receives the thrown object"},
+                {"FinallyOnThrow", 103, "a finally runs during the unwind, then the catch"},
+            };
+            for (size_t i = 0; ttypes && i < sizeof th / sizeof th[0]; i++) {
+                uint32_t row = 0;
+                for (int t = 0; t < tnt && !row; t++) {
+                    wet_netmeta_method ms[64];
+                    int nm = wet_netmeta_methods(tbuf, tlen, &ttypes[t], ms, 64);
+                    for (int k = 0; k < nm; k++)
+                        if (!strcmp(ms[k].name, th[i].name)) { row = ms[k].row; break; }
+                }
+                if (!row) { printf("  (skip) %s not in the fixture\n", th[i].name); continue; }
+                wet_ilv rv;
+                memset(&rv, 0, sizeof rv);
+                tvm.error = NULL;
+                tvm.depth = 0;
+                tvm.exc_escaped = 0;
+                int r = wet_ilvm_call(&tvm, row, NULL, 0, &rv);
+                int good = r && rv.i == th[i].want;
+                printf("  %s %-15s -> %lld (%s)%s\n", good ? "ok  " : "WRONG", th[i].name,
+                       (long long)rv.i, th[i].rule, r ? "" : "  [failed]");
+                ck(good, th[i].rule);
+            }
+            wet_ilvm_free(&tvm);
+            free(ttypes);
+            free(tbuf);
+        }
+    }
+
     wet_ilvm_free(&vm);
     free(types);
     free(buf);

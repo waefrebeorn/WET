@@ -19,6 +19,15 @@
 #define LOCALMAX 32
 #define CALLMAX 24
 
+/* ---- exception handling state (ECMA-335 II.25.4.6 + III.3.41) -------------------
+ * One unwind in progress per frame: either a `leave` (with a target) or a `throw` (with an
+ * object). Each finally handler entered records where the search resumes after its
+ * endfinally, so nested finallys chain in the right order. Clauses already considered are
+ * marked, which is what makes "continue outward" terminate.
+ */
+#define EHMAX 16
+#define FINMAX 8
+
 typedef struct {
     const uint8_t *buf;
     size_t len;
@@ -31,6 +40,20 @@ typedef struct {
                                  * had locals -- which is how a field read came back as a
                                  * non-array inside a grow loop. */
     int nargs;
+
+    /* exception handling */
+    wet_cil_eh eh[EHMAX];
+    int neh;
+    uint8_t eh_done[EHMAX];
+    int uw_active;              /* an unwind is in progress */
+    int uw_kind;                /* 0 = leave, 1 = throw */
+    wet_ilv uw_exc;             /* the exception object (throw) */
+    uint32_t uw_target;         /* the leave target */
+    uint32_t uw_from;           /* where the handler search starts */
+    wet_ilv cur_exc;            /* the exception a catch handler received (rethrow) */
+    int has_cur_exc;
+    struct { uint32_t resume, region_off, region_len; } fin[FINMAX];
+    int nfin;
 } frame;
 
 static void fail(wet_ilvm *vm, const char *msg) {
@@ -446,8 +469,106 @@ static wet_ilv *static_slot(wet_ilvm *vm, wet_rt *rt, uint32_t frow) {
     return &st[rt->fslot[frow]];
 }
 
+/* ---- exception handling ---------------------------------------------------------
+ * `leave` and `throw` both start ONE unwind per frame; eh_advance walks the clause table
+ * from the innermost region outward, running each finally it exits and transferring to the
+ * first catch that matches. A clause is marked once considered, which is what makes the
+ * outward walk terminate and what keeps a finally from running twice.
+ *
+ * Not implemented: filter clauses (mscorlib 4.8 contains none) and faults are only run on
+ * the throw path, never on leave -- which is what II.25.4.5 requires.
+ */
+
+static int eh_in_try(const wet_cil_eh *c, uint32_t off) {
+    return off >= c->try_off && off < c->try_off + c->try_len;
+}
+
+static int eh_pick(frame *f) {
+    int best = -1;
+    uint32_t span = 0xFFFFFFFFu;
+    for (int i = 0; i < f->neh; i++) {
+        if (f->eh_done[i]) continue;
+        if (!eh_in_try(&f->eh[i], f->uw_from)) continue;
+        if (f->eh[i].try_len < span) { span = f->eh[i].try_len; best = i; }
+    }
+    return best;
+}
+
+/* 1 = control moved inside this frame (pc updated), 0 = nothing encloses the origin,
+ * -1 = refused. */
+static int eh_advance(wet_ilvm *vm, wet_rt *rt, frame *f, uint32_t *pc) {
+    for (;;) {
+        int i = eh_pick(f);
+        if (i < 0) return 0;
+        wet_cil_eh *c = &f->eh[i];
+        f->eh_done[i] = 1;
+
+        /* a leave that stays inside the region does not run its finally */
+        if (f->uw_kind == 0 && eh_in_try(c, f->uw_target)) continue;
+
+        if (c->kind == 2 || c->kind == 3) {                 /* finally / fault */
+            if (c->kind == 3 && f->uw_kind != 1) continue;  /* fault: throw only */
+            if (f->nfin >= FINMAX) {
+                fail(vm, "finally nesting deeper than this interpreter tracks");
+                return -1;
+            }
+            f->fin[f->nfin].resume = c->try_off;
+            f->fin[f->nfin].region_off = c->try_off;
+            f->fin[f->nfin].region_len = c->try_len;
+            f->nfin++;
+            f->sp = 0;
+            *pc = c->handler_off;
+            return 1;
+        }
+        if (c->kind == 0) {                                 /* catch */
+            if (f->uw_kind != 1) continue;                  /* a leave skips catches */
+            uint32_t tbl = (c->class_token >> 24) & 0xFF, row = c->class_token & 0x00FFFFFFu;
+            wobj *ex = obj_of(&f->uw_exc);
+            if (!ex || tbl != 0x02) {
+                fail(vm, "catch clause names a type outside this assembly");
+                return -1;
+            }
+            if (!is_a(rt, ex->type_row, row)) continue;      /* wrong type: keep walking */
+            f->sp = 0;
+            f->st[f->sp++] = f->uw_exc;                     /* the handler receives it */
+            f->cur_exc = f->uw_exc;
+            f->has_cur_exc = 1;
+            f->uw_active = 0;
+            memset(f->eh_done, 0, sizeof f->eh_done);
+            *pc = c->handler_off;
+            return 1;
+        }
+        fail(vm, "filter clauses are not implemented");
+        return -1;
+    }
+}
+
+static int eh_throw(wet_ilvm *vm, wet_rt *rt, frame *f, uint32_t from, wet_ilv exc,
+                    uint32_t *pc) {
+    f->uw_active = 1;
+    f->uw_kind = 1;
+    f->uw_exc = exc;
+    f->uw_from = from;
+    memset(f->eh_done, 0, sizeof f->eh_done);
+    return eh_advance(vm, rt, f, pc);
+}
+
+static int eh_leave(wet_ilvm *vm, wet_rt *rt, frame *f, uint32_t from, uint32_t target,
+                    uint32_t *pc) {
+    f->uw_active = 1;
+    f->uw_kind = 0;
+    f->uw_target = target;
+    f->uw_from = from;
+    memset(f->eh_done, 0, sizeof f->eh_done);
+    int r = eh_advance(vm, rt, f, pc);
+    if (r == 0) { f->uw_active = 0; *pc = target; return 1; }   /* nothing to run */
+    return r;
+}
+
 /* ---- the interpreter ------------------------------------------------------------ */
 
+/* run() returns 1 on completion, 0 on a refusal (vm->error says why) and 2 when an
+ * exception escaped the frame (the value is in vm->exc_value). */
 static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_ilv *result);
 
 static int do_call(wet_ilvm *vm, frame *f, uint32_t token, wet_ilv *out) {
@@ -473,7 +594,9 @@ static int do_call(wet_ilvm *vm, frame *f, uint32_t token, wet_ilv *out) {
     f->sp -= np;
     wet_ilv rv;
     memset(&rv, 0, sizeof rv);
-    if (!run(vm, row, argv, np, &rv)) return 0;
+    int rr = run(vm, row, argv, np, &rv);
+    if (rr == 2) return 2;                  /* an exception left the callee */
+    if (!rr) return 0;
     if (strcmp(sg.ret, "void")) *out = rv; else memset(out, 0, sizeof *out);
     return 1;
 }
@@ -497,6 +620,8 @@ static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_i
     memset(&f, 0, sizeof f);
     f.buf = vm->buf;
     f.len = vm->len;
+    f.neh = wet_cil_eh_parse(vm->buf, vm->len, &body, f.eh, EHMAX);
+    if (f.neh < 0) f.neh = 0;
     f.nargs = nargs;
     if (nargs > LOCALMAX) { fail(vm, "too many arguments"); vm->depth--; return 0; }
     for (int i = 0; i < nargs; i++) f.arg[i] = args[i];
@@ -524,6 +649,8 @@ static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_i
     uint32_t pc = 0;
     wet_ilv ret;
     memset(&ret, 0, sizeof ret);
+    wet_ilv esc;
+    memset(&esc, 0, sizeof esc);
     int have_ret = 0;
     int ok = 1;
 
@@ -574,10 +701,60 @@ static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_i
             case 0x26: NEED(1); f.sp--; break;                                 /* pop      */
             case 0x28: {                                                       /* call     */
                 wet_ilv rv;
-                if (!do_call(vm, &f, in.token, &rv)) { ok = 0; break; }
+                int rr = do_call(vm, &f, in.token, &rv);
+                if (rr == 2) {                                  /* the callee threw out */
+                    uint32_t npc = pc;
+                    int h = eh_throw(vm, rt, &f, pc, vm->exc_value, &npc);
+                    if (h < 0) { ok = 0; break; }
+                    if (h == 0) { esc = vm->exc_value; ok = 3; break; }
+                    pc = npc;
+                    continue;
+                }
+                if (!rr) { ok = 0; break; }
                 /* push only when the callee returns something */
                 if (rv.kind != ILV_VOID) f.st[f.sp++] = rv;
                 break;
+            }
+            case 0x7A: {                                                       /* throw    */
+                NEED(1);
+                wet_ilv exc = f.st[--f.sp];
+                if (!obj_of(&exc)) { fail(vm, "throw of a value that is not an exception object"); ok = 0; break; }
+                uint32_t npc = pc;
+                int h = eh_throw(vm, rt, &f, pc, exc, &npc);
+                if (h < 0) { ok = 0; break; }
+                if (h == 0) { esc = exc; ok = 3; break; }
+                pc = npc;
+                continue;
+            }
+            case 0xDC: {                                                       /* endfinally */
+                if (f.nfin <= 0) { fail(vm, "endfinally outside a finally handler"); ok = 0; break; }
+                uint32_t ro = f.fin[f.nfin - 1].region_off;
+                uint32_t rl = f.fin[f.nfin - 1].region_len;
+                f.uw_from = f.fin[--f.nfin].resume;
+                /* Everything nested inside the region just left is finished for this
+                 * unwind. Without this the search restarted at the try's own offset and an
+                 * INNER finally ran a second time: nested-finally digits came out 1332
+                 * where the CLR prints 133. */
+                for (int k = 0; k < f.neh; k++)
+                    if (f.eh[k].try_off >= ro && f.eh[k].try_off + f.eh[k].try_len <= ro + rl)
+                        f.eh_done[k] = 1;
+                uint32_t npc = pc;
+                int h = eh_advance(vm, rt, &f, &npc);
+                if (h < 0) { ok = 0; break; }
+                if (h == 0) {                                  /* the unwind is finished */
+                    if (f.uw_kind == 0) { f.uw_active = 0; pc = f.uw_target; continue; }
+                    esc = f.uw_exc; ok = 3; break;
+                }
+                pc = npc;
+                continue;
+            }
+            case 0xDD: case 0xDE: {                                            /* leave.s / leave */
+                f.sp = 0;                                      /* leave empties the stack */
+                uint32_t npc = 0;
+                int h = eh_leave(vm, rt, &f, pc, in.target, &npc);
+                if (h < 0) { ok = 0; break; }
+                pc = npc;
+                continue;
             }
             case 0x2A:                                                         /* ret      */
                 if (f.sp > 0) ret = f.st[f.sp - 1];
@@ -763,7 +940,16 @@ static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_i
                 f.sp -= np + 1;
                 wet_ilv rv;
                 memset(&rv, 0, sizeof rv);
-                if (!run(vm, target, argv, np + 1, &rv)) { ok = 0; break; }
+                int rr = run(vm, target, argv, np + 1, &rv);
+                if (rr == 2) {
+                    uint32_t npc = pc;
+                    int h = eh_throw(vm, rt, &f, pc, vm->exc_value, &npc);
+                    if (h < 0) { ok = 0; break; }
+                    if (h == 0) { esc = vm->exc_value; ok = 3; break; }
+                    pc = npc;
+                    continue;
+                }
+                if (!rr) { ok = 0; break; }
                 if (strcmp(c.sig.ret, "void")) f.st[f.sp++] = rv;
                 break;
             }
@@ -787,7 +973,16 @@ static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_i
                 f.sp -= np;
                 wet_ilv rv;
                 memset(&rv, 0, sizeof rv);
-                if (!run(vm, ctor, argv, np + 1, &rv)) { ok = 0; break; }
+                int rr = run(vm, ctor, argv, np + 1, &rv);
+                if (rr == 2) {
+                    uint32_t npc = pc;
+                    int h = eh_throw(vm, rt, &f, pc, vm->exc_value, &npc);
+                    if (h < 0) { ok = 0; break; }
+                    if (h == 0) { esc = vm->exc_value; ok = 3; break; }
+                    pc = npc;
+                    continue;
+                }
+                if (!rr) { ok = 0; break; }
                 f.st[f.sp++] = ref_of(o);
                 break;
             }
@@ -949,10 +1144,6 @@ static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_i
                 arr->v[idx] = v;
                 break;
             }
-            case 0x7A:                                                         /* throw */
-                fail(vm, "throw: exception handling is not implemented yet");
-                ok = 0;
-                break;
             case 0x70: case 0x71: case 0x81: case 0xD0: case 0xC6:             /* cpobj ldobj stobj ldtoken mkrefany */
                 fail(vm, "value-type object operations (cpobj/ldobj/stobj/ldtoken) are not modelled");
                 ok = 0;
@@ -1006,6 +1197,15 @@ static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_i
                 /* Treated as a normal call: the result is the same, but a tail-recursive
                  * loop will hit the call-depth limit instead of running in constant stack. */
                 break;
+            case 0x1A: {                                                      /* rethrow  */
+                if (!f.has_cur_exc) { fail(vm, "rethrow outside a catch handler"); ok = 0; break; }
+                uint32_t npc = pc;
+                int h = eh_throw(vm, rt, &f, pc, f.cur_exc, &npc);
+                if (h < 0) { ok = 0; break; }
+                if (h == 0) { esc = f.cur_exc; ok = 3; break; }
+                pc = npc;
+                continue;
+            }
             case 0x16:                                                        /* constrained. */
                 fail(vm, "constrained. calls target value types, which are not modelled");
                 ok = 0;
@@ -1033,6 +1233,11 @@ static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_i
         fprintf(stderr, "[stop] method row=%u at il offset %u: %s\n", row, pc,
                 vm->error ? vm->error : "(no reason)");
     vm->depth--;
+    if (ok == 3) {
+        vm->exc_escaped = 1;
+        vm->exc_value = esc;
+        return 2;
+    }
     if (ok != 1 && ok != 2 && !vm->error) { fail(vm, "run failed"); return 0; }
     /* a body may also end by falling off the end; CIL requires ret, so treat that as an
      * error rather than inventing a value */

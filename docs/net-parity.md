@@ -384,3 +384,57 @@ thing:
 **Exception handling** is 7,747 of those bodies; managed pointers (`ldflda`, `ldelem`, `ind.*`)
 are next; `initobj`/`constrained.` are value-type storage, which needs real struct layout rather
 than the one-slot-per-field model this slice uses for references.
+
+## Sense B, eighth slice: exception handling, and 85% of bodies opcode-clean
+
+The previous section's work list was one thing at the top -- `throw` 4,876, `leave.s` 1,644,
+`endfinally` 1,227 -- so this slice is the exception machinery (ECMA-335 II.25.4.6 clauses,
+III.3.41 `leave`/`endfinally`):
+
+| piece | rule implemented |
+|---|---|
+| `leave` / `leave.s` | empties the evaluation stack, runs every finally the jump exits, cannot leave a finally handler |
+| `throw` | one unwind per frame: walk clauses innermost-first, run each exited finally, transfer to the first catch whose type admits the object |
+| `endfinally` | resumes the unwind; everything nested inside the region just left is marked finished, so a finally never runs twice |
+| `rethrow` | re-raises the object the current catch handler received |
+| faults | run on the throw path only, never on `leave` |
+| filters | **refused with a reason**: mscorlib 4.8 contains none, so implementing them would be untested code |
+
+A clause is marked once considered, which is what makes the outward walk terminate. An
+exception that leaves a frame is propagated to the caller's frame at the call instruction, so a
+`try` in the caller catches a `throw` in a callee.
+
+### The oracle is split, and the split is stated
+
+* **try/finally** is compared against the CLR running the same fixture IL:
+  `FinallyProbe` 5, `FinallyLoopProbe` 6, `NestedFinallyProbe` 133.
+* **throw/catch** has no CLR oracle and cannot have one: every exception type lives in
+  mscorlib, a one-image interpreter cannot construct one, and C# refuses to emit `throw` of
+  anything else (`CS0155`). That half lives in `hosted/fixtures/throw.il`, is assembled with
+  `ilasm`, and is checked against the ECMA rules instead: `ThrowProbe` 7 (a catch receives the
+  object) and `FinallyOnThrow` 103 (a finally runs during the unwind, then the outer catch).
+  The CLR refuses to run that assembly, by design.
+
+### The bug the nested probe caught
+
+`NestedFinallyProbe` printed **1332** where the CLR prints **133**. Resuming the handler search
+at the try's own start offset meant the search could see clauses *nested inside* the region just
+left, so the inner finally ran a second time after the outer one. The fix is to mark every
+clause contained in the exited region as finished for that unwind.
+
+### Coverage
+
+    bodies=25252 opcode_clean=21534 (85.28%) call_closed=15494 (61.36%) instructions=590346
+
+From 19.99% at the start of this session's WET work: 66.22% after the object model, 85.28% with
+EH. `call_closed` -- the stricter number, which also demands that every call target is an IL body
+in this image -- went 51.61% -> 61.36%.
+
+The remaining blocker ranking is now **managed pointers and value-type storage**, not control
+flow:
+
+    ldflda 827   ldtoken 788   initobj 541   ldelema 321   stind.i4 297
+    stind.ref 202   constrained. 201   ldind.i4 198   ldsflda 152   ldftn 152
+
+That is the next slice: an address (`&field`, `&elem`, `ldtoken` handles) as a first-class value,
+and real struct layout instead of one slot per field.

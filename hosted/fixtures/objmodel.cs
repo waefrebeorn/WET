@@ -175,3 +175,62 @@ public static class Probes
         return b.Sum();
     }
 }
+
+/* ---- exception handling ---------------------------------------------------------
+ * The two sources of truth here are different and that is deliberate:
+ *
+ *  - try/finally probes are compared against the CLR, which runs the same IL;
+ *  - throw/catch CANNOT be, because every exception type lives in mscorlib and this
+ *    interpreter loads one image -- a class derived from System.Exception needs a base
+ *    constructor in another assembly, and the C# compiler refuses to emit `throw` of
+ *    anything else. That half lives in hosted/fixtures/throw.il, assembled with ilasm, and
+ *    is checked against the ECMA-335 rules (II.25.4.6, III.3.41) instead of the CLR.
+ */
+public class Boom
+{
+    public int Code;
+    public Boom(int c) { Code = c; }
+}
+
+public static class Log
+{
+    public static int N;
+    public static void Add() { N = N + 1; }
+}
+
+public static class EhProbes
+{
+    /* leave out of a try runs the finally, then returns the try's value */
+    public static int FinallyProbe()
+    {
+        Log.N = 0;
+        try { Log.Add(); return 5; }
+        finally { Log.Add(); }
+    }
+
+    /* three iterations, one try/finally each: six increments */
+    public static int FinallyLoopProbe()
+    {
+        Log.N = 0;
+        for (int i = 0; i < 3; i++)
+        {
+            try { Log.Add(); }
+            finally { Log.Add(); }
+        }
+        return Log.N;
+    }
+
+    /* nested finallys run inner-first: the digits say which ran in what order */
+    public static int NestedFinallyProbe()
+    {
+        Log.N = 0;
+        try
+        {
+            try { Log.Add(); }
+            finally { Log.N = Log.N * 10 + 2; }
+            Log.Add();
+        }
+        finally { Log.N = Log.N * 10 + 3; }
+        return Log.N;
+    }
+}
