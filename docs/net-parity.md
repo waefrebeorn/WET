@@ -294,3 +294,24 @@ Implementation notes that matter for correctness:
   because `Math.Abs` exists three times in this type and picking by name alone silently runs
   the wrong one.
 
+## Coverage, not check counts
+
+A growing list of checks is not progress toward ".NET parity" -- it is a list of things this
+repo already knows how to do. The measurement that matters is how much of a real assembly the
+runtime can actually RUN, so `make dotnet-coverage` reports it and ranks what blocks the rest:
+
+    bodies=25252 runnable_without_object_model=5049 (19.99%) instructions=590346
+    blocking opcodes (bodies blocked), top 12:
+      ldfld       9033     newobj      7399     throw       4876     ldsfld      2146
+      callvirt    9030     ldstr       5620     stfld       4754     newarr      1674
+
+That number is the honest one: **one body in five** runs. And the ranking says where the next
+work is, in order, measured rather than guessed -- `ldfld`/`callvirt`/`newobj`/`stfld` are the
+object model, roughly 9,000 bodies each, and the interpreter has none of it. Adding more
+opcodes before an object model would move the percentage from 20% to maybe 22% and would not
+make a single real program run.
+
+The earlier slices are still worth having -- they are what makes this measurement possible at
+all -- but "210 checks, 0 failures" was a self-assessment. 19.99% is a fact about the
+counterpart.
+

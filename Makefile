@@ -75,6 +75,13 @@ build/test_wet_cil_stack$(EXE): hosted/wet_cil_stack_test.c wet_cil.c wet_sig.c 
 build/test_wet_ilvm$(EXE): hosted/wet_ilvm_test.c wet_ilvm.c wet_cil.c wet_sig.c wet_netmeta.c | build
 	$(CC) $(CFLAGS) -I. $^ $(LDLIBS) -o $@
 
+# Not a gate: the honest coverage measurement. Reports how many method bodies in a real
+# assembly the interpreter can run, and which opcodes block the rest.
+dotnet-coverage: | build
+	$(CC) $(CFLAGS) -I. tools/dotnet_coverage.c wet_ilvm.c wet_cil.c wet_sig.c wet_netmeta.c \
+	      $(LDLIBS) -o build/dotnet_coverage$(EXE)
+	./build/dotnet_coverage$(EXE)
+
 test check: $(TESTS)
 	./build/test_wet$(EXE)
 	./build/test_wet_lua$(EXE)
