@@ -1028,3 +1028,30 @@ Open, with the exact number: the generic comparer call site pushes one slot for 
 (`ArraySortHelper<T>.IntroSort` -> `InsertionSort`, rows 15170/15174). That is a value-type element
 loaded as a managed pointer and consumed by the prefix that follows, not a missing intrinsic: the
 next slice reads that instruction pair.
+
+### Addendum: the stack-shape refusal was a missing `pc = next`
+
+`callvirt 'Compare' needs 2 argument(s) plus a receiver but the stack holds 1 slot(s)` was not a
+stack bug in `ldelem`: `WET_OP_TRACE=15174` prints one line per instruction for a single method
+body, and it showed `il_0033 callvirt ... sp=3` immediately followed by `il_0033 callvirt ... sp=1` --
+the same instruction executed twice. The new comparer branches ended with `continue`, and inside that
+switch `continue` skips the `pc = next` that the loop's tail performs; the switch's `break` is what
+advances the pc. Both branches use `break` now. The trace facility is permanent
+(`WET_OP_TRACE=<MethodDef row>`, needs `WET_TRACE`), because a stack-shape refusal names the
+instruction that reports it, never the one that caused it.
+
+Two more exact answers came out of the same program: `Array.Sort(int[])` asks
+`Array.GetLowerBound`/`GetUpperBound` (row 770 body) before deciding the range is the whole array, so
+those are intrinsics over the array object (rank 1 only, refusing any other rank), and
+`StringComparer.Ordinal.Equals(x, y)` is the same ordinal comparison read for equality -- true when
+every code unit matches and the lengths agree.
+
+`hosted/progs/ordinal.cs` now matches the desktop CLR line for line: `1,3,5,7,9` / `3/7/19/42` /
+`-1` / `0` / `33` / `25` / `True`. The one sort that still refuses moved to `hosted/progs/sortcmp.cs`
+and names its real obstacle: `List<T>` declares `Sort(IComparer<T>)` and `Sort(Comparison<T>)`, both
+with one parameter, and a call that names `List<T>` through a generic instantiation carries a
+per-image signature token (`class#6<!0>` vs `class#1233<!0>`) that this resolver cannot compare
+across images -- the arity tie needs the parameter type resolved, not its row number.
+
+Measured: probes **93 agree / 0 differ / 0 known / 0 missing**; corpus
+**14 programs -> 10 same, 0 differ, 4 refused** (`dict.cs`, `queue.cs`, `sb.cs`, `sortcmp.cs`).

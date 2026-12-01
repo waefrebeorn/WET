@@ -2415,6 +2415,66 @@ static int i_comparer_default(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_i
     return 1;
 }
 
+/* Array bounds. `Array.Sort(int[])` asks GetLowerBound/GetUpperBound before it decides whether the
+ * range is the whole array, and a rank-1 array's answer is exact: lower 0, upper length-1. A rank
+ * above one is a layout this runtime does not model, so it refuses by name rather than answer 0 for
+ * a dimension it never read. */
+static int i_array_lowerbound(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)rt;
+    wobj *arr = n >= 2 ? obj_of(&a[0]) : NULL;
+    if (!arr || arr->kind != WOBJ_ARR) { fail(vm, "Array.GetLowerBound on a reference that is not an array"); return 0; }
+    int64_t dim = as_i(&a[1]);
+    if (arr->rank > 1 || dim != 0) {
+        fail(vm, "Array.GetLowerBound: only a one-dimensional array has a modelled bound");
+        return 0;
+    }
+    out->kind = ILV_I4;
+    out->i = 0;
+    out->d = 0;
+    return 1;
+}
+
+static int i_array_upperbound(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)rt;
+    wobj *arr = n >= 2 ? obj_of(&a[0]) : NULL;
+    if (!arr || arr->kind != WOBJ_ARR) { fail(vm, "Array.GetUpperBound on a reference that is not an array"); return 0; }
+    int64_t dim = as_i(&a[1]);
+    if (arr->rank > 1 || dim != 0) {
+        fail(vm, "Array.GetUpperBound: only a one-dimensional array has a modelled bound");
+        return 0;
+    }
+    out->kind = ILV_I4;
+    out->i = arr->n - 1;
+    out->d = 0;
+    return 1;
+}
+
+static int i_array_length(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)rt;
+    (void)n;
+    wobj *arr = obj_of(&a[0]);
+    if (!arr || arr->kind != WOBJ_ARR) { fail(vm, "Array.Length on a reference that is not an array"); return 0; }
+    out->kind = ILV_I4;
+    out->i = arr->n;
+    out->d = 0;
+    return 1;
+}
+
+static int i_array_getlength(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)rt;
+    wobj *arr = n >= 2 ? obj_of(&a[0]) : NULL;
+    if (!arr || arr->kind != WOBJ_ARR) { fail(vm, "Array.GetLength on a reference that is not an array"); return 0; }
+    if (arr->rank > 1) {
+        fail(vm, "Array.GetLength: only a one-dimensional array has a modelled length");
+        return 0;
+    }
+    if (as_i(&a[1]) != 0) { fail(vm, "Array.GetLength: dimension 0 is the only one this runtime has"); return 0; }
+    out->kind = ILV_I4;
+    out->i = arr->n;
+    out->d = 0;
+    return 1;
+}
+
 static const wet_intrin g_intrin[] = {
     {"<array>", "Get", 2, 1, i_arr_get, 0},
     {"<array>", "Get", 3, 1, i_arr_get, 0},
@@ -2468,6 +2528,10 @@ static const wet_intrin g_intrin[] = {
     {"System.Type", "IsAssignableFrom", 1, 1, i_type_isassignable, 1},
     {"System.String", "InternalUseRandomizedHashing", 0, 0, i_string_randhash, 1},
     {"System.Array", "TrySZSort", 4, 0, i_array_tryszsort, 0},
+    {"System.Array", "GetLowerBound", 1, 1, i_array_lowerbound, 1},
+    {"System.Array", "GetUpperBound", 1, 1, i_array_upperbound, 1},
+    {"System.Array", "get_Length", 0, 1, i_array_length, 1},
+    {"System.Array", "GetLength", 1, 1, i_array_getlength, 1},
     {"System.Runtime.Versioning.BinaryCompatibility", "get_TargetsAtLeast_Desktop_V4_5", 0, 0, i_true, 1},
     {"System.String", "CompareTo", 1, 0, i_str_compareto, 1},
     {"System.String", "CompareOrdinal", 2, 0, i_str_compareordinal, 1},
@@ -4138,7 +4202,13 @@ static int wellknown_static(wet_ilvm *vm, wet_rt *rt, uint32_t frow, wet_ilv *ou
     return 0;
 }
 
+static int g_op_row = -1;   /* WET_OP_TRACE: emit [op] for this MethodDef row only */
+
 static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_ilv *result) {
+    if (g_op_row == -1) {
+        const char *e = getenv("WET_OP_TRACE");
+        g_op_row = e && *e ? (int)strtol(e, NULL, 10) : 0;
+    }
     if (vm->depth >= CALLMAX) { fail(vm, "call depth exceeded"); return 0; }
     vm->depth++;
     wet_rt *rt = rt_get(vm);
@@ -4221,6 +4291,11 @@ static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_i
         if (sz <= 0) { fail(vm, "decode failure"); ok = 0; break; }
         uint32_t next = pc + (uint32_t)sz;
         uint8_t op = in.op;
+        /* Per-instruction stack trace for ONE method body: `WET_OP_TRACE=<MethodDef row>`.
+         * A stack-shape refusal names the instruction that reports it, not the one that caused
+         * it; this is how the cause is read instead of guessed. */
+        if (trace_on() && g_op_row == (int)row)
+            fprintf(stderr, "[op] il_%04X %02X sp=%d\n", pc, op, f.sp);
 
 #define NEED(n) do { if (f.sp < (n)) { fail(vm, "stack underflow"); ok = 0; break; } } while (0)
         if (in.prefix == 0) {
@@ -4873,13 +4948,26 @@ static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_i
                         }
                         f.sp -= np + 1;
                         push_i4(&f, vx < vy ? -1 : (vx > vy ? 1 : 0));
-                        continue;
+                        break;   /* break, not continue: `continue` skips `pc = next` and the
+                                  * call is executed a second time with its arguments already
+                                  * popped -- which is exactly what "too few arguments" reported */
                     }
                     fail(vm, "the primitive comparer has no body for anything but Compare(x, y)");
                     ok = 0;
                     break;
                 }
                 if (o->kind == WOBJ_CMP) {
+                    /* Ordinal equality is the same comparison read for its answer, and it is exact
+                     * (equal code units, equal length), so it is answered rather than refused. */
+                    if (np == 2 && strstr(c.name, "Equals")) {
+                        wet_ilv eargs[2] = { f.st[f.sp - 2], f.st[f.sp - 1] };
+                        wet_ilv eout;
+                        memset(&eout, 0, sizeof eout);
+                        if (!ordinal_diff(vm, eargs, 2, &eout)) { ok = 0; break; }
+                        f.sp -= np + 1;
+                        push_i4(&f, eout.i == 0 ? 1 : 0);
+                        break;
+                    }
                     if (np == 2 && strstr(c.name, "Compare")) {
                         int rz2;
                         wet_ilv cargs[2] = { f.st[f.sp - 2], f.st[f.sp - 1] };
@@ -4889,7 +4977,7 @@ static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_i
                         rz2 = (int)cout.i;
                         f.sp -= np + 1;
                         push_i4(&f, rz2);
-                        continue;
+                        break;   /* same rule: the switch's break advances pc */
                     }
                     char cmsg[256];
                     snprintf(cmsg, sizeof cmsg,
