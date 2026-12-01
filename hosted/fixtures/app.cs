@@ -168,6 +168,12 @@ static class Program
         Console.WriteLine("abs=" + Math.Abs(-7).ToString() + " max=" + Math.Max(3, 9).ToString()
                           + " min=" + Math.Min(-2, 5).ToString());
 
+        /* String.Format runs mscorlib's FormatHelper into a StringBuilder, which this
+         * interpreter cannot lay out -- the call used to LOOP there. The grammar is
+         * implemented directly (see the intrinsic table), so these are the CLR's answers. */
+        Console.WriteLine(string.Format("fmt={0}-{1}-{2}", 1, "two", 3.5));
+        Console.WriteLine(string.Format("{{esc}} {0}", true));
+
         double d = 1.0 / 3.0;
         Console.WriteLine("third=" + d.ToString());
         // the overloads whose arguments share one ILV_I4 slot: bool and char must print as

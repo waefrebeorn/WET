@@ -651,7 +651,7 @@ Two defects came out of testing them:
 
 ### What running another image's IL exposed
 
-Making mscorlib executable turned four defects from invisible into measurable, and each one is
+Making mscorlib executable turned six defects from invisible into measurable, and each one is
 stated here with what it did:
 
 - **A refusal read as a hang.** `String.Format` reaches `StringBuilder`, whose object this
@@ -675,6 +675,28 @@ stated here with what it did:
   `type_row == 0`; a string that arrived through a typed parameter carries its declared row and
   fell through to dispatch, which found the native property and refused. The path now checks the
   object's kind, which is what "this is a string" actually means.
+
+- **"Escaped" was a truthy value, so an escaping exception re-ran its own instruction.** The
+  eval loop was `while (pc < code_size && ok)`, and `ok == 3` means *this exception left the
+  frame*. Three is truthy, so instead of the frame ending, the loop decoded the SAME pc again --
+  after the call had already popped its arguments. The visible symptom was
+  `REFUSED: call with too few arguments on the stack` when a callee threw and its caller
+  caught: the throw never left the callee. `String.Format`'s immovable loop, the fixture
+  harness running out of instruction budget, and the argument-count refusal were one defect
+  wearing three costumes; the loop is `ok == 1` now, and a raise across a frame boundary is
+  what the CLI says it is. Related: `vm->exc_escaped` latched when a frame escaped, so a
+  program whose catch clause *ran* still reported `UNHANDLED` at exit; entering a catch clears
+  it.
+- **An interface member refused at resolution.** `using (Res r = new Res(9))` compiles
+  `callvirt instance void [mscorlib]System.IDisposable::Dispose()`. The interface's `Dispose`
+  has no body -- that is what an interface member is -- so `find_in_image` produced "is declared
+  native ... there is no IL to run" and resolution refused. The body it needs is the
+  *receiver's*, so a **bodyless instance method** now resolves to "dispatch by name on the
+  runtime type" instead; a bodyless **static** one (`Math.Sqrt`) keeps the exact refusal,
+  because there it is true. Measured: `FlowProbes.UsingProbe` was `ERR`, the CLR says `10`, and
+  it says `10` here too. Worth stating plainly: that probe had been *agreeing* in the matrix
+  while both sides errored, which is what a "88/88 agree" number can conceal and why the CLR
+  side is run rather than trusted.
 
 ### Calling into another image executes that image's IL. Creating its objects does not.
 

@@ -94,3 +94,4 @@ own WideProbes PrimToStringProbe
 own WideProbes NullCatchProbe
 own WideProbes DivZeroProbe
 own WideProbes NullArrayProbe
+own WideProbes FormatProbe

@@ -461,6 +461,8 @@ static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_i
 
 /* Defined with the boxed-primitive helpers below; the string intrinsics need it first. */
 static int intrin_raise(wet_ilvm *vm, wet_rt *rt, const char *name);
+/* Defined with the object intrinsics below; Format needs it for each argument. */
+static int i_obj_tostring(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out);
 
 static int is_str(const wet_ilv *v) {
     wobj *o = obj_of(v);
@@ -507,6 +509,102 @@ static int i_str_chars(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out
     out->kind = ILV_I4;
     out->i = s->v[idx].i;
     return 1;
+}
+
+/* ---- String.Format ----------------------------------------------------------------
+ * The CLR's Format runs mscorlib's FormatHelper into a StringBuilderCache, and this
+ * interpreter cannot lay out a framework object: calling it used to reach StringBuilder's
+ * constructor and then loop (see "Creating its objects does not"). The formatting grammar
+ * itself is small and pinned down by ECMA-335 and the BCL docs, so it is implemented here:
+ *
+ *   {{  }}      a literal brace
+ *   {n}         argument n's own ToString
+ *   {n,width}   REFUSED: alignment is a padding decision that depends on the formatter
+ *   {n:spec}    REFUSED: a format specifier is culture- and type-dependent
+ *   {n,,} or an index past the arguments  RAISES FormatException, as the CLR does
+ *
+ * Refusing the two extended forms rather than approximating them is the same rule the
+ * culture-dependent case mapping follows: an answer the CLR would disagree with is worse
+ * than a refusal that says what is missing.
+ */
+static int i_str_format(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    if (n < 1 || !is_str(&a[0])) return intrin_raise(vm, rt, "System.ArgumentNullException");
+    const wobj *f = obj_of(&a[0]);
+    wet_ilv *args = a + 1;
+    int nargs = n - 1;
+    /* Format(fmt, params object[]) arrives as ONE argument that is an array. */
+    if (nargs == 1 && args[0].kind == ILV_REF) {
+        wobj *arr = obj_of(&args[0]);
+        if (arr && arr->kind == WOBJ_ARR) { args = arr->v; nargs = arr->n; }
+    }
+    size_t cap = (size_t)f->n + 64, len = 0;
+    int64_t *u = (int64_t *)malloc(cap * sizeof *u);
+    if (!u) { fail(vm, "out of memory"); return 0; }
+    int rc = 1;
+    for (int32_t i = 0; i < f->n && rc == 1; i++) {
+        int64_t c = f->v[i].i;
+        if (c == '{') {
+            if (i + 1 < f->n && f->v[i + 1].i == '{') { i++; goto emit; }
+            int32_t j = i + 1;
+            int64_t idx = 0;
+            int digits = 0;
+            while (j < f->n && f->v[j].i >= '0' && f->v[j].i <= '9') {
+                idx = idx * 10 + (f->v[j].i - '0');
+                if (++digits > 6) break;
+                j++;
+            }
+            /* The CLR raises FormatException for a malformed pattern, so a C# catch clause
+             * sees it: refusing here would stop a program that handles its own bad input. */
+            if (!digits) { rc = intrin_raise(vm, rt, "System.FormatException"); break; }
+            if (j < f->n && f->v[j].i == ',') {
+                fail(vm, "String.Format: an alignment field ('{n,width}') is not implemented: the "
+                         "CLR pads by a formatter's width, and this interpreter refuses rather "
+                         "than guess the padding");
+                rc = 0; break;
+            }
+            if (j < f->n && f->v[j].i == ':') {
+                fail(vm, "String.Format: a format specifier ('{n:spec}') is not implemented: it is "
+                         "type- and culture-dependent, and this interpreter refuses rather than "
+                         "guess it");
+                rc = 0; break;
+            }
+            if (j >= f->n || f->v[j].i != '}') { rc = intrin_raise(vm, rt, "System.FormatException"); break; }
+            if (idx >= nargs) { rc = intrin_raise(vm, rt, "System.FormatException"); break; }
+            wet_ilv one = args[idx], text;
+            int tr = i_obj_tostring(vm, rt, &one, 1, &text);
+            if (tr != 1) { rc = tr ? tr : 0; break; }
+            const wobj *s = obj_of(&text);
+            if (!s || s->kind != WOBJ_STR) { rc = tr; break; }
+            if (len + (size_t)s->n + 1 > cap) {
+                size_t nc = cap * 2 + (size_t)s->n;
+                int64_t *nu = (int64_t *)realloc(u, nc * sizeof *nu);
+                if (!nu) { free(u); fail(vm, "out of memory"); return 0; }
+                u = nu; cap = nc;
+            }
+            for (int32_t k = 0; k < s->n; k++) u[len++] = s->v[k].i & 0xFFFF;
+            i = j;
+            continue;
+        }
+        if (c == '}') {
+            if (i + 1 < f->n && f->v[i + 1].i == '}') { i++; goto emit; }
+            rc = intrin_raise(vm, rt, "System.FormatException"); break;
+        }
+    emit:
+        if (len + 2 > cap) {
+            size_t nc = cap * 2;
+            int64_t *nu = (int64_t *)realloc(u, nc * sizeof *nu);
+            if (!nu) { free(u); fail(vm, "out of memory"); return 0; }
+            u = nu; cap = nc;
+        }
+        u[len++] = c;
+    }
+    if (rc == 1) {
+        if (len > STR_MAX) { free(u); fail(vm, "String.Format result longer than the intrinsic buffer"); return 0; }
+        *out = mk_str(vm, rt, u, (int)len);
+        rc = (*out).kind == ILV_REF && obj_of(out) ? 1 : 0;
+    }
+    free(u);
+    return rc;
 }
 
 /* String.Concat(string, string): a new string, because the CLI's strings are immutable and a
@@ -1078,6 +1176,9 @@ static int i_init_array(wet_ilvm *vm, wet_rt *rt, wet_ilv *argv, int nargs, wet_
 static const wet_intrin g_intrin[] = {
     {"System.String", "get_Length", 0, 1, i_str_length},
     {"System.String", "get_Chars", 1, 1, i_str_chars},
+    {"System.String", "Format", 2, 0, i_str_format},
+    {"System.String", "Format", 3, 0, i_str_format},
+    {"System.String", "Format", 4, 0, i_str_format},
     {"System.String", "Concat", 1, 0, i_str_concat_n},
     {"System.String", "Concat", 2, 0, i_str_concat_n},
     {"System.String", "Concat", 3, 0, i_str_concat_n},
@@ -1176,7 +1277,7 @@ static int img_switch(wet_ilvm *vm, int idx) {
  * signature. Returns 1 and fills owner/row when both are found there. */
 static int find_in_image(wet_ilvm *vm, int idx, const char *ns, const char *name,
                          const char *mname, const wet_sig_method *sig, uint32_t *owner,
-                         uint32_t *row, char *why, size_t whycap) {
+                         uint32_t *row, char *why, size_t whycap, int *bodyless_inst) {
     if (idx == vm->cur || idx < 0 || idx >= vm->nimg) return 0;
     int save = vm->cur;
     vm->img[save].rt = vm->rt;
@@ -1212,6 +1313,12 @@ static int find_in_image(wet_ilvm *vm, int idx, const char *ns, const char *name
                                  "%s%s%s.%s is declared native (InternalCall/abstract) in image "
                                  "%d: there is no IL to run", ns, ns[0] ? "." : "", name, mname,
                                  idx);
+                    /* An INSTANCE method with no body is how an interface member looks. The
+                     * body, if any, is on the receiver's own type, so this is not a dead end:
+                     * the caller dispatches by name and the runtime type answers (or does not,
+                     * and says so). A STATIC one with no body is InternalCall and really has no
+                     * IL anywhere -- Math.Sqrt -- so it stays a refusal. */
+                    if (bodyless_inst && (sg.cc & 0x20)) *bodyless_inst = 1;
                     continue;
                 }
                 *owner = ts[i].row;
@@ -1384,6 +1491,7 @@ static int resolve_call(wet_ilvm *vm, wet_rt *rt, uint32_t token, call_t *out) {
         }
         memcpy(out->name, nm, sizeof out->name);
         char why[160];                    /* why the name was found but not usable */
+        int bodyless_inst = 0;            /* the bodyless match was an interface member */
         why[0] = 0;
         if (((class_tok >> 24) & 0xFF) == 0x02) out->owner = class_tok & 0x00FFFFFFu;
         const uint8_t *blob = NULL;
@@ -1436,7 +1544,7 @@ static int resolve_call(wet_ilvm *vm, wet_rt *rt, uint32_t token, call_t *out) {
                 for (int k = 0; k < vm->nimg; k++) {
                     uint32_t owner = 0, row = 0;
                     if (!find_in_image(vm, k, tns, tnm, nm, &out->sig, &owner, &row, why,
-                                       sizeof why)) continue;
+                                       sizeof why, &bodyless_inst)) continue;
                     out->owner = owner;
                     out->row = row;
                     out->img = k;
@@ -1454,6 +1562,19 @@ static int resolve_call(wet_ilvm *vm, wet_rt *rt, uint32_t token, call_t *out) {
          * A refusal that names the actual obstacle is the only useful answer. */
         if (trace) fprintf(stderr, "[resolve]   unresolved: parent kind 0x%02X owner=%u row=%u intrin=%d\n",
                            (unsigned)((class_tok >> 24) & 0xFF), out->owner, out->row, out->intrin);
+        if (bodyless_inst) {
+            /* An interface member: the implementation is the receiver's, so let the call site
+             * dispatch by name and signature on the runtime type. This is what `using` does --
+             * `callvirt instance void IDisposable::Dispose()` -- and refusing it at resolution
+             * time made every `using` statement in the fixture unrunnable, with a message about
+             * a method this interpreter does not have to run in the first place. */
+            out->intrin = 0;
+            out->owner = 0;
+            out->row = 0;
+            out->img = vm->cur;
+            if (trace) fprintf(stderr, "[resolve]   interface member: dispatch by name at the call\n");
+            return 1;
+        }
         if (why[0]) { fail(vm, why); return 0; }
         /* A `.ctor` on a TypeSpec parent is allowed through: `newobj Func<int,int>::.ctor` names
          * a generic instantiation, and the delegate construction is modelled, so the refusal
@@ -1556,7 +1677,7 @@ static int dispatch_once(wet_ilvm *vm, wet_rt *rt, const call_t *c, uint32_t rty
                     if (k == vm->cur) continue;
                     uint32_t owner = 0, r = 0;
                     if (!find_in_image(vm, k, tns, tnm, c->name, &c->sig, &owner, &r,
-                                       NULL, 0)) continue;
+                                       NULL, 0, NULL)) continue;
                     if (trace)
                         fprintf(stderr, "[dispatch]   inherited from image %d '%s.%s'\n", k, tns,
                                 tnm);
@@ -1813,6 +1934,10 @@ static int eh_advance(wet_ilvm *vm, wet_rt *rt, frame *f, uint32_t *pc) {
             f->cur_exc = f->uw_exc;
             f->has_cur_exc = 1;
             f->uw_active = 0;
+            /* The exception is no longer in flight: a frame ESCAPED with it (that is what set
+             * this flag), and this catch is where it stops. Leaving the flag set made a program
+             * whose catch ran look unhandled at exit. */
+            vm->exc_escaped = 0;
             memset(f->eh_done, 0, sizeof f->eh_done);
             *pc = c->handler_off;
             return 1;
@@ -2029,7 +2154,12 @@ static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_i
     int have_ret = 0;
     int ok = 1;
 
-    while (pc < body.code_size && ok) {
+    /* `ok == 1`, not `ok`: 3 means "this exception left the frame", and as a truthy value it
+     * kept the loop running at the SAME pc -- the instruction was re-executed after its call
+     * had already popped the arguments, which is what "call with too few arguments on the
+     * stack" was reporting, and what turned every unhandled raise into a loop (String.Format,
+     * the fixture harness, cstack-shaped programs). Escaping has to be a loop exit. */
+    while (pc < body.code_size && ok == 1) {
         if (--vm->budget <= 0) { fail(vm, "instruction budget exhausted"); ok = 0; break; }
         wet_cil_ins in;
         int sz = wet_cil_decode(vm->buf, vm->len, &body, pc, &in);
@@ -2081,9 +2211,12 @@ static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_i
             case 0x28: {                                                       /* call     */
                 wet_ilv rv;
                 int rr = do_call(vm, &f, in.token, &rv);
+                if (trace_on()) fprintf(stderr, "[call] row=%u il_%04X tok=%u rr=%d sp=%d\n", row, pc,
+                                        in.token, rr, f.sp);
                 if (rr == 2) {                                  /* the callee threw out */
                     uint32_t npc = pc;
                     int h = eh_throw(vm, rt, &f, pc, vm->exc_value, &npc);
+                    if (trace_on()) fprintf(stderr, "[call]   eh -> h=%d npc=%u\n", h, npc);
                     if (h < 0) { ok = 0; break; }
                     if (h == 0) { esc = vm->exc_value; ok = 3; break; }
                     pc = npc;
@@ -3205,6 +3338,7 @@ static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_i
                 vm->error ? vm->error : "(no reason)");
     vm->depth--;
     if (ok == 3) {
+        if (trace_on()) fprintf(stderr, "[esc] row=%u at il_%04X depth=%d\n", row, pc, vm->depth);
         vm->exc_escaped = 1;
         vm->exc_value = esc;
         return 2;

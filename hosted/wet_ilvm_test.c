@@ -123,9 +123,13 @@ int main(int argc, char **argv) {
         wet_ilv got;
         memset(&got, 0, sizeof got);
         int calln = t->nargs;
-        if (!wet_ilvm_call(&vm, row, t->args, calln, &got)) {
+        /* run() answers 1 for a value, 2 for an exception that left the method, 0 for a
+         * refusal. Only 1 is a value: counting 2 as "ran" is how a method that threw got
+         * compared against the CLR's number and passed. */
+        int rr = wet_ilvm_call(&vm, row, t->args, calln, &got);
+        if (rr != 1) {
             printf("  (skip) %s.%s: %s\n", t->type_name, t->method,
-                   vm.error ? vm.error : "failed");
+                   vm.error ? vm.error : (rr == 2 ? "an exception left the method" : "failed"));
             unsupported++;
             vm.error = NULL;
             vm.depth = 0;
@@ -172,7 +176,13 @@ int main(int argc, char **argv) {
             vm.error = NULL;
             vm.depth = 0;
             int r = wet_ilvm_call(&vm, row, &a, 1, &got);
-            ck(!r || got.kind != ILV_VOID, "an object-model method returns or refuses, never invents");
+            /* A success must carry a value of the method's return type. Anything else --
+             * refusal, or an exception that left the frame -- is a refusal and satisfies the
+             * rule; a successful VOID here is an invented answer and must not. */
+            if (r == 1 && got.kind == ILV_VOID)
+                printf("  (invented) row %u returned a VOID as success\n", row);
+            ck(r != 1 || got.kind != ILV_VOID,
+               "an object-model method returns or refuses, never invents");
         } else {
             ck(1, "no String.Concat to test the refusal path");
         }

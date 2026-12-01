@@ -42,8 +42,18 @@ foreach ($line in Get-Content $Manifest) {
 """
 
 
+# A matrix that can hang is worse than one that fails: an interpreter defect that loops used to
+# stall this whole run with no output at all (FormatProbe, before it was implemented), and the
+# probe that hung could not even be named. Each side now gets a wall clock, and a timeout is
+# reported per probe like any other difference.
+PROBE_TIMEOUT = int(os.environ.get("PROBE_TIMEOUT", "60"))
+
+
 def run(cmd, **kw):
-    r = subprocess.run(cmd, capture_output=True, text=True, **kw)
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=PROBE_TIMEOUT * 4, **kw)
+    except subprocess.TimeoutExpired:
+        sys.exit("timed out after %d s: %s" % (PROBE_TIMEOUT * 4, " ".join(cmd)))
     if r.returncode not in (0, 1):
         sys.exit("command failed (%d): %s\n%s" % (r.returncode, " ".join(cmd), r.stderr[-2000:]))
     return r.stdout
@@ -74,7 +84,30 @@ def main(argv):
     with open(ps, "w") as f:
         f.write(CLR_PS)
 
-    ours = parse(run([runner, fixture, MSLIB, MANIFEST]))
+    # The runner takes the whole manifest at once, which is fast but cannot say WHICH probe hung.
+    # So a timeout is retried probe by probe, with the slow one named: a matrix that reports
+    # "timed out" and nothing else is how a hang hides.
+    try:
+        ours = parse(run([runner, fixture, MSLIB, MANIFEST]))
+    except SystemExit as e:
+        if "timed out" not in str(e):
+            raise
+        print("the interpreter run timed out; retrying probe by probe to name it")
+        ours = {}
+        for line in open(MANIFEST):
+            line = line.strip()
+            if not line or line.startswith("#") or len(line.split()) < 3:
+                continue
+            name = ".".join(line.split()[1:3])
+            one = os.path.join(tempfile.mkdtemp(prefix="wet-one-"), "one.txt")
+            with open(one, "w") as f:
+                f.write(line + "\n")
+            try:
+                r = subprocess.run([runner, fixture, MSLIB, one], capture_output=True, text=True,
+                                   timeout=PROBE_TIMEOUT)
+                ours.update(parse(r.stdout))
+            except subprocess.TimeoutExpired:
+                ours[name] = "ERR:TIMEOUT after %d s (the interpreter did not finish)" % PROBE_TIMEOUT
     clr = parse(run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", ps,
                      "-Assembly", fixture, "-Manifest", MANIFEST]))
 

@@ -921,6 +921,26 @@ public static class WideProbes
 
     /* a direct call, no box: `(12345).ToString()` is `call instance string
      * System.Int32::ToString()`, a MemberRef on an external type */
+    /* String.Format. The CLR runs this through mscorlib's FormatHelper into a
+     * StringBuilder, and this interpreter used to LOOP there (it cannot lay out a
+     * framework object). The grammar is implemented directly instead; this probe pins
+     * the parts the CLR and this implementation agree on, as a number. */
+    public static int FormatProbe()
+    {
+        string a = string.Format("x{0}y{1}z", 5, "q");       /* x5yqz   */
+        string b = string.Format("{{a}} {0}", 9);            /* {a} 9   */
+        string c = string.Format("{1}{0}", "b", "a");        /* ab      */
+        string d = string.Format("{0}", 3.5);                /* 3.5     */
+        string e = string.Format("{0}{0}{0}", "z");          /* zzz     */
+        int n = a.Length + b.Length + c.Length + d.Length + e.Length;
+        int bad = 0;
+        try { string.Format("{2}", 1); }                     /* past the args */
+        catch (System.FormatException) { bad += 1; }
+        try { string.Format("{x}", 1); }                     /* not an index */
+        catch (System.FormatException) { bad += 2; }
+        return n * 10 + bad;
+    }
+
     public static int IntToStringProbe()
     {
         int v = 12345;
