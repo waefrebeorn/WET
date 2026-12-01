@@ -1512,3 +1512,34 @@ than its own exponent.
 
 Measured: corpus **27 same / 0 differ / 0 refused**, probes **98 agree / 0 differ**, all nine unit
 suites 0 failed.
+
+## An array IS the collection interfaces, and a List's contents are its fields
+
+Growing the corpus past 27 was the only way to find the next refusal, and it found two kinds.
+
+**A single-dimension array implements the collection interfaces of its element type** (ECMA I.8.7.1,
+what the CLR calls SZArrayHelper). `List<T>.InsertRange` asks `collection as ICollection<T>` and
+then uses `Count`, the indexer and `CopyTo`; answering the cast and then failing the first call
+would have been a half-answer, so the array answers all four: Count is its length, the indexer is a
+slot, CopyTo copies slots, IsReadOnly is true. The cast target's type argument is the array's own
+element type -- when the argument is a generic parameter with no binding in flight, a reference
+array answers yes and anything else refuses, because a reference array can only have come from the
+same instantiation.
+
+**The generic-instance form byte belongs to `decode_type_arg`, not to its callers.** Skipping the
+`0x11|0x12` by hand before calling it made the parser read `0x93` as a field type, which the switch
+does not know, so the class of `ICollection<!0>` decoded to nothing while the same blob printed a
+perfect name through `type_name_of_token`. One decoder, one place to read the form byte.
+
+**`String.Join(string, IEnumerable<string>)` gets a List, not an array.** The contents are fields:
+`_items` and `_size`, at slot numbers counted over the INSTANCE fields only -- `_defaultCapacity`
+and `_emptyArray` are static and take no slot, which is why reading field-list order put `_items`
+at 1 and found a null. A type that is not a List<T> still refuses by name.
+
+Two gaps are now named rather than hidden: `decimal` (`.NET Framework` implements + - * / as
+internal calls, so `op_Addition` has no body to run) and culture-sensitive string comparison
+(`String.Compare` reaches CompareInfo through `Thread.CurrentThread`, which this runtime has no model
+of). Both are in the corpus as refusals, which is where work comes from.
+
+Measured: corpus **29 programs: 28 same, 0 differ, 1 refused** (`decimal.cs`), probes **98/98**, all
+nine unit suites 0 failed.

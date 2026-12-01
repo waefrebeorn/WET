@@ -1314,21 +1314,70 @@ static int i_str_split(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out
     return 1;
 }
 
+/* A List<T> arrives at String.Join(IEnumerable<string>) as an object with its own fields. Rather
+ * than materialise an enumerator for it, read the two fields that ARE its contents: `_items` and
+ * `_size`. Slot order is declaration order, which is how every object in this runtime is laid out.
+ * A type that is not a List<T> answers 0, and the caller refuses by name. */
+static int list_items(wet_ilvm *vm, wobj *o, wobj **items, int32_t *count) {
+    if (!o || o->kind != WOBJ_OBJ || !o->type_row) return 0;
+    int save = vm->cur;
+    if ((int)o->img != save) {
+        vm->img[save].rt = vm->rt;
+        if (!img_switch(vm, (int)o->img)) return 0;
+    }
+    wet_netmeta_type t;
+    wet_netmeta_field flds[64];
+    int nf = 0;
+    if (wet_netmeta_type_row(vm->buf, vm->len, o->type_row, &t))
+        nf = wet_netmeta_fields(vm->buf, vm->len, &t, flds, 64);
+    int it = -1, sz = -1, slot = 0;
+    for (int i = 0; i < nf; i++) {
+        /* Slot order is the order of the INSTANCE fields: `_defaultCapacity` and `_emptyArray`
+         * are static and take no slot in an object. */
+        if (flds[i].flags & 0x0010) continue;
+        if (!strcmp(flds[i].name, "_items")) it = slot;
+        else if (!strcmp(flds[i].name, "_size")) sz = slot;
+        slot++;
+    }
+    if ((int)o->img != save) {
+        vm->img[o->img].rt = vm->rt;
+        img_switch(vm, save);
+    }
+    if (it < 0 || sz < 0 || it >= o->n || sz >= o->n) return 0;
+    wobj *a = obj_of(&o->v[it]);
+    if (!a || a->kind != WOBJ_ARR) return 0;
+    int32_t cnt = (int32_t)as_i(&o->v[sz]);
+    if (cnt < 0 || cnt > a->n) return 0;
+    *items = a;
+    *count = cnt;
+    return 1;
+}
+
 /* String.Join(string, string[]): the separator overload a program actually calls. Join(sep,
  * params object[]) would need each element's ToString, so it is refused by name. */
 static int i_str_join(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     if (n < 2 || !is_str(&a[0])) { fail(vm, "NullReferenceException (String.Join on a null separator)"); return 0; }
     const wobj *sep = obj_of(&a[0]);
-    const wobj *arr = obj_of(&a[1]);
+    wobj *arr = obj_of(&a[1]);
+    int32_t cnt = arr && arr->kind == WOBJ_ARR ? arr->n : 0;
     if (!arr || arr->kind != WOBJ_ARR) {
-        fail(vm, "String.Join without an array: this intrinsic implements Join(string, string[]) only");
-        return 0;
+        wobj *items = NULL;
+        if (!list_items(vm, arr, &items, &cnt)) {
+            char wj[220];
+            snprintf(wj, sizeof wj, "String.Join over something that is neither an array nor a "
+                                    "List<T> (kind=%d row=%u img=%u n=%d)",
+                     arr ? (int)arr->kind : -1, arr ? (unsigned)arr->type_row : 0,
+                     arr ? (unsigned)arr->img : 0, arr ? (int)arr->n : 0);
+            fail(vm, wj);
+            return 0;
+        }
+        arr = items;
     }
     size_t cap = (size_t)sep->n + 16, len = 0;
     int64_t *u = (int64_t *)malloc(cap * sizeof *u);
     if (!u) { fail(vm, "out of memory"); return 0; }
     int ok = 1;
-    for (int32_t i = 0; i < arr->n && ok; i++) {
+    for (int32_t i = 0; i < cnt && ok; i++) {
         if (i > 0) {
             if (len + (size_t)sep->n + 1 > cap) {
                 size_t nc = cap * 2 + (size_t)sep->n;
@@ -2438,6 +2487,7 @@ static int fmt_prim(wet_ilvm *vm, wet_rt *rt, int pri, wet_ilv v, wet_ilv *out) 
  * invariant formatting for them would be right for an invariant process and wrong for the en-US
  * one the differential gate compares against -- for `{0:C2}` that is "$12.50" against "¤12.50".
  */
+
 
 
 /* ---- the ambient culture -------------------------------------------------------------
@@ -4722,6 +4772,7 @@ static uint32_t decode_type_arg(wet_ilvm *vm, const uint8_t *tb, size_t tn, size
     case 0x02: case 0x03: case 0x04: case 0x05: case 0x06: case 0x07: case 0x08: case 0x09:
     case 0x0A: case 0x0B: case 0x0C: case 0x0D: case 0x0E: case 0x18: case 0x19: case 0x1C:
         return 0xFF000000u | e;
+
     case 0x11: case 0x12: {
         uint32_t coded = 0;
         if (!rd_cu(tb, tn, o, &coded)) return 0;
@@ -5102,6 +5153,75 @@ static int type_name_of_token(wet_ilvm *vm, uint32_t tok, char *out, size_t cap)
     }
     return 0;
 }
+
+/* The kind of slot an array of this element type occupies: -1 when this runtime cannot say, which
+ * is a refusal and never a guess. `string[]` and `object[]` are the same kind of array by
+ * covariance; `int[]` is not. */
+static int elem_kind_of(wet_ilvm *vm, uint32_t et) {
+    if ((et >> 24) == 0xFFu) {
+        switch (et & 0xFF) {
+        case 0x0E: case 0x1C: case 0x12: case 0x11: case 0x0F: case 0x10: case 0x0D:
+            return ILV_REF;             /* string, object, class/valuetype handle, array, typedref */
+        case 0x08: case 0x04: case 0x02: case 0x05: case 0x06: case 0x07: case 0x0C:
+            return ILV_I4;
+        case 0x09: case 0x0A:
+            return ILV_I8;
+        case 0x0B:
+            return ILV_R8;
+        }
+        return -1;
+    }
+    char n[2 * WET_NET_NAME_MAX + 2];
+    if (!type_name_of_token(vm, et, n, sizeof n)) return -1;
+    if (!strcmp(n, "System.Object") || !strcmp(n, "System.String")) return ILV_REF;
+    if (!strcmp(n, "System.Int32") || !strcmp(n, "System.Boolean") || !strcmp(n, "System.Char") ||
+        !strcmp(n, "System.Byte") || !strcmp(n, "System.SByte") || !strcmp(n, "System.Int16") ||
+        !strcmp(n, "System.UInt16"))
+        return ILV_I4;
+    if (!strcmp(n, "System.Int64") || !strcmp(n, "System.UInt64")) return ILV_I8;
+    if (!strcmp(n, "System.Double") || !strcmp(n, "System.Single")) return ILV_R8;
+    return -1;
+}
+
+/* A single-dimension zero-based array implements the generic collection interfaces OF ITS ELEMENT
+ * TYPE (ECMA I.8.7.1) and the non-generic ones erased. `Array.Reverse` and `List<T>.AddRange`
+ * both ask for that; answering by element type is the whole rule, and a mismatch is a refusal. */
+static int array_fits_iface(wet_ilvm *vm, const char *iname, uint32_t arg, int have_arg,
+                            wet_ilv_kind ek, int varidx) {
+    if (!strcmp(iname, "System.Collections.IList") || !strcmp(iname, "System.Collections.ICollection") ||
+        !strcmp(iname, "System.Collections.IEnumerable"))
+        return -1;                                  /* erased: fits any element type */
+    static const char *const gen[] = { "System.Collections.Generic.ICollection`1",
+                                       "System.Collections.Generic.IList`1",
+                                       "System.Collections.Generic.IEnumerable`1",
+                                       "System.Collections.Generic.IReadOnlyCollection`1",
+                                       "System.Collections.Generic.IReadOnlyList`1" };
+    int known = 0;
+    for (size_t i = 0; i < sizeof gen / sizeof gen[0]; i++)
+        if (!strcmp(iname, gen[i])) known = 1;
+    if (!known) return 0;
+    if (!have_arg) {
+        /* The argument is a generic parameter with no binding in flight. Inside a generic type,
+         * `T[]` is cast to `ICollection<T>` where T is the array's OWN element type, so a
+         * reference array answers yes and anything else cannot be answered here. */
+        return ek == ILV_REF ? 1 : -1;
+    }
+    /* `List<T>` asks whether its own array is an ICollection<T>, so the element type is the
+     * generic parameter itself; what it stands for is the binding in flight, exactly as `box !0`
+     * reads it. */
+    if ((arg >> 24) == 0xFFu && ((arg & 0xFF) == 0x13 || (arg & 0xFF) == 0x1E)) {
+        if (vm->ntarg <= 0 || varidx < 0) return -1;
+        int fr = vm->ntarg - 1;
+        if (varidx >= vm->targ[fr].n) return -1;
+        uint32_t bound = vm->targ[fr].t[varidx];
+        if (!bound) return -1;
+        arg = bound;
+    }
+    int k = elem_kind_of(vm, arg);
+    if (k < 0) return -1;
+    return k == (int)ek;
+}
+
 
 /* Does the type at (img,row) list `fq` among its interfaces? An interface is matched by its open
  * name, and the walk follows the base chain -- `List<string>` is an ICollection<string> because
@@ -8161,7 +8281,47 @@ static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_i
                         break;
                     }
                 }
-                if (!o->type_row || o->kind == WOBJ_STR) {
+                /* An array here has no type row -- its element kind is all it records -- and the
+                 * collection interfaces the CLR gives a single-dimension array are answered from
+                 * that length, exactly as SZArrayHelper does: Count is the length, the indexer is
+                 * the slot, CopyTo copies slots, IsReadOnly is true. */
+                if (o->kind == WOBJ_ARR) {
+                    int an = (int)c.sig.nparams;
+                    if (an == 0 && (!strcmp(c.name, "get_Count") || !strcmp(c.name, "get_Length"))) {
+                        push_i4(&f, o->n);
+                        break;
+                    }
+                    if (an == 0 && !strcmp(c.name, "get_IsReadOnly")) {
+                        push_i4(&f, 1);
+                        break;
+                    }
+                    if (an == 1 && !strcmp(c.name, "get_Item")) {
+                        wet_ilv ix = f.st[f.sp - 1];
+                        f.sp--;
+                        int64_t k2 = as_i(&ix);
+                        if (k2 < 0 || k2 >= o->n) {
+                            fail(vm, "an array index outside its bounds");
+                            ok = 0;
+                            break;
+                        }
+                        f.st[f.sp++] = o->v[k2];
+                        break;
+                    }
+                    if (an == 2 && !strcmp(c.name, "CopyTo")) {
+                        wet_ilv dstv = f.st[f.sp - 2], offv = f.st[f.sp - 1];
+                        f.sp -= 2;
+                        wobj *dst = obj_of(&dstv);
+                        int64_t off = as_i(&offv);
+                        if (!dst || dst->kind != WOBJ_ARR || off < 0 || off + o->n > dst->n) {
+                            fail(vm, "CopyTo whose destination is not an array with room");
+                            ok = 0;
+                            break;
+                        }
+                        for (int i = 0; i < o->n; i++) dst->v[off + i] = o->v[i];
+                        break;
+                    }
+                }
+                if (o->kind == WOBJ_STR || !o->type_row) {
                     /* A string's runtime type is String, so its overrides are what `callvirt` on a
                      * String virtual reaches -- `a.GetHashCode()` compiles to
                      * `callvirt object::GetHashCode()` and lands here.
@@ -8810,6 +8970,26 @@ static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_i
                         int aok = 0;
                         if (tbl4 == 0x1B && bo->rank <= 1 &&
                             wet_netmeta_typespec_blob(vm->buf, vm->len, r4, &sb4, &sl4) &&
+                            sl4 >= 3 && sb4[0] == 0x15) {
+                            /* GENERICINST: `T[] as ICollection<T>` and its siblings. The class is
+                             * a full type (0x11|0x12 then the coded token), the argument after
+                             * it. */
+                            size_t og = 1;
+                            int8_t form4 = 0;
+                            /* decode_type_arg takes the 0x11/0x12 form byte itself. */
+                            uint32_t cl4 = decode_type_arg(vm, sb4, sl4, &og, &form4);
+                            int varidx4 = (og < sl4 && sb4[og] == 0x13 && og + 1 < sl4) ? sb4[og + 1] : -1;
+                            uint32_t ar4 = decode_type_arg(vm, sb4, sl4, &og, &form4);
+                            char cn4[2 * WET_NET_NAME_MAX + 2];
+                            if (cl4 && type_name_of_token(vm, cl4, cn4, sizeof cn4)) {
+                                int fit = array_fits_iface(vm, cn4, ar4, ar4 != 0, bo->ek, varidx4);
+                                if (fit < 0 && !strncmp(cn4, "System.Collections.", 18) &&
+                                    !strstr(cn4, "Generic"))
+                                    fit = 1;                    /* the erased interfaces */
+                                if (fit > 0) { aok = 1; }
+                            }
+                        } else if (tbl4 == 0x1B && bo->rank <= 1 &&
+                            wet_netmeta_typespec_blob(vm->buf, vm->len, r4, &sb4, &sl4) &&
                             sl4 >= 2 && sb4[0] == 0x1D) {
                             size_t o4 = 1;
                             int8_t ei4 = 0;
@@ -8842,11 +9022,17 @@ static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_i
                             bfit = 1;
                             break;
                         }
-                        fail(vm, "castclass/isinst of an array to an array type this runtime "
-                                 "cannot compare (the element type of an array is its element "
-                                 "kind, so only reference arrays and the primitives above have "
-                                 "an answer)");
-                        ok = 0;
+                        {
+                            char d4[320];
+                            char own4[2 * WET_NET_NAME_MAX + 2];
+                            type_name_of_token(vm, in.token, own4, sizeof own4);
+                            snprintf(d4, sizeof d4,
+                                     "castclass/isinst of an array to '%s' (token 0x%08X): an "
+                                     "array here records only its element kind (ek=0x%02X), and "
+                                     "that kind is not the one this target names",
+                                     own4, (unsigned)in.token, (unsigned)bo->ek);
+                            fail(vm, d4);
+                            }                     ok = 0;
                         break;
                     } else if (bo) {
                         char dw5[300];
