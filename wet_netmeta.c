@@ -567,6 +567,30 @@ int wet_netmeta_methodimpl_body(const uint8_t *buf, size_t len, uint32_t class_r
     return 0;
 }
 
+int wet_netmeta_asmrefs(const uint8_t *buf, size_t len, char names[][WET_NET_NAME_MAX], int cap) {
+    const netimg *img = NULL;
+    const char *why = "ok";
+    if (!names || cap <= 0 || !(img = net_load(buf, len, &why))) return 0;
+    const deftables *d = &img->d;
+    if (!d->nrows[T_ASSEMBLYREF] || !d->rowsize[T_ASSEMBLYREF]) return 0;
+    size_t rowsz = d->rowsize[T_ASSEMBLYREF];
+    int wblob = d->wide_blob, n = 0;
+    for (uint32_t r = 1; r <= d->nrows[T_ASSEMBLYREF] && n < cap; r++) {
+        size_t o = d->off[T_ASSEMBLYREF] + (size_t)(r - 1) * rowsz;
+        /* AssemblyRef has NO HashAlgId (that is Assembly, 0x20): Major(2) Minor(2) Build(2)
+         * Revision(2) Flags(4) PublicKeyOrToken(blob) Name(string) Culture(string). */
+        size_t nameoff = o + 12 + (size_t)(wblob ? 4 : 2);
+        int ok = 1;
+        uint32_t idx = rd_idx(img->tbl, img->tblsz, nameoff, d->wide_str, &ok);
+        if (!ok) return n;
+        const char *s = wet_netmeta_heap_string(buf, len, idx);
+        if (!s) continue;
+        snprintf(names[n], WET_NET_NAME_MAX, "%s", s);
+        n++;
+    }
+    return n;
+}
+
 int wet_netmeta_type_generic_params(const uint8_t *buf, size_t len, uint32_t typedef_row) {
     const netimg *img = NULL;
     const char *why = "ok";

@@ -717,14 +717,14 @@ the thing this runtime does not have:
                      as far as EqualityComparer<TKey>.get_Default, having already answered
                      Type.IsAssignableFrom, IsGenericType, GetGenericTypeDefinition and
                      MakeGenericType from metadata)
-  REFUSED  queue.cs  newobj on a type outside this assembly -- and it really is: in .NET
-                     Framework `Queue<T>`/`Stack<T>` live in **System.dll**, while the only image
-                     loaded besides the program is mscorlib. Dumping every parsed TypeDef whose
-                     name contains "Queue" shows `System.Collections.Queue` (row 1167) and
-                     `System.Collections.Concurrent.ConcurrentQueue`1 (row 1199) but no generic
-                     `Queue`1` anywhere in mscorlib. So this is not a lookup defect: the loader
-                     resolves TypeRefs only against the two images it opened. The next feature is
-                     AssemblyRef-driven loading, not a name search.
+  REFUSED  queue.cs  method row 15754 (GetFastDomainInternal) has no body -- the program now
+                     gets past `Queue<int>`, `Stack<string>` and `Array.Sort<string>` (its first
+                     six lines match CLR byte for byte) and stops inside mscorlib code that
+                     System.dll's managed sort path reaches. Loading System.dll is what moved it:
+                     in .NET Framework `Queue<T>`/`Stack<T>` live there, not in mscorlib, so the
+                     loader now opens every assembly the program's AssemblyRef table NAMES (and
+                     skips a reference to mscorlib itself, which is already image 1 -- loading it
+                     twice made every name lookup ambiguous).
   REFUSED  sb.cs     method row 2656 (__Memmove) has no body: it is abstract or native
                      (InternalCall)   (StringBuilder::ToString copies chars through
                      Buffer.Memmove, a raw BYTE-range copy, and this runtime's storage is one

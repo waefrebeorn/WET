@@ -1411,6 +1411,9 @@ static int type_row_of_name(wet_ilvm *vm, const char *tns, const char *tnm, uint
             for (int i = 0; i < nt; i++) {
                 if (strcmp(ts[i].name, tnm) || strcmp(ts[i].ns, tns)) continue;
                 hits++;
+                if (getenv("WET_TRACE"))
+                    fprintf(stderr, "[typename] '%s.%s' hit img=%d row=%u flags=0x%08X\n", tns, tnm,
+                            k, ts[i].row, ts[i].flags);
                 *row_out = ts[i].row;
                 *img_out = k;
             }
@@ -1498,6 +1501,18 @@ static int token_type_info(wet_ilvm *vm, wobj *tt, uint32_t *row, int *img, int 
  * deterministic IL path. No parity claim rests on hash VALUES -- they are implementation-defined
  * by definition -- only on a program not being able to observe a different one between runs. */
 static int i_string_randhash(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)vm; (void)rt; (void)a; (void)n;
+    out->kind = ILV_I4;
+    out->i = 0;
+    out->d = 0;
+    return 1;
+}
+
+/* Array.TrySZSort: the BCL's fast path, an InternalCall. Its contract is "return true only if the
+ * runtime actually sorted", and `Array.Sort` falls back to its managed IntrospectiveSort when it
+ * returns false. This runtime does not sort, so false is the true answer here -- inventing true
+ * would skip the sort, and refusing would stop a program the managed fallback handles. */
+static int i_array_tryszsort(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     (void)vm; (void)rt; (void)a; (void)n;
     out->kind = ILV_I4;
     out->i = 0;
@@ -2285,6 +2300,7 @@ static const wet_intrin g_intrin[] = {
     {"System.Type", "op_Inequality", 2, 0, i_type_op_ne, 0},
     {"System.Type", "IsAssignableFrom", 1, 1, i_type_isassignable, 1},
     {"System.String", "InternalUseRandomizedHashing", 0, 0, i_string_randhash, 1},
+    {"System.Array", "TrySZSort", 4, 0, i_array_tryszsort, 0},
     {"System.Type", "get_IsEnum", 0, 1, i_type_isenum, 1},
     {"System.RuntimeType", "get_IsEnum", 0, 1, i_type_isenum, 1},
     {"System.Type", "GetTypeCode", 0, 1, i_type_gettypecode, 1},
@@ -2868,6 +2884,16 @@ static int parse_geninst(const uint8_t *b, size_t n, uint32_t *out, int *nout) {
          * ELEMENT_TYPE_STRING with no handle at all. It is recorded as 0xFF0000<element> so the
          * constrained path can tell "a reference type, nothing to box" from "a value type this
          * interpreter cannot box" without inventing a TypeDef row. */
+        if (e == 0x13 || e == 0x1E) {
+            /* A type variable as a method's generic argument: `List`1::Sort()` forwards its OWN
+             * `!0` to `Array.Sort<T>(T[])`, so the MethodSpec says `0A 01 13 00` -- one argument,
+             * VAR 0. It names whatever the type-in-flight is bound to, so record the variable and
+             * let the call site substitute the binding. */
+            uint32_t vi = 0;
+            if (!wet_sig_compressed(&r, &vi)) return 0;
+            out[k++] = (e == 0x13 ? 0xFE000000u : 0xFD000000u) | (vi & 0x00FFFFFFu);
+            continue;
+        }
         if (e != ET_VALUETYPE && e != ET_CLASS) {
             switch (e) {
             case 0x02: case 0x03: case 0x04: case 0x05: case 0x06: case 0x07: case 0x08:
@@ -3335,6 +3361,31 @@ static int resolve_call(wet_ilvm *vm, wet_rt *rt, uint32_t token, call_t *out) {
             fail(vm, "generic method instantiation names an argument this interpreter does not model "
                      "(only concrete valuetype/class handles are bound)");
             return 0;
+        }
+        for (int mi = 0; mi < out->nmv; mi++) {
+            uint32_t a = out->mv[mi];
+            int var = 0, kidx2 = (int)(a & 0x00FFFFFFu);
+            if ((a >> 24) == 0xFE) var = 1;
+            else if ((a >> 24) == 0xFD) var = 2;
+            if (!var) continue;
+            uint32_t got = 0;
+            const uint32_t *src = NULL;
+            int nsrc = 0;
+            if (var == 1 && vm->ntarg > 0) {
+                src = vm->targ[vm->ntarg - 1].t; nsrc = (int)vm->targ[vm->ntarg - 1].n;
+            } else if (var == 2 && vm->ngbind > 0) {
+                src = vm->gbind[vm->ngbind - 1].t; nsrc = (int)vm->gbind[vm->ngbind - 1].n;
+            }
+            if (src && kidx2 < nsrc) got = src[kidx2];
+            if (!got) {
+                fail(vm, var == 1
+                    ? "generic method instantiation forwards !T but the type in flight has no "
+                      "binding for it"
+                    : "generic method instantiation forwards !!T but the method in flight has no "
+                      "binding for it");
+                return 0;
+            }
+            out->mv[mi] = got;
         }
         return 1;
     }

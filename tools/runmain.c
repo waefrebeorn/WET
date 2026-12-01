@@ -103,6 +103,34 @@ int main(int argc, char **argv) {
     vm.buf = abuf;
     vm.len = alen;
     if (rbuf) wet_ilvm_add_image(&vm, rbuf, rlen);
+    /* Every assembly the program's AssemblyRef table NAMES, opened from the same directory as
+     * mscorlib. Without this the only framework image is mscorlib, so `Queue<T>` and `Stack<T>`
+     * -- which live in System.dll in .NET Framework -- were "a type outside this assembly" even
+     * though the program says exactly where it is. Bounded by the image slots the VM has; a
+     * reference that is not next to mscorlib is skipped, which leaves the refusal it had before. */
+    if (rbuf && !getenv("WET_NO_ASMREF_LOAD")) {
+        char refs[8][WET_NET_NAME_MAX];
+        int nr = wet_netmeta_asmrefs(abuf, alen, refs, 8);
+        if (getenv("WET_TRACE")) {
+            fprintf(stderr, "[images] %d assembly reference(s):", nr);
+            for (int i = 0; i < nr; i++) fprintf(stderr, " '%s'", refs[i]);
+            fprintf(stderr, "\n");
+        }
+        char dir[512];
+        snprintf(dir, sizeof dir, "%s", ref_path);
+        char *sl = strrchr(dir, '/');
+        if (sl) *sl = 0;
+        for (int i = 0; i < nr; i++) {
+            char path[2048];
+            size_t rl2 = 0;
+            if (!strcmp(refs[i], "mscorlib")) continue;   /* already image 1 */
+            snprintf(path, sizeof path, "%.480s/%.200s.dll", dir, refs[i]);
+            uint8_t *b2 = slurp(path, &rl2);
+            if (!b2) continue;
+            if (wet_ilvm_add_image(&vm, b2, rl2) && getenv("WET_TRACE"))
+                fprintf(stderr, "[images] loaded %s (%zu bytes)\n", refs[i], rl2);
+        }
+    }
     /* A program, not a probe: the guard is generous. WET_BUDGET lowers it, which is how a hang
      * gets a location instead of a timeout. */
     vm.budget = 400000000;
