@@ -62,8 +62,18 @@ typedef struct {
  * immediately by the caller. This is what lets a refusal name its own opcode. */
 static char g_msg[128];
 
+/* The first refusal wins, and it is COPIED. Storing the caller's pointer looked harmless and
+ * was not: `char why[320]` is a stack local in the resolver, and by the time the caller printed
+ * the message that frame held a decompressed assembly image -- the run reported
+ * "REFUSED: Pf<0x1f>\x8b" instead of the reason. A refusal that cannot outlive its own frame is
+ * not a refusal. */
 static void fail(wet_ilvm *vm, const char *msg) {
-    if (!vm->error) vm->error = msg;
+    if (vm->error) return;
+    char *b = vm->errbuf;
+    size_t cap = sizeof vm->errbuf;
+    if (msg >= b && msg < b + cap) { vm->error = msg; return; }
+    snprintf(b, cap, "%s", msg ? msg : "");
+    vm->error = b;
 }
 
 static int i4(int64_t v) { return (int64_t)(int32_t)(uint32_t)v; }
@@ -191,6 +201,11 @@ typedef struct {
     int16_t  *fslot;            /* [nfields+1] slot inside its declaring type */
     uint32_t *fdecl;            /* [nfields+1] declaring TypeDef row */
     uint8_t  *fstatic;          /* [nfields+1] 1 = static */
+    uint64_t *finst;            /* [nfields+1] which generic instantiation owns a static field's
+                                 * cell: 0 = no instantiation has claimed it. The CLI gives each
+                                 * instantiation its own static storage, and this model has one
+                                 * cell per FieldDef, so the first instantiation claims it and a
+                                 * DIFFERENT one refuses instead of sharing state. */
     uint8_t  *fkind;            /* [nfields+1] ILV_* kind of the declared field type, so an
                                  * unassigned field reads as a TYPED zero instead of VOID */
     int8_t   *isval;            /* [ntypes+1] value type (derives from ValueType/Enum) */
@@ -241,12 +256,13 @@ static int rt_build(wet_ilvm *vm, wet_rt *rt) {
     rt->fdecl = (uint32_t *)calloc(nf, sizeof *rt->fdecl);
     rt->fstatic = (uint8_t *)calloc(nf, sizeof *rt->fstatic);
     rt->fkind = (uint8_t *)calloc(nf, sizeof *rt->fkind);
+    rt->finst = (uint64_t *)calloc(nf, sizeof *rt->finst);
     rt->isval = (int8_t *)calloc(nt, sizeof *rt->isval);
     rt->cinited = (uint8_t *)calloc(nt, sizeof *rt->cinited);
     rt->cinit_busy = (uint8_t *)calloc(nt, sizeof *rt->cinit_busy);
     rt->statics = (wet_ilv **)calloc(nt, sizeof *rt->statics);
     if (!rt->types || !rt->ext || !rt->ninst || !rt->nstat || !rt->bslot || !rt->fslot ||
-        !rt->fdecl || !rt->fstatic || !rt->fkind || !rt->isval || !rt->statics ||
+        !rt->fdecl || !rt->fstatic || !rt->fkind || !rt->finst || !rt->isval || !rt->statics ||
         !rt->cinited || !rt->cinit_busy)
         return 0;
     for (size_t i = 0; i < nt; i++) rt->bslot[i] = -1;
@@ -504,6 +520,11 @@ static wet_ilv copy_val(wet_ilvm *vm, wet_rt *rt, wet_ilv v) {
     if (!o || o->kind != WOBJ_VAL) return v;         /* scalar or reference: already a value */
     wobj *n = obj_new(vm, rt, WOBJ_VAL, o->type_row, o->n, o->ek);
     if (!n) return v;
+    /* The IMAGE travels with the row. A struct returned from another image carries a row in
+     * that image's numbering, and a copy that dropped `img` made the same number mean a type in
+     * THIS image -- which is how `constrained. List`1/Enumerator<int>` read type row 3045 as a
+     * type of the program's own. */
+    n->img = o->img;
     for (int i = 0; i < o->n; i++) n->v[i] = copy_val(vm, rt, o->v[i]);
     return ref_of(n);
 }
@@ -585,6 +606,9 @@ static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_i
 static int intrin_raise(wet_ilvm *vm, wet_rt *rt, const char *name);
 /* Defined with the object intrinsics below; Format needs it for each argument. */
 static int i_obj_tostring(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out);
+static int i_i32_tostring(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out);
+static int i_i64_tostring(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out);
+static int i_dbl_tostring(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out);
 static int full_name_of(wet_ilvm *vm, const wobj *o, char *out, size_t cap);
 
 static int is_str(const wet_ilv *v) {
@@ -736,6 +760,32 @@ static int i_str_format(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *ou
  * handled rather than assumed -- the two-argument intrinsic was the reason a real program
  * stopped at `dispatch: no method with this name and arity`. A null argument contributes
  * nothing, which is what the CLR does. */
+/* One Concat argument as the characters it contributes. A string contributes itself; a boxed
+ * primitive contributes its ToString, through the same intrinsic every other ToString uses, so
+ * "a" + 1 and (1).ToString() cannot drift apart; null contributes nothing, as the CLR's
+ * Concat treats null. */
+static int concat_part(wet_ilvm *vm, wet_rt *rt, wet_ilv v, wobj **out) {
+    *out = NULL;
+    if (is_str(&v)) { *out = obj_of(&v); return 1; }
+    if (v.kind == ILV_REF && !obj_of(&v)) return 1;          /* null */
+    wet_ilv tv;
+    memset(&tv, 0, sizeof tv);
+    int r = 0;
+    switch (v.kind) {
+    case ILV_I4: r = i_i32_tostring(vm, rt, &v, 1, &tv); break;
+    case ILV_I8: r = i_i64_tostring(vm, rt, &v, 1, &tv); break;
+    case ILV_R8: r = i_dbl_tostring(vm, rt, &v, 1, &tv); break;
+    case ILV_REF: r = i_obj_tostring(vm, rt, &v, 1, &tv); break;
+    default:
+        fail(vm, "String.Concat with an argument kind this intrinsic cannot stringify");
+        return 0;
+    }
+    if (r != 1) return r;                                     /* 2: an exception left it */
+    if (!is_str(&tv)) { fail(vm, "ToString did not answer a string"); return 0; }
+    *out = obj_of(&tv);
+    return 1;
+}
+
 static int i_str_concat_n(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     /* `string.Concat(new[]{...})` -- the params overload -- arrives as ONE argument that is an
      * array, so the sources are its elements rather than the arguments. */
@@ -745,26 +795,24 @@ static int i_str_concat_n(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *
         wobj *arr = obj_of(&a[0]);
         if (arr && arr->kind == WOBJ_ARR) { src = arr->v; ns = arr->n; }
     }
-    int total = 0;
+    if (ns > 64) { fail(vm, "String.Concat with more than 64 parts"); return 0; }
+    wobj *parts[64];
+    int np = 0;
     for (int k = 0; k < ns; k++) {
-        if (is_str(&src[k])) { total += str_len(&src[k]); continue; }
-        /* Concat(object) and friends stringify each argument through ToString. Doing that
-         * here would need the dispatch this intrinsic does not have, and returning "" instead
-         * would be a wrong answer -- so a non-null, non-string argument is refused by name. */
-        if (src[k].kind == ILV_REF && obj_of(&src[k])) {
-            fail(vm, "String.Concat with a non-string argument needs that argument's ToString, "
-                     "which this intrinsic does not dispatch");
-            return 0;
-        }
+        wobj *p = NULL;
+        int pr = concat_part(vm, rt, src[k], &p);
+        if (pr != 1) return pr;
+        parts[np++] = p;
     }
+    int total = 0;
+    for (int k = 0; k < np; k++) total += parts[k] ? parts[k]->n : 0;
     if (total > STR_MAX) { fail(vm, "String.Concat result longer than the intrinsic buffer"); return 0; }
     int64_t *u = (int64_t *)malloc((size_t)(total + 1) * sizeof *u);
     if (!u) { fail(vm, "out of memory"); return 0; }
     int at = 0;
-    for (int k = 0; k < ns; k++) {
-        if (!is_str(&src[k])) continue;           /* null or a non-string: no characters */
-        const wobj *o = obj_of(&src[k]);
-        for (int32_t i = 0; i < o->n; i++) u[at++] = o->v[i].i;
+    for (int k = 0; k < np; k++) {
+        if (!parts[k]) continue;
+        for (int32_t i = 0; i < parts[k]->n; i++) u[at++] = parts[k]->v[i].i;
     }
     *out = mk_str(vm, rt, u, total);
     free(u);
@@ -1122,6 +1170,41 @@ static int i_arr_set(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int nargs, wet_ilv *o
     int64_t k = mdarr_index(vm, arr, &a[1], rank);
     if (k < 0) return intrin_raise(vm, rt, "System.IndexOutOfRangeException");
     arr->v[k] = a[nargs - 1];
+    return 1;
+}
+
+static int i_arr_copy(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int nargs, wet_ilv *out) {
+    (void)out;
+    /* Array.Copy is InternalCall -- there is no IL anywhere for it -- and mscorlib's List`1
+     * needs it the moment a list grows. The two shapes that exist in practice: (src, dst, len)
+     * and (src, srcIdx, dst, dstIdx, len). Both copy element SLOTS, which is what an array of
+     * this model's values is; a narrowing copy (int[] -> byte[]) is refused by name rather than
+     * truncated, which is the one thing Array.Copy does that a slot copy does not. */
+    /* Three shapes exist: (src, dst, len) and (src, srcIdx, dst, dstIdx, len) in the public
+     * surface, plus mscorlib's own internal `(..., bool reliable)` -- six parameters -- which is
+     * the one that actually gets called when a List<T> grows. `reliable` only changes which
+     * exception a mismatched copy throws, and a mismatched copy is refused below either way. */
+    wobj *src = obj_of(&a[0]);
+    wobj *dst = obj_of((nargs == 3) ? &a[1] : &a[2]);
+    int64_t si = (nargs == 3) ? 0 : as_i(&a[1]);
+    int64_t di = (nargs == 3) ? 0 : as_i(&a[3]);
+    int64_t len = as_i(&a[nargs == 3 ? 2 : 4]);
+    if (!src || src->kind != WOBJ_ARR || !dst || dst->kind != WOBJ_ARR)
+        return intrin_raise(vm, rt, "System.ArgumentException");
+    if (si < 0 || di < 0 || len < 0 || si + len > src->n || di + len > dst->n)
+        return intrin_raise(vm, rt, "System.ArgumentException");
+    if (src->ek != dst->ek && src->ek != ILV_REF && dst->ek != ILV_REF) {
+        static char why[200];   /* vm->error keeps the pointer past this frame */
+        snprintf(why, sizeof why, "Array.Copy between arrays of different element kinds (%d -> "
+                 "%d): a narrowing or widening copy is not a slot copy", (int)src->ek, (int)dst->ek);
+        fail(vm, why);
+        return 0;
+    }
+    if (src == dst && di > si) {
+        for (int64_t i = len - 1; i >= 0; i--) dst->v[di + i] = copy_val(vm, rt, src->v[si + i]);
+    } else {
+        for (int64_t i = 0; i < len; i++) dst->v[di + i] = copy_val(vm, rt, src->v[si + i]);
+    }
     return 1;
 }
 
@@ -1653,6 +1736,11 @@ static const wet_intrin g_intrin[] = {
     {"<array>", "Set", 4, 1, i_arr_set, 0},
     {"<array>", "Address", 2, 1, i_arr_address, 0},
     {"<array>", "Address", 3, 1, i_arr_address, 0},
+    {"System.Array", "Copy", 3, 0, i_arr_copy, 0},
+    {"System.Array", "Copy", 5, 0, i_arr_copy, 0},
+    /* mscorlib's own `Copy(..., bool reliable)`: six parameters, InternalCall, and the one a
+     * growing List<T> reaches. */
+    {"System.Array", "Copy", 6, 0, i_arr_copy, 0},
     {"System.Array", "get_Rank", 0, 1, i_arr_rank, 0},
     {"System.Array", "GetLength", 1, 1, i_arr_getlength, 0},
     {"System.Array", "get_Length", 0, 1, i_arr_length, 0},
@@ -1793,12 +1881,146 @@ static wet_rt *rt_for(wet_ilvm *vm, int img) {
 
 /* Resolve a type by namespace and name in another image, then a method on it by name and
  * signature. Returns 1 and fills owner/row when both are found there. */
+/* How many types in image `idx` carry this metadata name. A NESTED type's name is just its own
+ * ("Enumerator"), so ~30 types in mscorlib answer to that one name; a lookup that takes the
+ * first is a lookup of the wrong type. */
+static int count_types_named_in_image(wet_ilvm *vm, int idx, const char *ns, const char *name) {
+    if (idx == vm->cur || idx < 0 || idx >= vm->nimg) return 0;
+    int save = vm->cur;
+    vm->img[save].rt = vm->rt;
+    if (!img_switch(vm, idx)) return 0;
+    int n = 0;
+    wet_netmeta m;
+    if (wet_netmeta_parse(vm->buf, vm->len, &m)) {
+        int cap = (int)m.nrows_typedef + 4;
+        wet_netmeta_type *ts = (wet_netmeta_type *)calloc((size_t)cap, sizeof *ts);
+        int nt = ts ? wet_netmeta_types(vm->buf, vm->len, ts, cap) : 0;
+        for (int i = 0; i < nt; i++)
+            if (!strcmp(ts[i].name, name) && !strcmp(ts[i].ns, ns)) n++;
+        free(ts);
+    }
+    vm->img[idx].rt = vm->rt;
+    img_switch(vm, save);
+    return n;
+}
+
+/* A method on type ROW `tyrow` in image `idx`, by name and parameter count. The row comes from
+ * a live object's own type, so there is no name to disambiguate -- which matters for
+ * `List`1/Enumerator`, a nested type whose metadata Name is just "Enumerator" and which has
+ * cousins of the same name in the same image. */
+static int method_on_row_in_image(wet_ilvm *vm, int idx, uint32_t tyrow, const char *mname,
+                                  int nparams, uint32_t *row_out, char *why, size_t whycap) {
+    int save = vm->cur;
+    int found = 0, cands = 0;
+    if (idx != save) {
+        vm->img[save].rt = vm->rt;
+        if (!img_switch(vm, idx)) return 0;
+    }
+    wet_netmeta m;
+    if (wet_netmeta_parse(vm->buf, vm->len, &m)) {
+        int cap = (int)m.nrows_typedef + 4;
+        wet_netmeta_type *ts = (wet_netmeta_type *)calloc((size_t)cap, sizeof *ts);
+        int nt = ts ? wet_netmeta_types(vm->buf, vm->len, ts, cap) : 0;
+        for (int i = 0; i < nt && cands < 2; i++) {
+            if (ts[i].row != tyrow) continue;
+            wet_netmeta_method ms[256];
+            int nm = wet_netmeta_methods(vm->buf, vm->len, &ts[i], ms, 256);
+            for (int k = 0; k < nm; k++) {
+                if (strcmp(ms[k].name, mname)) continue;
+                const uint8_t *blob = NULL;
+                size_t blen = 0;
+                wet_sig_method sg;
+                if (!wet_netmeta_blob(vm->buf, vm->len, ms[k].sig_idx, &blob, &blen) ||
+                    !wet_sig_parse_method(blob, blen, &sg))
+                    continue;
+                if ((int)sg.nparams != nparams) continue;
+                if (!ms[k].rva) {
+                    if (why && whycap)
+                        snprintf(why, whycap, "%s.%s row %u is declared native (InternalCall/"
+                                 "abstract) in image %d: there is no IL to run", ts[i].ns,
+                                 ts[i].name, tyrow, idx);
+                    continue;
+                }
+                cands++;
+                *row_out = ms[k].row;
+            }
+        }
+        free(ts);
+    }
+    found = (cands == 1);
+    if (cands > 1 && why && whycap)
+        snprintf(why, whycap, "type row %u in image %d declares %d '%s' methods of %d "
+                 "parameter(s): the overload cannot be chosen", tyrow, idx, cands, mname, nparams);
+    if (idx != save) {
+        vm->img[idx].rt = vm->rt;
+        img_switch(vm, save);
+    }
+    return found;
+}
+
+/* A method on a type in image `idx` by name and PARAMETER COUNT only. This exists for generic
+ * instantiations: `List<int>::GetEnumerator` returns `List<int>.Enumerator`, a nested generic
+ * struct, and the signature comparison cannot match a return type that names `!0` the way the
+ * instantiation does. It is only safe because it demands a UNIQUE candidate -- two methods of
+ * the same name and arity on one type is an ambiguity this refuses rather than guesses at. */
+static int find_loose_in_image(wet_ilvm *vm, int idx, const char *ns, const char *name,
+                               const char *mname, int nparams, uint32_t *owner, uint32_t *row,
+                               char *why, size_t whycap) {
+    if (idx == vm->cur || idx < 0 || idx >= vm->nimg) return 0;
+    int save = vm->cur;
+    vm->img[save].rt = vm->rt;
+    if (!img_switch(vm, idx)) return 0;
+    int found = 0, cands = 0;
+    wet_netmeta m;
+    if (wet_netmeta_parse(vm->buf, vm->len, &m)) {
+        int cap = (int)m.nrows_typedef + 4;
+        wet_netmeta_type *ts = (wet_netmeta_type *)calloc((size_t)cap, sizeof *ts);
+        int nt = ts ? wet_netmeta_types(vm->buf, vm->len, ts, cap) : 0;
+        for (int i = 0; i < nt && cands < 2; i++) {
+            if (strcmp(ts[i].name, name) || (ns[0] && strcmp(ts[i].ns, ns))) continue;
+            wet_netmeta_method ms[256];
+            int nm = wet_netmeta_methods(vm->buf, vm->len, &ts[i], ms, 256);
+            for (int k = 0; k < nm; k++) {
+                if (strcmp(ms[k].name, mname)) continue;
+                const uint8_t *blob = NULL;
+                size_t blen = 0;
+                wet_sig_method sg;
+                if (!wet_netmeta_blob(vm->buf, vm->len, ms[k].sig_idx, &blob, &blen) ||
+                    !wet_sig_parse_method(blob, blen, &sg))
+                    continue;
+                if ((int)sg.nparams != nparams) continue;
+                if (!ms[k].rva) {
+                    if (why && whycap)
+                        snprintf(why, whycap, "%s%s%s.%s is declared native (InternalCall/abstract) "
+                                 "in image %d: there is no IL to run", ns, ns[0] ? "." : "", name,
+                                 mname, idx);
+                    continue;
+                }
+                cands++;
+                *owner = ts[i].row;
+                *row = ms[k].row;
+            }
+        }
+        free(ts);
+    }
+    found = (cands == 1);
+    if (cands > 1 && why && whycap)
+        snprintf(why, whycap, "%s.%s.%s has %d overloads of %d parameter(s) and this call names "
+                 "the type through a generic instantiation, so the overload cannot be chosen",
+                 ns, name, mname, cands, nparams);
+    vm->img[idx].rt = vm->rt;
+    img_switch(vm, save);
+    return found;
+}
+
 /* The FieldDef row a field token names. A field of a generic type is reached through a
  * MemberRef whose parent is the TypeSpec `Box`1<!0>` -- the field is `Box`1::v`, an ordinary
  * FieldDef on the open type, because a generic instantiation introduces no new fields. Returns 0
  * with vm->error set when the token names a field this interpreter cannot find. */
-static uint32_t field_row_of_token(wet_ilvm *vm, wet_rt *rt, uint32_t token, int *ok) {
+static uint32_t field_row_of_token(wet_ilvm *vm, wet_rt *rt, uint32_t token, int *ok,
+                                   uint64_t *inst_key) {
     *ok = 1;
+    if (inst_key) *inst_key = 0;
     uint32_t table = (token >> 24) & 0xFF, row = token & 0x00FFFFFFu;
     if (table == 0x04) return row;
     if (table != 0x0A) {
@@ -1823,13 +2045,44 @@ static uint32_t field_row_of_token(wet_ilvm *vm, wet_rt *rt, uint32_t token, int
             size_t to = 1;
             uint8_t form = tb[to++];
             uint32_t coded = 0;
-            if ((form == 0x12 || form == 0x11) && rd_cu(tb, tn, &to, &coded) && (coded & 3) == 0) {
-                uint32_t tyrow = coded >> 2;
+            if ((form == 0x12 || form == 0x11) && rd_cu(tb, tn, &to, &coded)) {
+                uint32_t tyrow = 0;
+                if ((coded & 3) == 0) {
+                    tyrow = coded >> 2;
+                } else if ((coded & 3) == 1) {
+                    /* The generic type is another image's, named by a TypeRef. While that image's
+                     * IL runs, it IS the current image, so its own type table has the row. */
+                    char gns[WET_NET_NAME_MAX], gnm[WET_NET_NAME_MAX];
+                    if (wet_netmeta_typeref_name(vm->buf, vm->len, coded >> 2, gns, sizeof gns,
+                                                 gnm, sizeof gnm)) {
+                        for (uint32_t ti = 1; ti <= rt->ntypes && !tyrow; ti++)
+                            if (!strcmp(rt->types[ti - 1].name, gnm) &&
+                                !strcmp(rt->types[ti - 1].ns, gns))
+                                tyrow = ti;
+                    }
+                }
                 if (tyrow && tyrow <= rt->ntypes) {
                     wet_netmeta_field fs[128];
                     int nf = wet_netmeta_fields(vm->buf, vm->len, &rt->types[tyrow - 1], fs, 128);
                     for (int i = 0; i < nf; i++)
-                        if (!strcmp(fs[i].name, nm)) return fs[i].row;
+                        if (!strcmp(fs[i].name, nm)) {
+                            /* The instantiation key: the TypeSpec body itself. Two uses of the
+                             * same field under the same instantiation share a key; List<int>
+                             * and List<string> do not. */
+                            if (inst_key) {
+                                uint64_t h = 1469598103934665603ull;
+                                for (size_t k = 0; k < tn; k++) {
+                                    h ^= tb[k];
+                                    h *= 1099511628211ull;
+                                }
+                                for (size_t k = 0; k < sizeof nm && nm[k]; k++) {
+                                    h ^= (uint8_t)nm[k];
+                                    h *= 1099511628211ull;
+                                }
+                                *inst_key = h ? h : 1;
+                            }
+                            return fs[i].row;
+                        }
                 }
             }
         }
@@ -1840,6 +2093,19 @@ static uint32_t field_row_of_token(wet_ilvm *vm, wet_rt *rt, uint32_t token, int
              (unsigned)((class_tok >> 24) & 0xFF));
     fail(vm, why);
     *ok = 0;
+    return 0;
+}
+
+/* Claim a static field's single cell for one generic instantiation. Returns 1 when this
+ * instantiation owns (or now owns) the cell, 0 with vm->error naming the two instantiations
+ * when a different one already does -- sharing would be silently wrong, and a second cell is
+ * representation this model does not have yet. */
+static int claim_static_inst(wet_ilvm *vm, wet_rt *rt, uint32_t frow, uint64_t key) {
+    if (!frow || frow > rt->nfields || !rt->finst) return 1;
+    if (!rt->finst[frow]) { rt->finst[frow] = key; return 1; }
+    if (rt->finst[frow] == key) return 1;
+    fail(vm, "a static field is used through two different generic instantiations; each needs "
+             "its own storage and this model has one cell per field");
     return 0;
 }
 
@@ -2086,6 +2352,9 @@ static int resolve_call(wet_ilvm *vm, wet_rt *rt, uint32_t token, call_t *out) {
             char fulltype[WET_NET_NAME_MAX * 2];
             snprintf(fulltype, sizeof fulltype, "%s.%s", ty->ns, ty->name);
             int id = intrin_find(fulltype, m.name, (int)out->sig.nparams);
+            if (trace && !m.rva)
+                fprintf(stderr, "[resolve]   bodyless %s::%s/%d -> intrinsic %d\n", fulltype,
+                        m.name, (int)out->sig.nparams, id);
             if (id && (!m.rva || g_intrin[id - 2].replace_il) && !getenv("WET_PREFER_IL")) {
                 out->intrin = id;
                 out->row = 0;
@@ -2197,26 +2466,104 @@ static int resolve_call(wet_ilvm *vm, wet_rt *rt, uint32_t token, call_t *out) {
                  * the generic type comes as 0x11 VALUETYPE / 0x12 CLASS followed by a compressed
                  * TypeDefOrRefOrSpec token. Reading the token straight after 0x15 gave 0x12 as
                  * if it were the low bits of the token, which is why this looked like a TypeRef
-                 * and fell through to "a type outside this assembly" for `Box<int>`. */
+                 * and fell through to "a type outside this assembly" for `Box<int>`.
+                 *
+                 * The coded token is read ONCE: the first version read it in the TypeDef test and
+                 * again in the TypeRef test, so the second read started one byte late and
+                 * reported row 0 -- a trace, not a guess, is how that was found. */
                 size_t to = 1;
                 uint8_t form = tb[to++];
                 uint32_t coded = 0;
-                if ((form == 0x12 || form == 0x11) && rd_cu(tb, tn, &to, &coded) &&
-                    (coded & 3) == 0) {
-                    uint32_t tyrow = coded >> 2;
-                    uint32_t mrow = 0;
-                    if (method_on_typedef(vm, rt, tyrow, nm, &out->sig, &mrow)) {
-                        out->owner = tyrow;
-                        out->row = mrow;
-                        out->img = vm->cur;
+                if ((form == 0x12 || form == 0x11) && rd_cu(tb, tn, &to, &coded)) {
+                    uint32_t kind = coded & 3, grow = coded >> 2;
+                    if (kind == 0) {                      /* TypeDef: a generic declared here */
+                        uint32_t mrow = 0;
+                        if (method_on_typedef(vm, rt, grow, nm, &out->sig, &mrow)) {
+                            out->owner = grow;
+                            out->row = mrow;
+                            out->img = vm->cur;
+                            if (trace)
+                                fprintf(stderr, "[resolve]   generic instantiation: '%s' on TypeDef "
+                                        "%u row %u\n", nm, grow, mrow);
+                            return 1;
+                        }
                         if (trace)
-                            fprintf(stderr, "[resolve]   generic instantiation: '%s' on TypeDef %u "
-                                    "row %u\n", nm, tyrow, mrow);
-                        return 1;
+                            fprintf(stderr, "[resolve]   generic TypeDef %u has no '%s' with this "
+                                    "signature\n", grow, nm);
+                    } else if (kind == 1) {               /* TypeRef: another image's generic */
+                        /* `List<int>` is mscorlib's List`1. The open type is named by a TypeRef,
+                         * so the members are found by naming that type in each loaded image and
+                         * asking for the method there; the body is then that image's own IL, run
+                         * against that image's own field layout -- the same mechanism that
+                         * already runs Math.Abs. */
+                        char gns[WET_NET_NAME_MAX], gnm[WET_NET_NAME_MAX];
+                        int gok = wet_netmeta_typeref_name(vm->buf, vm->len, grow, gns, sizeof gns,
+                                                           gnm, sizeof gnm);
+                        if (trace)
+                            fprintf(stderr, "[resolve]   generic TypeRef %u -> have=%d '%s.%s'\n",
+                                    grow, gok, gok ? gns : "?", gok ? gnm : "?");
+                        for (int k = 0; gok && k < vm->nimg; k++) {
+                            /* An AMBIGUOUS type name -- `Enumerator` with an empty namespace is
+                             * every nested enumerator in the image -- must not be resolved by
+                             * taking the first one: that is how a foreach over List<int> ran
+                             * some other struct's MoveNext and produced a loop that never ran.
+                             * The receiver's own type row says which type it is, so the call is
+                             * left to dispatch by name on the runtime type. */
+                            int named = count_types_named_in_image(vm, k, gns, gnm);
+                            if (named > 1) {
+                                out->intrin = 0;
+                                out->owner = 0;
+                                out->row = 0;
+                                out->img = vm->cur;
+                                if (trace)
+                                    fprintf(stderr, "[resolve]   %s.%s is %d types in image %d: "
+                                            "dispatch by name on the receiver\n", gns, gnm, named, k);
+                                return 1;
+                            }
+                            uint32_t gowner = 0, grow2 = 0;
+                            int gbody = 0;
+                            char gwhy[200];
+                            gwhy[0] = 0;
+                            if (find_in_image(vm, k, gns, gnm, nm, &out->sig, &gowner, &grow2, gwhy,
+                                              sizeof gwhy, &gbody)) {
+                                out->owner = gowner;
+                                out->row = grow2;
+                                out->img = k;
+                                if (trace)
+                                    fprintf(stderr, "[resolve]   generic %s.%s in image %d: '%s' "
+                                            "row %u\n", gns, gnm, k, nm, grow2);
+                                return 1;
+                            }
+                            /* Same reasoning as below: `.ctor`/`Invoke` on a generic
+                             * instantiation is newobj's and callvirt's to judge. */
+                            if (gwhy[0] && strcmp(nm, ".ctor") && strcmp(nm, "Invoke")) {
+                                fail(vm, gwhy);
+                                return 0;
+                            }
+                            /* Fall back to name + parameter count, which is what a method whose
+                             * signature mentions `!0` needs. Unique candidate only. */
+                            gwhy[0] = 0;
+                            if (find_loose_in_image(vm, k, gns, gnm, nm, (int)out->sig.nparams,
+                                                    &gowner, &grow2, gwhy, sizeof gwhy)) {
+                                out->owner = gowner;
+                                out->row = grow2;
+                                out->img = k;
+                                if (trace)
+                                    fprintf(stderr, "[resolve]   generic %s.%s in image %d: '%s' "
+                                            "row %u (by name and %d parameter(s))\n", gns, gnm, k,
+                                            nm, grow2, (int)out->sig.nparams);
+                                return 1;
+                            }
+                            /* A bodyless `.ctor`/`Invoke` is not this lookup's verdict to give:
+                             * `newobj Func<int,int>::.ctor` builds a delegate whose .ctor is
+                             * native by design, and the construction is modelled in newobj. The
+                             * refusal belongs there. */
+                            if (gwhy[0] && strcmp(nm, ".ctor") && strcmp(nm, "Invoke")) {
+                                fail(vm, gwhy);
+                                return 0;
+                            }
+                        }
                     }
-                    if (trace)
-                        fprintf(stderr, "[resolve]   generic TypeDef %u has no '%s' with this "
-                                "signature\n", tyrow, nm);
                 }
             }
             if (typespec_array_kind(vm, class_tok & 0x00FFFFFFu, &aek, &arank)) {
@@ -2749,8 +3096,7 @@ static int do_call(wet_ilvm *vm, frame *f, uint32_t token, wet_ilv *out) {
      * and a method, so the row is looked up on that exact type. */
     if (c.intrin == 1) { out->kind = ILV_VOID; out->i = 0; out->d = 0; return 1; }  /* Object::.ctor */
     uint32_t row = c.row;
-    int dimg = vm->cur;
-    if (!row && c.intrin < 2 && !dispatch_method(vm, rt, &c, c.owner, &row, &dimg)) return 0;
+    int dimg = c.img;
     wet_sig_method sg = c.sig;
     /* An instance method pops its `this` as well: the HASTHIS bit (II.23.2.1) in the
      * calling convention is what says so. Counting only the declared parameters left the
@@ -2777,8 +3123,26 @@ static int do_call(wet_ilvm *vm, frame *f, uint32_t token, wet_ilv *out) {
         *out = rv;
         return 1;
     }
+    /* A MemberRef whose parent type name is AMBIGUOUS -- `Enumerator` is four types in
+     * mscorlib -- is resolved by the receiver instead: `foreach` over a List<int> emits
+     * `call instance bool List`1/Enumerator<int32>::MoveNext()` with `ldloca` as the receiver,
+     * so the address points at a struct whose own type row IS the answer. */
+    if (!row && c.intrin < 2 && c.owner &&
+        !dispatch_method(vm, rt, &c, c.owner, &row, &dimg)) {
+        vm->error = NULL;   /* the receiver may still name the type; try that below */
+    }
+    if (!row) {
+        wet_ilv *cell = (np > 0) ? cell_of(&argv[0]) : NULL;
+        wet_ilv recv = cell ? *cell : (np > 0 ? argv[0] : (wet_ilv){0});
+        wobj *ro = obj_of(&recv);
+        if (!ro || !ro->type_row) {
+            fail(vm, "call: the method could not be resolved and the receiver names no type");
+            return 0;
+        }
+        if (!dispatch_in_image(vm, &c, ro->type_row, (int)ro->img, &row, &dimg)) return 0;
+    }
     int pushed = gen_push(vm, c.mv, c.nmv); /* a MethodSpec call binds the callee's !!T's */
-    int rr = run_in_image(vm, c.img, row, argv, np, &rv);
+    int rr = run_in_image(vm, dimg, row, argv, np, &rv);
     if (pushed) gen_pop(vm);
     if (rr == 2) return 2;                  /* an exception left the callee */
     if (!rr) return 0;
@@ -3223,6 +3587,12 @@ static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_i
                     uint32_t ctype = constrained_tok;
                     constrained_tok = 0;
                     uint32_t crow = (ctype >> 24) == 2 ? (ctype & 0xFFFFFFu) : 0;
+                    /* A constrained type that lives in ANOTHER image (the generic value type
+                     * above): its method row is that image's, and calling it there is correct --
+                     * the "a hit in another image needs the box" rule is about an INHERITED
+                     * method, not about a method the constrained type declares itself. */
+                    uint32_t c_xrow = 0;
+                    int c_ximg = -1;
                     /* `constrained. !!T` names its type through a TypeSpec whose signature is
                      * ELEMENT_TYPE_MVAR: there is no TypeDef row in the token, so the row has to
                      * come from the generic binding the caller pushed. Without this the prefix
@@ -3232,12 +3602,57 @@ static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_i
                         const uint8_t *tb = NULL;
                         size_t tbn = 0;
                         if (!wet_netmeta_typespec_blob(vm->buf, vm->len, ctype & 0xFFFFFFu, &tb, &tbn) ||
-                            tbn < 1 || (tb[0] != 0x1E && tb[0] != 0x13)) {   /* MVAR / VAR */
+                            tbn < 1 || (tb[0] != 0x1E && tb[0] != 0x13 && tb[0] != 0x15)) {
+                            /* 0x15 GENERICINST: `foreach` over a List<T> constrains its
+                             * enumerator, `List`1/Enumerator<int32>`, a generic VALUE type in
+                             * another image. */
                             fail(vm, "constrained. names a TypeSpec that is not a generic parameter");
                             ok = 0;
                             break;
                         }
-                        if (tb[0] == 0x13) {
+                        if (tb[0] == 0x15) {
+                            /* `foreach` over a List<T> constrains its enumerator:
+                             * `constrained. List`1/Enumerator<int32> callvirt MoveNext()`. The
+                             * enumerator is a generic VALUE type in another image, and its
+                             * metadata Name is just "Enumerator" -- a nested type whose cousins
+                             * share it -- so the type is never looked up by NAME. It is read off
+                             * the value on the stack: GetEnumerator returned a struct whose own
+                             * type_row and image say exactly which Enumerator this is. */
+                            int np0 = (int)c.sig.nparams;
+                            uint32_t trow = 0;
+                            int timg = -1;
+                            if (f.sp >= np0 + 1) {
+                                wet_ilv recv = f.st[f.sp - np0 - 1];
+                                wet_ilv *cell = cell_of(&recv);
+                                wet_ilv val = cell ? *cell : recv;
+                                wobj *vo = obj_of(&val);
+                                if (vo && vo->type_row && vo->img < 16) {
+                                    trow = vo->type_row;
+                                    timg = vo->img;
+                                }
+                            }
+                            uint32_t mrow2 = 0;
+                            char w2[220];
+                            w2[0] = 0;
+                            if (trow && timg >= 0 &&
+                                method_on_row_in_image(vm, timg, trow, c.name, np0, &mrow2, w2,
+                                                       sizeof w2)) {
+                                c_ximg = timg;
+                                c_xrow = mrow2;
+                                if (getenv("WET_TRACE"))
+                                    fprintf(stderr, "[constrained] generic value type row %u in "
+                                            "image %d: '%s' row %u\n", trow, timg, c.name, mrow2);
+                            } else if (w2[0]) {
+                                fail(vm, w2);
+                                ok = 0;
+                                break;
+                            } else {
+                                fail(vm, "constrained. on a generic instantiation: the receiver is "
+                                         "not a value whose type row names the method to call");
+                                ok = 0;
+                                break;
+                            }
+                        } else if (tb[0] == 0x13) {
                             /* A TYPE parameter (`!0`) inside a generic TYPE. The instantiation
                              * of the enclosing type is not tracked here -- Box<int> and
                              * Box<string> objects carry the same TypeDef row -- so the only
@@ -3302,11 +3717,17 @@ static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_i
                     int cfound = crow
                                      ? dispatch_in_image(vm, &c, crow, (int)c.img, &ctarget, &cimg)
                                      : 0;
+                    if (c_ximg >= 0) {
+                        cfound = 1;
+                        ctarget = c_xrow;
+                        cimg = c_ximg;
+                        c.img = c_ximg;
+                    }
                     if (getenv("WET_TRACE"))
                         fprintf(stderr, "[constrained] type_tok=0x%08X row=%u cur=%d cfound=%d "
                                 "cimg=%d ctarget=%u method=%s owner=%u row(of method)=%u\n",
                                 ctype, crow, vm->cur, cfound, cimg, ctarget, c.name, c.owner, c.row);
-                    if (!cfound || cimg != vm->cur) { vm->error = NULL; cfound = 0; }
+                    if (!cfound || (cimg != vm->cur && c_ximg < 0)) { vm->error = NULL; cfound = 0; }
                     if (cfound && ctarget) {
                         int npc0 = (int)c.sig.nparams;
                         if (npc0 + 1 > 16) { fail(vm, "constrained. call with more than 16 arguments"); ok = 0; break; }
@@ -3634,7 +4055,7 @@ static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_i
             case 0x7B: {                                                       /* ldfld */
                 NEED(1);
                 int fok = 1;
-                uint32_t frow = field_row_of_token(vm, rt, in.token, &fok);
+                uint32_t frow = field_row_of_token(vm, rt, in.token, &fok, NULL);
                 if (!fok) { ok = 0; break; }
                 int slot = field_slot(vm, rt, frow);
                 if (slot < 0) { ok = 0; break; }
@@ -3657,7 +4078,7 @@ static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_i
             case 0x7D: {                                                       /* stfld */
                 NEED(2);
                 int fok = 1;
-                uint32_t frow = field_row_of_token(vm, rt, in.token, &fok);
+                uint32_t frow = field_row_of_token(vm, rt, in.token, &fok, NULL);
                 if (!fok) { ok = 0; break; }
                 int slot = field_slot(vm, rt, frow);
                 if (slot < 0) { ok = 0; break; }
@@ -3684,15 +4105,17 @@ static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_i
                 break;
             }
             case 0x7E: {                                                       /* ldsfld */
-                if (((in.token >> 24) & 0xFF) != 0x04) {
-                    /* A static field of a generic type is per-INSTANTIATION in the CLI: one
-                     * cell for Box<int>, another for Box<string>. This interpreter has one cell
-                     * per FieldDef, so sharing it across instantiations would be a silently
-                     * wrong answer -- refused by name instead. */
-                    fail(vm, "ldsfld: a static field reached through a generic instantiation is "
-                             "per-instantiation in the CLI and one cell here, so this refuses "
-                             "rather than share state between instantiations");
-                    ok = 0; break;
+                {
+                    int stok = 1;
+                    uint64_t skey = 0;
+                    uint32_t srow = field_row_of_token(vm, rt, in.token, &stok, &skey);
+                    if (!stok) { ok = 0; break; }
+                    /* A static field of a generic type is per-INSTANTIATION in the CLI: one cell
+                     * for Box<int>, another for Box<string>. This model has one cell per
+                     * FieldDef, so the FIRST instantiation claims the cell and a DIFFERENT one
+                     * refuses by name rather than share state silently. */
+                    if (skey && !claim_static_inst(vm, rt, srow, skey)) { ok = 0; break; }
+                    in.token = 0x04000000u | srow;
                 }
                 wet_ilv *cell = static_slot(vm, rt, in.token & 0x00FFFFFFu);
                 if (!cell) { ok = 0; break; }
@@ -3703,15 +4126,13 @@ static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_i
                 break;
             }
             case 0x80: {                                                       /* stsfld */
-                if (((in.token >> 24) & 0xFF) != 0x04) {
-                    /* A static field of a generic type is per-INSTANTIATION in the CLI: one
-                     * cell for Box<int>, another for Box<string>. This interpreter has one cell
-                     * per FieldDef, so sharing it across instantiations would be a silently
-                     * wrong answer -- refused by name instead. */
-                    fail(vm, "stsfld: a static field reached through a generic instantiation is "
-                             "per-instantiation in the CLI and one cell here, so this refuses "
-                             "rather than share state between instantiations");
-                    ok = 0; break;
+                {
+                    int stok = 1;
+                    uint64_t skey = 0;
+                    uint32_t srow = field_row_of_token(vm, rt, in.token, &stok, &skey);
+                    if (!stok) { ok = 0; break; }
+                    if (skey && !claim_static_inst(vm, rt, srow, skey)) { ok = 0; break; }
+                    in.token = 0x04000000u | srow;
                 }
                 NEED(1);
                 wet_ilv *cell = static_slot(vm, rt, in.token & 0x00FFFFFFu);
@@ -3720,7 +4141,7 @@ static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_i
                 break;
             }
             case 0x7C: {                                                       /* ldflda */
-                { int fok1 = 1; uint32_t frow1 = field_row_of_token(vm, rt, in.token, &fok1);
+                { int fok1 = 1; uint32_t frow1 = field_row_of_token(vm, rt, in.token, &fok1, NULL);
                   if (!fok1) { ok = 0; break; }
                   if (frow1 != (in.token & 0x00FFFFFFu)) in.token = 0x04000000u | frow1; }
                 NEED(1);
@@ -3738,15 +4159,13 @@ static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_i
                 break;
             }
             case 0x7F: {                                                       /* ldsflda */
-                if (((in.token >> 24) & 0xFF) != 0x04) {
-                    /* A static field of a generic type is per-INSTANTIATION in the CLI: one
-                     * cell for Box<int>, another for Box<string>. This interpreter has one cell
-                     * per FieldDef, so sharing it across instantiations would be a silently
-                     * wrong answer -- refused by name instead. */
-                    fail(vm, "ldsflda: a static field reached through a generic instantiation is "
-                             "per-instantiation in the CLI and one cell here, so this refuses "
-                             "rather than share state between instantiations");
-                    ok = 0; break;
+                {
+                    int stok = 1;
+                    uint64_t skey = 0;
+                    uint32_t srow = field_row_of_token(vm, rt, in.token, &stok, &skey);
+                    if (!stok) { ok = 0; break; }
+                    if (skey && !claim_static_inst(vm, rt, srow, skey)) { ok = 0; break; }
+                    in.token = 0x04000000u | srow;
                 }
                 wet_ilv *cell = static_slot(vm, rt, in.token & 0x00FFFFFFu);
                 if (!cell) { ok = 0; break; }
@@ -4147,6 +4566,7 @@ void wet_ilvm_free(wet_ilvm *vm) {
         for (uint32_t t = 0; t <= rt->ntypes; t++) free(rt->statics[t]);
         free(rt->statics);
     }
+    free(rt->finst);
     free(rt->types);
     free(rt->ext);
     free(rt->ninst);

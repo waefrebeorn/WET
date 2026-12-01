@@ -46,7 +46,8 @@ typedef struct {
     size_t len;
     int depth;              /* call depth, for recursion guard */
     int budget;             /* instructions remaining, so a loop cannot hang a test */
-    const char *error;      /* set when the run stops */
+    const char *error;      /* set when the run stops; always points at errbuf */
+    char errbuf[768];       /* the message itself: a refusal must outlive the frame that named it */
     void *rt;               /* lazily built field/type cache (see wet_ilvm.c) + heap */
     int exc_escaped;        /* an exception left a frame: the value is in exc_value */
     char exc_name[96];      /* full type name of a runtime-raised exception ("System.OverflowException") */

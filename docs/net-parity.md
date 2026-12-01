@@ -704,15 +704,40 @@ stated here with what it did:
 delegates and closures, switch/loop shapes, strings, arrays, interfaces, a generic type of its
 own, and a `List<int>` -- each compiled by the framework `csc`, run by the CLR and by this
 interpreter, with the two stdouts compared line for line (`make programs`, part of
-`make test`). The state is **8 same, 1 refused**, and the one refusal names its own obstacle:
+`make test`). The state is **9 same, 0 refused, 0 differ**:
 
 ```
   same     arrays.cs        1-D, 2-D and jagged arrays, foreach, Array.Rank/GetLength
+  same     collections.cs   List<int>: Add, indexer, Count, foreach -- all mscorlib IL
   same     delegates.cs  exceptions.cs  generics_own.cs  interfaces.cs
   same     strings.cs  structs.cs  switch_loops.cs
-  REFUSED  collections.cs  newobj on a type outside this assembly   (List<int>: a FRAMEWORK
-                           generic, whose IL is mscorlib's and not this image's)
 ```
+
+`collections.cs` was the last refusal and it took four separate obstacles to clear; each one is
+recorded here because each was a *wrong answer waiting to happen*, not just a missing feature:
+
+- **`Array.Copy` has a six-parameter form.** `List<T>` grows through mscorlib's own
+  `Copy(..., bool reliable)`, an InternalCall -- five declared parameters plus `reliable`, which
+  only chooses which exception a mismatched copy throws. The intrinsic is registered at 3, 5 and
+  6 arguments and takes its length argument by POSITION, not by `nargs - 1`.
+- **`String.Concat` with a boxed argument dispatches ToString.** `"n=" + xs.Count` compiles to
+  `String.Concat(object, object)`; the argument is a box, and its text comes from the same
+  `ToString` intrinsic every other conversion uses, so `"" + 1` and `(1).ToString()` cannot drift.
+- **A struct's type row is numbered per image.** `copy_val` copied `type_row` and dropped `img`,
+  so a struct returned from mscorlib carried mscorlib's row number read as a row of the
+  program's own image. `constrained. List`1/Enumerator<int>` then asked type row 3045 of the
+  wrong assembly. The image travels with the row now.
+- **A nested type's metadata name is just its own name.** `Enumerator` is four types in
+  mscorlib; resolving a generic instantiation by name and taking the first match ran the wrong
+  `MoveNext` -- the loop body never executed and the sum was 0. An ambiguous name is resolved
+  from the *receiver's* type row and image, never by picking a candidate.
+
+The `fail()` that carries these refusals was itself broken in a way worth naming: it stored the
+caller's pointer, and `char why[320]` is a stack local in the resolver. By the time the message
+was printed that frame held a decompressed assembly image, so the run reported
+`REFUSED: Pf<0x1f>\x8b` -- and, worse, a probe that had actually returned the right value was
+scored as an error. The first message is now COPIED into `vm->errbuf`; a refusal that cannot
+outlive its own frame is not a refusal.
 
 Two of those moved in one slice, and each moved for a reason worth keeping:
 
@@ -733,8 +758,9 @@ Two of those moved in one slice, and each moved for a reason worth keeping:
   layout it cannot name. A static field reached through a generic instantiation refuses too:
   the CLI gives each instantiation its own cell and this model has one per FieldDef.
 
-The one program left is a framework generic (`List<int>`), whose body is mscorlib IL -- a
-different problem from a generic declared here, and the next one to name precisely.
+A framework generic (`List<int>`) turned out to be the same problem as one declared here plus
+two: its IL is mscorlib's, its enumerator is a *nested generic value type*, and both of those
+are facts about the image, not about the program.
 
 `interfaces.cs` -- a vtable-shaped call through `IShape[]` on two implementation classes --
 produced identical output on its first run, which is what the "bodyless instance member
@@ -754,9 +780,10 @@ And it found two defects that no single-method probe had:
   default does; `Join(sep, params object[])` still refuses, because each element would need its
   own `ToString`.
 
-The two refused programs are the honest frontier and the message says which one: creating an
-object of a **framework** type needs that image's layout, which is the next slice. Calling
-framework IL already works (see above) -- it is *allocating* it that does not.
+Nothing in the corpus is refused now. The frontier moved past "can it run a program" to
+breadth: the corpus is nine programs, and the next useful step is more programs rather than a
+bigger one -- `Dictionary<int,string>`, `StringBuilder`, LINQ over an array, and `System.Math`
+(the last three reach native entry points this runtime does not have).
 
 ### Creating another image's objects, now that the slot numbering comes from that image
 
