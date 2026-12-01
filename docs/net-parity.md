@@ -1645,3 +1645,29 @@ any other culture still refuses by name: answering the host's culture for a call
 
 Measured: corpus **30 programs: 30 same, 0 differ, 0 refused**; probes **98/98**; all nine unit
 suites 0 failed.
+
+## Checked arithmetic is a property of the opcode
+
+`checked.cs` asked for the trap family and found one gap, in the place the IL names it: `0xB7`.
+Opcode `0xB7` is `conv.ovf.i4` -- the `0x82..0x8B` block is the `.un` half of the same family, and
+the signed half is `0xB3..0xBC`. Neither was implemented, so `checked((int)long.MaxValue)` refused
+at the opcode rather than answering anything. `add.ovf`, `mul.ovf` and `neg.ovf` already trapped
+correctly through `__builtin_*_overflow`, which is why the fixture's first four lines agreed before
+the fifth refused.
+
+Two details are worth more than the opcode table:
+
+**`.un` changes how an INTEGER source is read, not a floating one.** `conv.ovf.i4.un` on `uint32`
+`0xFFFFFFFF` is 4294967295 as an input and overflows `int32`; on the double `-5.5` it is the value
+-5.5 and truncates to -5, exactly like the signed form. Treating the `.un` suffix as "the source is
+unsigned" for every source kind would throw on a legal cast that the compiler emits routinely
+(`checked((int)someDouble)`), which is the kind of wrong answer that hides.
+
+**The range check has to be done on the value, not on the truncation.** `1e30` truncated to an
+integer would wrap to something small and legal-looking; the check happens against the double
+first (bounds, NaN), and only then against the target's range in sign-aware form -- `u` for the
+positive side, `negmax` for how far below zero is legal, zero meaning that target has no negatives
+at all.
+
+Measured: corpus **31 programs: 31 same, 0 differ, 0 refused**; probes **98/98**; all nine unit
+suites 0 failed.

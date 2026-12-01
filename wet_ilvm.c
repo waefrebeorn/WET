@@ -8800,6 +8800,86 @@ static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_i
                 }
                 break;
             }
+            /* conv.ovf.<type> (0xB3..0xBC) and conv.ovf.<type>.un (0x82..0x8B). The check is the
+             * whole point of the opcode: a truncated byte where the program asked for a checked
+             * cast is a wrong answer the compiler cannot see. The `.un` form changes how an
+             * INTEGER source is read -- unsigned -- but a FLOATING source is always read as the
+             * double it is, which is why `checked((int)-5.5)` is -5 rather than an overflow. */
+            case 0x82: case 0x83: case 0x84: case 0x85: case 0x86:
+            case 0x87: case 0x88: case 0x89: case 0x8A: case 0x8B:
+            case 0xB3: case 0xB4: case 0xB5: case 0xB6: case 0xB7:
+            case 0xB8: case 0xB9: case 0xBA: case 0xBB: case 0xBC: {
+                NEED(1);
+                wet_ilv a = f.st[--f.sp];
+                int uns = (op >= 0x82 && op <= 0x8B);
+                int tgt = uns ? (op - 0x82) : (op - 0xB3);
+                int isreal = is_real(&a);
+                int neg = 0, ovf = 0;
+                unsigned __int128 u = 0;
+                if (isreal) {
+                    double d0 = a.d;
+                    if (d0 != d0) { ovf = 1; }                      /* NaN has no integer */
+                    else {
+                        double t0 = d0 < 0 ? -d0 : d0;
+                        if (t0 >= 1.8446744073709552e19) ovf = 1;   /* beyond any target */
+                        else {
+                            u = (unsigned __int128)t0;              /* truncation toward zero */
+                            neg = d0 < 0;
+                        }
+                    }
+                } else if (uns) {
+                    u = (a.kind == ILV_I8) ? (unsigned __int128)(uint64_t)a.i
+                                           : (unsigned __int128)(uint32_t)a.i;
+                } else {
+                    int64_t v0 = a.i;
+                    if (v0 < 0) { neg = 1; u = (unsigned __int128)(-(v0 + 1)) + 1; }
+                    else u = (unsigned __int128)(uint64_t)v0;
+                }
+                if (!ovf) {
+                    /* the target's range, compared in the sign-aware form */
+                    unsigned __int128 umax = 0;
+                    unsigned __int128 negmax = 0;                    /* how far below zero is legal */
+                    int targetwide = 0;
+                    switch (tgt) {
+                    case 0: umax = 127; negmax = 128; break;          /* i1 */
+                    case 1: umax = 255; break;                        /* u1 */
+                    case 2: umax = 32767; negmax = 32768; break;      /* i2 */
+                    case 3: umax = 65535; break;                      /* u2 */
+                    case 4: umax = 2147483647u; negmax = 2147483648u; break;
+                    case 5: umax = 4294967295u; break;
+                    case 6: case 8: umax = ((unsigned __int128)1 << 63) - 1;
+                            negmax = (unsigned __int128)1 << 63; targetwide = 1; break;
+                    case 7: case 9: umax = (((unsigned __int128)1) << 64) - 1; targetwide = 1; break;
+                    default: ovf = 1; break;
+                    }
+                    if (!ovf) {
+                        if (neg && (negmax == 0 || u > negmax)) ovf = 1;
+                        if (!neg && u > umax) ovf = 1;
+                    }
+                }
+                if (ovf) {
+                    int rr = raise_bcl(vm, rt, &f, "System.OverflowException",
+                                       "Arithmetic operation resulted in an overflow.",
+                                       &pc, &esc);
+                    if (rr < 0) { ok = 0; break; }
+                    if (rr == 0) { ok = 3; break; }
+                    continue;
+                }
+                int64_t sv = neg ? -(int64_t)u : (int64_t)u;
+                switch (tgt) {
+                case 0: push_i4(&f, (int64_t)(int8_t)sv); break;
+                case 1: push_i4(&f, (int64_t)(uint8_t)sv); break;
+                case 2: push_i4(&f, (int64_t)(int16_t)sv); break;
+                case 3: push_i4(&f, (int64_t)(uint16_t)sv); break;
+                case 4: push_i4(&f, (int64_t)(int32_t)sv); break;
+                case 5: push_i4(&f, (int64_t)(uint32_t)sv); break;
+                case 6: case 8: push_i8(&f, sv); break;
+                case 7: case 9: push_i8(&f, neg ? -(int64_t)u : (int64_t)u); break;
+                default: break;
+                }
+                break;
+            }
+
             /* ---- the object model ------------------------------------------------ */
             case 0x6F: {                                                       /* callvirt */
                 call_t c;
