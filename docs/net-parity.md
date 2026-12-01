@@ -1822,3 +1822,41 @@ CLR and prints why it is not compared. The corpus number says `excluded=1` so th
 
 Measured: corpus **36 programs: 35 same, 0 differ, 0 refused, 1 excluded**; probes **98/98**; all
 nine unit suites 0 failed.
+
+## An encoding is its codepage, and a string's characters are its slots
+
+`encoding.cs` reached `conv.u` of a string reference on its first step: mscorlib converts the
+string, adds `RuntimeHelpers.OffsetToStringData`, and only then reads characters. Refusing that was
+honest but it closed every byte/string conversion at once. The pointer is now a real one into a
+frame-owned raw buffer with twelve bytes of header, so the offset lands where mscorlib expects and
+`wstrcpy` copies the right characters. Reading a string this way is all mscorlib ever does with it;
+a write through the pointer would not reach the string, which the CLI leaves undefined anyway.
+
+With that unblocked the encoder chain ran -- and cycled: `UTF8Encoding.GetByteCount(char*,int)` and
+`Encoding.GetByteCount(char[],int,int)` dispatched to each other until the call depth ran out. The
+chain is mscorlib's compromise between a byte pointer and a char array, and this runtime has
+neither. **An encoding here is its STATE**: a marker whose `pri` is the codepage, plus this
+runtime's own UTF-8, ASCII and UTF-16LE codec. `Encoding.UTF8`/`ASCII`/`Unicode` answer the marker;
+`GetBytes`/`GetString`/`GetByteCount`/`GetCharCount` answer the codec. Any other encoding refuses
+by name instead of running `EncoderNLS`, `EncoderFallback` and padding with a wrongly sized buffer.
+Decoding never throws: an invalid sequence becomes U+FFFD, which is what the default replacement
+fallback does.
+
+`new string(char[])` needed one contract change: a string has no field layout to fill, so a ctor
+intrinsic may now answer with a DIFFERENT object than the blank one `newobj` made. A newobj
+intrinsic leaves `out` alone unless it has a better object, and the path pushes that instead.
+
+The last bug in the slice was not about encodings at all. `new char[]{'w','u','b','u'}` compiles to
+`RuntimeHelpers.InitializeArray` with a FieldRVA blob, and the copy used the SLOT's width -- four
+bytes per element -- so every other character came from the next one and the string was `wb??`.
+The element width is the ARRAY's (`esz`), and one- and two-byte elements are zero-extended rather
+than memcpy'd.
+
+Still refused, and named: `BitConverter.GetBytes`/`ToInt32` (they write through `fixed`, which in
+this representation would clobber a slot rather than four bytes, so they want intrinsics of their
+own), `BitConverter.IsLittleEndian` (a framework static field, and `ldsfld` only reads this image's
+fields), and `Convert.ToBase64String`/`Convert.ToInt32(string,int)` (both land in the 19-overload
+`ToInt32`/`ToString` families where a choice by name and arity is not a choice).
+
+Measured: corpus **37 programs: 36 same, 0 differ, 0 refused, 1 excluded**; probes **98/98**; all
+nine unit suites 0 failed.

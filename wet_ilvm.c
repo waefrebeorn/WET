@@ -3519,6 +3519,288 @@ static int i_impersonation_mode(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet
     return 1;
 }
 
+/* JitHelpers.UnsafeCast<T>(object) and UnsafeEnumCast<T>(T) exist so the JIT can retype a
+ * reference without a check; their IL bodies are a guard that throws InvalidOperationException,
+ * because on a real runtime the JIT never emits the call. So the honest answer is the argument
+ * itself: this interpreter's references carry their own type, and a "cast the JIT knows is safe"
+ * is the same reference. Answering it is what lets the async builders run -- they use it to hand
+ * a boxed state machine back as the type parameter it came from. */
+static int i_jit_unsafe_cast(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)vm; (void)rt;
+    if (n < 1) { fail(vm, "JitHelpers.UnsafeCast with no argument"); return 0; }
+    *out = a[0];
+    return 1;
+}
+
+/* ---- text encodings ---------------------------------------------------------------
+ * An Encoding here is its STATE: a marker object whose pri is the codepage. The three
+ * encodings a program can name without a provider -- UTF-8, ASCII, UTF-16LE -- are then
+ * answered by the codec below, and everything else refuses by name rather than running
+ * mscorlib's encoder chain (EncoderNLS, EncoderFallback, padding) with a wrong sized buffer.
+ * This is the same choice Decimal and StringBuilder got: model the state, not the IL. */
+enum { WET_ENC_UTF8 = 65001, WET_ENC_ASCII = 20127, WET_ENC_UTF16LE = 1200 };
+
+static int enc_of(wobj *o, int *cp) {
+    if (!o || o->kind != WOBJ_OBJ || !o->pri) return 0;
+    *cp = o->pri;
+    return *cp == WET_ENC_UTF8 || *cp == WET_ENC_ASCII || *cp == WET_ENC_UTF16LE;
+}
+
+static int enc_bytes_for(int cp, const wet_ilv *s, int len) {
+    int n = 0;
+    for (int i = 0; i < len; i++) {
+        uint32_t ch = (uint32_t)as_i(&s[i]) & 0xFFFFu;
+        if (cp == WET_ENC_ASCII) n += 1;
+        else if (cp == WET_ENC_UTF16LE) n += 2;
+        else if (ch < 0x80) n += 1;
+        else if (ch < 0x800) n += 2;
+        else n += 3;
+    }
+    return n;
+}
+
+static int enc_encode(int cp, const wet_ilv *s, int len, unsigned char *out, int cap) {
+    int k = 0;
+    for (int i = 0; i < len; i++) {
+        uint32_t ch = (uint32_t)as_i(&s[i]) & 0xFFFFu;
+        if (cp == WET_ENC_ASCII) {
+            if (k >= cap) return -1;
+            out[k++] = (ch < 0x80) ? (unsigned char)ch : (unsigned char)'?';
+        } else if (cp == WET_ENC_UTF16LE) {
+            if (k + 1 >= cap) return -1;
+            out[k++] = (unsigned char)(ch & 0xFF);
+            out[k++] = (unsigned char)(ch >> 8);
+        } else if (ch < 0x80) {
+            if (k >= cap) return -1;
+            out[k++] = (unsigned char)ch;
+        } else if (ch < 0x800) {
+            if (k + 1 >= cap) return -1;
+            out[k++] = (unsigned char)(0xC0 | (ch >> 6));
+            out[k++] = (unsigned char)(0x80 | (ch & 0x3F));
+        } else {
+            if (k + 2 >= cap) return -1;
+            out[k++] = (unsigned char)(0xE0 | (ch >> 12));
+            out[k++] = (unsigned char)(0x80 | ((ch >> 6) & 0x3F));
+            out[k++] = (unsigned char)(0x80 | (ch & 0x3F));
+        }
+    }
+    return k;
+}
+
+/* Decoding never fails: a sequence that is not valid becomes U+FFFD, which is what the
+ * default (replacement) fallback does -- no exception, and no silent truncation. */
+static int enc_decode(int cp, const unsigned char *b, int n, uint32_t *out, int cap) {
+    int k = 0, i = 0;
+    while (i < n) {
+        uint32_t ch = 0xFFFD;
+        if (cp == WET_ENC_ASCII) {
+            ch = b[i++];
+        } else if (cp == WET_ENC_UTF16LE) {
+            if (i + 1 >= n) { i = n; }
+            else { ch = (uint32_t)b[i] | ((uint32_t)b[i + 1] << 8); i += 2; }
+        } else if (b[i] < 0x80) {
+            ch = b[i++];
+        } else if ((b[i] & 0xE0) == 0xC0 && i + 1 < n && (b[i + 1] & 0xC0) == 0x80) {
+            ch = ((uint32_t)(b[i] & 0x1F) << 6) | (uint32_t)(b[i + 1] & 0x3F);
+            i += 2;
+        } else if ((b[i] & 0xF0) == 0xE0 && i + 2 < n && (b[i + 1] & 0xC0) == 0x80 &&
+                   (b[i + 2] & 0xC0) == 0x80) {
+            ch = ((uint32_t)(b[i] & 0x0F) << 12) | ((uint32_t)(b[i + 1] & 0x3F) << 6) |
+                 (uint32_t)(b[i + 2] & 0x3F);
+            i += 3;
+        } else {
+            i++;
+        }
+        if (k < cap) out[k++] = ch;
+    }
+    return k;
+}
+
+static wobj *enc_marker(wet_ilvm *vm, wet_rt *rt, int cp) {
+    uint32_t erow = 0;
+    int eimg = (int)vm->cur;
+    char why[160];
+    why[0] = 0;
+    if (!type_row_of_name(vm, "System.Text", "Encoding", &erow, &eimg, why, sizeof why)) return NULL;
+    wet_rt *ert = rt_for(vm, eimg);
+    if (!ert) return NULL;
+    int32_t slots = base_slots(vm, ert, eimg, erow) + ert->ninst[erow];
+    if (slots > 63) slots = 63;
+    wobj *o = obj_new(vm, ert, WOBJ_OBJ, erow, slots, 0);
+    if (!o) return NULL;
+    o->img = (uint8_t)eimg;
+    o->pri = (uint8_t)(cp == WET_ENC_UTF8 ? 1 : cp == WET_ENC_ASCII ? 2 : 3);
+    return o;
+}
+
+static int enc_cp_of_marker(wobj *o) {
+    if (!o || o->kind != WOBJ_OBJ) return 0;
+    return o->pri == 1 ? WET_ENC_UTF8 : o->pri == 2 ? WET_ENC_ASCII : o->pri == 3 ? WET_ENC_UTF16LE : 0;
+}
+
+static int i_enc_get(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)a; (void)n;
+    wobj *m = enc_marker(vm, rt, WET_ENC_UTF8);
+    if (!m) { fail(vm, "Encoding.UTF8: mscorlib has no System.Text.Encoding"); return 0; }
+    *out = ref_of(m);
+    return 1;
+}
+
+static int i_enc_get_ascii(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)a; (void)n;
+    wobj *m = enc_marker(vm, rt, WET_ENC_ASCII);
+    if (!m) { fail(vm, "Encoding.ASCII: mscorlib has no System.Text.Encoding"); return 0; }
+    *out = ref_of(m);
+    return 1;
+}
+
+static int i_enc_get_unicode(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)a; (void)n;
+    wobj *m = enc_marker(vm, rt, WET_ENC_UTF16LE);
+    if (!m) { fail(vm, "Encoding.Unicode: mscorlib has no System.Text.Encoding"); return 0; }
+    *out = ref_of(m);
+    return 1;
+}
+
+static int i_enc_getbytes(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    if (n < 2) { fail(vm, "Encoding.GetBytes with no string argument"); return 0; }
+    int cp = enc_cp_of_marker(obj_of(&a[0]));
+    if (!cp) { fail(vm, "Encoding.GetBytes on an encoding this runtime does not model"); return 0; }
+    wobj *s = obj_of(&a[1]);
+    int len = (s && s->kind == WOBJ_STR) ? (int)s->n : 0;
+    int cap = len * 3 + 4;
+    unsigned char *buf = (unsigned char *)malloc((size_t)cap);
+    if (!buf) { fail(vm, "out of memory"); return 0; }
+    int got = enc_encode(cp, s ? s->v : NULL, len, buf, cap);
+    if (got < 0) { free(buf); fail(vm, "Encoding.GetBytes overflowed its own size estimate"); return 0; }
+    wobj *arr = obj_new(vm, rt, WOBJ_ARR, 0, got ? got : 1, ILV_I4);
+    if (!arr) { free(buf); fail(vm, "out of memory"); return 0; }
+    arr->rank = 1;
+    arr->esz = 1;
+    arr->n = got;
+    for (int i = 0; i < got; i++) arr->v[i] = (wet_ilv){ILV_I4, buf[i], 0};
+    free(buf);
+    *out = ref_of(arr);
+    return 1;
+}
+
+static int i_enc_getstring(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    if (n < 2) { fail(vm, "Encoding.GetString with no byte array"); return 0; }
+    int cp = enc_cp_of_marker(obj_of(&a[0]));
+    if (!cp) { fail(vm, "Encoding.GetString on an encoding this runtime does not model"); return 0; }
+    wobj *arr = obj_of(&a[1]);
+    if (!arr || arr->kind != WOBJ_ARR) {
+        memset(out, 0, sizeof *out);
+        return 1;                                  /* GetString(null) is "" */
+    }
+    int len = (int)arr->n;
+    unsigned char *buf = (unsigned char *)malloc((size_t)(len ? len : 1));
+    uint32_t *chars = (uint32_t *)malloc(sizeof(uint32_t) * (size_t)(len ? len : 1));
+    if (!buf || !chars) { free(buf); free(chars); fail(vm, "out of memory"); return 0; }
+    for (int i = 0; i < len; i++) buf[i] = (unsigned char)(as_i(&arr->v[i]) & 0xFF);
+    int nch = enc_decode(cp, buf, len, chars, len ? len : 1);
+    int64_t *slots = (int64_t *)malloc(sizeof(int64_t) * (size_t)(nch ? nch : 1));
+    if (!slots) { free(buf); free(chars); fail(vm, "out of memory"); return 0; }
+    for (int i = 0; i < nch; i++) slots[i] = (int64_t)chars[i];
+    wet_ilv str = mk_str(vm, rt, slots, nch);
+    free(slots); free(chars); free(buf);
+    if (str.kind == ILV_VOID) { fail(vm, "out of memory"); return 0; }
+    *out = str;
+    return 1;
+}
+
+static int i_enc_getbytecount(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)rt;
+    if (n < 2) { fail(vm, "Encoding.GetByteCount with no string argument"); return 0; }
+    int cp = enc_cp_of_marker(obj_of(&a[0]));
+    if (!cp) { fail(vm, "Encoding.GetByteCount on an encoding this runtime does not model"); return 0; }
+    wobj *s = obj_of(&a[1]);
+    int len = (s && s->kind == WOBJ_STR) ? (int)s->n : 0;
+    out->kind = ILV_I4;
+    out->i = enc_bytes_for(cp, s ? s->v : NULL, len);
+    out->d = 0;
+    return 1;
+}
+
+static int i_enc_getcharcount(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)rt;
+    if (n < 2) { fail(vm, "Encoding.GetCharCount with no byte array"); return 0; }
+    int cp = enc_cp_of_marker(obj_of(&a[0]));
+    if (!cp) { fail(vm, "Encoding.GetCharCount on an encoding this runtime does not model"); return 0; }
+    wobj *arr = obj_of(&a[1]);
+    int len = (arr && arr->kind == WOBJ_ARR) ? (int)arr->n : 0;
+    unsigned char *buf = (unsigned char *)malloc((size_t)(len ? len : 1));
+    uint32_t *chars = (uint32_t *)malloc(sizeof(uint32_t) * (size_t)(len ? len : 1));
+    if (!buf || !chars) { free(buf); free(chars); fail(vm, "out of memory"); return 0; }
+    for (int i = 0; i < len; i++) buf[i] = (unsigned char)(as_i(&arr->v[i]) & 0xFF);
+    int nch = enc_decode(cp, buf, len, chars, len ? len : 1);
+    free(chars); free(buf);
+    out->kind = ILV_I4;
+    out->i = nch;
+    out->d = 0;
+    return 1;
+}
+
+/* ---- System.String constructors -------------------------------------------------
+ * A string's characters are its slots, so `new string(char[])` is not a field-by-field
+ * initialisation of the object newobj made -- it IS the string. The intrinsic answers with the
+ * finished string and the newobj path takes it (see "an intrinsic ctor may answer with a
+ * different object"). The pointer forms refuse by name: a char* here names raw memory whose
+ * length is not written anywhere the runtime can read. */
+static int i_string_ctor_arr(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    if (n < 2) { fail(vm, "String..ctor with no array"); return 0; }
+    wobj *arr = obj_of(&a[1]);
+    if (!arr && a[1].kind == ILV_I4 && a[1].i == 0) { *out = mk_str(vm, rt, NULL, 0); return 1; }
+    if (!arr || arr->kind != WOBJ_ARR) { fail(vm, "String..ctor with something that is not a char array"); return 0; }
+    int len = (int)arr->n;
+    int64_t *sl = (int64_t *)malloc(sizeof(int64_t) * (size_t)(len ? len : 1));
+    if (!sl) { fail(vm, "out of memory"); return 0; }
+    for (int i = 0; i < len; i++) sl[i] = as_i(&arr->v[i]) & 0xFFFF;
+    wet_ilv r = mk_str(vm, rt, sl, len);
+    free(sl);
+    if (r.kind == ILV_VOID) { fail(vm, "out of memory"); return 0; }
+    *out = r;
+    return 1;
+}
+
+static int i_string_ctor_arr3(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    if (n < 4) { fail(vm, "String..ctor(char[],int,int) with too few arguments"); return 0; }
+    wobj *arr = obj_of(&a[1]);
+    int start = (int)as_i(&a[2]), cnt = (int)as_i(&a[3]);
+    if (!arr || arr->kind != WOBJ_ARR) {
+        if (cnt == 0) { *out = mk_str(vm, rt, NULL, 0); return 1; }
+        fail(vm, "String..ctor(char[],int,int) with something that is not a char array");
+        return 0;
+    }
+    if (start < 0 || cnt < 0 || start + cnt > (int)arr->n) {
+        fail(vm, "String..ctor(char[],int,int) outside the array: this runtime does not run the "
+                 "string's own bounds-check path");
+        return 0;
+    }
+    int64_t *sl = (int64_t *)malloc(sizeof(int64_t) * (size_t)(cnt ? cnt : 1));
+    if (!sl) { fail(vm, "out of memory"); return 0; }
+    for (int i = 0; i < cnt; i++) sl[i] = as_i(&arr->v[start + i]) & 0xFFFF;
+    wet_ilv r = mk_str(vm, rt, sl, cnt);
+    free(sl);
+    if (r.kind == ILV_VOID) { fail(vm, "out of memory"); return 0; }
+    *out = r;
+    return 1;
+}
+
+static int i_string_ctor_rep(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    if (n < 3) { fail(vm, "String..ctor(char,int) with too few arguments"); return 0; }
+    int ch = (int)(as_i(&a[1]) & 0xFFFF), cnt = (int)as_i(&a[2]);
+    if (cnt < 0) { fail(vm, "String..ctor(char,int) with a negative count"); return 0; }
+    int64_t *sl = (int64_t *)malloc(sizeof(int64_t) * (size_t)(cnt ? cnt : 1));
+    if (!sl) { fail(vm, "out of memory"); return 0; }
+    for (int i = 0; i < cnt; i++) sl[i] = ch;
+    wet_ilv r = mk_str(vm, rt, sl, cnt);
+    free(sl);
+    if (r.kind == ILV_VOID) { fail(vm, "out of memory"); return 0; }
+    *out = r;
+    return 1;
+}
+
 /* ParseNumbers.IntToString is the BCL's own integer formatting primitive -- an InternalCall that
  * mscorlib's IL reaches directly, which is why an intrinsic on Int32.ToString never saw it.
  * TimeSpanFormat.IntToString is the immediate caller: `ParseNumbers.IntToString(n, 10, digits,
@@ -5776,7 +6058,11 @@ static int i_init_array(wet_ilvm *vm, wet_rt *rt, wet_ilv *argv, int nargs, wet_
         vm->error = "RuntimeHelpers.InitializeArray: the FieldRVA does not map to a file offset";
         return 0;
     }
-    int esz = arr->ek == ILV_I4 ? 4 : (arr->ek == ILV_I8 || arr->ek == ILV_R8) ? 8 : 0;
+    /* The element SIZE is the array's, not the slot's: a `char[]` from an initializer blob has
+     * two-byte elements, and copying four bytes per slot read every other character from the
+     * next one -- `new char[]{'w','u','b','u'}` came out `wb??`. */
+    int esz = (arr->esz == 1 || arr->esz == 2 || arr->esz == 4 || arr->esz == 8) ? arr->esz
+              : arr->ek == ILV_I4 ? 4 : (arr->ek == ILV_I8 || arr->ek == ILV_R8) ? 8 : 0;
     if (!esz) {
         vm->error = "RuntimeHelpers.InitializeArray: only primitive element kinds are modelled";
         return 0;
@@ -5786,8 +6072,11 @@ static int i_init_array(wet_ilvm *vm, wet_rt *rt, wet_ilv *argv, int nargs, wet_
         return 0;
     }
     for (int i = 0; i < arr->n; i++) {
+        const unsigned char *src = vm->buf + off + (size_t)i * (size_t)esz;
         memset(&arr->v[i], 0, sizeof arr->v[i]);
-        memcpy(&arr->v[i].i, vm->buf + off + (size_t)i * (size_t)esz, (size_t)esz);
+        if (esz == 1) arr->v[i].i = (int64_t)src[0];
+        else if (esz == 2) arr->v[i].i = (int64_t)((uint32_t)src[0] | ((uint32_t)src[1] << 8));
+        else memcpy(&arr->v[i].i, src, (size_t)esz);
         arr->v[i].kind = arr->ek;
     }
     return 1;
@@ -6357,6 +6646,19 @@ static const wet_intrin g_intrin[] = {
     {"System.Enum", "GetNames", 1, 0, i_enum_getnames, 1},
     {"System.Runtime.CompilerServices.RuntimeHelpers", "ProbeForSufficientStack", 0, 0,
      i_probe_stack, 1},
+    {"System.String", ".ctor", 1, 1, i_string_ctor_arr, 1},
+    {"System.String", ".ctor", 3, 1, i_string_ctor_arr3, 1},
+    {"System.String", ".ctor", 2, 1, i_string_ctor_rep, 1},
+    {"System.Text.Encoding", "get_UTF8", 0, 0, i_enc_get, 1},
+    {"System.Text.Encoding", "get_ASCII", 0, 0, i_enc_get_ascii, 1},
+    {"System.Text.Encoding", "get_Unicode", 0, 0, i_enc_get_unicode, 1},
+    {"System.Text.Encoding", "GetBytes", 1, 1, i_enc_getbytes, 1},
+    {"System.Text.Encoding", "GetString", 1, 1, i_enc_getstring, 1},
+    {"System.Text.Encoding", "GetByteCount", 1, 1, i_enc_getbytecount, 1},
+    {"System.Text.Encoding", "GetCharCount", 1, 1, i_enc_getcharcount, 1},
+    {"System.Runtime.CompilerServices.JitHelpers", "UnsafeCast", 1, 0, i_jit_unsafe_cast, 1},
+    {"System.Runtime.CompilerServices.JitHelpers", "UnsafeEnumCast", 1, 0, i_jit_unsafe_cast, 1},
+    {"System.Threading.Thread", "GetCurrentThreadNative", 0, 0, i_thread_current, 1},
     {"System.Threading.Thread", "get_CurrentThread", 0, 0, i_thread_current, 1},
     {"System.Security.SecurityContext", "GetImpersonationFlowMode", 0, 0, i_impersonation_mode, 1},
     {"System.RuntimeType", "get_IsEnum", 0, 1, i_type_isenum, 1},
@@ -8343,7 +8645,12 @@ static int dispatch_in_image(wet_ilvm *vm, const call_t *c, uint32_t rtype, int 
 
 static int dispatch_method(wet_ilvm *vm, wet_rt *rt, const call_t *c, uint32_t rtype,
                            uint32_t *row, int *img) {
-    if (dispatch_once(vm, rt, c, rtype, row, img, 0)) return 1;
+    if (dispatch_once(vm, rt, c, rtype, row, img, 0)) {
+        if (getenv("WET_TRACE"))
+            fprintf(stderr, "[disp] %s np=%d rtype=%u -> row=%u img=%d\n", c->name,
+                    (int)c->sig.nparams, rtype, *row, *img);
+        return 1;
+    }
     vm->error = NULL;
     if (dispatch_once(vm, rt, c, rtype, row, img, 1)) return 1;
     /* An explicit interface implementation is not reachable by name: `int IFace.Do(int)` has
@@ -9187,6 +9494,9 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                 wet_ilv exc = f.st[--f.sp];
                 if (!obj_of(&exc)) { fail(vm, "throw of a value that is not an exception object"); ok = 0; break; }
                 set_exc_name_from_obj(vm, obj_of(&exc));
+                if (getenv("WET_TRACE"))
+                    fprintf(stderr, "[throw] %s from method row=%u il=%u\n",
+                            vm->error ? vm->error : "?", m.row, (unsigned)(pc - 1));
                 uint32_t npc = pc;
                 int h = eh_throw(vm, rt, &f, pc, exc, &npc);
                 if (h < 0) { ok = 0; break; }
@@ -9568,10 +9878,36 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                          * pointer would put every subsequent offset 6 characters out. Refused by
                          * name instead: a StringBuilder.ToString that copies the wrong half of
                          * the buffer prints something plausible. */
-                        fail(vm, "conv.u of a string reference: mscorlib reaches a string's "
-                                 "characters through RuntimeHelpers.OffsetToStringData (an "
-                                 "object-layout offset this runtime does not model)");
-                        ok = 0;
+                        /* The layout is emulated instead of refused: the pointer is the start
+                         * of a raw buffer with twelve bytes of header, so `ptr + 12` -- which is
+                         * exactly what mscorlib does with OffsetToStringData -- lands on the
+                         * characters. Reading a string this way is all mscorlib ever does with
+                         * it (wstrcpy, GetString); a write through the pointer would not reach
+                         * the string, which the CLI leaves undefined anyway. The buffer is owned
+                         * by the frame and freed when the call returns. */
+                        int32_t slen = r->n;
+                        size_t sbytes = 12 + (size_t)(slen + 1) * 2;
+                        if (sbytes > (1u << 24)) {
+                            fail(vm, "conv.u of a string too long for the raw arena");
+                            ok = 0;
+                            break;
+                        }
+                        if (vm->nraw >= (int)(sizeof vm->raw / sizeof vm->raw[0])) {
+                            fail(vm, "conv.u of a string: too many raw buffers alive in this frame");
+                            ok = 0;
+                            break;
+                        }
+                        unsigned char *sbuf = (unsigned char *)calloc(1, sbytes);
+                        if (!sbuf) { fail(vm, "out of memory"); ok = 0; break; }
+                        for (int si = 0; si < slen; si++) {
+                            uint16_t ch = (uint16_t)as_i(&r->v[si]);
+                            memcpy(sbuf + 12 + 2 * si, &ch, 2);
+                        }
+                        vm->raw[vm->nraw++] = sbuf;
+                        f.st[f.sp].kind = ILV_RAW;
+                        f.st[f.sp].i = (int64_t)(intptr_t)sbuf;
+                        f.st[f.sp].d = 0;
+                        f.sp++;
                         break;
                     }
                     if (r && r->kind == WOBJ_ARR && r->n > 0) {
@@ -10746,7 +11082,12 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                         pc = npc;
                         continue;
                     }
-                    f.st[f.sp++] = iisval ? copy_val(vm, rt, ref_of(ino)) : ref_of(ino);
+                    /* An intrinsic ctor may answer with a DIFFERENT object: a string has no
+                     * field layout to fill, so `new string(char[])` cannot mutate the blank
+                     * object the newobj path made. The contract is "leave out alone unless you
+                     * have a better object". */
+                    f.st[f.sp++] = (irv.kind != ILV_VOID) ? irv
+                                   : (iisval ? copy_val(vm, rt, ref_of(ino)) : ref_of(ino));
                     break;
                 }
                 /* `Func<int,int> f = Twice;` is ldnull/ldftn + newobj Func`2::.ctor(object,
