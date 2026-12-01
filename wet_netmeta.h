@@ -56,6 +56,9 @@ int wet_netmeta_types(const uint8_t *buf, size_t len, wet_netmeta_type *out, int
 int wet_netmeta_methods(const uint8_t *buf, size_t len, const wet_netmeta_type *type,
                         wet_netmeta_method *out, int max);
 
+/* Map an RVA to a file offset through the section table. Returns 1 on success. */
+int wet_netmeta_rva_to_off(const uint8_t *buf, size_t len, uint32_t rva, size_t *out);
+
 /* A NUL-terminated string from the #Strings heap, or "" when out of range. */
 const char *wet_netmeta_heap_string(const uint8_t *buf, size_t len, uint32_t idx);
 

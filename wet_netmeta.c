@@ -382,6 +382,28 @@ static void copy_name(char *dst, size_t cap, const char *src) {
 
 /* ---- public API ----------------------------------------------------------------- */
 
+int wet_netmeta_rva_to_off(const uint8_t *buf, size_t len, uint32_t rva, size_t *out) {
+    if (!buf || !out) return 0;
+    uint32_t lfanew = 0, nsec = 0, optsz = 0, magic = 0;
+    if (!rd_u32(buf, len, 0x3c, &lfanew)) return 0;
+    size_t coff = (size_t)lfanew + 4;
+    if (!rd_u16(buf, len, coff + 2, &nsec) || !rd_u16(buf, len, coff + 16, &optsz)) return 0;
+    size_t opt = coff + 20;
+    if (!rd_u16(buf, len, opt, &magic)) return 0;
+    if (magic != 0x10b && magic != 0x20b) return 0;
+    pesec secs[96];
+    size_t st = opt + optsz;
+    uint32_t n = nsec > 96 ? 96 : nsec;
+    for (uint32_t i = 0; i < n; i++) {
+        size_t so = st + (size_t)i * 40;
+        (void)rd_u32(buf, len, so + 8, &secs[i].vsize);
+        (void)rd_u32(buf, len, so + 12, &secs[i].va);
+        (void)rd_u32(buf, len, so + 16, &secs[i].rawsize);
+        (void)rd_u32(buf, len, so + 20, &secs[i].rawptr);
+    }
+    return rva_to_off(secs, (int)n, rva, len, out);
+}
+
 const char *wet_netmeta_heap_string(const uint8_t *buf, size_t len, uint32_t idx) {
     static char scratch[WET_NET_NAME_MAX];
     netimg img;

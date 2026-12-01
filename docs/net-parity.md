@@ -145,3 +145,32 @@ namespace, every nesting edge and every generic arity in mscorlib 4.8 matches.
 `make test` now: 76 framework + 45 Lua binding + 22 framebuffer + 25 metadata = **168 checks,
 0 failures**.
 
+## Sense B, second slice: the CIL decoder, audited over every body in mscorlib
+
+`wet_cil.c` parses method body headers (tiny and fat, II.25.4) and decodes the instruction
+stream. Measured on mscorlib 4.8, `make test`:
+
+    types=3356 bodies=23047 (tiny=14730 fat=8317) abstract=3442 unreadable=0
+    instructions=532808 branches=44995 switch_cases=1760 bad_targets=0 bad_bodies=0
+    === wet_cil: 9 pass, 0 fail ===
+
+The audit is the point, not the count. Two invariants catch a desynchronised decoder, which
+is the failure mode that otherwise looks like success: decoding must consume each body
+exactly to its `code_size`, and every branch/leave/switch target must land on an instruction
+BOUNDARY. A decoder with one wrong operand width still "decodes" — it just invents
+instructions, and its boundaries drift out from under the targets.
+
+That happened. The first table was generated from `dotnet/runtime`'s `opcode.def`, which
+lists 169 entries; the runtime's real opcode set is 226. Every opcode missing from the table
+defaulted to "no operand", so `ldelem.any`, `stelem.any`, `unbox.any`, `refanyval`,
+`mkrefany` and `ldtoken` swallowed nothing, the stream shifted, and the audit reported:
+
+    558,892 instructions   bad_targets=1690   bad_bodies=12
+
+The table now comes from the runtime's own `System.Reflection.Emit.OpCodes` enumeration
+(226 entries, operand types included), and the same program reports 532,808 — 26,084 of the
+earlier "instructions" were artefacts of the desync.
+
+Regenerating that table is a scripted step, not a hand edit: operand widths are exactly the
+kind of thing a human transcribes wrongly.
+
