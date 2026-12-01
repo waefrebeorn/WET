@@ -4402,8 +4402,8 @@ static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_i
                             }
                             f.st[f.sp - 1] = *cell;           /* reference type: prefix is a no-op */
                             if (getenv("WET_TRACE"))
-                                fprintf(stderr, "[constrained] !%d is a reference here\n",
-                                        (tbn >= 2) ? tb[1] : 0);
+                                fprintf(stderr, "[constrained] !%d is a reference here off=%u\n",
+                                        (tbn >= 2) ? tb[1] : 0, (unsigned)pc);
                             crow = 0;
                         } else {
                         uint32_t midx = (tbn >= 2) ? tb[1] : 0;   /* compressed; < 128 in practice */
@@ -4464,8 +4464,9 @@ static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_i
                     }
                     if (getenv("WET_TRACE"))
                         fprintf(stderr, "[constrained] type_tok=0x%08X row=%u cur=%d cfound=%d "
-                                "cimg=%d ctarget=%u method=%s owner=%u row(of method)=%u\n",
-                                ctype, crow, vm->cur, cfound, cimg, ctarget, c.name, c.owner, c.row);
+                                "cimg=%d ctarget=%u method=%s owner=%u row(of method)=%u off=%u\n",
+                                ctype, crow, vm->cur, cfound, cimg, ctarget, c.name, c.owner, c.row,
+                                (unsigned)pc);
                     if (!cfound || (cimg != vm->cur && c_ximg < 0)) { vm->error = NULL; cfound = 0; }
                     if (cfound && ctarget) {
                         int npc0 = (int)c.sig.nparams;
@@ -4553,8 +4554,8 @@ static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_i
                 wobj *o = obj_of(&self);
                 if (!o) {
                     if (getenv("WET_TRACE"))
-                        fprintf(stderr, "[callvirt] null receiver for '%s' np=%d kind=%d i=%lld\n",
-                                c.name, np, (int)self.kind, (long long)self.i);
+                        fprintf(stderr, "[callvirt] null receiver for '%s' np=%d kind=%d i=%lld off=%u\n",
+                                c.name, np, (int)self.kind, (long long)self.i, (unsigned)pc);
                     /* a null receiver is a MANAGED exception, not a refusal: C# catches it */
                     int rz = raise_bcl(vm, rt, &f, "System.NullReferenceException", "",
                                        &pc, &esc);
