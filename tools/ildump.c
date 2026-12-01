@@ -21,8 +21,49 @@ static int show(const wet_cil_ins *ins, void *ud) {
     return 0;
 }
 
+/* By-row modes. A dispatch that lands on the wrong type is a row number in a trace
+ * ("MethodDef row=1235 owner=115"), and a name lookup cannot answer what that row IS --
+ * especially when two types can carry the same method name. These take the row directly. */
+static int row_mode(const uint8_t *buf, size_t n, const char *what, uint32_t row,
+                    wet_netmeta_type *types, int nt) {
+    for (int i = 0; i < nt; i++) {
+        if (!strcmp(what, "type") && types[i].row == row) {
+            printf("TypeDef row=%u ns='%s' name='%s' flags=0x%X nested_in=%u methods=%u..%u "
+                   "fields=%u..%u\n", row, types[i].ns, types[i].name, types[i].flags,
+                   types[i].enclosing, types[i].methods_first, types[i].methods_last,
+                   types[i].fields_first, types[i].fields_last);
+            return 0;
+        }
+        if (!strcmp(what, "method")) {
+            int cap = 512;
+            wet_netmeta_method ms[512];
+            int nm = wet_netmeta_methods(buf, n, &types[i], ms, cap);
+            for (int k = 0; k < nm; k++) {
+                if (ms[k].row != row) continue;
+                printf("%s%s%s::%s  row=%u rva=0x%X flags=0x%X\n", types[i].ns,
+                       types[i].ns[0] ? "." : "", types[i].name, ms[k].name, ms[k].row, ms[k].rva,
+                       ms[k].flags);
+                wet_cil_body body;
+                if (!ms[k].rva || !wet_cil_body_info(buf, n, ms[k].rva, &body)) {
+                    fprintf(stderr, "no body (abstract, native or extern)\n");
+                    return 1;
+                }
+                wet_cil_walk(buf, n, &body, show, NULL);
+                return 0;
+            }
+        }
+    }
+    fprintf(stderr, "no %s with row %u\n", what, row);
+    return 1;
+}
+
 int main(int argc, char **argv) {
-    if (argc < 4) { fprintf(stderr, "usage: %s <assembly> <Type> <Method>\n", argv[0]); return 2; }
+    if (argc < 4) {
+        fprintf(stderr, "usage: %s <assembly> <Type> <Method>\n"
+                        "       %s <assembly> #type <row>\n"
+                        "       %s <assembly> #method <row>\n", argv[0], argv[0], argv[0]);
+        return 2;
+    }
     FILE *f = fopen(argv[1], "rb");
     if (!f) { fprintf(stderr, "cannot read %s\n", argv[1]); return 2; }
     fseek(f, 0, SEEK_END); long n = ftell(f); fseek(f, 0, SEEK_SET);
@@ -30,17 +71,26 @@ int main(int argc, char **argv) {
     if (!buf || fread(buf, 1, (size_t)n, f) != (size_t)n) { fprintf(stderr, "short read\n"); return 2; }
     fclose(f);
 
-    wet_netmeta_type types[256];
-    int nt = wet_netmeta_types(buf, (size_t)n, types, 256);
+    /* mscorlib declares ~2000 types. A 256-entry cap meant a method that EXISTS was reported
+     * as "no method StringBuilder::get_Length", which is the same lie as skipping a bodyless
+     * match -- so size the table from the metadata instead of guessing at it. */
+    wet_netmeta md;
+    if (!wet_netmeta_parse(buf, (size_t)n, &md)) { fprintf(stderr, "metadata parse failed\n"); return 1; }
+    int cap = (int)md.nrows_typedef + 8;
+    wet_netmeta_type *types = (wet_netmeta_type *)malloc((size_t)cap * sizeof *types);
+    if (!types) { fprintf(stderr, "out of memory\n"); return 1; }
+    int nt = wet_netmeta_types(buf, (size_t)n, types, cap);
     if (nt < 0) { fprintf(stderr, "metadata parse failed\n"); return 1; }
+    if (argv[2][0] == '#')
+        return row_mode(buf, (size_t)n, argv[2] + 1, (uint32_t)strtoul(argv[3], NULL, 0), types, nt);
     for (int i = 0; i < nt; i++) {
         char name[WET_NET_NAME_MAX];
         snprintf(name, sizeof name, "%s", types[i].name);
         const char *dot = strrchr(name, '.');
         const char *shortname = dot ? dot + 1 : name;
         if (strcmp(name, argv[2]) && strcmp(shortname, argv[2])) continue;
-        wet_netmeta_method ms[256];
-        int nm = wet_netmeta_methods(buf, (size_t)n, &types[i], ms, 256);
+        wet_netmeta_method ms[512];
+        int nm = wet_netmeta_methods(buf, (size_t)n, &types[i], ms, 512);
         for (int k = 0; k < nm; k++) {
             if (strcmp(ms[k].name, argv[3])) continue;
             printf("%s::%s  row=%u rva=0x%X flags=0x%X\n", name, ms[k].name, ms[k].row,

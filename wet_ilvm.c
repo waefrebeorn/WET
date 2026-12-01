@@ -93,11 +93,13 @@ static void push_r8(frame *f, double d) {
 
 /* ---- method lookup by row ------------------------------------------------------- */
 
+/* Row to MethodDef. The per-type method buffer is sized from the type's own span: the fixed 256
+ * this used to pass meant a type with more methods than that reported "method row not found"
+ * for methods it really has, which is a silent lie rather than a limit. */
 static int method_by_row(wet_ilvm *vm, uint32_t row, wet_netmeta_method *m) {
     wet_netmeta meta;
     if (!wet_netmeta_parse(vm->buf, vm->len, &meta)) return 0;
     int cap = (int)meta.nrows_typedef + 8;
-    if (cap > 8192) cap = 8192;                 /* bounded scan; test assemblies fit */
     wet_netmeta_type *types = (wet_netmeta_type *)malloc((size_t)cap * sizeof *types);
     if (!types) return 0;
     int nt = wet_netmeta_types(vm->buf, vm->len, types, cap);
@@ -105,10 +107,21 @@ static int method_by_row(wet_ilvm *vm, uint32_t row, wet_netmeta_method *m) {
     for (int i = 0; i < nt && !found; i++) {
         if (!types[i].methods_last) continue;
         if (row < types[i].methods_first || row > types[i].methods_last) continue;
-        wet_netmeta_method ms[256];
-        int nm = wet_netmeta_methods(vm->buf, vm->len, &types[i], ms, 256);
-        for (int k = 0; k < nm; k++)
+        int nm = (int)(types[i].methods_last - types[i].methods_first + 1);
+        if (nm <= 0) continue;
+        /* the stack buffer covers nearly every type; the heap only for a span larger than it.
+         * (A heap allocation per call measured 2x slower on a call-heavy program, which is why
+         * the small case stays on the stack.) */
+        wet_netmeta_method small[256];
+        wet_netmeta_method *ms = small;
+        if (nm > (int)(sizeof small / sizeof small[0])) {
+            ms = (wet_netmeta_method *)malloc((size_t)nm * sizeof *ms);
+            if (!ms) break;
+        }
+        int got = wet_netmeta_methods(vm->buf, vm->len, &types[i], ms, nm);
+        for (int k = 0; k < got; k++)
             if (ms[k].row == row) { *m = ms[k]; found = 1; break; }
+        if (ms != small) free(ms);
     }
     free(types);
     return found;
@@ -291,6 +304,7 @@ static wet_rt *rt_get(wet_ilvm *vm) {
     return rt;
 }
 
+
 /* Slots inherited from the base chain. Memoised; a cycle stops at the guard. */
 static int32_t base_slots(wet_rt *rt, uint32_t t) {
     if (t == 0 || t > rt->ntypes) return 0;
@@ -421,6 +435,15 @@ static int resolve_obj(wet_ilvm *vm, wet_rt *rt, wet_ilv *v, uint32_t owner, wob
 
 
 static int sig_same(const wet_sig_method *a, const wet_sig_method *b);
+/* WET_TRACE read ONCE. getenv scans the environment on every call, and a method entry is the
+ * hottest place a trace check can sit: measured at 60% of a call-heavy program's runtime when it
+ * was called per entry. */
+static int trace_on(void) {
+    static int on = -1;
+    if (on < 0) on = getenv("WET_TRACE") != NULL;
+    return on;
+}
+
 static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_ilv *result);
 
 
@@ -1801,6 +1824,23 @@ static int eh_advance(wet_ilvm *vm, wet_rt *rt, frame *f, uint32_t *pc) {
 
 static int eh_throw(wet_ilvm *vm, wet_rt *rt, frame *f, uint32_t from, wet_ilv exc,
                     uint32_t *pc) {
+    /* The SAME exception leaving the SAME instruction twice in one frame means the previous
+     * search found no handler and nothing advanced: re-searching cannot find one either, it just
+     * spins (measured: mscorlib's FormatHelper looped forever here). Once per frame is enough. */
+    if (f->uw_active && f->uw_kind == 1 && f->uw_from == from) {
+        if (getenv("WET_TRACE"))
+            fprintf(stderr, "[eh] il_%04X raised twice in this frame with no handler: escaping\n",
+                    from);
+        return 0;
+    }
+    if (getenv("WET_TRACE")) {
+        fprintf(stderr, "[eh] from il_%04X frame.uw_from=%u active=%d kind=%d clauses=%d\n", from,
+                f->uw_from, f->uw_active, f->uw_kind, f->neh);
+        for (int q = 0; q < f->neh; q++)
+            fprintf(stderr, "[eh]   [%d] kind=%u try=il_%04X..il_%04X handler=il_%04X done=%d\n", q,
+                    f->eh[q].kind, f->eh[q].try_off, f->eh[q].try_off + f->eh[q].try_len,
+                    f->eh[q].handler_off, f->eh_done[q]);
+    }
     f->uw_active = 1;
     f->uw_kind = 1;
     f->uw_exc = exc;
@@ -1934,10 +1974,18 @@ static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_i
     if (!method_by_row(vm, row, &m)) { fail(vm, "method row not found"); vm->depth--; return 0; }
     wet_cil_body body;
     if (!wet_cil_body_info(vm->buf, vm->len, m.rva, &body)) {
-        fail(vm, "method has no body (abstract or native)");
+        /* Name it: "method has no body (abstract or native)" made the reader go back to the
+         * caller to guess which call it was. */
+        char why[320];
+        snprintf(why, sizeof why,
+                 "method row %u (%s) has no body: it is abstract or native (InternalCall), so "
+                 "there is no IL to run", row, m.name);
+        fail(vm, why);
         vm->depth--;
         return 0;
     }
+    if (trace_on()) fprintf(stderr, "[enter] img=%d row=%u %s depth=%d\n", vm->cur, row, m.name,
+                            vm->depth);
 
     frame f;
     memset(&f, 0, sizeof f);
@@ -2540,10 +2588,16 @@ static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_i
                     if (strcmp(c.sig.ret, "void")) f.st[f.sp++] = rv;
                     break;
                 }
-                if (!o->type_row) {
+                if (!o->type_row || o->kind == WOBJ_STR) {
                     /* A string's runtime type is String, so its overrides are what `callvirt` on a
                      * String virtual reaches -- `a.GetHashCode()` compiles to
-                     * `callvirt object::GetHashCode()` and lands here. */
+                     * `callvirt object::GetHashCode()` and lands here.
+                     *
+                     * The kind matters as much as the type row: a string that arrived through a
+                     * typed parameter can carry `type_row` (its declared type) while still being a
+                     * string, and testing only the row sent those calls to dispatch, which found
+                     * String::get_Length -- a native property with no IL body -- and refused a
+                     * call the intrinsic table answers exactly. */
                     int sid = intrin_find("System.String", c.name, (int)c.sig.nparams);
                     if (!sid) {
                         fail(vm, "callvirt on a string: no intrinsic covers this String method");

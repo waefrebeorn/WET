@@ -12,6 +12,7 @@
 #include "wet_sig.h"
 
 #include <stdio.h>
+#include <windows.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -28,6 +29,21 @@ static uint8_t *slurp(const char *path, size_t *len) {
     fclose(f);
     *len = (size_t)n;
     return b;
+}
+
+/* A watchdog, because an interpreter defect can spin WITHOUT executing an instruction, and the
+ * instruction budget only counts instructions. Measured: mscorlib's FormatHelper, reached through
+ * String.Format, re-entered the resolver forever with the budget untouched. The watchdog reports
+ * that as a timeout with a name instead of leaving a caller to wonder whether the program was
+ * merely slow. */
+static DWORD WINAPI watchdog(LPVOID arg) {
+    DWORD ms = (DWORD)(uintptr_t)arg;
+    Sleep(ms);
+    fprintf(stderr, "TIMEOUT: still running after %lu ms without finishing; the interpreter is "
+                    "spinning (this is not the program taking a long time)\n", (unsigned long)ms);
+    fflush(stderr);
+    ExitProcess(3);
+    return 0;
 }
 
 int main(int argc, char **argv) {
@@ -91,9 +107,22 @@ int main(int argc, char **argv) {
      * gets a location instead of a timeout. */
     vm.budget = 400000000;
     if (getenv("WET_BUDGET")) vm.budget = atoi(getenv("WET_BUDGET"));
+    DWORD wd_ms = 30000;
+    if (getenv("WET_TIMEOUT_MS")) wd_ms = (DWORD)atoi(getenv("WET_TIMEOUT_MS"));
+    if (wd_ms) CreateThread(NULL, 0, watchdog, (LPVOID)(uintptr_t)wd_ms, 0, NULL);
     wet_ilv rv;
     memset(&rv, 0, sizeof rv);
-    if (!wet_ilvm_call(&vm, row, NULL, 0, &rv)) {
+    int rr = wet_ilvm_call(&vm, row, NULL, 0, &rv);
+    if (rr && vm.exc_escaped) {
+        /* An unhandled exception left Main. The CLR prints it and exits non-zero; calling that
+         * success would let a program that produced no output look like a program that agreed. */
+        fprintf(stderr, "UNHANDLED: %s\n", vm.exc_name[0] ? vm.exc_name : "(unnamed)");
+        wet_ilvm_free(&vm);
+        free(abuf);
+        free(rbuf);
+        return 1;
+    }
+    if (!rr) {
         fprintf(stderr, "REFUSED: %s\n", vm.error ? vm.error : "(no reason)");
         wet_ilvm_free(&vm);
         free(abuf);

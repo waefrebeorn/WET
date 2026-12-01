@@ -649,6 +649,33 @@ Two defects came out of testing them:
   ArgumentOutOfRangeException and a C# `catch` sees it, so it now raises through `intrin_raise`.
   The program gate prints `sub=-1,4`: the failure was caught, the valid call still answered.
 
+### What running another image's IL exposed
+
+Making mscorlib executable turned four defects from invisible into measurable, and each one is
+stated here with what it did:
+
+- **A refusal read as a hang.** `String.Format` reaches `StringBuilder`, whose object this
+  interpreter cannot lay out, so the call fails, the exception machinery retries, and nothing
+  advances. `WET_TRACE` showed the same `[eh] ... il_007A` line forever; the instruction budget
+  never moved because no instruction ran. Two things came out of it: `eh_throw` now refuses to
+  re-search for a handler for the same exception at the same instruction in the same frame (it
+  can only find the same nothing), and `runmain` carries a watchdog that names a timeout
+  instead of leaving a caller to wonder whether the program was slow.
+- **`getenv` on the hot path.** A trace check at method entry cost 60% of a call-heavy
+  program's runtime (`fib(20)` ×4: 391/394/448 ms before, 619/660/677 ms with the raw
+  `getenv`); the flag is read once now, and the same program measures 389/426/446 ms -- level
+  with the build that had no trace line at all.
+- **A method that exists reported as missing.** `ildump` capped its type table at 256 entries,
+  and `method_by_row` capped each type at 256 methods, so a method past either count came back
+  as "no method" or "method row not found". Both are sized from the metadata now, and `ildump`
+  grew `#type <row>` / `#method <row>` modes, because a dispatch that lands on the wrong type
+  is a row number in a trace -- that is how `row=1235` was identified as
+  `System.String::get_Length`, a native property with no IL at all.
+- **A string was not always treated as a string.** The `callvirt` intrinsic path keyed only on
+  `type_row == 0`; a string that arrived through a typed parameter carries its declared row and
+  fell through to dispatch, which found the native property and refused. The path now checks the
+  object's kind, which is what "this is a string" actually means.
+
 ### Calling into another image executes that image's IL. Creating its objects does not.
 
 `runmain` loads mscorlib as image 1, so a `call` to a framework method with a real body runs
