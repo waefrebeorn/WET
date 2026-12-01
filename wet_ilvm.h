@@ -17,7 +17,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-typedef enum { ILV_VOID = 0, ILV_I4, ILV_I8, ILV_R8, ILV_REF, ILV_ADDR } wet_ilv_kind;
+typedef enum { ILV_VOID = 0, ILV_I4, ILV_I8, ILV_R8, ILV_REF, ILV_ADDR, ILV_RAW } wet_ilv_kind;
 
 typedef struct {
     wet_ilv_kind kind;
@@ -86,6 +86,11 @@ typedef struct {
     wet_ilv exc_value;
     wet_ilvm_image img[WET_ILVM_IMAGES];
     int nimg;
+    /* `localloc` buffers: raw byte memory that lives until the frame that asked for it returns
+     * (see run()). ILV_RAW is a real address into one of these, which is the one place this
+     * runtime addresses bytes rather than wet_ilv slots. */
+    void *raw[64];
+    int nraw;
     int cur;
     wet_culture cul;        /* the host's number formatting, filled on first use */
     /* Generic method instantiations in flight, outermost first. A MethodSpec call binds the

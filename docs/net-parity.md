@@ -1720,3 +1720,38 @@ is stamped for a value type that is not a CLI primitive, and primitives keep the
 
 Measured: corpus **32 programs: 32 same, 0 differ, 0 refused**; probes **98/98**; all nine unit
 suites 0 failed.
+
+## Addresses: two kinds of pointer, and the bytes between cells
+
+`unsafe.cs` is the first corpus program that takes an address, and it separates the two pointer
+representations the CLI actually needs:
+
+- **A managed pointer into a slot.** `&x`, `fixed (int* p = arr)`, `ldelema`: the pointer is the
+  ADDRESS OF A `wet_ilv` CELL, and the value lives in that cell. Pointer arithmetic on it is
+  scaled by the element size (the array records it; a cell stride is what one element is here),
+  and `ldind.i4` reads the cell.
+- **Raw byte memory.** `stackalloc`: the pointer is a real address into a flat buffer, and
+  `stackalloc byte[8]` must be able to address byte 7. `ILV_RAW` is that kind; `ldind`/`stind` read
+  and write exactly the width the opcode names, `add`/`sub` move in bytes, and comparisons compare
+  addresses as unsigned.
+
+The buffers are owned by the frame: `run()` marks the arena on entry and releases back to the mark
+on every exit path, so a `stackalloc` in a loop cannot grow without bound.
+
+The third case is the one that made the fixture interesting: `(byte*)&value` is a byte view of a
+SCALAR, which is neither of the above. Its eight bytes are the payload of one cell, so a byte
+offset is carried in the pointer's otherwise-unused `d` field and loads/stores address
+`&cell->i + offset`. Moving outside those eight bytes refuses by name -- the runtime does not lay
+out two locals contiguously, and pretending otherwise would read a neighbour's value and print a
+number.
+
+`conv.i8`/`conv.u8` on a pointer keep it a pointer (that is what `conv.i`/`conv.u` are for), so
+`(long)(p + 1) - (long)p` is a pointer difference; the offset travels with the address rather than
+being dropped, which is what made the byte arithmetic answer `-62891243368` before.
+
+One gate change was needed to ask the question at all: `csc` now runs with `/unsafe`. `unsafe` is a
+compiler switch, not a runtime capability, and refusing to build the program would have said
+nothing about the interpreter.
+
+Measured: corpus **33 programs: 33 same, 0 differ, 0 refused**; probes **98/98**; all nine unit
+suites 0 failed.

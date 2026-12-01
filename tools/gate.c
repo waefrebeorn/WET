@@ -338,7 +338,10 @@ static int gate_programs(int keep) {
             char cmd[MAXLINE * 2], nexe[MAXNAME], nsrc[MAXNAME];
             nat(nexe, sizeof nexe, exe);
             nat(nsrc, sizeof nsrc, src);
-            snprintf(cmd, sizeof cmd, "\"%s\" /nologo /out:\"%s\" \"%s\"", CSC, nexe, nsrc);
+            /* /unsafe so a corpus program can take an address: a managed pointer is a real
+             * address in this interpreter, and `unsafe` is a compiler switch, not a runtime
+             * capability -- refusing to build the program would say nothing about the runtime. */
+            snprintf(cmd, sizeof cmd, "\"%s\" /nologo /unsafe /out:\"%s\" \"%s\"", CSC, nexe, nsrc);
             char *out = NULL;
             int rc = run_capture(cmd, &out);
             compiled++;

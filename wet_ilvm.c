@@ -8673,7 +8673,19 @@ static int wellknown_static(wet_ilvm *vm, wet_rt *rt, uint32_t frow, wet_ilv *ou
 
 static int g_op_row = -1;   /* WET_OP_TRACE: emit [op] for this MethodDef row only */
 
+static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_ilv *result);
+
+/* Every frame owns whatever `localloc` handed it, and nothing else: the wrapper marks the arena
+ * on entry and releases back to the mark on every exit path -- normal return, refusal and
+ * escape alike -- so a stackalloc inside a loop cannot grow without bound. */
 static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_ilv *result) {
+    int mark = vm->nraw;
+    int r = run_body(vm, row, args, nargs, result);
+    while (vm->nraw > mark) free(vm->raw[--vm->nraw]);
+    return r;
+}
+
+static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_ilv *result) {
     if (g_op_row == -1) {
         const char *e = getenv("WET_OP_TRACE");
         g_op_row = e && *e ? (int)strtol(e, NULL, 10) : 0;
@@ -8965,6 +8977,21 @@ static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_i
                 int take;
                 uint8_t k = (op >= 0x3B) ? (op - 0x3B + 0x2E) : op;   /* fold the long forms */
                 int uns = 0;
+                if (a.kind == ILV_RAW || b.kind == ILV_RAW || a.kind == ILV_ADDR || b.kind == ILV_ADDR) {
+                    unsigned long long ua = (unsigned long long)a.i, ub2 = (unsigned long long)b.i;
+                    int take2 = 0;
+                    switch (k) {
+                    case 0x2E: take2 = (ua == ub2); break;
+                    case 0x2F: take2 = (ua >= ub2); break;
+                    case 0x30: take2 = (ua > ub2); break;
+                    case 0x31: take2 = (ua <= ub2); break;
+                    case 0x32: take2 = (ua < ub2); break;
+                    case 0x33: take2 = (ua != ub2); break;
+                    default: take2 = 0; break;
+                    }
+                    pc = take2 ? in.target : next;
+                    continue;
+                }
                 if (is_real(&a) || is_real(&b)) {
                     double x = as_d(&a), y = as_d(&b);
                     /* A floating branch is where "unordered" is a real answer, which is what
@@ -9041,6 +9068,30 @@ static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_i
                     case 0x5D: push_r8(&f, x - y * (double)(int64_t)(x / y)); break;
                     default: fail(vm, "unsupported floating-point operator"); ok = 0; break;
                     }
+                } else if (op == 0x59 && a.kind == b.kind &&
+                           (a.kind == ILV_ADDR || a.kind == ILV_RAW)) {
+                    /* pointer minus pointer: the CLI counts ELEMENTS, so two pointers into an
+                     * array differ by whole cells. A byte view has no element size to divide by
+                     * and its offset is already in bytes, so that difference stays as it is. */
+                    int64_t pa = a.i + (int64_t)a.d, pb2 = b.i + (int64_t)b.d;
+                    int64_t diff = pa - pb2;
+                    if (a.kind == ILV_ADDR && a.d == 0 && b.d == 0)
+                        diff /= (int64_t)sizeof(wet_ilv);
+                    push_i8(&f, diff);
+                } else if ((op == 0x58 || op == 0x59) &&
+                           (a.kind == ILV_RAW || b.kind == ILV_RAW)) {
+                    /* Raw memory is addressed in bytes, so the delta is the count the IL
+                     * computed -- no element size to divide by and nothing to scale. */
+                    wet_ilv addr = (a.kind == ILV_RAW) ? a : b;
+                    int64_t delta = (a.kind == ILV_RAW) ? as_i(&b) : as_i(&a);
+                    if (op == 0x59) {
+                        if (a.kind != ILV_RAW) { fail(vm, "integer minus a raw pointer"); ok = 0; break; }
+                        delta = -delta;
+                    }
+                    f.st[f.sp].kind = ILV_RAW;
+                    f.st[f.sp].i = addr.i + delta;
+                    f.st[f.sp].d = 0;
+                    f.sp++;
                 } else if ((op == 0x58 || op == 0x59) && (a.kind == ILV_ADDR || b.kind == ILV_ADDR)) {
                     /* Pointer arithmetic is in BYTES, and this runtime's pointer is a cell
                      * address: `ldelema char[]` then `conv.u` then `+ startIndex * 2` is how
@@ -9064,9 +9115,25 @@ static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_i
                     wobj *arr2 = array_holding(vm, rt, &addr, &idx2);
                     int esz2 = arr2 ? (arr2->kind == WOBJ_STR ? 2 : arr2->esz) : 0;
                     if (!esz2) {
-                        fail(vm, "arithmetic on a managed pointer that is not inside an array whose "
-                                 "element size this runtime knows");
-                        ok = 0;
+                        /* A BYTE view of a scalar: `(byte*)&value` addresses the eight bytes of
+                         * the cell's payload, so the delta is an offset inside that payload and
+                         * not a whole element of anything. Outside those eight bytes the pointer
+                         * would name memory this runtime does not lay out contiguously. */
+                        int64_t off2 = (int64_t)addr.d + delta;
+                        if (off2 < -8 || off2 > 8) {
+                            char why8[192];
+                            snprintf(why8, sizeof why8,
+                                     "a managed pointer moved %lld bytes from a value, which is "
+                                     "outside the %d bytes of a cell this runtime can address",
+                                     (long long)off2, 8);
+                            fail(vm, why8);
+                            ok = 0;
+                            break;
+                        }
+                        f.st[f.sp].kind = ILV_ADDR;
+                        f.st[f.sp].i = addr.i;
+                        f.st[f.sp].d = (double)off2;
+                        f.sp++;
                         break;
                     }
                     if (delta % esz2) {
@@ -9203,7 +9270,7 @@ static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_i
                      op == 0xE0)) {
                     f.st[f.sp].kind = ILV_ADDR;
                     f.st[f.sp].i = a.i;
-                    f.st[f.sp].d = 0;
+                    f.st[f.sp].d = a.d;          /* a byte offset is part of the address */
                     f.sp++;
                     break;
                 }
@@ -10605,9 +10672,50 @@ static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_i
             case 0x46: case 0x47: case 0x48: case 0x49: case 0x4A: case 0x4B: case 0x4C:
             case 0x4D: case 0x4E: case 0x4F: case 0x50: {
                 NEED(1);
+                /* A raw pointer (`stackalloc`) addresses BYTES, so the load reads exactly the
+                 * width the opcode names -- ldind.i1 of a byte written by stind.i1 has to see
+                 * that byte and not the eight-byte slot a managed pointer would index. */
+                if (f.st[f.sp - 1].kind == ILV_RAW) {
+                    const unsigned char *q = (const unsigned char *)(intptr_t)f.st[f.sp - 1].i;
+                    switch (op) {
+                    case 0x46: f.st[f.sp - 1] = (wet_ilv){ILV_I4, (int64_t)*(const int8_t *)q, 0}; break;
+                    case 0x47: f.st[f.sp - 1] = (wet_ilv){ILV_I4, (int64_t)*(const uint8_t *)q, 0}; break;
+                    case 0x48: f.st[f.sp - 1] = (wet_ilv){ILV_I4, (int64_t)*(const int16_t *)q, 0}; break;
+                    case 0x49: f.st[f.sp - 1] = (wet_ilv){ILV_I4, (int64_t)*(const uint16_t *)q, 0}; break;
+                    case 0x4A: f.st[f.sp - 1] = (wet_ilv){ILV_I4, (int64_t)*(const int32_t *)q, 0}; break;
+                    case 0x4B: f.st[f.sp - 1] = (wet_ilv){ILV_I4, (int64_t)*(const uint32_t *)q, 0}; break;
+                    case 0x4C: case 0x4D: f.st[f.sp - 1] = (wet_ilv){ILV_I8, *(const int64_t *)q, 0}; break;
+                    case 0x4E: { float fl; memcpy(&fl, q, sizeof fl);
+                                 f.st[f.sp - 1] = (wet_ilv){ILV_R8, 0, (double)fl}; break; }
+                    case 0x4F: { double dl; memcpy(&dl, q, sizeof dl);
+                                 f.st[f.sp - 1] = (wet_ilv){ILV_R8, 0, dl}; break; }
+                    default: { int64_t rp; memcpy(&rp, q, sizeof rp);
+                               f.st[f.sp - 1] = (wet_ilv){ILV_I8, rp, 0}; break; }   /* ldind.ref */
+                    }
+                    break;
+                }
                 wet_ilv *cell = cell_of(&f.st[f.sp - 1]);
                 if (!cell) { fail(vm, "ldind on a value that is not a managed pointer"); ok = 0; break; }
+                int boff = (int)f.st[f.sp - 1].d;
                 wet_ilv v = *cell;
+                if (boff) {
+                    /* a byte view: read from the payload at that offset, in the opcode's width */
+                    const unsigned char *q = (const unsigned char *)&cell->i + boff;
+                    switch (op) {
+                    case 0x46: v = (wet_ilv){ILV_I4, (int64_t)*(const int8_t *)q, 0}; break;
+                    case 0x47: v = (wet_ilv){ILV_I4, (int64_t)*(const uint8_t *)q, 0}; break;
+                    case 0x48: { int16_t w; memcpy(&w, q, 2); v = (wet_ilv){ILV_I4, (int64_t)w, 0}; break; }
+                    case 0x49: { uint16_t w; memcpy(&w, q, 2); v = (wet_ilv){ILV_I4, (int64_t)w, 0}; break; }
+                    case 0x4A: { int32_t w; memcpy(&w, q, 4); v = (wet_ilv){ILV_I4, (int64_t)w, 0}; break; }
+                    case 0x4B: { uint32_t w; memcpy(&w, q, 4); v = (wet_ilv){ILV_I4, (int64_t)w, 0}; break; }
+                    case 0x4C: case 0x4D: { int64_t w; memcpy(&w, q, 8); v = (wet_ilv){ILV_I8, w, 0}; break; }
+                    case 0x4E: { float w; memcpy(&w, q, 4); v = (wet_ilv){ILV_R8, 0, (double)w}; break; }
+                    case 0x4F: { double w; memcpy(&w, q, 8); v = (wet_ilv){ILV_R8, 0, w}; break; }
+                    default: { int64_t w; memcpy(&w, q, 8); v = (wet_ilv){ILV_I8, w, 0}; break; }
+                    }
+                    f.st[f.sp - 1] = v;
+                    break;
+                }
                 int64_t x = as_i(&v);
                 switch (op) {
                 case 0x46: f.st[f.sp - 1] = (wet_ilv){ILV_I4, (int64_t)(int8_t)x, 0}; break;
@@ -10628,8 +10736,38 @@ static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_i
             case 0xDF: {
                 NEED(2);
                 wet_ilv v = f.st[--f.sp];
+                if (f.st[f.sp - 1].kind == ILV_RAW) {
+                    unsigned char *q = (unsigned char *)(intptr_t)f.st[--f.sp].i;
+                    int64_t x = as_i(&v);
+                    switch (op) {
+                    case 0x52: *(int8_t *)q = (int8_t)x; break;
+                    case 0x53: { int16_t w2 = (int16_t)x; memcpy(q, &w2, sizeof w2); break; }
+                    case 0x54: case 0xDF: { int32_t w4 = (int32_t)x; memcpy(q, &w4, sizeof w4); break; }
+                    case 0x55: { int64_t w8 = x; memcpy(q, &w8, sizeof w8); break; }
+                    case 0x56: { float f4 = (float)as_d(&v); memcpy(q, &f4, sizeof f4); break; }
+                    case 0x57: { double f8 = as_d(&v); memcpy(q, &f8, sizeof f8); break; }
+                    default: { int64_t rp = (int64_t)(intptr_t)(v.kind == ILV_RAW ? (void *)(intptr_t)v.i : (void *)0);
+                               memcpy(q, &rp, sizeof rp); break; }                /* stind.ref */
+                    }
+                    break;
+                }
+                int soff = (int)f.st[f.sp - 1].d;
                 wet_ilv *cell = cell_of(&f.st[--f.sp]);
                 if (!cell) { fail(vm, "stind on a value that is not a managed pointer"); ok = 0; break; }
+                if (soff) {
+                    unsigned char *q = (unsigned char *)&cell->i + soff;
+                    int64_t x = as_i(&v);
+                    switch (op) {
+                    case 0x52: *(int8_t *)q = (int8_t)x; break;
+                    case 0x53: { int16_t w = (int16_t)x; memcpy(q, &w, 2); break; }
+                    case 0x54: case 0xDF: { int32_t w = (int32_t)x; memcpy(q, &w, 4); break; }
+                    case 0x55: { int64_t w = x; memcpy(q, &w, 8); break; }
+                    case 0x56: { float w = (float)as_d(&v); memcpy(q, &w, 4); break; }
+                    case 0x57: { double w = as_d(&v); memcpy(q, &w, 8); break; }
+                    default: { int64_t w = x; memcpy(q, &w, 8); break; }
+                    }
+                    break;
+                }
                 int64_t x = as_i(&v);
                 switch (op) {
                 case 0x52: *cell = (wet_ilv){ILV_I4, (int64_t)(int8_t)x, 0}; break;
@@ -11448,10 +11586,24 @@ static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_i
             case 0x16:                                                        /* constrained. */
                 constrained_tok = in.token;
                 break;
-            case 0x0F:                                                        /* localloc */
-                fail(vm, "localloc is not modelled");
-                ok = 0;
+            case 0x0F: {                                                      /* localloc */
+                NEED(1);
+                int64_t nb = as_i(&f.st[--f.sp]);
+                if (nb < 0 || nb > (1 << 24)) { fail(vm, "localloc of an implausible size"); ok = 0; break; }
+                if (vm->nraw >= (int)(sizeof vm->raw / sizeof vm->raw[0])) {
+                    fail(vm, "more live stackalloc buffers than this runtime tracks (64)");
+                    ok = 0;
+                    break;
+                }
+                void *q = calloc((size_t)nb + 1, 1);
+                if (!q) { fail(vm, "out of memory in localloc"); ok = 0; break; }
+                vm->raw[vm->nraw++] = q;
+                f.st[f.sp].kind = ILV_RAW;
+                f.st[f.sp].i = (int64_t)(intptr_t)q;
+                f.st[f.sp].d = 0;
+                f.sp++;
                 break;
+            }
             default:
                 snprintf(g_msg, sizeof g_msg, "unsupported prefixed opcode FE%02X at il offset %u",
                          op, pc);
