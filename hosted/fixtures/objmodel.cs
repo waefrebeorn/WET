@@ -731,4 +731,127 @@ public static class ConstrainedProbes
     {
         return Show<string>("abcd");
     }
+
+    /* a generic call whose ARGUMENT is another instantiation's result: two bindings in flight
+     * at once, the inner one popped before the outer method body runs */
+    public static int NestedGenericProbe()
+    {
+        return Show<Tagged>(new Tagged(Pair<Tagged, Tagged>(new Tagged(2), new Tagged(3)) - 3));
+    }
 }
+
+/* Shapes the VM claims and no probe had exercised. Every value is verified against the CLR at
+ * run time by tools/probe_matrix.py, so a wrong answer here is a disagreement with the CLR,
+ * not a guess about it. */
+public static class WideProbes
+{
+    /* jagged allocation: an array whose elements are arrays -- two ldelem/stelem levels */
+    public static int JaggedProbe()
+    {
+        int[][] a = new int[3][];
+        for (int i = 0; i < 3; i++) { a[i] = new int[2]; a[i][0] = i; a[i][1] = i * 10; }
+        int s = 0;
+        for (int i = 0; i < 3; i++) s = s + a[i][0] * 100 + a[i][1];
+        return s;
+    }
+
+    /* an out-of-range read must raise IndexOutOfRangeException and the catch must run */
+    public static int BoundsProbe()
+    {
+        int[] a = new int[2];
+        try { return a[5]; }
+        catch (System.IndexOutOfRangeException) { return 42; }
+    }
+
+    /* a string switch compiles to a compare chain, not to an integer jump table */
+    public static int StringSwitchProbe()
+    {
+        string k = "gamma";
+        switch (k)
+        {
+            case "alpha": return 1;
+            case "beta": return 2;
+            case "gamma": return 3;
+            default: return 0;
+        }
+    }
+
+    /* long arithmetic above 32 bits, and a narrowing conversion that must truncate */
+    public static int LongProbe()
+    {
+        long a = 3000000000L;
+        long b = a + 2000000000L;
+        return (int)(b / 1000000000L) + (int)(b % 7);
+    }
+
+    /* the two halves of LongProbe, split so a disagreement names its operator */
+    public static int LongDivProbe()
+    {
+        long b = 3000000000L + 2000000000L;
+        return (int)(b / 1000000000L);
+    }
+
+    public static int LongRemProbe()
+    {
+        long b = 3000000000L + 2000000000L;
+        return (int)(b % 7);
+    }
+
+    /* the same two conversions, but each into its own local: if this agrees and LongProbe
+     * does not, the defect is in one expression's operand handling, not in div or rem */
+    public static int LongSplitProbe()
+    {
+        long b = 3000000000L + 2000000000L;
+        int d = (int)(b / 1000000000L);
+        int m = (int)(b % 7);
+        return d + m;
+    }
+
+    /* the same sum with the operands swapped: a stack-order fault gives the same answer,
+     * an evaluation-order fault does not */
+    public static int LongSwapProbe()
+    {
+        long b = 3000000000L + 2000000000L;
+        return (int)(b % 7) + (int)(b / 1000000000L);
+    }
+
+    /* unchecked wrap of uint, then a test that only holds if the value stayed unsigned */
+    public static int UIntProbe()
+    {
+        uint u = 0xFFFFFFFEu;
+        u = unchecked(u + 3u);
+        return (u == 1u) ? 11 : 0;
+    }
+
+    /* char arithmetic and comparison: char is an unsigned 16-bit value, not a byte */
+    public static int CharArithProbe()
+    {
+        char c = 'A';
+        c = (char)(c + 2);
+        return (c > 'A') ? c - 'A' + 100 : 0;
+    }
+
+    /* truncation toward zero for both signs: (int) of a double is not floor */
+    public static int TruncProbe()
+    {
+        double d = -2.9;
+        double e = 2.9;
+        return (int)d * 10 + (int)e;
+    }
+
+    /* an explicit interface implementation: the call must reach the interface slot of a
+     * method whose metadata name is `WideProbes.IFace.Do`, with `this` as the receiver */
+    public static int ExplicitIfaceProbe()
+    {
+        IFace f = new ExplicitImpl();
+        return f.Do(4);
+    }
+}
+
+public interface IFace { int Do(int x); }
+
+public sealed class ExplicitImpl : IFace
+{
+    int IFace.Do(int x) { return x * 3 + 1; }
+}
+

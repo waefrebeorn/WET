@@ -99,6 +99,13 @@ int wet_netmeta_standalonesig_blob(const uint8_t *buf, size_t len, uint32_t row,
 int wet_netmeta_methodspec(const uint8_t *buf, size_t len, uint32_t row,
                            uint32_t *method_tok, const uint8_t **inst, size_t *instlen);
 
+/* An explicit interface implementation: find the MethodImpl row (0x19) whose Class is
+ * `class_row` and whose MethodDeclaration is `decl_tok` (a MethodDef token), and return its
+ * MethodBody token. Returns 1 on a match. `IFace.Do(x) { }` is emitted this way: the body's
+ * metadata name is `Ns.IFace.Do`, so a lookup by the interface method's name cannot find it. */
+int wet_netmeta_methodimpl_body(const uint8_t *buf, size_t len, uint32_t class_row,
+                                uint32_t decl_tok, uint32_t *body_tok);
+
 /* The signature blob of a TypeSpec row (0x1B). `constrained. !!T` names its type through one:
  * the blob begins with ELEMENT_TYPE_MVAR, not with a TypeDef handle. */
 int wet_netmeta_typespec_blob(const uint8_t *buf, size_t len, uint32_t row,

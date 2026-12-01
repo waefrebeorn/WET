@@ -1059,6 +1059,63 @@ static int dispatch_method(wet_ilvm *vm, wet_rt *rt, const call_t *c, uint32_t r
     if (dispatch_once(vm, rt, c, rtype, row, img, 0)) return 1;
     vm->error = NULL;
     if (dispatch_once(vm, rt, c, rtype, row, img, 1)) return 1;
+    /* An explicit interface implementation is not reachable by name: `int IFace.Do(int)` has
+     * the metadata name `Ns.IFace.Do` and is private, so both name lookups above miss. The
+     * MethodImpl table is the mapping the CLR uses, and it names the body outright. */
+    if (getenv("WET_TRACE"))
+        fprintf(stderr, "[dispatch] miss name=%s arity=%d row=%u rtype=%u\n",
+                c->name, (int)c->sig.nparams, c->row, rtype);
+    if (c->row) {
+        uint32_t body = 0;
+        wet_netmeta md;
+        if (wet_netmeta_methodimpl_body(vm->buf, vm->len, rtype, (0x06000000u | c->row), &body) &&
+            (body >> 24) == 0x06 && wet_netmeta_parse(vm->buf, vm->len, &md) &&
+            (body & 0xFFFFFFu) <= md.nrows_methoddef) {
+            if (getenv("WET_TRACE"))
+                fprintf(stderr, "[impl] iface method row %u on type %u -> body row %u\n",
+                        c->row, rtype, body & 0xFFFFFFu);
+            *row = body & 0xFFFFFFu;
+            *img = vm->cur;
+            vm->error = NULL;
+            return 1;
+        }
+    }
+    /* The other explicit-implementation route, and the one this assembly actually carries:
+     * the CLR names such a body `<interface full name>.<method name>` (`WideProbes.IFace.Do`)
+     * and marks it private, so a search by the interface method's own name cannot see it. */
+    if (c->owner && c->name[0]) {
+        char iface[WET_NET_NAME_MAX];
+        if (wet_netmeta_token_name(vm->buf, vm->len, (0x02u << 24) | c->owner, iface, sizeof iface)) {
+            char want[WET_NET_NAME_MAX * 2];
+            snprintf(want, sizeof want, "%s.%s", iface, c->name);
+            uint32_t t = rtype;
+            int guard = 0;
+            while (t && t <= rt->ntypes && guard++ < 64) {
+                wet_netmeta_method ms[256];
+                int nm = wet_netmeta_methods(vm->buf, vm->len, &rt->types[t - 1], ms, 256);
+                for (int k = 0; k < nm; k++) {
+                    if (strcmp(ms[k].name, want)) continue;
+                    const uint8_t *blob = NULL;
+                    size_t blen = 0;
+                    wet_sig_method sg;
+                    if (!wet_netmeta_blob(vm->buf, vm->len, ms[k].sig_idx, &blob, &blen) ||
+                        !wet_sig_parse_method(blob, blen, &sg) ||
+                        sg.nparams != c->sig.nparams) continue;
+                    if (!ms[k].rva) {
+                        fail(vm, "explicit interface implementation has no IL body");
+                        return 0;
+                    }
+                    if (getenv("WET_TRACE"))
+                        fprintf(stderr, "[impl] '%s' -> row %u\n", want, ms[k].row);
+                    *row = ms[k].row;
+                    *img = vm->cur;
+                    vm->error = NULL;
+                    return 1;
+                }
+                t = rt->ext[t];
+            }
+        }
+    }
     fail(vm, "dispatch: no method with this name and arity on the runtime type chain");
     return 0;
 }
@@ -1691,7 +1748,12 @@ static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_i
                     case 0x6B: push_r8(&f, (double)(float)a.i); break;               /* r4 */
                     case 0x6C: push_r8(&f, (double)a.i); break;                      /* r8 */
                     case 0x6D: push_i4(&f, (int64_t)(uint32_t)a.i); break;           /* u4 */
-                    case 0x6E: push_i8(&f, a.i); break;                              /* u8 */
+                    /* conv.u8 ZERO-EXTENDS an i4: -1294967296 is 3000000000 here.
+                     * It used to be a plain widening copy, which kept the sign and made
+                     * `3000000000L` compile to a negative long -- LongProbe returned 5 where
+                     * the CLR returns 7, with no error anywhere. */
+                    case 0x6E: push_i8(&f, (a.kind == ILV_I8) ? a.i
+                                                              : (int64_t)(uint32_t)a.i); break;
                     case 0xD1: push_i4(&f, (int64_t)(uint16_t)a.i); break;           /* u2 */
                     case 0xD2: push_i4(&f, (int64_t)(uint8_t)a.i); break;            /* u1 */
                     case 0xD3: push_i8(&f, a.i); break;                              /* i  */
@@ -2103,7 +2165,13 @@ static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_i
                 int64_t idx = as_i(&f.st[--f.sp]);
                 wobj *arr = obj_of(&f.st[--f.sp]);
                 if (!arr || arr->kind != WOBJ_ARR) { fail(vm, "ldelema on a value that is not an array"); ok = 0; break; }
-                if (idx < 0 || idx >= arr->n) { fail(vm, "IndexOutOfRangeException (ldelema)"); ok = 0; break; }
+                if (idx < 0 || idx >= arr->n) {
+                    int rr = raise_bcl(vm, rt, &f, "System.IndexOutOfRangeException",
+                                       "Index was outside the bounds of the array.", &pc, &esc);
+                    if (rr < 0) { ok = 0; break; }
+                    if (rr == 0) { ok = 3; break; }
+                    continue;
+                }
                 f.st[f.sp++] = addr_of(&arr->v[idx]);
                 break;
             }
@@ -2248,7 +2316,17 @@ static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_i
                 int64_t idx = as_i(&f.st[--f.sp]);
                 wobj *arr = obj_of(&f.st[--f.sp]);
                 if (!arr || arr->kind != WOBJ_ARR) { fail(vm, "ldelem on a value that is not an array"); ok = 0; break; }
-                if (idx < 0 || idx >= arr->n) { fail(vm, "IndexOutOfRangeException (ldelem)"); ok = 0; break; }
+                /* A bounds violation is a MANAGED exception: `try { a[5] } catch
+                 * (IndexOutOfRangeException)` in C# must catch it. It used to be a VM refusal,
+                 * so the catch clause never ran and the probe reported an error where the CLR
+                 * returned a value. */
+                if (idx < 0 || idx >= arr->n) {
+                    int rr = raise_bcl(vm, rt, &f, "System.IndexOutOfRangeException",
+                                       "Index was outside the bounds of the array.", &pc, &esc);
+                    if (rr < 0) { ok = 0; break; }
+                    if (rr == 0) { ok = 3; break; }
+                    continue;
+                }
                 wet_ilv v = arr->v[idx];
                 int64_t x = as_i(&v);
                 switch (op) {
@@ -2272,7 +2350,13 @@ static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_i
                 int64_t idx = as_i(&f.st[--f.sp]);
                 wobj *arr = obj_of(&f.st[--f.sp]);
                 if (!arr || arr->kind != WOBJ_ARR) { fail(vm, "stelem on a value that is not an array"); ok = 0; break; }
-                if (idx < 0 || idx >= arr->n) { fail(vm, "IndexOutOfRangeException (stelem)"); ok = 0; break; }
+                if (idx < 0 || idx >= arr->n) {
+                    int rr = raise_bcl(vm, rt, &f, "System.IndexOutOfRangeException",
+                                       "Index was outside the bounds of the array.", &pc, &esc);
+                    if (rr < 0) { ok = 0; break; }
+                    if (rr == 0) { ok = 3; break; }
+                    continue;
+                }
                 if (arr->ek == ILV_R8) { v.kind = ILV_R8; v.d = as_d(&v); v.i = 0; }
                 else if (arr->ek == ILV_I8) { v.kind = ILV_I8; v.i = as_i(&v); v.d = 0; }
                 else if (arr->ek == ILV_I4) { v.kind = ILV_I4; v.i = i4(as_i(&v)); v.d = 0; }

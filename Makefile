@@ -112,6 +112,13 @@ build/test_wet_clilayout$(EXE): hosted/wet_clilayout_test.c wet_clilayout.c wet_
 build/layoutdump$(EXE): tools/layoutdump.c wet_clilayout.c wet_netmeta.c wet_sig.c | build
 	$(CC) $(CFLAGS) -I. $^ $(LDLIBS) -o $@
 
+# Not a gate, a lens: print one method's CIL with this repo's own decoder. A disagreement is
+# much cheaper to fix when it can name its instructions -- `ildump asm.dll WideProbes LongProbe`
+# is what showed that 3000000000L arrives as ldc.i4 -1294967296 + conv.u8.
+ildump: build/ildump$(EXE)
+build/ildump$(EXE): tools/ildump.c wet_netmeta.c wet_cil.c wet_sig.c | build
+	$(CC) $(CFLAGS) -I. $^ $(LDLIBS) -o $@
+
 # The differential gate: every probe, the CLR's answer against the interpreter's. The expected
 # values are produced by the CLR at run time -- they are not written down anywhere.
 probe-run: build/probe_run$(EXE) | build

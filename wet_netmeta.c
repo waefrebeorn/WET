@@ -535,6 +535,38 @@ int wet_netmeta_methodspec(const uint8_t *buf, size_t len, uint32_t row,
     return wet_netmeta_blob(buf, len, bidx, inst, instlen);
 }
 
+int wet_netmeta_methodimpl_body(const uint8_t *buf, size_t len, uint32_t class_row,
+                                uint32_t decl_tok, uint32_t *body_tok) {
+    const netimg *img = NULL;
+    const char *why = "ok";
+    if (!class_row || !body_tok) return 0;
+    if (!(img = net_load(buf, len, &why))) return 0;
+    const deftables *d = &img->d;
+    if (!d->nrows[T_METHODIMPL] || !d->rowsize[T_METHODIMPL]) return 0;
+    size_t rowsz = d->rowsize[T_METHODIMPL];
+    int wclass = codedsz(d, &CODED_TYPEREF_OR_DEF) == 4;
+    int wdecl  = codedsz(d, &CODED_METHODDEF_OR_REF) == 4;
+    for (uint32_t r = 1; r <= d->nrows[T_METHODIMPL]; r++) {
+        size_t o = d->off[T_METHODIMPL] + (size_t)(r - 1) * rowsz;
+        int ok = 1;
+        uint32_t cls = rd_idx(img->tbl, img->tblsz, o, wclass, &ok);
+        if (!ok) return 0;
+        uint32_t decl = rd_idx(img->tbl, img->tblsz, o + (wclass ? 4 : 2), wdecl, &ok);
+        if (!ok) return 0;
+        /* Class is a TypeDefOrRef; tag 0 is a TypeDef in this image. */
+        if ((cls & 3u) != 0 || (cls >> 2) != class_row) continue;
+        /* MethodDeclaration: tag 0 is a MethodDef (0x06), tag 1 a MemberRef (0x0A). */
+        uint32_t dtype = (decl & 1u) ? 0x0A000000u : 0x06000000u;
+        if ((dtype | (decl >> 2)) != decl_tok) continue;
+        uint32_t body = rd_idx(img->tbl, img->tblsz, o + (wclass ? 4 : 2) + (wdecl ? 4 : 2),
+                               wdecl, &ok);
+        if (!ok) return 0;
+        *body_tok = ((body & 1u) ? 0x0A000000u : 0x06000000u) | (body >> 2);
+        return 1;
+    }
+    return 0;
+}
+
 int wet_netmeta_typespec_blob(const uint8_t *buf, size_t len, uint32_t row,
                               const uint8_t **out, size_t *outlen) {
     const netimg *img = NULL;

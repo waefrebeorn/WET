@@ -54,3 +54,16 @@ own ConstrainedProbes OverrideProbe
 own ConstrainedProbes GenericProbe
 own ConstrainedProbes TwoArgProbe
 own ConstrainedProbes RefArgProbe
+own ConstrainedProbes NestedGenericProbe
+own WideProbes JaggedProbe
+own WideProbes BoundsProbe
+own WideProbes StringSwitchProbe
+own WideProbes LongProbe
+own WideProbes LongDivProbe
+own WideProbes LongRemProbe
+own WideProbes LongSplitProbe
+own WideProbes LongSwapProbe
+own WideProbes UIntProbe
+own WideProbes CharArithProbe
+own WideProbes TruncProbe
+own WideProbes ExplicitIfaceProbe
