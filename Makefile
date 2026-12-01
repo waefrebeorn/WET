@@ -34,8 +34,12 @@ FRAMEWORK := wet_widget.c wet_layout.c wet_render.c wet_controls.c \
 TESTS := build/test_wet$(EXE) build/test_wet_lua$(EXE) build/test_wet_fb$(EXE) \
          build/test_wet_netmeta$(EXE) build/test_wet_cil$(EXE) build/test_wet_sig$(EXE) build/test_wet_cil_stack$(EXE) build/test_wet_ilvm$(EXE)
 
-.PHONY: all test check clean
-all: $(TESTS)
+# The object-model fixture: compiled with the .NET Framework's own C# compiler so the
+# interpreter and the CLR execute the SAME IL (docs/net-parity.md).
+CSC ?= C:/Windows/Microsoft.NET/Framework64/v4.0.30319/csc.exe
+
+.PHONY: all test check clean fixture
+all: $(TESTS) fixture
 
 build:
 	mkdir -p build
@@ -75,6 +79,14 @@ build/test_wet_cil_stack$(EXE): hosted/wet_cil_stack_test.c wet_cil.c wet_sig.c 
 build/test_wet_ilvm$(EXE): hosted/wet_ilvm_test.c wet_ilvm.c wet_cil.c wet_sig.c wet_netmeta.c | build
 	$(CC) $(CFLAGS) -I. $^ $(LDLIBS) -o $@
 
+# A fixture assembly the interpreter and the CLR both run. csc is resolved from the
+# running cwd's angle, so the build happens in the fixture directory: passing it a
+# "hosted/fixtures/x.cs" path from the repo root made it look for "x.cs" in the root.
+# Not a gate on its own -- test_wet_ilvm asserts its values -- but `make fixture` builds it.
+fixture: build/objmodel.dll
+build/objmodel.dll: hosted/fixtures/objmodel.cs | build
+	cd hosted/fixtures && "$(CSC)" -nologo -t:library -optimize+ -out:../../build/objmodel.dll objmodel.cs
+
 # Not a gate: the honest coverage measurement. Reports how many method bodies in a real
 # assembly the interpreter can run, and which opcodes block the rest.
 dotnet-coverage: | build
@@ -82,7 +94,7 @@ dotnet-coverage: | build
 	      $(LDLIBS) -o build/dotnet_coverage$(EXE)
 	./build/dotnet_coverage$(EXE)
 
-test check: $(TESTS)
+test check: $(TESTS) fixture
 	./build/test_wet$(EXE)
 	./build/test_wet_lua$(EXE)
 	./build/test_wet_fb$(EXE)

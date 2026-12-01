@@ -17,11 +17,12 @@
 #include <stddef.h>
 #include <stdint.h>
 
-typedef enum { ILV_VOID = 0, ILV_I4, ILV_I8, ILV_R8 } wet_ilv_kind;
+typedef enum { ILV_VOID = 0, ILV_I4, ILV_I8, ILV_R8, ILV_REF } wet_ilv_kind;
 
 typedef struct {
     wet_ilv_kind kind;
-    int64_t i;          /* I4 values are kept sign-extended from 32 bits */
+    int64_t i;          /* I4 values are kept sign-extended from 32 bits; ILV_REF keeps a
+                         * pointer here so dup/pop/branch tests need no second code path */
     double d;
 } wet_ilv;
 
@@ -31,11 +32,16 @@ typedef struct {
     int depth;              /* call depth, for recursion guard */
     int budget;             /* instructions remaining, so a loop cannot hang a test */
     const char *error;      /* set when the run stops */
+    void *rt;               /* lazily built field/type cache (see wet_ilvm.c) + heap */
 } wet_ilvm;
 
 /* Execute a MethodDef row with the given arguments. Returns 1 on success; on failure
  * `vm->error` names the reason ("unsupported opcode 0x..", "budget", ...). */
 int wet_ilvm_call(wet_ilvm *vm, uint32_t method_row, const wet_ilv *args, int nargs,
                   wet_ilv *result);
+
+/* Free the field/type cache and everything the interpreter allocated. Safe to call twice;
+ * a vm used after this rebuilds its cache. */
+void wet_ilvm_free(wet_ilvm *vm);
 
 #endif /* WET_ILVM_H */

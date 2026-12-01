@@ -178,6 +178,102 @@ int main(int argc, char **argv) {
         }
     }
 
+    /* ---- the object model, against a fixture both runtimes execute ---------------
+     * hosted/fixtures/objmodel.cs is compiled to build/objmodel.dll by `make fixture`.
+     * The expected values are what the CLR prints for the same static calls (see
+     * docs/net-parity.md for the PowerShell command), so a match is IL-for-IL parity and
+     * not a self-consistency check.
+     */
+    {
+        const char *fx = (argc > 2) ? argv[2] : "build/objmodel.dll";
+        size_t flen = 0;
+        uint8_t *fbuf = slurp(fx, &flen);
+        printf("--- object model fixture: %s\n", fx);
+        if (!fbuf) {
+            ck(0, "the object-model fixture assembly is readable (run `make fixture`)");
+        } else {
+            static const struct { const char *name; int64_t want; } probes[] = {
+                {"ObjectProbe", 7},      {"FieldProbe", 14},   {"VirtualProbe", 12},
+                {"StaticProbe", 3},      {"ArrayProbe", 30},   {"ChunkProbe", 172},
+                {"NodeProbe", 12345},    {"GrowProbe", 147},
+            };
+            wet_netmeta fm;
+            if (!wet_netmeta_parse(fbuf, flen, &fm)) {
+                ck(0, "the fixture is a managed image");
+            } else {
+                int fcap = (int)fm.nrows_typedef + 8;
+                wet_netmeta_type *ftypes = (wet_netmeta_type *)calloc((size_t)fcap, sizeof *ftypes);
+                int fnt = ftypes ? wet_netmeta_types(fbuf, flen, ftypes, fcap) : 0;
+                ck(fnt > 0, "the fixture's types read");
+
+                wet_ilvm fvm;
+                memset(&fvm, 0, sizeof fvm);
+                fvm.buf = fbuf;
+                fvm.len = flen;
+
+                int ran = 0, matched = 0;
+                for (size_t i = 0; i < sizeof probes / sizeof probes[0]; i++) {
+                    uint32_t prow = 0;
+                    for (int t = 0; t < fnt && !prow; t++) {
+                        if (strcmp(ftypes[t].name, "Probes")) continue;
+                        wet_netmeta_method ms[64];
+                        int nm = wet_netmeta_methods(fbuf, flen, &ftypes[t], ms, 64);
+                        for (int k = 0; k < nm; k++)
+                            if (!strcmp(ms[k].name, probes[i].name)) { prow = ms[k].row; break; }
+                    }
+                    if (!prow) { printf("  (skip) %s: not in the fixture\n", probes[i].name); continue; }
+                    wet_ilv rv;
+                    memset(&rv, 0, sizeof rv);
+                    fvm.error = NULL;
+                    fvm.depth = 0;
+                    fvm.budget = 500000;
+                    int r = wet_ilvm_call(&fvm, prow, NULL, 0, &rv);
+                    ran++;
+                    int good = r && rv.kind != ILV_REF && rv.i == probes[i].want;
+                    if (good) matched++;
+                    printf("  %s %-13s -> %lld (CLR: %lld)%s%s\n", good ? "ok  " : "WRONG",
+                           probes[i].name, (long long)rv.i, (long long)probes[i].want,
+                           r ? "" : "  [", r ? "" : (fvm.error ? fvm.error : "failed"));
+                    if (!r) printf(")\n");
+                    if (!good) fails++;
+                    checks++;
+                }
+                ck(ran == (int)(sizeof probes / sizeof probes[0]),
+                   "every fixture probe was found and executed");
+                ck(matched == ran, "every fixture probe returned the value the CLR returns");
+
+                /* the boundary must be a refusal with a reason, not a wrong answer: a type
+                 * from another assembly (List<int>) cannot be constructed by a one-image
+                 * interpreter, and it says so. */
+                {
+                    uint32_t brow = 0;
+                    for (int t = 0; t < fnt && !brow; t++) {
+                        wet_netmeta_method ms[64];
+                        int nm = wet_netmeta_methods(fbuf, flen, &ftypes[t], ms, 64);
+                        for (int k = 0; k < nm; k++)
+                            if (!strcmp(ms[k].name, "CrossProbe")) { brow = ms[k].row; break; }
+                    }
+                    if (!brow) {
+                        ck(1, "no cross-assembly probe in this fixture build");
+                    } else {
+                        wet_ilv rv;
+                        memset(&rv, 0, sizeof rv);
+                        fvm.error = NULL;
+                        fvm.depth = 0;
+                        int r = wet_ilvm_call(&fvm, brow, NULL, 0, &rv);
+                        ck(!r && fvm.error && strstr(fvm.error, "outside this assembly") != NULL,
+                           "a BCL type from another assembly is refused, with a reason");
+                        printf("  (refusal: %s)\n", fvm.error ? fvm.error : "none");
+                    }
+                }
+                wet_ilvm_free(&fvm);
+                free(ftypes);
+            }
+            free(fbuf);
+        }
+    }
+
+    wet_ilvm_free(&vm);
     free(types);
     free(buf);
     printf("=== wet_ilvm: %d pass, %d fail ===\n", checks - fails, fails);

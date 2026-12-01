@@ -14,6 +14,8 @@
  */
 #include "wet_netmeta.h"
 
+#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 /* ---- little-endian reads, all bounds checked ------------------------------------ */
@@ -75,6 +77,10 @@ static const wet_coded CODED_MEMBERFORWARDED = {1, 2, {T_FIELD, T_METHODDEF}};
 static const wet_coded CODED_IMPLEMENTATION = {2, 3, {T_FILE, T_ASSEMBLYREF, T_EXPORTEDTYPE}};
 static const wet_coded CODED_CUSTOMATTRIBUTETYPE = {3, 2, {T_METHODDEF, T_MEMBERREF}};
 static const wet_coded CODED_TYPEORMETHODDEF = {1, 2, {T_TYPEDEF, T_METHODDEF}};
+/* ResolutionScope is its own coded index (II.24.2.6): 2 tag bits over Module, ModuleRef,
+ * AssemblyRef, TypeRef. Reusing MemberRefParent's width here is wrong -- it has 3 tag
+ * bits, so with enough MemberRef rows it becomes 4 bytes and shifts every TypeRef name. */
+static const wet_coded CODED_RESOLUTIONSCOPE = {2, 4, {T_MODULE, T_MODULEREF, T_ASSEMBLYREF, T_TYPEREF}};
 
 /* HasCustomAttribute has 22 candidate tables (II.22). Only its WIDTH matters here, so
  * the list is truncated to the first eight and the width rule is applied over all 22
@@ -92,8 +98,8 @@ typedef struct {
     size_t rowsize[64];
     size_t off[64];
     int wide_str, wide_guid, wide_blob;
-    const uint8_t *str, *blob, *guid;
-    size_t strsz, blobsz, guidsz;
+    const uint8_t *str, *blob, *guid, *us;
+    size_t strsz, blobsz, guidsz, ussz;
 } deftables;
 
 static size_t idxsz(const deftables *d, int t) {
@@ -314,6 +320,8 @@ static int net_load(const uint8_t *b, size_t n, netimg *img, const char **why) {
             img->d.blob = b + base; img->d.blobsz = sz;
         } else if (!strcmp(name, "#GUID")) {
             img->d.guid = b + base; img->d.guidsz = sz;
+        } else if (!strcmp(name, "#US")) {
+            img->d.us = b + base; img->d.ussz = sz;
         }
         p += hdr;
     }
@@ -590,6 +598,20 @@ int wet_netmeta_types(const uint8_t *buf, size_t len, wet_netmeta_type *out, int
         uint32_t first = rd_idx(img.tbl, img.tblsz, o + 4 + 2 * strwid + codewid + fldwid,
                                 methwid == 4, &ok);
         if (!ok) return -1;
+        /* Extends(coded) sits between Namespace and FieldList; FieldList is the column
+         * right before MethodList, at the offset used for `first` above minus fldwid. */
+        uint32_t ffirst = rd_idx(img.tbl, img.tblsz, o + 4 + 2 * strwid + codewid,
+                                 fldwid == 4, &ok);
+        if (!ok) return -1;
+        uint32_t fnextfirst;
+        if (row < d->nrows[T_TYPEDEF]) {
+            int ok2 = 1;
+            fnextfirst = rd_idx(img.tbl, img.tblsz, o + rs + 4 + 2 * strwid + codewid,
+                                fldwid == 4, &ok2);
+            if (!ok2) return -1;
+        } else {
+            fnextfirst = d->nrows[T_FIELD] + 1;
+        }
         uint32_t nextfirst;
         if (row < d->nrows[T_TYPEDEF]) {
             int ok2 = 1;
@@ -607,6 +629,8 @@ int wet_netmeta_types(const uint8_t *buf, size_t len, wet_netmeta_type *out, int
         copy_name(t->name, sizeof t->name, heap_str(&img, nameidx));
         t->methods_first = first;
         t->methods_last = (nextfirst > first) ? nextfirst - 1 : 0;
+        t->fields_first = ffirst;
+        t->fields_last = (fnextfirst > ffirst) ? fnextfirst - 1 : 0;
     }
 
     /* NestedClass (0x29): NestedClass(tab), EnclosingClass(tab). Metadata gives a nested
@@ -673,4 +697,167 @@ int wet_netmeta_methods(const uint8_t *buf, size_t len, const wet_netmeta_type *
         n++;
     }
     return n;
+}
+
+/* ---- the object model's half ---------------------------------------------------- */
+
+int wet_netmeta_fields(const uint8_t *buf, size_t len, const wet_netmeta_type *type,
+                       wet_netmeta_field *out, int max) {
+    netimg img;
+    const char *why = "ok";
+    if (!type || !out || max <= 0 || !net_load(buf, len, &img, &why)) return -1;
+    const deftables *d = &img.d;
+    if (!d->nrows[T_FIELD] || !d->rowsize[T_FIELD]) return 0;
+    size_t rs = d->rowsize[T_FIELD];
+    size_t strwid = d->wide_str ? 4u : 2u;
+    size_t blobwid = d->wide_blob ? 4u : 2u;
+    int n = 0;
+    uint32_t last = type->fields_last;
+    if (last > d->nrows[T_FIELD]) last = d->nrows[T_FIELD];
+    for (uint32_t row = type->fields_first; row && row <= last && n < max; row++) {
+        size_t o = d->off[T_FIELD] + (size_t)(row - 1) * rs;
+        wet_netmeta_field *f = &out[n];
+        memset(f, 0, sizeof *f);
+        uint32_t flags = 0;
+        if (!rd_u16(img.tbl, img.tblsz, o, &flags)) return -1;
+        int ok = 1;
+        uint32_t nameidx = rd_idx(img.tbl, img.tblsz, o + 2, d->wide_str, &ok);
+        f->sig_idx = rd_idx(img.tbl, img.tblsz, o + 2 + strwid, d->wide_blob, &ok);
+        if (!ok) return -1;
+        f->row = row;
+        f->flags = flags;
+        copy_name(f->name, sizeof f->name, heap_str(&img, nameidx));
+        (void)blobwid;
+        n++;
+    }
+    return n;
+}
+
+uint32_t wet_netmeta_type_extends(const uint8_t *buf, size_t len, uint32_t typedef_row) {
+    netimg img;
+    const char *why = "ok";
+    if (!net_load(buf, len, &img, &why)) return 0;
+    const deftables *d = &img.d;
+    if (!typedef_row || typedef_row > d->nrows[T_TYPEDEF] || !d->rowsize[T_TYPEDEF]) return 0;
+    size_t rs = d->rowsize[T_TYPEDEF];
+    size_t strwid = d->wide_str ? 4u : 2u;
+    size_t codewid = codedsz(d, &CODED_TYPEREF_OR_DEF);
+    size_t o = d->off[T_TYPEDEF] + (size_t)(typedef_row - 1) * rs + 4 + 2 * strwid;
+    int ok = 1;
+    uint32_t raw = rd_idx(img.tbl, img.tblsz, o, codewid == 4, &ok);
+    if (!ok) return 0;
+    if ((raw & 3u) != 0u) return 0;         /* TypeRef/TypeSpec base lives elsewhere */
+    return raw >> 2;
+}
+
+int wet_netmeta_typeref_name(const uint8_t *buf, size_t len, uint32_t row, char *ns,
+                             size_t nscap, char *name, size_t cap) {
+    netimg img;
+    const char *why = "ok";
+    if (!net_load(buf, len, &img, &why)) return 0;
+    const deftables *d = &img.d;
+    if (!row || row > d->nrows[T_TYPEREF] || !d->rowsize[T_TYPEREF]) return 0;
+    size_t rs = d->rowsize[T_TYPEREF];
+    size_t strwid = d->wide_str ? 4u : 2u;
+    size_t rswid = codedsz(d, &CODED_RESOLUTIONSCOPE);   /* ResolutionScope */
+    size_t o = d->off[T_TYPEREF] + (size_t)(row - 1) * rs;
+    int ok = 1;
+    uint32_t nameidx = rd_idx(img.tbl, img.tblsz, o + rswid, d->wide_str, &ok);
+    uint32_t nsidx = rd_idx(img.tbl, img.tblsz, o + rswid + strwid, d->wide_str, &ok);
+    if (!ok) return 0;
+    if (ns) copy_name(ns, nscap, heap_str(&img, nsidx));
+    if (name) copy_name(name, cap, heap_str(&img, nameidx));
+    return 1;
+}
+
+int wet_netmeta_token_name(const uint8_t *buf, size_t len, uint32_t token, char *dst,
+                           size_t cap) {
+    uint32_t table = (token >> 24) & 0xFF, row = token & 0x00FFFFFFu;
+    if (!dst || !cap) return 0;
+    if (table == 0x02 || table == 0x01) {
+        char ns[WET_NET_NAME_MAX], name[WET_NET_NAME_MAX];
+        if (table == 0x01) {
+            if (!wet_netmeta_typeref_name(buf, len, row, ns, sizeof ns, name, sizeof name)) return 0;
+        } else {
+            wet_netmeta meta;
+            if (!wet_netmeta_parse(buf, len, &meta)) return 0;
+            int capn = (int)meta.nrows_typedef + 8;
+            wet_netmeta_type *types = (wet_netmeta_type *)calloc((size_t)capn, sizeof *types);
+            if (!types) return 0;
+            int nt = wet_netmeta_types(buf, len, types, capn);
+            int found = 0;
+            for (int i = 0; i < nt; i++)
+                if (types[i].row == row) {
+                    copy_name(ns, sizeof ns, types[i].ns);
+                    copy_name(name, sizeof name, types[i].name);
+                    found = 1;
+                    break;
+                }
+            free(types);
+            if (!found) return 0;
+        }
+        if (ns[0]) snprintf(dst, cap, "%s.%s", ns, name);
+        else snprintf(dst, cap, "%s", name);
+        return 1;
+    }
+    snprintf(dst, cap, "token %08X", token);
+    return 0;
+}
+
+int wet_netmeta_memberref(const uint8_t *buf, size_t len, uint32_t row, uint32_t *class_tok,
+                          char *name, size_t cap, uint32_t *sig_idx) {
+    netimg img;
+    const char *why = "ok";
+    if (!net_load(buf, len, &img, &why)) return 0;
+    const deftables *d = &img.d;
+    if (!row || row > d->nrows[T_MEMBERREF] || !d->rowsize[T_MEMBERREF]) return 0;
+    size_t rs = d->rowsize[T_MEMBERREF];
+    size_t strwid = d->wide_str ? 4u : 2u;
+    size_t cwid = codedsz(d, &CODED_MEMBERREFPARENT);
+    size_t o = d->off[T_MEMBERREF] + (size_t)(row - 1) * rs;
+    int ok = 1;
+    uint32_t raw = rd_idx(img.tbl, img.tblsz, o, cwid == 4, &ok);
+    uint32_t nameidx = rd_idx(img.tbl, img.tblsz, o + cwid, d->wide_str, &ok);
+    uint32_t sigi = rd_idx(img.tbl, img.tblsz, o + cwid + strwid, d->wide_blob, &ok);
+    if (!ok) return 0;
+    if (class_tok) {
+        /* MemberRefParent has FOUR tables, so its tag is THREE bits, not two (II.24.2.6):
+         * 0 TypeDef, 1 TypeRef, 2 ModuleRef, 3 MethodDef. Decoding it with two bits shifted
+         * every parent: a .ctor on System.Object came out as the *next* TypeRef row, which
+         * is how a base-constructor call got resolved to an unrelated attribute type. */
+        static const uint8_t tbl[4] = {0x02, 0x01, 0x1A, 0x06};
+        uint32_t tag = raw & 7u;
+        *class_tok = ((uint32_t)tbl[tag] << 24) | (raw >> 3);
+    }
+    if (name && cap) copy_name(name, cap, heap_str(&img, nameidx));
+    if (sig_idx) *sig_idx = sigi;
+    return 1;
+}
+
+int wet_netmeta_us_string(const uint8_t *buf, size_t len, uint32_t idx, uint16_t *dst,
+                          int cap) {
+    netimg img;
+    const char *why = "ok";
+    if (!net_load(buf, len, &img, &why)) return -1;
+    const deftables *d = &img.d;
+    if (!d->us || idx == 0 || idx >= d->ussz) return -1;
+    const uint8_t *p = d->us + idx;
+    size_t left = d->ussz - idx;
+    uint32_t lenv = 0;
+    size_t used = 0;
+    uint8_t b0 = p[0];
+    if ((b0 & 0x80) == 0) { lenv = b0; used = 1; }
+    else if ((b0 & 0xC0) == 0x80 && left >= 2) { lenv = (uint32_t)(b0 & 0x3F) << 8 | p[1]; used = 2; }
+    else if ((b0 & 0xE0) == 0xC0 && left >= 4) {
+        lenv = (uint32_t)(b0 & 0x1F) << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3];
+        used = 4;
+    } else return -1;
+    if (lenv == 0 || used + lenv > left) return -1;
+    /* the final byte is a flag, not character data (II.24.2.4) */
+    size_t bytes = (size_t)lenv - 1;
+    int nunits = (int)(bytes / 2);
+    if (nunits > cap) nunits = cap;
+    for (int i = 0; i < nunits; i++)
+        dst[i] = (uint16_t)(p[used + i * 2] | ((uint16_t)p[used + i * 2 + 1] << 8));
+    return nunits;
 }

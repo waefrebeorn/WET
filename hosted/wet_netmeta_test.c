@@ -182,6 +182,85 @@ int main(int argc, char **argv) {
     ck(have_object, "System.Object is defined");
     ck(have_string, "System.String is defined");
 
+    /* ---- the object model's half of the reader ---------------------------------- */
+    /* The FieldDef ranges must partition the table the same way the MethodDef ranges do:
+     * a wrong column offset for FieldList shows up here as overlap or gap, not as a
+     * plausible-looking field list. */
+    {
+        uint32_t fcovered = 0;
+        int foverlap = 0, fdisorder = 0, named = 0, seen = 0;
+        uint32_t fprev = 0;
+        unsigned statics = 0, instances = 0;
+        for (int i = 0; i < nt; i++) {
+            if (types[i].fields_last >= types[i].fields_first && types[i].fields_first)
+                fcovered += types[i].fields_last - types[i].fields_first + 1;
+            if (types[i].fields_first && types[i].fields_first <= fprev) foverlap++;
+            if (types[i].fields_last) fprev = types[i].fields_last;
+            if (types[i].fields_first && types[i].fields_last &&
+                types[i].fields_last < types[i].fields_first) fdisorder++;
+            if (!types[i].fields_last) continue;
+            wet_netmeta_field fs[64];
+            int nf = wet_netmeta_fields(buf, len, &types[i], fs, 64);
+            for (int k = 0; k < nf; k++) {
+                seen++;
+                if (fs[k].name[0]) named++;
+                if (fs[k].flags & 0x0010) statics++; else instances++;
+                if (fs[k].row < types[i].fields_first || fs[k].row > types[i].fields_last) fdisorder++;
+            }
+        }
+        printf("  fields: %u covered, %d read, %u static, %u instance\n", fcovered, seen,
+               statics, instances);
+        ck(fcovered == m.nrows_field, "the type field ranges cover the FieldDef table exactly");
+        ck(!foverlap, "no FieldDef row belongs to two types");
+        ck(!fdisorder, "every type's field range is ordered and its rows land inside it");
+        ck(seen > 0 && named == seen, "every field row read resolves a name");
+        ck(instances > 0 && statics > 0, "both static and instance fields are present");
+
+        /* TypeDefOrRef is coded: a wrong tag width makes the base chain point at the wrong
+         * rows. System.Object has no base and everything else in mscorlib does. */
+        int object_row = 0, string_row = 0, exc_row = 0;
+        for (int i = 0; i < nt; i++) {
+            if (!strcmp(types[i].ns, "System") && !strcmp(types[i].name, "Object")) object_row = (int)types[i].row;
+            if (!strcmp(types[i].ns, "System") && !strcmp(types[i].name, "String")) string_row = (int)types[i].row;
+            if (!strcmp(types[i].ns, "System") && !strcmp(types[i].name, "Exception")) exc_row = (int)types[i].row;
+        }
+        uint32_t oext = object_row ? wet_netmeta_type_extends(buf, len, (uint32_t)object_row) : 1;
+        uint32_t sext = wet_netmeta_type_extends(buf, len, (uint32_t)string_row);
+        uint32_t eext = wet_netmeta_type_extends(buf, len, (uint32_t)exc_row);
+        int resolved = 0, forward = 0, badbase = 0;
+        for (int i = 0; i < nt; i++) {
+            uint32_t b = wet_netmeta_type_extends(buf, len, types[i].row);
+            if (!b) continue;
+            resolved++;
+            if (b >= types[i].row) forward++;      /* forward reference: legal in ECMA-335 */
+            if (b > m.nrows_typedef) badbase++;    /* this would be a wrong coded index */
+        }
+        printf("  extends: Object->%u String->%u Exception->%u  resolved=%d\n", oext, sext,
+               eext, resolved);
+        ck(oext == 0, "System.Object extends nothing");
+        ck(sext == (uint32_t)object_row && eext == (uint32_t)object_row,
+           "System.String and System.Exception extend System.Object");
+        ck(resolved > 1000, "most types extend a type defined in this assembly");
+        ck(!badbase, "every base token resolves to a valid TypeDef row");
+        printf("  forward base references: %d of %d (ECMA-335 does not order TypeDef rows)\n",
+               forward, resolved);
+
+        /* every TypeRef row must name a type: this is where a wrong ResolutionScope width
+         * would show up as empty names rather than as an error */
+        int trefs = 0, tnamed = 0;
+        for (uint32_t r = 1; r <= m.nrows_typeref; r++) {
+            char ns[WET_NET_NAME_MAX], nm[WET_NET_NAME_MAX];
+            if (!wet_netmeta_typeref_name(buf, len, r, ns, sizeof ns, nm, sizeof nm)) continue;
+            trefs++;
+            if (nm[0]) tnamed++;
+        }
+        printf("  typerefs named: %d/%u\n", tnamed, m.nrows_typeref);
+        ck(trefs == (int)m.nrows_typeref, "every TypeRef row is readable");
+        ck(m.nrows_typeref > 0 ? (tnamed == trefs)
+                               : 1,   /* a self-contained assembly has no TypeRef rows */
+           "every TypeRef row resolves a name (none in this image)");
+    }
+
     /* a malformed buffer must be refused, not crash */
     wet_netmeta bad;
     ck(!wet_netmeta_parse(buf, 64, &bad), "a truncated image is refused");

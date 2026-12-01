@@ -29,12 +29,18 @@ static unsigned char *slurp(const char *path, size_t *len) {
 }
 
 /* Mirrors the interpreter's implemented set. Keep the two in step: an opcode counted here
- * as supported but missing in wet_ilvm.c would make this report flatter than reality. */
+ * as supported but missing in wet_ilvm.c would make this report flatter than reality.
+ *
+ * The object-model opcodes below are implemented for REFERENCE types with primitive and
+ * reference fields. A body that needs struct storage still fails at run time (the
+ * interpreter refuses it by name), which is why the second number this tool prints --
+ * bodies whose calls are all in-assembly IL bodies -- is reported next to this one. */
 static int implemented(uint8_t prefix, uint8_t op) {
     if (prefix == 0xFE) {
         switch (op) {
         case 0x01: case 0x02: case 0x03: case 0x04: case 0x05:
         case 0x09: case 0x0C: case 0x0E:
+        case 0x12: case 0x13: case 0x14:      /* unaligned. volatile. tail. -- markers */
             return 1;
         default: return 0;
         }
@@ -47,7 +53,24 @@ static int implemented(uint8_t prefix, uint8_t op) {
     if (op >= 0x2B && op <= 0x45) return 1;
     if (op >= 0x58 && op <= 0x6E) return 1;
     if (op == 0xD1 || op == 0xD2 || op == 0xD3 || op == 0xE0) return 1;
+    /* object model: callvirt, ldstr, newobj, castclass/isinst, field access, boxing,
+     * arrays, and unbox.any */
+    if (op == 0x6F || op == 0x72 || op == 0x73 || op == 0x74 || op == 0x75) return 1;
+    if (op == 0x7B || op == 0x7D || op == 0x7E || op == 0x80) return 1;
+    if (op == 0x8C || op == 0x8D || op == 0x8E) return 1;
+    if (op >= 0x90 && op <= 0xA5) return 1;
     return 0;
+}
+
+/* A call can only run when its target is a MethodDef row in THIS image with an IL body.
+ * A MemberRef (another assembly, or a generic instantiation) and an abstract/native body
+ * are both boundaries, so they are counted separately from the opcode set. `body` is a
+ * per-run bitmap, built once: resolving each call through the metadata would make this
+ * quadratic over 23k bodies. */
+static int call_closed(const unsigned char *body, uint32_t nrows_methoddef, uint32_t token) {
+    uint32_t table = (token >> 24) & 0xFF, row = token & 0x00FFFFFFu;
+    if (table != 0x06 || !body || row == 0 || row > nrows_methoddef) return 0;
+    return body[row] != 0;
 }
 
 int main(int argc, char **argv) {
@@ -64,9 +87,20 @@ int main(int argc, char **argv) {
     if (!types) { free(buf); return 1; }
     int nt = wet_netmeta_types(buf, len, types, cap);
 
+    /* which MethodDef rows have an IL body, for the call-closure count */
+    unsigned char *bodybit = (unsigned char *)calloc((size_t)m.nrows_methoddef + 1, 1);
+    if (!bodybit) { free(types); free(buf); return 1; }
+    for (int i = 0; i < nt; i++) {
+        if (!types[i].methods_last) continue;
+        wet_netmeta_method ms[256];
+        int nm = wet_netmeta_methods(buf, len, &types[i], ms, 256);
+        for (int k = 0; k < nm; k++)
+            if (ms[k].row <= m.nrows_methoddef) bodybit[ms[k].row] = ms[k].rva ? 1 : 0;
+    }
+
     /* blockers[0x10000] would be 64k counters; the opcode space is 256 + 256 */
     static unsigned int blocker[2][256];
-    unsigned int bodies = 0, runnable = 0, total_insns = 0;
+    unsigned int bodies = 0, runnable = 0, closed = 0, total_insns = 0;
     for (int i = 0; i < nt; i++) {
         if (!types[i].methods_last) continue;
         wet_netmeta_method ms[256];
@@ -77,7 +111,7 @@ int main(int argc, char **argv) {
             if (!wet_cil_body_info(buf, len, ms[k].rva, &body)) continue;
             bodies++;
             uint32_t off = 0;
-            int clean = 1;
+            int clean = 1, calls_closed = 1;
             unsigned char seen[2][256];
             memset(seen, 0, sizeof seen);
             while (off < body.code_size) {
@@ -90,9 +124,14 @@ int main(int argc, char **argv) {
                     int row = (in.prefix == 0xFE) ? 1 : 0;
                     seen[row][in.op] = 1;
                 }
+                if (in.kind == WET_CIL_TOKEN && !in.prefix &&
+                    (in.op == 0x28 || in.op == 0x6F || in.op == 0x73) &&
+                    !call_closed(bodybit, m.nrows_methoddef, in.token))
+                    calls_closed = 0;
                 off += (uint32_t)sz;
             }
             if (clean) runnable++;
+            if (clean && calls_closed) closed++;
             else {
                 for (int r = 0; r < 2; r++)
                     for (int o = 0; o < 256; o++)
@@ -102,8 +141,12 @@ int main(int argc, char **argv) {
     }
 
     printf("%s\n", path);
-    printf("bodies=%u runnable_without_object_model=%u (%.2f%%) instructions=%u\n", bodies,
-           runnable, bodies ? 100.0 * runnable / bodies : 0.0, total_insns);
+    printf("bodies=%u opcode_clean=%u (%.2f%%) call_closed=%u (%.2f%%) instructions=%u\n",
+           bodies, runnable, bodies ? 100.0 * runnable / bodies : 0.0, closed,
+           bodies ? 100.0 * closed / bodies : 0.0, total_insns);
+    printf("  opcode_clean  = every opcode in the body is one the interpreter implements\n");
+    printf("  call_closed   = opcode_clean AND every call/callvirt/newobj target is a MethodDef\n");
+    printf("                  with an IL body in this image (no MemberRef, no native body)\n");
 
     /* rank the blockers */
     typedef struct { int row, op; unsigned int n; } blk;
@@ -124,6 +167,7 @@ int main(int argc, char **argv) {
         probe.op = (uint8_t)list[a].op;
         printf("  %-16s %u\n", wet_cil_opname(&probe), list[a].n);
     }
+    free(bodybit);
     free(types);
     free(buf);
     return 0;

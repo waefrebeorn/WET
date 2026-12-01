@@ -36,7 +36,18 @@ typedef struct {
     uint32_t enclosing;           /* enclosing TypeDef row from NestedClass (0x29), or 0 */
     uint32_t methods_first;       /* first MethodDef row */
     uint32_t methods_last;        /* last MethodDef row (inclusive), 0 when none */
+    uint32_t fields_first;        /* first FieldDef row */
+    uint32_t fields_last;         /* last FieldDef row (inclusive), 0 when none */
 } wet_netmeta_type;
+
+/* A FieldDef row (II.22.15: Flags, Name, Signature). 0x0010 marks a static field and
+ * 0x0040 a literal; the object model needs at least those two. */
+typedef struct {
+    uint32_t row;
+    uint32_t flags;
+    uint32_t sig_idx;
+    char name[WET_NET_NAME_MAX];
+} wet_netmeta_field;
 
 typedef struct {
     uint32_t row;
@@ -80,5 +91,36 @@ int wet_netmeta_standalonesig_blob(const uint8_t *buf, size_t len, uint32_t row,
 
 /* A NUL-terminated string from the #Strings heap, or "" when out of range. */
 const char *wet_netmeta_heap_string(const uint8_t *buf, size_t len, uint32_t idx);
+
+/* ---- the object model's half of the reader -------------------------------------- */
+
+/* FieldDef rows owned by a type. Returns the number written, or -1. */
+int wet_netmeta_fields(const uint8_t *buf, size_t len, const wet_netmeta_type *type,
+                       wet_netmeta_field *out, int max);
+
+/* The TypeDef row a type extends, or 0 when it extends nothing or a type outside this
+ * image. Only the TypeDef tag resolves: an external base would need another assembly. */
+uint32_t wet_netmeta_type_extends(const uint8_t *buf, size_t len, uint32_t typedef_row);
+
+/* A TypeRef row's namespace and name (II.22.38: ResolutionScope, Name, Namespace).
+ * Returns 1 on success. */
+int wet_netmeta_typeref_name(const uint8_t *buf, size_t len, uint32_t row, char *ns,
+                             size_t nscap, char *name, size_t cap);
+
+/* "Namespace.Name" for a TypeDef (0x02) or TypeRef (0x01) token. Returns 1 on success. */
+int wet_netmeta_token_name(const uint8_t *buf, size_t len, uint32_t token, char *dst,
+                           size_t cap);
+
+/* A MemberRef row (II.22.25: Class, Name, Signature). `class_tok` is the parent token as
+ * (table << 24) | row from the MemberRefParent coded index, so a caller can tell a TypeDef
+ * parent from a TypeRef one. Returns 1 on success. */
+int wet_netmeta_memberref(const uint8_t *buf, size_t len, uint32_t row, uint32_t *class_tok,
+                          char *name, size_t cap, uint32_t *sig_idx);
+
+/* A literal from the #US user-string heap as UTF-16 code units (II.24.2.4). Returns the
+ * number of units written, or -1 when the index is out of range. The heap stores a
+ * trailing byte that is not part of the string. */
+int wet_netmeta_us_string(const uint8_t *buf, size_t len, uint32_t idx, uint16_t *dst,
+                          int cap);
 
 #endif /* WET_NETMETA_H */

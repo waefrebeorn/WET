@@ -11,6 +11,7 @@
 #include "wet_ilvm.h"
 #include "wet_sig.h"
 
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -23,8 +24,12 @@ typedef struct {
     size_t len;
     wet_ilv st[STACKMAX];
     int sp;
-    wet_ilv loc[LOCALMAX];
+    wet_ilv loc[LOCALMAX];      /* LOCALS: indices are the LocalVarSig's, not the arguments' */
     int nloc;
+    wet_ilv arg[LOCALMAX];      /* ARGUMENTS: a separate space (II.12.2.2). Sharing one array
+                                 * made ldloc.0 alias `this` in every instance method that
+                                 * had locals -- which is how a field read came back as a
+                                 * non-array inside a grow loop. */
     int nargs;
 } frame;
 
@@ -80,27 +85,387 @@ static int method_by_row(wet_ilvm *vm, uint32_t row, wet_netmeta_method *m) {
     return found;
 }
 
+/* ---- runtime: field layout, statics, and a heap ---------------------------------
+ *
+ * ECMA-335 does not order TypeDef rows (246 of mscorlib's 2,928 base references point
+ * FORWARD), so a type's field layout is computed by walking its base chain to the root
+ * and summing, not by "the base was already laid out". A malformed cycle is bounded by a
+ * depth guard rather than trusted.
+ *
+ * Instance fields are one wet_ilv slot each. That is deliberate and it is the honest
+ * scope of this slice: a struct-typed field cannot be represented, so a type whose layout
+ * needs one is refused by name instead of being laid out wrongly.
+ */
+
+enum { WOBJ_OBJ = 1, WOBJ_ARR, WOBJ_STR, WOBJ_BOX };
+
+typedef struct {
+    uint8_t  kind;
+    uint8_t  ek;        /* array element kind / boxed value kind */
+    uint32_t type_row;  /* runtime TypeDef row (0 for a string) */
+    int32_t  n;         /* field slots / array length / character count */
+    wet_ilv  v[1];
+} wobj;
+
+typedef struct {
+    uint32_t ntypes, nfields;
+    wet_netmeta_type *types;    /* [ntypes]           */
+    uint32_t *ext;              /* [ntypes+1] base TypeDef row, 0 when none/external */
+    int32_t  *ninst;            /* [ntypes+1] own instance field count */
+    int32_t  *nstat;            /* [ntypes+1] own static field count */
+    int32_t  *bslot;            /* [ntypes+1] inherited slot base, -1 = not computed */
+    int16_t  *fslot;            /* [nfields+1] slot inside its declaring type */
+    uint32_t *fdecl;            /* [nfields+1] declaring TypeDef row */
+    uint8_t  *fstatic;          /* [nfields+1] 1 = static */
+    int8_t   *isval;            /* [ntypes+1] value type (derives from ValueType/Enum) */
+    wet_ilv **statics;          /* [ntypes+1] static storage, allocated on first use */
+    wobj    **heap;             /* everything allocated, freed by wet_ilvm_free */
+    int       nheap, capheap;
+} wet_rt;
+
+static int rt_build(wet_ilvm *vm, wet_rt *rt) {
+    wet_netmeta m;
+    if (!wet_netmeta_parse(vm->buf, vm->len, &m)) return 0;
+    rt->ntypes = m.nrows_typedef;
+    rt->nfields = m.nrows_field;
+    size_t nt = (size_t)rt->ntypes + 1, nf = (size_t)rt->nfields + 1;
+    rt->types = (wet_netmeta_type *)calloc(nt, sizeof *rt->types);
+    rt->ext = (uint32_t *)calloc(nt, sizeof *rt->ext);
+    rt->ninst = (int32_t *)calloc(nt, sizeof *rt->ninst);
+    rt->nstat = (int32_t *)calloc(nt, sizeof *rt->nstat);
+    rt->bslot = (int32_t *)malloc(nt * sizeof *rt->bslot);
+    rt->fslot = (int16_t *)calloc(nf, sizeof *rt->fslot);
+    rt->fdecl = (uint32_t *)calloc(nf, sizeof *rt->fdecl);
+    rt->fstatic = (uint8_t *)calloc(nf, sizeof *rt->fstatic);
+    rt->isval = (int8_t *)calloc(nt, sizeof *rt->isval);
+    rt->statics = (wet_ilv **)calloc(nt, sizeof *rt->statics);
+    if (!rt->types || !rt->ext || !rt->ninst || !rt->nstat || !rt->bslot || !rt->fslot ||
+        !rt->fdecl || !rt->fstatic || !rt->isval || !rt->statics)
+        return 0;
+    for (size_t i = 0; i < nt; i++) rt->bslot[i] = -1;
+
+    int got = wet_netmeta_types(vm->buf, vm->len, rt->types, (int)rt->ntypes);
+    if (got <= 0) return 0;
+
+    for (int i = 0; i < got; i++) {
+        uint32_t row = rt->types[i].row;
+        rt->ext[row] = wet_netmeta_type_extends(vm->buf, vm->len, row);
+        int inst = 0, stat = 0;
+        /* read the type's field range in chunks: wet_netmeta_fields starts at fields_first,
+         * so advancing a copy of the type walks the range without an extra API */
+        uint32_t ffirst = rt->types[i].fields_first, flast = rt->types[i].fields_last;
+        while (ffirst && flast >= ffirst) {
+            wet_netmeta_type sub = rt->types[i];
+            wet_netmeta_field fs[128];
+            sub.fields_first = ffirst;
+            int n = wet_netmeta_fields(vm->buf, vm->len, &sub, fs, 128);
+            if (n <= 0) break;
+            for (int k = 0; k < n; k++) {
+                int is_static = (fs[k].flags & 0x0010) != 0;
+                rt->fdecl[fs[k].row] = row;
+                rt->fstatic[fs[k].row] = (uint8_t)is_static;
+                rt->fslot[fs[k].row] = (int16_t)(is_static ? stat++ : inst++);
+            }
+            ffirst += (uint32_t)n;
+        }
+        rt->ninst[row] = inst;
+        rt->nstat[row] = stat;
+    }
+
+    /* value types: anything whose chain reaches System.ValueType or System.Enum */
+    for (uint32_t t = 1; t <= rt->ntypes; t++) {
+        uint32_t cur = t;
+        int guard = 0;
+        while (cur && guard++ < 64) {
+            const wet_netmeta_type *ty = &rt->types[cur - 1];
+            if (!strcmp(ty->ns, "System") &&
+                (!strcmp(ty->name, "ValueType") || !strcmp(ty->name, "Enum"))) {
+                rt->isval[t] = (cur != t);      /* ValueType itself is not one */
+                break;
+            }
+            cur = rt->ext[cur];
+        }
+    }
+    return 1;
+}
+
+static wet_rt *rt_get(wet_ilvm *vm) {
+    if (vm->rt) return (wet_rt *)vm->rt;
+    wet_rt *rt = (wet_rt *)calloc(1, sizeof *rt);
+    if (!rt) return NULL;
+    if (!rt_build(vm, rt)) {
+        free(rt);
+        return NULL;
+    }
+    vm->rt = rt;
+    return rt;
+}
+
+/* Slots inherited from the base chain. Memoised; a cycle stops at the guard. */
+static int32_t base_slots(wet_rt *rt, uint32_t t) {
+    if (t == 0 || t > rt->ntypes) return 0;
+    if (rt->bslot[t] >= 0) return rt->bslot[t];
+    rt->bslot[t] = 0;                       /* break a cycle by publishing a value first */
+    int32_t total = 0;
+    uint32_t cur = rt->ext[t];
+    int guard = 0;
+    while (cur && cur <= rt->ntypes && guard++ < 64) {
+        total += rt->ninst[cur];
+        cur = rt->ext[cur];
+    }
+    rt->bslot[t] = total;
+    return total;
+}
+
+static wobj *obj_new(wet_ilvm *vm, wet_rt *rt, int kind, uint32_t type_row, int32_t n,
+                     uint8_t ek) {
+    if (n < 1) n = 1;
+    size_t bytes = sizeof(wobj) + ((size_t)n - 1) * sizeof(wet_ilv);
+    wobj *o = (wobj *)calloc(1, bytes);
+    if (!o) return NULL;
+    o->kind = (uint8_t)kind;
+    o->ek = ek;
+    o->type_row = type_row;
+    o->n = n;
+    if (rt->nheap == rt->capheap) {
+        int cap = rt->capheap ? rt->capheap * 2 : 64;
+        wobj **h = (wobj **)realloc(rt->heap, (size_t)cap * sizeof *h);
+        if (!h) { free(o); return NULL; }
+        rt->heap = h;
+        rt->capheap = cap;
+    }
+    rt->heap[rt->nheap++] = o;
+    (void)vm;
+    return o;
+}
+
+static wet_ilv ref_of(const wobj *o) {
+    wet_ilv v;
+    v.kind = ILV_REF;
+    v.i = (int64_t)(intptr_t)o;
+    v.d = 0;
+    return v;
+}
+
+static wobj *obj_of(const wet_ilv *v) {
+    if (v->kind != ILV_REF) return NULL;
+    return (wobj *)(intptr_t)v->i;
+}
+
+/* A type's static storage, zeroed on first use (CLI statics start zeroed). */
+static wet_ilv *statics_of(wet_rt *rt, uint32_t t) {
+    if (t == 0 || t > rt->ntypes) return NULL;
+    if (rt->statics[t]) return rt->statics[t];
+    int32_t n = rt->nstat[t];
+    if (n <= 0) return NULL;
+    rt->statics[t] = (wet_ilv *)calloc((size_t)n, sizeof(wet_ilv));
+    return rt->statics[t];
+}
+
+/* ---- tokens: resolving a call target, a field, an element type ------------------- */
+
+typedef struct {
+    uint32_t row;                    /* MethodDef row, 0 when only a name is known */
+    uint32_t owner;                  /* declaring TypeDef row, 0 when external */
+    int      intrin;                 /* 1 = a runtime-provided no-op (see below) */
+    char     name[WET_NET_NAME_MAX];
+    wet_sig_method sig;
+} call_t;
+
+static int sig_same(const wet_sig_method *a, const wet_sig_method *b) {
+    if (a->nparams != b->nparams) return 0;
+    if (strcmp(a->ret, b->ret)) return 0;
+    uint32_t n = a->nparams < 8 ? a->nparams : 8;
+    for (uint32_t i = 0; i < n; i++)
+        if (strcmp(a->params[i], b->params[i])) return 0;
+    return 1;
+}
+
+static int resolve_call(wet_ilvm *vm, wet_rt *rt, uint32_t token, call_t *out) {
+    uint32_t table = (token >> 24) & 0xFF, row = token & 0x00FFFFFFu;
+    memset(out, 0, sizeof *out);
+    int trace = getenv("WET_TRACE") != NULL;
+    if (table == 0x06) {
+        wet_netmeta_method m;
+        if (!method_by_row(vm, row, &m)) { fail(vm, "call target row not found"); return 0; }
+        for (uint32_t t = 1; t <= rt->ntypes; t++) {
+            const wet_netmeta_type *ty = &rt->types[t - 1];
+            if (row >= ty->methods_first && row <= ty->methods_last) { out->owner = t; break; }
+        }
+        out->row = row;
+        if (trace) fprintf(stderr, "[resolve] MethodDef row=%u name='%s' owner=%u\n", row,
+                           m.name, out->owner);
+        memcpy(out->name, m.name, sizeof out->name);
+        const uint8_t *blob = NULL;
+        size_t blen = 0;
+        if (!wet_netmeta_blob(vm->buf, vm->len, m.sig_idx, &blob, &blen) ||
+            !wet_sig_parse_method(blob, blen, &out->sig)) {
+            fail(vm, "call target signature unreadable");
+            return 0;
+        }
+        return 1;
+    }
+    if (table == 0x0A) {
+        uint32_t class_tok = 0, sig_idx = 0;
+        char nm[WET_NET_NAME_MAX];
+        if (trace) fprintf(stderr, "[resolve] MemberRef row=%u\n", row);
+        if (!wet_netmeta_memberref(vm->buf, vm->len, row, &class_tok, nm, sizeof nm, &sig_idx)) {
+            fail(vm, "MemberRef row not readable");
+            return 0;
+        }
+        memcpy(out->name, nm, sizeof out->name);
+        if (((class_tok >> 24) & 0xFF) == 0x02) out->owner = class_tok & 0x00FFFFFFu;
+        const uint8_t *blob = NULL;
+        size_t blen = 0;
+        if (!wet_netmeta_blob(vm->buf, vm->len, sig_idx, &blob, &blen) ||
+            !wet_sig_parse_method(blob, blen, &out->sig)) {
+            fail(vm, "MemberRef signature unreadable");
+            return 0;
+        }
+        /* A constructor's first instruction is `call instance void <base>::.ctor()`, and the
+         * base is System.Object for every root type. ECMA-335 defines that constructor as
+         * doing nothing, and it has no IL body anywhere -- so it is the ONE external method
+         * treated as a no-op here. Everything else outside this image still fails. */
+        if (((class_tok >> 24) & 0xFF) == 0x01) {
+            char tns[WET_NET_NAME_MAX], tnm[WET_NET_NAME_MAX];
+            int have = wet_netmeta_typeref_name(vm->buf, vm->len, class_tok & 0x00FFFFFFu, tns,
+                                                sizeof tns, tnm, sizeof tnm);
+            if (trace) fprintf(stderr, "[resolve]   parent TypeRef %u -> have=%d '%s.%s'\n",
+                               class_tok & 0x00FFFFFFu, have, have ? tns : "?", have ? tnm : "?");
+            if (have &&
+                !strcmp(tns, "System") && !strcmp(tnm, "Object") && !strcmp(nm, ".ctor") &&
+                out->sig.nparams == 0) {
+                out->intrin = 1;
+                out->owner = 0;
+            }
+        }
+        return 1;
+    }
+    fail(vm, "call to a token table this interpreter does not resolve (only MethodDef and MemberRef)");
+    return 0;
+}
+
+/* Walk a runtime type's chain for the method the caller named. A virtual call resolves to
+ * the most-derived body; a method with no IL body (abstract, or an internal call) makes the
+ * dispatch fail honestly instead of running an empty body. */
+static int dispatch_once(wet_ilvm *vm, wet_rt *rt, const call_t *c, uint32_t rtype,
+                         uint32_t *row, int fallback) {
+    uint32_t t = rtype;
+    int guard = 0;
+    int trace = getenv("WET_TRACE") != NULL;
+    if (trace)
+        fprintf(stderr, "[dispatch] rtype=%u name='%s' nparams=%u fallback=%d\n", rtype,
+                c->name, c->sig.nparams, fallback);
+    while (t && t <= rt->ntypes && guard++ < 64) {
+        wet_netmeta_method ms[256];
+        int nm = wet_netmeta_methods(vm->buf, vm->len, &rt->types[t - 1], ms, 256);
+        if (trace) fprintf(stderr, "[dispatch]   type %u '%s' has %d methods\n", t,
+                           rt->types[t - 1].name, nm);
+        for (int k = 0; k < nm; k++) {
+            if (trace && !strcmp(ms[k].name, c->name))
+                fprintf(stderr, "[dispatch]   candidate '%s' row=%u rva=%u\n", ms[k].name,
+                        ms[k].row, ms[k].rva);
+            if (strcmp(ms[k].name, c->name)) continue;
+            const uint8_t *blob = NULL;
+            size_t blen = 0;
+            wet_sig_method sg;
+            if (!wet_netmeta_blob(vm->buf, vm->len, ms[k].sig_idx, &blob, &blen) ||
+                !wet_sig_parse_method(blob, blen, &sg)) continue;
+            /* An exact signature match first. A generic type's instantiated call-site
+             * signature spells the type argument (int32) where the MethodDef spells the
+             * generic parameter (!0), so the same name and arity is accepted as a second
+             * pass -- recorded here because it is a real relaxation, not a formality. */
+            if (!sig_same(&sg, &c->sig)) {
+                if (!fallback || sg.nparams != c->sig.nparams) continue;
+            }
+            if (!ms[k].rva) {
+                fail(vm, "dispatch found the method but it has no IL body (abstract or native)");
+                return 0;
+            }
+            *row = ms[k].row;
+            return 1;
+        }
+        t = rt->ext[t];
+    }
+    return 0;
+}
+
+static int dispatch_method(wet_ilvm *vm, wet_rt *rt, const call_t *c, uint32_t rtype,
+                           uint32_t *row) {
+    if (dispatch_once(vm, rt, c, rtype, row, 0)) return 1;
+    vm->error = NULL;
+    if (dispatch_once(vm, rt, c, rtype, row, 1)) return 1;
+    fail(vm, "dispatch: no method with this name and arity on the runtime type chain");
+    return 0;
+}
+
+/* The element kind an array's type token implies. Anything not a primitive is a reference. */
+static uint8_t elem_kind(wet_ilvm *vm, uint32_t token) {
+    char nm[WET_NET_NAME_MAX];
+    if (!wet_netmeta_token_name(vm->buf, vm->len, token, nm, sizeof nm)) return ILV_REF;
+    if (!strcmp(nm, "System.Int32") || !strcmp(nm, "System.Boolean") ||
+        !strcmp(nm, "System.Byte") || !strcmp(nm, "System.SByte") ||
+        !strcmp(nm, "System.Char") || !strcmp(nm, "System.Int16") ||
+        !strcmp(nm, "System.UInt16") || !strcmp(nm, "System.UInt32"))
+        return ILV_I4;
+    if (!strcmp(nm, "System.Int64") || !strcmp(nm, "System.UInt64")) return ILV_I8;
+    if (!strcmp(nm, "System.Double") || !strcmp(nm, "System.Single")) return ILV_R8;
+    return ILV_REF;
+}
+
+/* Is `type_row` the same as, or derived from, `want`? */
+static int is_a(wet_rt *rt, uint32_t type_row, uint32_t want) {
+    uint32_t cur = type_row;
+    int guard = 0;
+    while (cur && guard++ < 64) {
+        if (cur == want) return 1;
+        cur = rt->ext[cur];
+    }
+    return 0;
+}
+
+/* Slot of an instance field inside an object of its declaring type, or -1 with the reason
+ * in vm->error. */
+static int field_slot(wet_ilvm *vm, wet_rt *rt, uint32_t frow) {
+    if (!frow || frow > rt->nfields || !rt->fdecl[frow]) {
+        fail(vm, "field token does not resolve to a field of this assembly");
+        return -1;
+    }
+    if (rt->fstatic[frow]) { fail(vm, "instance access to a static field"); return -1; }
+    return base_slots(rt, rt->fdecl[frow]) + rt->fslot[frow];
+}
+
+static wet_ilv *static_slot(wet_ilvm *vm, wet_rt *rt, uint32_t frow) {
+    if (!frow || frow > rt->nfields || !rt->fdecl[frow]) {
+        fail(vm, "field token does not resolve to a field of this assembly");
+        return NULL;
+    }
+    if (!rt->fstatic[frow]) { fail(vm, "static access to an instance field"); return NULL; }
+    wet_ilv *st = statics_of(rt, rt->fdecl[frow]);
+    if (!st) { fail(vm, "the declaring type has no static field storage"); return NULL; }
+    return &st[rt->fslot[frow]];
+}
+
 /* ---- the interpreter ------------------------------------------------------------ */
 
 static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_ilv *result);
 
 static int do_call(wet_ilvm *vm, frame *f, uint32_t token, wet_ilv *out) {
-    uint32_t table = (token >> 24) & 0xFF, row = token & 0x00FFFFFFu;
-    if (table != 0x06) {
-        fail(vm, "call to a non-MethodDef token");
-        return 0;
-    }
-    wet_netmeta_method m;
-    if (!method_by_row(vm, row, &m)) { fail(vm, "call target not found"); return 0; }
-    const uint8_t *blob = NULL;
-    size_t blen = 0;
-    wet_sig_method sg;
-    if (!wet_netmeta_blob(vm->buf, vm->len, m.sig_idx, &blob, &blen) ||
-        !wet_sig_parse_method(blob, blen, &sg)) {
-        fail(vm, "call target signature unreadable");
-        return 0;
-    }
-    int np = (int)sg.nparams;
+    wet_rt *rt = rt_get(vm);
+    if (!rt) { fail(vm, "cannot build the field/type table for this assembly"); return 0; }
+    call_t c;
+    if (!resolve_call(vm, rt, token, &c)) return 0;
+    /* `call` is non-virtual: a MethodDef row is the target itself; a MemberRef names a type
+     * and a method, so the row is looked up on that exact type. */
+    if (c.intrin) { out->kind = ILV_VOID; out->i = 0; out->d = 0; return 1; }
+    uint32_t row = c.row;
+    if (!row && !dispatch_method(vm, rt, &c, c.owner, &row)) return 0;
+    wet_sig_method sg = c.sig;
+    /* An instance method pops its `this` as well: the HASTHIS bit (II.23.2.1) in the
+     * calling convention is what says so. Counting only the declared parameters left the
+     * receiver on the stack and shifted every argument -- inside a constructor that meant
+     * `this` was the first ARGUMENT, so the base ctor wrote through a null pointer. */
+    int np = (int)sg.nparams + ((sg.cc & 0x20) ? 1 : 0);
     if (f->sp < np) { fail(vm, "call with too few arguments on the stack"); return 0; }
     wet_ilv argv[16];
     if (np > 16) { fail(vm, "call with more than 16 arguments"); return 0; }
@@ -116,6 +481,8 @@ static int do_call(wet_ilvm *vm, frame *f, uint32_t token, wet_ilv *out) {
 static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_ilv *result) {
     if (vm->depth >= CALLMAX) { fail(vm, "call depth exceeded"); return 0; }
     vm->depth++;
+    wet_rt *rt = rt_get(vm);
+    if (!rt) { fail(vm, "cannot build the field/type table for this assembly"); vm->depth--; return 0; }
 
     wet_netmeta_method m;
     if (!method_by_row(vm, row, &m)) { fail(vm, "method row not found"); vm->depth--; return 0; }
@@ -132,8 +499,8 @@ static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_i
     f.len = vm->len;
     f.nargs = nargs;
     if (nargs > LOCALMAX) { fail(vm, "too many arguments"); vm->depth--; return 0; }
-    for (int i = 0; i < nargs; i++) f.loc[i] = args[i];
-    f.nloc = nargs;
+    for (int i = 0; i < nargs; i++) f.arg[i] = args[i];
+    f.nloc = 0;
 
     /* locals beyond the arguments come from the LocalVarSig; the count is what matters */
     if (body.fat && body.locals_tok) {
@@ -174,7 +541,7 @@ static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_i
             case 0x00: break;                                      /* nop          */
             case 0x01: break;                                      /* break: no-op */
             case 0x02: case 0x03: case 0x04: case 0x05:            /* ldarg.0-3    */
-                f.st[f.sp++] = f.loc[op - 0x02];
+                f.st[f.sp++] = f.arg[op - 0x02];
                 break;
             case 0x06: case 0x07: case 0x08: case 0x09:            /* ldloc.0-3    */
                 f.st[f.sp++] = f.loc[op - 0x06];
@@ -183,10 +550,10 @@ static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_i
                 NEED(1);
                 f.loc[op - 0x0A] = f.st[--f.sp];
                 break;
-            case 0x0E: { NEED(1); f.st[f.sp++] = f.loc[(int)in.imm]; break; }   /* ldarg.s */
-            case 0x11: { NEED(1); f.st[f.sp++] = f.loc[(int)in.imm]; break; }   /* ldloc.s */
-            case 0x13: { NEED(1); f.loc[(int)in.imm] = f.st[--f.sp]; break; }   /* stloc.s */
-            case 0x10: { NEED(1); f.loc[(int)in.imm] = f.st[--f.sp]; break; }   /* starg.s */
+            case 0x0E: f.st[f.sp++] = f.arg[(int)in.imm]; break;               /* ldarg.s */
+            case 0x11: f.st[f.sp++] = f.loc[(int)in.imm]; break;               /* ldloc.s */
+            case 0x13: NEED(1); f.loc[(int)in.imm] = f.st[--f.sp]; break;      /* stloc.s */
+            case 0x10: NEED(1); f.arg[(int)in.imm] = f.st[--f.sp]; break;      /* starg.s */
             case 0x14: push_i4(&f, 0); break;                                  /* ldnull  */
             case 0x15: push_i4(&f, -1); break;
             case 0x16: case 0x17: case 0x18: case 0x19: case 0x1A:
@@ -373,8 +740,221 @@ static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_i
                 }
                 break;
             }
-            case 0x6F: case 0x73:                                              /* callvirt, newobj */
-                fail(vm, "object model calls are not implemented");
+            /* ---- the object model ------------------------------------------------ */
+            case 0x6F: {                                                       /* callvirt */
+                call_t c;
+                if (!resolve_call(vm, rt, in.token, &c)) { ok = 0; break; }
+                if (c.intrin) { f.sp -= (int)c.sig.nparams + 1; break; }   /* Object::.ctor() */
+                int np = (int)c.sig.nparams;
+                if (np + 1 > 16) { fail(vm, "callvirt with more than 16 arguments"); ok = 0; break; }
+                if (f.sp < np + 1) { fail(vm, "callvirt with too few arguments on the stack"); ok = 0; break; }
+                wet_ilv self = f.st[f.sp - np - 1];
+                wobj *o = obj_of(&self);
+                if (!o) { fail(vm, "NullReferenceException (callvirt on null or a non-reference)"); ok = 0; break; }
+                if (!o->type_row) {
+                    fail(vm, "callvirt on a string: this assembly's String methods have no IL body");
+                    ok = 0;
+                    break;
+                }
+                uint32_t target = 0;
+                if (!dispatch_method(vm, rt, &c, o->type_row, &target)) { ok = 0; break; }
+                wet_ilv argv[17];
+                for (int i = 0; i < np + 1; i++) argv[i] = f.st[f.sp - np - 1 + i];
+                f.sp -= np + 1;
+                wet_ilv rv;
+                memset(&rv, 0, sizeof rv);
+                if (!run(vm, target, argv, np + 1, &rv)) { ok = 0; break; }
+                if (strcmp(c.sig.ret, "void")) f.st[f.sp++] = rv;
+                break;
+            }
+            case 0x73: {                                                       /* newobj */
+                call_t c;
+                if (!resolve_call(vm, rt, in.token, &c)) { ok = 0; break; }
+                if (c.intrin) { fail(vm, "newobj of System.Object's own constructor"); ok = 0; break; }
+                if (!c.owner) { fail(vm, "newobj on a type outside this assembly"); ok = 0; break; }
+                if (rt->isval[c.owner]) { fail(vm, "newobj of a value type: struct storage is not modelled"); ok = 0; break; }
+                int np = (int)c.sig.nparams;
+                if (np + 1 > 16) { fail(vm, "newobj with more than 16 arguments"); ok = 0; break; }
+                if (f.sp < np) { fail(vm, "newobj with too few arguments on the stack"); ok = 0; break; }
+                int32_t nslots = base_slots(rt, c.owner) + rt->ninst[c.owner];
+                wobj *o = obj_new(vm, rt, WOBJ_OBJ, c.owner, nslots, 0);
+                if (!o) { fail(vm, "out of memory"); ok = 0; break; }
+                uint32_t ctor = c.row;
+                if (!ctor && !dispatch_method(vm, rt, &c, c.owner, &ctor)) { ok = 0; break; }
+                wet_ilv argv[17];
+                argv[0] = ref_of(o);
+                for (int i = 0; i < np; i++) argv[i + 1] = f.st[f.sp - np + i];
+                f.sp -= np;
+                wet_ilv rv;
+                memset(&rv, 0, sizeof rv);
+                if (!run(vm, ctor, argv, np + 1, &rv)) { ok = 0; break; }
+                f.st[f.sp++] = ref_of(o);
+                break;
+            }
+            case 0x72: {                                                       /* ldstr */
+                uint16_t u16[1024];
+                int n = wet_netmeta_us_string(vm->buf, vm->len, in.token & 0x00FFFFFFu, u16, 1024);
+                if (n < 0) { fail(vm, "ldstr with an unreadable #US index"); ok = 0; break; }
+                if (n == 1024) { fail(vm, "ldstr literal longer than the 1024-character buffer"); ok = 0; break; }
+                wobj *s = obj_new(vm, rt, WOBJ_STR, 0, n, 0);
+                if (!s) { fail(vm, "out of memory"); ok = 0; break; }
+                for (int i = 0; i < n; i++) {
+                    s->v[i].kind = ILV_I4;
+                    s->v[i].i = u16[i];
+                    s->v[i].d = 0;
+                }
+                f.st[f.sp++] = ref_of(s);
+                break;
+            }
+            case 0x7B: {                                                       /* ldfld */
+                if (((in.token >> 24) & 0xFF) != 0x04) { fail(vm, "ldfld with a non-FieldDef token"); ok = 0; break; }
+                NEED(1);
+                wobj *o = obj_of(&f.st[f.sp - 1]);
+                if (!o) { fail(vm, "NullReferenceException (ldfld on a null reference)"); ok = 0; break; }
+                int slot = field_slot(vm, rt, in.token & 0x00FFFFFFu);
+                if (slot < 0) { ok = 0; break; }
+                if (slot >= o->n) { fail(vm, "ldfld outside the object's field slots"); ok = 0; break; }
+                f.st[f.sp - 1] = o->v[slot];
+                break;
+            }
+            case 0x7D: {                                                       /* stfld */
+                if (((in.token >> 24) & 0xFF) != 0x04) { fail(vm, "stfld with a non-FieldDef token"); ok = 0; break; }
+                NEED(2);
+                wet_ilv val = f.st[--f.sp];
+                wobj *o = obj_of(&f.st[--f.sp]);
+                if (!o) { fail(vm, "NullReferenceException (stfld on a null reference)"); ok = 0; break; }
+                int slot = field_slot(vm, rt, in.token & 0x00FFFFFFu);
+                if (slot < 0) { ok = 0; break; }
+                if (slot >= o->n) { fail(vm, "stfld outside the object's field slots"); ok = 0; break; }
+                o->v[slot] = val;
+                break;
+            }
+            case 0x7E: {                                                       /* ldsfld */
+                if (((in.token >> 24) & 0xFF) != 0x04) { fail(vm, "ldsfld with a non-FieldDef token"); ok = 0; break; }
+                wet_ilv *cell = static_slot(vm, rt, in.token & 0x00FFFFFFu);
+                if (!cell) { ok = 0; break; }
+                f.st[f.sp++] = *cell;
+                break;
+            }
+            case 0x80: {                                                       /* stsfld */
+                if (((in.token >> 24) & 0xFF) != 0x04) { fail(vm, "stsfld with a non-FieldDef token"); ok = 0; break; }
+                NEED(1);
+                wet_ilv *cell = static_slot(vm, rt, in.token & 0x00FFFFFFu);
+                if (!cell) { ok = 0; break; }
+                *cell = f.st[--f.sp];
+                break;
+            }
+            case 0x7C: case 0x7F: case 0x8F: case 0xC2:                        /* ldflda ldsflda ldelema refanyval */
+                fail(vm, "the address of a field or element is not modelled (no managed pointers)");
+                ok = 0;
+                break;
+            case 0x74: case 0x75: {                                            /* castclass, isinst */
+                uint32_t tbl = (in.token >> 24) & 0xFF, r = in.token & 0x00FFFFFFu;
+                if (tbl != 0x02) { fail(vm, "castclass/isinst on a type outside this assembly"); ok = 0; break; }
+                NEED(1);
+                wet_ilv v = f.st[f.sp - 1];
+                wobj *o = obj_of(&v);
+                int fits = o && is_a(rt, o->type_row, r);
+                if (op == 0x74) {
+                    if (!o && v.kind != ILV_REF) { fail(vm, "castclass of a non-reference value"); ok = 0; break; }
+                    if (o && !fits) { fail(vm, "InvalidCastException (castclass to an unrelated type)"); ok = 0; break; }
+                    f.st[f.sp - 1] = v;                                        /* null stays null */
+                } else {
+                    if (fits) f.st[f.sp - 1] = v;
+                    else { f.st[f.sp - 1].kind = ILV_REF; f.st[f.sp - 1].i = 0; f.st[f.sp - 1].d = 0; }
+                }
+                break;
+            }
+            case 0x8C: {                                                       /* box */
+                NEED(1);
+                wet_ilv v = f.st[--f.sp];
+                uint32_t tbl = (in.token >> 24) & 0xFF, r = in.token & 0x00FFFFFFu;
+                if (tbl == 0x02 && !rt->isval[r]) { f.st[f.sp++] = v; break; }   /* boxing a ref is identity */
+                wobj *b = obj_new(vm, rt, WOBJ_BOX, tbl == 0x02 ? r : 0, 1, (uint8_t)v.kind);
+                if (!b) { fail(vm, "out of memory"); ok = 0; break; }
+                b->v[0] = v;
+                f.st[f.sp++] = ref_of(b);
+                break;
+            }
+            case 0x79:                                                         /* unbox */
+                fail(vm, "unbox yields a managed pointer, which is not modelled (unbox.any is)");
+                ok = 0;
+                break;
+            case 0xA5: {                                                       /* unbox.any */
+                NEED(1);
+                wobj *b = obj_of(&f.st[f.sp - 1]);
+                if (!b || b->kind != WOBJ_BOX) { fail(vm, "unbox.any on a value that is not a boxed value type"); ok = 0; break; }
+                f.st[f.sp - 1] = b->v[0];
+                break;
+            }
+            case 0x8D: {                                                       /* newarr */
+                NEED(1);
+                int64_t len = as_i(&f.st[--f.sp]);
+                if (len < 0) { fail(vm, "newarr with a negative length"); ok = 0; break; }
+                if (len > 1000000) { fail(vm, "newarr with an implausible length"); ok = 0; break; }
+                uint8_t ek = elem_kind(vm, in.token);
+                wobj *arr = obj_new(vm, rt, WOBJ_ARR, 0, (int32_t)len, ek);
+                if (!arr) { fail(vm, "out of memory"); ok = 0; break; }
+                for (int64_t i = 0; i < len; i++) {
+                    arr->v[i].kind = (ek == ILV_REF) ? ILV_REF : (wet_ilv_kind)ek;
+                    arr->v[i].i = 0;
+                    arr->v[i].d = 0;
+                }
+                f.st[f.sp++] = ref_of(arr);
+                break;
+            }
+            case 0x8E: {                                                       /* ldlen */
+                NEED(1);
+                wobj *arr = obj_of(&f.st[f.sp - 1]);
+                if (!arr || arr->kind != WOBJ_ARR) { fail(vm, "ldlen on a value that is not an array"); ok = 0; break; }
+                f.st[f.sp - 1].kind = ILV_I4;
+                f.st[f.sp - 1].i = arr->n;
+                f.st[f.sp - 1].d = 0;
+                break;
+            }
+            case 0x90: case 0x91: case 0x92: case 0x93: case 0x94: case 0x95:
+            case 0x96: case 0x97: case 0x98: case 0x99: case 0x9A: case 0xA3: {
+                NEED(2);                                                       /* ldelem.* */
+                int64_t idx = as_i(&f.st[--f.sp]);
+                wobj *arr = obj_of(&f.st[--f.sp]);
+                if (!arr || arr->kind != WOBJ_ARR) { fail(vm, "ldelem on a value that is not an array"); ok = 0; break; }
+                if (idx < 0 || idx >= arr->n) { fail(vm, "IndexOutOfRangeException (ldelem)"); ok = 0; break; }
+                wet_ilv v = arr->v[idx];
+                int64_t x = as_i(&v);
+                switch (op) {
+                case 0x90: push_i4(&f, (int64_t)(int8_t)x); break;
+                case 0x91: push_i4(&f, (int64_t)(uint8_t)x); break;
+                case 0x92: push_i4(&f, (int64_t)(int16_t)x); break;
+                case 0x93: push_i4(&f, (int64_t)(uint16_t)x); break;
+                case 0x94: push_i4(&f, x); break;
+                case 0x95: push_i4(&f, (int64_t)(uint32_t)x); break;
+                case 0x96: case 0x97: push_i8(&f, x); break;
+                case 0x98: push_r8(&f, (double)(float)as_d(&v)); break;
+                case 0x99: push_r8(&f, as_d(&v)); break;
+                default: f.st[f.sp++] = v; break;                          /* ref, ldelem (type) */
+                }
+                break;
+            }
+            case 0x9B: case 0x9C: case 0x9D: case 0x9E: case 0x9F: case 0xA0:
+            case 0xA1: case 0xA2: case 0xA4: {                                 /* stelem.* */
+                NEED(3);
+                wet_ilv v = f.st[--f.sp];
+                int64_t idx = as_i(&f.st[--f.sp]);
+                wobj *arr = obj_of(&f.st[--f.sp]);
+                if (!arr || arr->kind != WOBJ_ARR) { fail(vm, "stelem on a value that is not an array"); ok = 0; break; }
+                if (idx < 0 || idx >= arr->n) { fail(vm, "IndexOutOfRangeException (stelem)"); ok = 0; break; }
+                if (arr->ek == ILV_R8) { v.kind = ILV_R8; v.d = as_d(&v); v.i = 0; }
+                else if (arr->ek == ILV_I8) { v.kind = ILV_I8; v.i = as_i(&v); v.d = 0; }
+                else if (arr->ek == ILV_I4) { v.kind = ILV_I4; v.i = i4(as_i(&v)); v.d = 0; }
+                arr->v[idx] = v;
+                break;
+            }
+            case 0x7A:                                                         /* throw */
+                fail(vm, "throw: exception handling is not implemented yet");
+                ok = 0;
+                break;
+            case 0x70: case 0x71: case 0x81: case 0xD0: case 0xC6:             /* cpobj ldobj stobj ldtoken mkrefany */
+                fail(vm, "value-type object operations (cpobj/ldobj/stobj/ldtoken) are not modelled");
                 ok = 0;
                 break;
             default:
@@ -405,9 +985,39 @@ static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_i
                 push_i4(&f, take ? 1 : 0);
                 break;
             }
-            case 0x09: NEED(1); f.st[f.sp++] = f.loc[(int)in.imm]; break;      /* ldarg  */
-            case 0x0C: NEED(1); f.st[f.sp++] = f.loc[(int)in.imm]; break;      /* ldloc  */
+            case 0x09: f.st[f.sp++] = f.arg[(int)in.imm]; break;               /* ldarg  */
+            case 0x0C: f.st[f.sp++] = f.loc[(int)in.imm]; break;               /* ldloc  */
             case 0x0E: NEED(1); f.loc[(int)in.imm] = f.st[--f.sp]; break;      /* stloc  */
+            case 0x15: { NEED(1); wobj *o = obj_of(&f.st[--f.sp]);            /* initobj */
+                         uint32_t t = in.token & 0x00FFFFFFu;
+                         if (((in.token >> 24) & 0xFF) != 0x02 || !rt->isval[t]) {
+                             fail(vm, "initobj on something that is not a local value type");
+                             ok = 0; break;
+                         }
+                         if (!o) { fail(vm, "initobj on a null reference"); ok = 0; break; }
+                         for (int i = 0; i < o->n; i++) { o->v[i].kind = ILV_I4; o->v[i].i = 0; o->v[i].d = 0; }
+                         break; }
+            case 0x12: case 0x13:                                             /* unaligned. volatile. */
+                /* Markers with no effect in a single-threaded interpreter: `unaligned.` is a
+                 * hint to the JIT, and `volatile.` constrains memory ordering that one
+                 * thread cannot observe. Recorded rather than silently ignored. */
+                break;
+            case 0x14:                                                        /* tail. */
+                /* Treated as a normal call: the result is the same, but a tail-recursive
+                 * loop will hit the call-depth limit instead of running in constant stack. */
+                break;
+            case 0x16:                                                        /* constrained. */
+                fail(vm, "constrained. calls target value types, which are not modelled");
+                ok = 0;
+                break;
+            case 0x1C:                                                        /* sizeof */
+                fail(vm, "sizeof needs value-type layout, which is not modelled");
+                ok = 0;
+                break;
+            case 0x0F:                                                        /* localloc */
+                fail(vm, "localloc is not modelled");
+                ok = 0;
+                break;
             default:
                 fail(vm, "unsupported prefixed opcode");
                 ok = 0;
@@ -419,6 +1029,9 @@ static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_i
         if (ok == 2) { ok = 1; break; }
     }
 
+    if (ok == 0 && getenv("WET_TRACE"))
+        fprintf(stderr, "[stop] method row=%u at il offset %u: %s\n", row, pc,
+                vm->error ? vm->error : "(no reason)");
     vm->depth--;
     if (ok != 1 && ok != 2 && !vm->error) { fail(vm, "run failed"); return 0; }
     /* a body may also end by falling off the end; CIL requires ret, so treat that as an
@@ -426,6 +1039,28 @@ static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_i
     if (!have_ret) { fail(vm, "body ended without ret"); return 0; }
     if (result) *result = ret;
     return 1;
+}
+
+void wet_ilvm_free(wet_ilvm *vm) {
+    if (!vm || !vm->rt) return;
+    wet_rt *rt = (wet_rt *)vm->rt;
+    for (int i = 0; i < rt->nheap; i++) free(rt->heap[i]);
+    free(rt->heap);
+    if (rt->statics) {
+        for (uint32_t t = 0; t <= rt->ntypes; t++) free(rt->statics[t]);
+        free(rt->statics);
+    }
+    free(rt->types);
+    free(rt->ext);
+    free(rt->ninst);
+    free(rt->nstat);
+    free(rt->bslot);
+    free(rt->fslot);
+    free(rt->fdecl);
+    free(rt->fstatic);
+    free(rt->isval);
+    free(rt);
+    vm->rt = NULL;
 }
 
 int wet_ilvm_call(wet_ilvm *vm, uint32_t method_row, const wet_ilv *args, int nargs,

@@ -315,3 +315,72 @@ The earlier slices are still worth having -- they are what makes this measuremen
 all -- but "210 checks, 0 failures" was a self-assessment. 19.99% is a fact about the
 counterpart.
 
+## Sense B, seventh slice: the object model, and a coverage number that moved
+
+The blocker ranking in the previous section said the object model was the next work: `ldfld`,
+`callvirt`, `newobj`, `stfld`, `ldstr`, `newarr` -- roughly 9,000 bodies each. This slice builds
+it for reference types:
+
+| piece | how it is done |
+|---|---|
+| instance fields | one slot per field, laid out base-first over the runtime type's chain |
+| static fields | per-type storage, zeroed on first use (CLI statics start zeroed) |
+| `newobj` / `callvirt` | object allocation + dispatch by name and signature over the runtime type's chain |
+| `ldstr` | #US heap decoded to UTF-16 code units |
+| arrays | `newarr`, `ldlen`, the whole `ldelem.*`/`stelem.*` family, element kind from the array's type token |
+| boxing | `box`, `unbox.any` (a boxed value is a one-slot object) |
+| type tests | `castclass`, `isinst` by walking the inheritance chain |
+| markers | `volatile.`, `unaligned.` are no-ops in a single-threaded interpreter; `tail.` runs as a normal call (so tail recursion still costs stack) |
+
+**Field layout is computed, not assumed.** ECMA-335 does not order TypeDef rows, and mscorlib
+has 246 forward base references out of 2,928, so a type's inherited slot count comes from walking
+its chain to the root with a depth guard -- not from "the base was already laid out".
+
+### The oracle is the CLR running the same IL
+
+`hosted/fixtures/objmodel.cs` is compiled by `make fixture` with the .NET Framework's own
+`csc.exe`, and the gate runs its static methods in both runtimes:
+
+    ObjectProbe   -> 7      FieldProbe -> 14     VirtualProbe -> 12   StaticProbe -> 3
+    ArrayProbe    -> 30     ChunkProbe -> 172    NodeProbe    -> 12345 GrowProbe   -> 147
+
+The expected values are what the CLR prints:
+
+    [Reflection.Assembly]::LoadFrom('build/objmodel.dll').GetType('Probes')
+
+One probe (`CrossProbe`) builds a `List<int>` -- a type from ANOTHER assembly -- and the gate
+asserts the interpreter **refuses** it with a reason rather than returning a wrong number. That is
+the honest boundary of this slice: one image, no cross-assembly metadata resolution, no generics.
+
+### Two bugs the fixture found that mscorlib's arithmetic helpers could not
+
+1. **MemberRefParent has a THREE-bit tag, not two** (II.24.2.6: TypeDef, TypeRef, ModuleRef,
+   MethodDef). Decoding it with two bits shifted every parent by one table: `System.Object::.ctor`
+   resolved to an unrelated attribute type, so every constructor's base call failed.
+2. **Arguments and locals shared one array.** The frame kept `arg[i]` and `loc[i]` in the same
+   slots, so `ldloc.0` was `this` in any instance method that had locals. `Math.Abs` has one
+   argument and no locals, which is exactly why the arithmetic tests never saw it: a grow loop
+   loaded a field into "local 0" and read a reference where it expected its own array.
+
+Also fixed: `call`/`callvirt` must pop the receiver. The parameter count alone left `this` on the
+stack, so inside a constructor the first ARGUMENT became `this` and the base constructor wrote
+through a null pointer.
+
+### What the number says now
+
+    bodies=25252 opcode_clean=16723 (66.22%) call_closed=13032 (51.61%) instructions=590346
+
+Two numbers, because one would flatter the interpreter. `opcode_clean` counts bodies whose every
+opcode is implemented; `call_closed` additionally requires every `call`/`callvirt`/`newobj` target
+to be a MethodDef with an IL body **in this image**. The 19.99% reported earlier was the first
+kind and it was labelled as if it were the second; both are printed now.
+
+The new blocker ranking is the honest work list for the next slice, and the top three are one
+thing:
+
+    throw 4876   leave.s 1644   endfinally 1227   ldflda 827   ldtoken 788
+    initobj 541  ldelema 321   stind.i4 297      constrained. 201
+
+**Exception handling** is 7,747 of those bodies; managed pointers (`ldflda`, `ldelem`, `ind.*`)
+are next; `initobj`/`constrained.` are value-type storage, which needs real struct layout rather
+than the one-slot-per-field model this slice uses for references.
