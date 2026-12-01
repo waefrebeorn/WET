@@ -402,6 +402,9 @@ static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_i
 
 #define STR_MAX 4096
 
+/* Defined with the boxed-primitive helpers below; the string intrinsics need it first. */
+static int intrin_raise(wet_ilvm *vm, wet_rt *rt, const char *name);
+
 static int is_str(const wet_ilv *v) {
     wobj *o = obj_of(v);
     return o && o->kind == WOBJ_STR;
@@ -434,12 +437,16 @@ static int i_str_length(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *ou
     return 1;
 }
 
+/* `s[i]` compiles to `callvirt instance char System.String::get_Chars(int32)`. In range the
+ * answer is one code unit; out of range the CLR raises IndexOutOfRangeException, which a C#
+ * catch clause can see -- so this RAISES instead of refusing, the difference between a program
+ * that recovers and one that stops. */
 static int i_str_chars(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
-    (void)rt; (void)n;
-    if (!is_str(&a[0])) { fail(vm, "NullReferenceException (String.Chars on a null string)"); return 0; }
+    (void)n;
+    if (!is_str(&a[0])) return intrin_raise(vm, rt, "System.NullReferenceException");
     wobj *s = obj_of(&a[0]);
     int64_t idx = as_i(&a[1]);
-    if (idx < 0 || idx >= s->n) { fail(vm, "IndexOutOfRangeException (String.Chars)"); return 0; }
+    if (idx < 0 || idx >= s->n) return intrin_raise(vm, rt, "System.IndexOutOfRangeException");
     out->kind = ILV_I4;
     out->i = s->v[idx].i;
     return 1;
@@ -447,16 +454,41 @@ static int i_str_chars(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out
 
 /* String.Concat(string, string): a new string, because the CLI's strings are immutable and a
  * probe that concatenates and then indexes would see the difference immediately. */
-static int i_str_concat2(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
-    (void)n;
-    int la = is_str(&a[0]) ? str_len(&a[0]) : 0;
-    int lb = is_str(&a[1]) ? str_len(&a[1]) : 0;
-    if (la + lb > STR_MAX) { fail(vm, "String.Concat result longer than the intrinsic buffer"); return 0; }
-    int64_t *u = (int64_t *)malloc((size_t)(la + lb + 1) * sizeof *u);
+/* C# compiles "a" + b + c + d into the FOUR-argument String.Concat, so the arity has to be
+ * handled rather than assumed -- the two-argument intrinsic was the reason a real program
+ * stopped at `dispatch: no method with this name and arity`. A null argument contributes
+ * nothing, which is what the CLR does. */
+static int i_str_concat_n(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    /* `string.Concat(new[]{...})` -- the params overload -- arrives as ONE argument that is an
+     * array, so the sources are its elements rather than the arguments. */
+    wet_ilv *src = a;
+    int ns = n;
+    if (n == 1 && a[0].kind == ILV_REF) {
+        wobj *arr = obj_of(&a[0]);
+        if (arr && arr->kind == WOBJ_ARR) { src = arr->v; ns = arr->n; }
+    }
+    int total = 0;
+    for (int k = 0; k < ns; k++) {
+        if (is_str(&src[k])) { total += str_len(&src[k]); continue; }
+        /* Concat(object) and friends stringify each argument through ToString. Doing that
+         * here would need the dispatch this intrinsic does not have, and returning "" instead
+         * would be a wrong answer -- so a non-null, non-string argument is refused by name. */
+        if (src[k].kind == ILV_REF && obj_of(&src[k])) {
+            fail(vm, "String.Concat with a non-string argument needs that argument's ToString, "
+                     "which this intrinsic does not dispatch");
+            return 0;
+        }
+    }
+    if (total > STR_MAX) { fail(vm, "String.Concat result longer than the intrinsic buffer"); return 0; }
+    int64_t *u = (int64_t *)malloc((size_t)(total + 1) * sizeof *u);
     if (!u) { fail(vm, "out of memory"); return 0; }
-    for (int i = 0; i < la; i++) u[i] = obj_of(&a[0])->v[i].i;
-    for (int i = 0; i < lb; i++) u[la + i] = obj_of(&a[1])->v[i].i;
-    *out = mk_str(vm, rt, u, la + lb);
+    int at = 0;
+    for (int k = 0; k < ns; k++) {
+        if (!is_str(&src[k])) continue;           /* null or a non-string: no characters */
+        const wobj *o = obj_of(&src[k]);
+        for (int32_t i = 0; i < o->n; i++) u[at++] = o->v[i].i;
+    }
+    *out = mk_str(vm, rt, u, total);
     free(u);
     return 1;
 }
@@ -525,6 +557,26 @@ static int i_str_substring(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv 
 
 /* System.Object::ToString on a type that does not override it is the type's own name. The name
  * comes from this image's metadata, so an object's own type row is what answers it. */
+/* Defined with the dispatch machinery, further down; ToString needs them here because a
+ * virtual `object::ToString()` on a class with an override must reach the override. */
+static wet_rt *rt_get(wet_ilvm *vm);
+static int run_in_image(wet_ilvm *vm, int img, uint32_t row, const wet_ilv *args, int nargs,
+                        wet_ilv *result);
+static void set_exc_name(wet_ilvm *vm, const char *name);
+
+/* An intrinsic that needs to RAISE rather than refuse: build the exception object, name it, and
+ * return 2, which the call site turns into an eh_throw in the CALLER's frame -- the same route a
+ * callee that threw out takes. */
+static int intrin_raise(wet_ilvm *vm, wet_rt *rt, const char *name) {
+    wobj *e = obj_new(vm, rt, WOBJ_OBJ, 0, 0, 0);
+    if (!e) { fail(vm, "out of memory while raising an exception"); return 0; }
+    e->type_row = 0;
+    e->img = 255;
+    set_exc_name(vm, name);
+    vm->exc_value = ref_of(e);
+    return 2;
+}
+
 /* ---- boxed CLI primitives ---------------------------------------------------------
  * `(object)12345` boxes a System.Int32, whose type lives in mscorlib, so the box carries no
  * TypeDef row in this image and ToString had nothing to name. Neither is there IL to run:
@@ -643,12 +695,112 @@ PRIM_TS(bool, PRI_BOOL)  PRIM_TS(ch, PRI_CHAR)
 PRIM_TS(dbl, PRI_R8)     PRIM_TS(flt, PRI_R4)
 #undef PRIM_TS
 
+/* ---- Console: the host service that no amount of IL can implement --------------------
+ * Console.WriteLine ends in an InternalCall on the host's stdout, so printing is the host's
+ * job and lives here. This is what lets a whole PROGRAM be run twice -- once by the CLR, once
+ * by this interpreter -- and its stdout compared byte for byte (make program-check).
+ *
+ * The intrinsic table matches on (type, name, parameter count), not on parameter TYPES, so a
+ * `bool` or `char` argument arrives as the same ILV_I4 an int does. WriteLine(1) and
+ * WriteLine(true) cannot be told apart here; the program gate is what catches a fixture that
+ * leans on that ambiguity, because the CLR's own output is the oracle.
+ */
+static void put_units(const wobj *o) {
+    for (int32_t i = 0; i < o->n; i++) {
+        unsigned long u = (unsigned long)o->v[i].i;
+        if (u < 0x80) putchar((int)u);
+        else if (u < 0x800) { putchar((int)(0xC0 | (u >> 6))); putchar((int)(0x80 | (u & 0x3F))); }
+        else if (u < 0x10000) {
+            putchar((int)(0xE0 | (u >> 12)));
+            putchar((int)(0x80 | ((u >> 6) & 0x3F)));
+            putchar((int)(0x80 | (u & 0x3F)));
+        } else putchar('?');
+    }
+}
+
+static int i_console_out(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out, int nl) {
+    if (n == 0) {
+        if (nl) putchar('\n');
+        fflush(stdout);
+        memset(out, 0, sizeof *out);
+        return 1;
+    }
+    wet_ilv v = a[0];
+    if (is_str(&v)) put_units(obj_of(&v));
+    else if (v.kind == ILV_I4) printf("%d", (int)(int32_t)v.i);
+    else if (v.kind == ILV_I8) printf("%lld", (long long)v.i);
+    else if (v.kind == ILV_R8) {
+        wet_ilv s;
+        if (!fmt_prim(vm, rt, PRI_R8, v, &s)) return 0;
+        put_units(obj_of(&s));
+    } else if (v.kind == ILV_REF) {
+        if (obj_of(&v)) {
+            fail(vm, "Console.Write of an object needs its ToString, which this intrinsic "
+                     "does not dispatch");
+            return 0;
+        }
+        /* a null reference prints nothing and the newline is still emitted */
+    } else {
+        fail(vm, "Console.Write of a value whose kind this intrinsic does not model");
+        return 0;
+    }
+    if (nl) putchar('\n');
+    fflush(stdout);
+    memset(out, 0, sizeof *out);
+    return 1;
+}
+
+static int i_console_writeline(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    return i_console_out(vm, rt, a, n, out, 1);
+}
+static int i_console_write(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    return i_console_out(vm, rt, a, n, out, 0);
+}
+
+/* `callvirt object::ToString()` on a class whose runtime type OVERRIDES ToString must run the
+ * override -- the CLR dispatches on the runtime type, and the intrinsic is only the fallback for
+ * a type that does not override it. Without this a program printed `Boxed` where the CLR printed
+ * `box(9)`: a wrong value, not a refusal, which is the kind of difference this repo treats as a
+ * defect rather than a gap. Walk the type chain the way dispatch_once does. */
+static int call_tostring_override(wet_ilvm *vm, wet_rt *rt, uint32_t type_row, wet_ilv self,
+                                  wet_ilv *out) {
+    uint32_t t = type_row;
+    for (int guard = 0; t && t <= (uint32_t)rt->ntypes && guard < 64; guard++) {
+        wet_netmeta_method ms[256];
+        int nm = wet_netmeta_methods(vm->buf, vm->len, &rt->types[t - 1], ms, 256);
+        for (int k = 0; k < nm; k++) {
+            if (strcmp(ms[k].name, "ToString") || !ms[k].rva) continue;
+            const uint8_t *b = NULL;
+            size_t bn = 0;
+            wet_sig_method sg;
+            if (!wet_netmeta_blob(vm->buf, vm->len, ms[k].sig_idx, &b, &bn)) continue;
+            if (!wet_sig_parse_method(b, bn, &sg) || sg.nparams) continue;
+            wet_ilv rv;
+            memset(&rv, 0, sizeof rv);
+            int rr = run_in_image(vm, vm->cur, ms[k].row, &self, 1, &rv);
+            if (rr != 1) {
+                fail(vm, "a ToString override did not return a value");
+                return -1;
+            }
+            *out = rv;
+            return 1;
+        }
+        t = rt->ext[t];
+    }
+    return 0;
+}
+
 static int i_obj_tostring(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     (void)n;
     wobj *o = obj_of(&a[0]);
     if (!o) { fail(vm, "NullReferenceException (ToString on null)"); return 0; }
     if (o->kind == WOBJ_STR) { *out = a[0]; return 1; }   /* String overrides it: identity */
     if (o->kind == WOBJ_BOX && o->pri) return fmt_prim(vm, rt, o->pri, o->v[0], out);
+    if (o->type_row) {
+        int tr = call_tostring_override(vm, rt, o->type_row, a[0], out);
+        if (tr < 0) return 0;
+        if (tr == 1) return 1;
+    }
     char full[WET_NET_NAME_MAX * 2];
     if (!o->type_row || !wet_netmeta_token_name(vm->buf, vm->len, (0x02u << 24) | o->type_row,
                                                 full, sizeof full)) {
@@ -716,7 +868,11 @@ static int i_init_array(wet_ilvm *vm, wet_rt *rt, wet_ilv *argv, int nargs, wet_
 static const wet_intrin g_intrin[] = {
     {"System.String", "get_Length", 0, 1, i_str_length},
     {"System.String", "get_Chars", 1, 1, i_str_chars},
-    {"System.String", "Concat", 2, 0, i_str_concat2},
+    {"System.String", "get_Chars", 1, 1, i_str_chars},
+    {"System.String", "Concat", 1, 0, i_str_concat_n},
+    {"System.String", "Concat", 2, 0, i_str_concat_n},
+    {"System.String", "Concat", 3, 0, i_str_concat_n},
+    {"System.String", "Concat", 4, 0, i_str_concat_n},
     {"System.String", "op_Equality", 2, 0, i_str_equals2},
     {"System.String", "op_Inequality", 2, 0, i_str_nequals2},
     {"System.String", "Equals", 2, 0, i_str_equals2},
@@ -735,6 +891,10 @@ static const wet_intrin g_intrin[] = {
     {"System.UInt16", "ToString", 0, 1, i_u16_tostring},
     {"System.Boolean", "ToString", 0, 1, i_bool_tostring},
     {"System.Char", "ToString", 0, 1, i_ch_tostring},
+    {"System.Console", "WriteLine", 0, 0, i_console_writeline},
+    {"System.Console", "WriteLine", 1, 0, i_console_writeline},
+    {"System.Console", "Write", 0, 0, i_console_write},
+    {"System.Console", "Write", 1, 0, i_console_write},
     {"System.Double", "ToString", 0, 1, i_dbl_tostring},
     {"System.Single", "ToString", 0, 1, i_flt_tostring},
     {"System.Runtime.CompilerServices.RuntimeHelpers", "InitializeArray", 2, 0, i_init_array},
@@ -1492,7 +1652,9 @@ static int do_call(wet_ilvm *vm, frame *f, uint32_t token, wet_ilv *out) {
     memset(&rv, 0, sizeof rv);
     if (c.intrin >= 2) {                       /* a native method the runtime owns */
         const wet_intrin *it = &g_intrin[c.intrin - 2];
-        if (!it->fn(vm, rt, argv, np, &rv)) return 0;
+        int ir = it->fn(vm, rt, argv, np, &rv);
+        if (ir < 0) return 0;                  /* refused, with vm->error naming the reason */
+        if (ir == 2) return 2;                 /* the intrinsic raised: caller's frame handles it */
         if (!strcmp(sg.ret, "void")) { memset(out, 0, sizeof *out); return 1; }
         *out = rv;
         return 1;
@@ -2108,7 +2270,16 @@ static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_i
                     f.sp -= np + 1;
                     wet_ilv rv;
                     memset(&rv, 0, sizeof rv);
-                    if (!g_intrin[c.intrin - 2].fn(vm, rt, argv, np + 1, &rv)) { ok = 0; break; }
+                    int ir = g_intrin[c.intrin - 2].fn(vm, rt, argv, np + 1, &rv);
+                    if (ir < 0) { ok = 0; break; }
+                    if (ir == 2) {                       /* the intrinsic raised */
+                        uint32_t npc = pc;
+                        int h = eh_throw(vm, rt, &f, pc, vm->exc_value, &npc);
+                        if (h < 0) { ok = 0; break; }
+                        if (h == 0) { esc = vm->exc_value; ok = 3; break; }
+                        pc = npc;
+                        continue;
+                    }
                     if (strcmp(c.sig.ret, "void")) f.st[f.sp++] = rv;
                     break;
                 }
@@ -2127,7 +2298,16 @@ static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_i
                     f.sp -= np + 1;
                     wet_ilv srv;
                     memset(&srv, 0, sizeof srv);
-                    if (!g_intrin[sid - 2].fn(vm, rt, sargv, np + 1, &srv)) { ok = 0; break; }
+                    int irs = g_intrin[sid - 2].fn(vm, rt, sargv, np + 1, &srv);
+                    if (irs < 0) { ok = 0; break; }
+                    if (irs == 2) {                      /* the intrinsic raised */
+                        uint32_t npc = pc;
+                        int h = eh_throw(vm, rt, &f, pc, vm->exc_value, &npc);
+                        if (h < 0) { ok = 0; break; }
+                        if (h == 0) { esc = vm->exc_value; ok = 3; break; }
+                        pc = npc;
+                        continue;
+                    }
                     if (strcmp(c.sig.ret, "void")) f.st[f.sp++] = srv;
                     break;
                 }

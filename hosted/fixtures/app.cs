@@ -1,0 +1,137 @@
+using System;
+
+// A whole program, not a probe: the point is to run it twice -- once by the CLR, once by the
+// interpreter -- and compare stdout byte for byte. Every construct here is one the interpreter
+// claims to support, so a difference is a real defect rather than an unsupported feature
+// being noticed for the first time.
+struct Point
+{
+    public int X;
+    public int Y;
+    public Point(int x, int y) { X = x; Y = y; }
+    public int Sum { get { return X + Y; } }
+}
+
+abstract class Shape
+{
+    public abstract int Area();
+    public virtual string Name() { return "shape"; }
+}
+
+class Square : Shape
+{
+    int side;
+    public Square(int s) { side = s; }
+    public override int Area() { return side * side; }
+    public override string Name() { return "square"; }
+}
+
+interface ICounted
+{
+    int Count();
+}
+
+class Tally : ICounted
+{
+    static int made;
+    int n;
+    public Tally() { n = ++made; }
+    public int Count() { return n; }
+    public static int Made() { return made; }
+}
+
+class Boxed
+{
+    public int Value;
+    public Boxed(int v) { Value = v; }
+    public override string ToString() { return "box(" + Value.ToString() + ")"; }
+}
+
+static class Program
+{
+    static int Fib(int n)
+    {
+        int a = 0, b = 1;
+        for (int i = 0; i < n; i++) { int t = a + b; a = b; b = t; }
+        return a;
+    }
+
+    static int Fact(int n) { return n <= 1 ? 1 : n * Fact(n - 1); }
+
+    static void Swap<T>(ref T a, ref T b)
+    {
+        T t = a; a = b; b = t;
+    }
+
+    static string Describe(int n)
+    {
+        switch (n % 3)
+        {
+            case 0: return "three";
+            case 1: return "one";
+            default: return "two";
+        }
+    }
+
+    static int SafeDivide(int a, int b)
+    {
+        try { return a / b; }
+        catch (DivideByZeroException) { return -1; }
+    }
+
+    static int Index(string s, int at)
+    {
+        try { return s[at]; }
+        catch (IndexOutOfRangeException) { return -1; }
+    }
+
+    static void Main()
+    {
+        Console.WriteLine("fib(20)=" + Fib(20).ToString());
+        Console.WriteLine("fact(6)=" + Fact(6).ToString());
+
+        int[] a = new int[5];
+        for (int i = 0; i < a.Length; i++) a[i] = i * i;
+        int sum = 0;
+        for (int i = 0; i < a.Length; i++) sum += a[i];
+        Console.WriteLine("sum=" + sum.ToString());
+
+        Point p = new Point(3, 4);
+        Console.WriteLine("point=" + p.Sum.ToString());
+
+        int x = 1, y = 2;
+        Swap<int>(ref x, ref y);
+        Console.WriteLine("swapped=" + x.ToString() + "," + y.ToString());
+
+        Console.WriteLine("divide=" + SafeDivide(10, 0).ToString());
+        Console.WriteLine("divide=" + SafeDivide(10, 2).ToString());
+
+        for (int i = 0; i < 4; i++) Console.WriteLine(Describe(i));
+
+        // virtual dispatch through a base-class reference
+        Shape s = new Square(5);
+        Console.WriteLine("area=" + s.Area().ToString() + " name=" + s.Name());
+
+        // an interface call through an interface reference
+        ICounted c1 = new Tally();
+        ICounted c2 = new Tally();
+        Console.WriteLine("counts=" + c1.Count().ToString() + "," + c2.Count().ToString()
+                          + " made=" + Tally.Made().ToString());
+
+        // a reference type's own ToString override, called directly
+        Boxed bx = new Boxed(9);
+        Console.WriteLine("boxed=" + bx.ToString() + " value=" + bx.Value.ToString());
+
+        // a bounds failure the runtime raises itself, caught and recovered from
+        string word = "abcdef";
+        Console.WriteLine("index=" + Index(word, 2).ToString());
+        Console.WriteLine("index=" + Index(word, 40).ToString());
+
+        double d = 1.0 / 3.0;
+        Console.WriteLine("third=" + d.ToString());
+        Console.Write("no");
+        Console.Write("newline");
+        Console.WriteLine();
+        Console.WriteLine("done");
+    }
+}

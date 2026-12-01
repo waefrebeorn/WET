@@ -588,6 +588,31 @@ the table's comment rather than left for a reader to discover.
 | `objmodel.dll` (app) | 48 | 68.75% | 87.50% | **97.92%** |
 | `mscorlib.dll` (BCL) | 25252 | 66.10% | 66.10% | 66.10% |
 
+### The program gate: a whole program, run twice
+
+Probes answer one method at a time. `make program-check` compiles `hosted/fixtures/app.cs` with
+csc, runs it under the CLR, runs it under the interpreter, and diffs stdout. Nineteen lines
+covering recursion, arrays, a struct property, a generic method with `ref` parameters, `switch`,
+virtual dispatch through a base-class reference, an interface call, a class's own `ToString`
+override, integer division by zero caught as `DivideByZeroException`, a string indexer caught as
+`IndexOutOfRangeException`, and G15 double formatting.
+
+Nothing about the expected output is written down: the CLR produces it. That is why the gate
+found two defects that no probe had:
+
+- `((object)12345).ToString()` was fine, but `bx.ToString()` on a class that OVERRIDES ToString
+  printed the type name `Boxed` where the CLR printed `box(9)`. The intrinsic preempted the
+  runtime type's override; it now walks the type chain first and only falls back to formatting.
+- `s[40]` on a six-character string was a refusal, so the `catch (IndexOutOfRangeException)`
+  never ran. `String.get_Chars` now raises through `intrin_raise`, which returns 2 and lets the
+  call site turn it into an `eh_throw` in the caller's frame.
+
+Two more things the program needed and the probes never did: `String.Concat` with four
+arguments (`"a" + b + c + d` compiles to the four-argument overload, not to a chain of two) and
+with ONE argument that is a `string[]` (the `params` overload) -- the array's elements are the
+sources, not the argument. A non-string argument is refused by name rather than stringified
+to "".
+
 ### Known gaps are stated, not deleted
 
 `hosted/fixtures/known-gaps.txt` lists probes that disagree with the CLR for a reason that is

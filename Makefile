@@ -128,6 +128,22 @@ build/probe_run$(EXE): tools/probe_run.c wet_ilvm.c wet_cil.c wet_sig.c wet_netm
 probe-matrix: probe-run fixture
 	python tools/probe_matrix.py build/objmodel.dll
 
+# The strongest gate in the repo: compile a PROGRAM with csc, run it twice -- once by the CLR,
+# once by the interpreter -- and diff stdout. The expected output is the CLR's own, never
+# written down here. CSC runs with cwd = hosted/fixtures because it resolves the source there
+# and MSYS paths break native tools.
+CSC     ?= C:/Windows/Microsoft.NET/Framework64/v4.0.30319/csc.exe
+runmain: build/runmain$(EXE)
+build/runmain$(EXE): tools/runmain.c wet_ilvm.c wet_cil.c wet_sig.c wet_netmeta.c wet_clilayout.c | build
+	$(CC) $(CFLAGS) -I. $^ $(LDLIBS) -o $@
+
+program-check: build/runmain$(EXE) | build
+	cd hosted/fixtures && "$(CSC)" /nologo /target:exe /out:../../build/app.exe app.cs
+	./build/app.exe > build/app_clr.out
+	./build/runmain$(EXE) build/app.exe > build/app_wet.out
+		diff -u build/app_clr.out build/app_wet.out && \
+		  echo "program-check: stdout identical, $$(wc -l < build/app_clr.out) lines"
+
 layout-check: build/layoutdump$(EXE) | build
 	./build/layoutdump$(EXE) "$(MSLIB)" > build/our_sizes.tsv
 	powershell -NoProfile -ExecutionPolicy Bypass -File tools/clr_marshal_sizes.ps1 \
@@ -141,7 +157,16 @@ dotnet-coverage: | build
 	      $(LDLIBS) -o build/dotnet_coverage$(EXE)
 	./build/dotnet_coverage$(EXE)
 
-test check: $(TESTS) fixture
+# On Windows the program gate is part of the suite: a real program, compiled by csc, run by the
+# CLR and by the interpreter, stdout diffed. Elsewhere there is no csc, so it is skipped rather
+# than silently passing.
+ifeq ($(OS),Windows_NT)
+CHECK_EXTRA := program-check
+else
+CHECK_EXTRA :=
+endif
+
+test check: $(TESTS) fixture $(CHECK_EXTRA)
 	./build/test_wet$(EXE)
 	./build/test_wet_lua$(EXE)
 	./build/test_wet_fb$(EXE)
