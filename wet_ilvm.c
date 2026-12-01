@@ -1703,10 +1703,36 @@ static int type_row_of_typeref(wet_ilvm *vm, uint32_t tr, uint32_t *row_out, int
     return type_row_of_name(vm, tns, tnm, row_out, img_out, why, whycap);
 }
 
+static int type_row_by_fullname(wet_ilvm *vm, const char *full, uint32_t *row, int *img);
+
 static int i_obj_gettype(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     (void)n;
     wobj *o = obj_of(&a[0]);
     if (!o) { fail(vm, "NullReferenceException (GetType on null)"); return 0; }
+    if (!o->type_row && o->kind == WOBJ_BOX && o->pri) {
+        /* A boxed primitive deliberately carries no type row -- a row makes Int32.Equals' IL
+         * compare types instead of values -- but GetType still has to answer, and the box
+         * records which primitive it holds. */
+        static const char *pn[] = { NULL, "System.Boolean", "System.Char", "System.SByte",
+                                    "System.Byte", "System.Int16", "System.UInt16", "System.Int32",
+                                    "System.UInt32", "System.Int64", "System.UInt64",
+                                    "System.Single", "System.Double" };
+        const char *full = (o->pri < (int)(sizeof pn / sizeof pn[0])) ? pn[o->pri] : NULL;
+        uint32_t row2 = 0;
+        int img2 = (int)vm->cur;
+        if (full && type_row_by_fullname(vm, full, &row2, &img2)) {
+            o->type_row = row2;
+            o->img = (uint8_t)img2;
+        }
+    }
+    if (!o->type_row && o->kind == WOBJ_STR) {
+        uint32_t row3 = 0;
+        int img3 = (int)vm->cur;
+        if (type_row_by_fullname(vm, "System.String", &row3, &img3)) {
+            o->type_row = row3;
+            o->img = (uint8_t)img3;
+        }
+    }
     if (!o->type_row) {
         fail(vm, "GetType on an object with no type row: this interpreter cannot name its type");
         return 0;
@@ -1714,6 +1740,181 @@ static int i_obj_gettype(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *o
     wobj *tt = mk_type_token(vm, rt, o->type_row, o->img);
     if (!tt) { fail(vm, "out of memory"); return 0; }
     *out = ref_of(tt);
+    return 1;
+}
+
+/* The rest of System.Type's shape questions. `Type.IsValueType` and friends are ordinary IL
+ * properties whose bodies call the InternalCalls *Impl methods -- so the missing piece is the
+ * native, not the property, and the answer is a fact about the TypeDef row the token carries.
+ * The receiver of an *Impl call is the RuntimeType the token was wrapped in, so the row and image
+ * are read the same way the named properties read them. */
+static int type_marker_row(wet_ilvm *vm, wet_ilv *a, uint32_t *row, wet_rt **rt2, int *save,
+                           int *switched) {
+    wobj *tt = obj_of(&a[0]);
+    if (!tt || tt->ek != 0xFF) return 0;
+    *row = tt->type_row;
+    *save = vm->cur;
+    *switched = ((int)tt->img != *save);
+    if (*switched) {
+        vm->img[*save].rt = vm->rt;
+        if (!img_switch(vm, (int)tt->img)) return 0;
+    }
+    *rt2 = rt_get(vm);
+    return 1;
+}
+
+static void type_marker_done(wet_ilvm *vm, int save, int switched) {
+    if (!switched) return;
+    vm->img[vm->cur].rt = vm->rt;
+    img_switch(vm, save);
+}
+
+static int prim_of_name(const char *nm);
+static int type_row_by_fullname(wet_ilvm *vm, const char *full, uint32_t *row, int *img);
+
+static int i_type_isvaluetype_impl(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)rt;
+    if (n < 1) { fail(vm, "Type.IsValueTypeImpl with no receiver"); return 0; }
+    uint32_t row = 0;
+    wet_rt *r2 = NULL;
+    int save = 0, sw = 0;
+    if (!type_marker_row(vm, a, &row, &r2, &save, &sw)) {
+        fail(vm, "Type.IsValueTypeImpl on something that is not a type handle");
+        return 0;
+    }
+    int isv = r2 && row && row <= (uint32_t)r2->ntypes && r2->isval[row];
+    type_marker_done(vm, save, sw);
+    out->kind = ILV_I4;
+    out->i = isv ? 1 : 0;
+    out->d = 0;
+    return 1;
+}
+
+static int i_type_isprimitive_impl(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)rt;
+    if (n < 1) { fail(vm, "Type.IsPrimitiveImpl with no receiver"); return 0; }
+    uint32_t row = 0;
+    wet_rt *r2 = NULL;
+    int save = 0, sw = 0;
+    if (!type_marker_row(vm, a, &row, &r2, &save, &sw)) {
+        fail(vm, "Type.IsPrimitiveImpl on something that is not a type handle");
+        return 0;
+    }
+    char ns[WET_NET_NAME_MAX], nm[WET_NET_NAME_MAX], full[2 * WET_NET_NAME_MAX + 2];
+    int prim = 0;
+    wet_netmeta_type t;
+    if (wet_netmeta_type_row(vm->buf, vm->len, row, &t)) {
+        snprintf(full, sizeof full, "%s%s%s", t.ns, t.ns[0] ? "." : "", t.name);
+        prim = prim_of_name(full) != 0;
+    }
+    (void)ns; (void)nm;
+    type_marker_done(vm, save, sw);
+    out->kind = ILV_I4;
+    out->i = prim;
+    out->d = 0;
+    return 1;
+}
+
+static int i_type_isarray_impl(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)vm; (void)rt;
+    wobj *tt = (n >= 1) ? obj_of(&a[0]) : NULL;
+    /* pri 2 marks the handle `ldtoken int32[]` made: the marker names the ELEMENT type and says
+     * with pri that the type being asked about is the array of it. */
+    out->kind = ILV_I4;
+    out->i = (tt && tt->ek == 0xFF && tt->pri == 2) ? 1 : 0;
+    out->d = 0;
+    return 1;
+}
+
+static int i_type_issealed(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)rt;
+    if (n < 1) { fail(vm, "Type.get_IsSealed with no receiver"); return 0; }
+    uint32_t row = 0;
+    wet_rt *r2 = NULL;
+    int save = 0, sw = 0;
+    if (!type_marker_row(vm, a, &row, &r2, &save, &sw)) {
+        fail(vm, "Type.get_IsSealed on something that is not a type handle");
+        return 0;
+    }
+    wet_netmeta_type t;
+    int sealed = 0;
+    if (wet_netmeta_type_row(vm->buf, vm->len, row, &t)) sealed = (t.flags & 0x0100u) != 0;
+    type_marker_done(vm, save, sw);
+    out->kind = ILV_I4;
+    out->i = sealed;
+    out->d = 0;
+    return 1;
+}
+
+static int i_type_isclass(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)rt;
+    if (n < 1) { fail(vm, "Type.get_IsClass with no receiver"); return 0; }
+    uint32_t row = 0;
+    wet_rt *r2 = NULL;
+    int save = 0, sw = 0;
+    if (!type_marker_row(vm, a, &row, &r2, &save, &sw)) {
+        fail(vm, "Type.get_IsClass on something that is not a type handle");
+        return 0;
+    }
+    wet_netmeta_type t;
+    int isv = r2 && row && row <= (uint32_t)r2->ntypes && r2->isval[row];
+    int iface = 0;
+    if (wet_netmeta_type_row(vm->buf, vm->len, row, &t)) iface = (t.flags & 0x0020u) != 0;
+    type_marker_done(vm, save, sw);
+    out->kind = ILV_I4;
+    out->i = (!isv && !iface) ? 1 : 0;
+    out->d = 0;
+    return 1;
+}
+
+static int i_type_basetype(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)rt;
+    if (n < 1) { fail(vm, "Type.get_BaseType with no receiver"); return 0; }
+    uint32_t row = 0;
+    wet_rt *r2 = NULL;
+    int save = 0, sw = 0;
+    if (!type_marker_row(vm, a, &row, &r2, &save, &sw)) {
+        fail(vm, "Type.get_BaseType on something that is not a type handle");
+        return 0;
+    }
+    uint32_t etok = wet_netmeta_type_extends_token(vm->buf, vm->len, row);
+    int img_here = vm->cur;
+    type_marker_done(vm, save, sw);
+    if (!etok) {
+        memset(out, 0, sizeof *out);              /* object itself has no base */
+        return 1;
+    }
+    uint32_t brow2 = 0;
+    int bimg = img_here;
+    uint32_t tbl = (etok >> 24) & 0xFF, r3 = etok & 0x00FFFFFFu;
+    if (tbl == 0x02) { brow2 = r3; bimg = img_here; }
+    else if (tbl == 0x01) {
+        int save4 = vm->cur;
+        if (img_here != save4) {
+            vm->img[save4].rt = vm->rt;
+            if (!img_switch(vm, img_here)) {
+                fail(vm, "Type.get_BaseType: cannot switch to the image the type lives in");
+                return 0;
+            }
+        }
+        char why5[192];
+        why5[0] = 0;
+        int got = type_row_of_typeref(vm, r3, &brow2, &bimg, why5, sizeof why5);
+        if (img_here != save4) { vm->img[img_here].rt = vm->rt; img_switch(vm, save4); }
+        if (!got) {
+            char w6[256];
+            snprintf(w6, sizeof w6, "Type.get_BaseType: the base type reference does not resolve%s%s",
+                     why5[0] ? ": " : "", why5);
+            fail(vm, w6);
+            return 0;
+        }
+    } else {
+        fail(vm, "Type.get_BaseType: the base is not a TypeDef or TypeRef");
+        return 0;
+    }
+    wobj *mk = mk_type_token(vm, rt_get(vm), brow2, (uint8_t)bimg);
+    if (!mk) { fail(vm, "out of memory"); return 0; }
+    *out = ref_of(mk);
     return 1;
 }
 
@@ -5193,6 +5394,48 @@ static int enum_literals(wet_ilvm *vm, uint32_t trow, enum_lit *lits, int cap, i
     return 1;
 }
 
+static int i_type_getenumnames(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out);
+
+/* Enum.GetNames(Type): the static entry point. It asks the same question as the instance
+ * GetEnumNames above -- which literal names does this enum declare -- so it hands the argument
+ * over rather than repeating the walk. */
+static int i_enum_getnames(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    if (n < 1) { fail(vm, "Enum.GetNames with no argument"); return 0; }
+    return i_type_getenumnames(vm, rt, a, n, out);
+}
+
+/* Enum.GetNames/GetValues reach RuntimeType.GetEnumNames, an InternalCall -- the enum's literal
+ * fields are the answer, and this runtime already reads them for Enum.ToString. */
+static int i_type_getenumnames(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    if (n < 1) { fail(vm, "Type.GetEnumNames with no receiver"); return 0; }
+    uint32_t row = 0;
+    wet_rt *r2 = NULL;
+    int save = 0, sw = 0;
+    if (!type_marker_row(vm, a, &row, &r2, &save, &sw)) {
+        fail(vm, "Type.GetEnumNames on something that is not a type handle");
+        return 0;
+    }
+    enum_lit lits[WET_ENUM_MAXLITS];
+    int nl = 0;
+    int got = enum_literals(vm, row, lits, WET_ENUM_MAXLITS, &nl);
+    type_marker_done(vm, save, sw);
+    if (!got) { fail(vm, "Type.GetEnumNames on a type that is not an enum"); return 0; }
+    wobj *arr = obj_new(vm, rt, WOBJ_ARR, 0, nl ? nl : 1, ILV_REF);
+    if (!arr) { fail(vm, "out of memory"); return 0; }
+    arr->rank = 1;
+    arr->esz = (int32_t)sizeof(void *);
+    arr->n = nl;
+    for (int i = 0; i < nl; i++) {
+        int64_t u[WET_NET_NAME_MAX];
+        int len = (int)strlen(lits[i].name);
+        for (int k = 0; k < len; k++) u[k] = (unsigned char)lits[i].name[k];
+        arr->v[i] = mk_str(vm, rt, u, len);
+    }
+    *out = ref_of(arr);
+    return 1;
+}
+
+
 static int enum_is_row(wet_ilvm *vm, uint32_t trow) {
     uint32_t etok = wet_netmeta_type_extends_token(vm->buf, vm->len, trow);
     char nm[WET_NET_NAME_MAX];
@@ -6032,6 +6275,15 @@ static const wet_intrin g_intrin[] = {
     {"System.StringComparer", "get_Ordinal", 0, 0, i_stringcomparer_ordinal, 1},
     {"System.Collections.Generic.Comparer`1", "get_Default", 0, 0, i_comparer_default, 1},
     {"System.Type", "get_IsEnum", 0, 1, i_type_isenum, 1},
+    {"System.Type", "IsValueTypeImpl", 0, 1, i_type_isvaluetype_impl, 1},
+    {"System.Type", "IsPrimitiveImpl", 0, 1, i_type_isprimitive_impl, 1},
+    {"System.Type", "IsArrayImpl", 0, 0, i_type_isarray_impl, 1},
+    {"System.Type", "get_IsArray", 0, 1, i_type_isarray_impl, 1},
+    {"System.Type", "get_IsSealed", 0, 1, i_type_issealed, 1},
+    {"System.Type", "get_IsClass", 0, 1, i_type_isclass, 1},
+    {"System.Type", "get_BaseType", 0, 1, i_type_basetype, 1},
+    {"System.Type", "GetEnumNames", 0, 1, i_type_getenumnames, 1},
+    {"System.Enum", "GetNames", 1, 0, i_enum_getnames, 1},
     {"System.RuntimeType", "get_IsEnum", 0, 1, i_type_isenum, 1},
     {"System.Type", "GetTypeCode", 0, 1, i_type_gettypecode, 1},
     {"System.RuntimeType", "GetTypeCode", 0, 1, i_type_gettypecode, 1},
@@ -10226,6 +10478,32 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                  * of dispatching into IL. Without this `StringBuilder.ToString()` was dispatched
                  * to mscorlib's override, whose copy loops are pointers over a string layout this
                  * runtime does not share. */
+                /* A type handle is a System.Type whatever its type_row names: the marker carries
+                 * the token's row so `Name` can answer, but `GetEnumNames` is a member of Type and
+                 * is looked up there. */
+                if (o->ek == 0xFF) {
+                    int sidt = intrin_find("System.Type", c.name, np);
+                    if (sidt) {
+                        wet_ilv targv[17];
+                        for (int i = 0; i < np + 1; i++) targv[i] = f.st[f.sp - np - 1 + i];
+                        f.sp -= np + 1;
+                        wet_ilv trv;
+                        memset(&trv, 0, sizeof trv);
+                        set_cparams(vm, &c.sig);
+                        int trs = g_intrin[sidt - 2].fn(vm, rt, targv, np + 1, &trv);
+                        if (trs != 1 && trs != 2) { ok = 0; break; }
+                        if (trs == 2) {
+                            uint32_t npc = pc;
+                            int h = eh_throw(vm, rt, &f, pc, vm->exc_value, &npc);
+                            if (h < 0) { ok = 0; break; }
+                            if (h == 0) { esc = vm->exc_value; ok = 3; break; }
+                            pc = npc;
+                            continue;
+                        }
+                        if (strcmp(c.sig.ret, "void")) f.st[f.sp++] = trv;
+                        break;
+                    }
+                }
                 if (o->type_row) {
                     char fq3[2 * WET_NET_NAME_MAX + 2];
                     int save3 = vm->cur;
@@ -10240,6 +10518,36 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                         img_switch(vm, save3);
                     }
                     int sid3 = named3 ? intrin_find(fq3, c.name, np) : 0;
+                    if (!sid3 && named3) {
+                        /* An intrinsic declared on a BASE type covers its derived instances --
+                         * that is what "this runtime implements this method for this type" means.
+                         * The name chain is read straight from the metadata (extends tokens), so
+                         * it costs one walk and no image switch: `Enum.GetNames` calls
+                         * RuntimeType.GetEnumNames, and RuntimeType declares no GetEnumNames
+                         * because System.Type does. */
+                        uint32_t base2 = 0;
+                        int saveb = vm->cur;
+                        if ((int)o->img != saveb) {
+                            vm->img[saveb].rt = vm->rt;
+                            if (!img_switch(vm, (int)o->img)) { ok = 0; break; }
+                        }
+                        uint32_t walk = o->type_row;
+                        char bn[2 * WET_NET_NAME_MAX + 2];
+                        for (int depth2 = 0; depth2 < 6 && walk; depth2++) {
+                            uint32_t et = wet_netmeta_type_extends_token(vm->buf, vm->len, walk);
+                            if (!et) break;
+                            if (!wet_netmeta_token_name(vm->buf, vm->len, et, bn, sizeof bn)) break;
+                            sid3 = intrin_find(bn, c.name, np);
+                            if (sid3) break;
+                            walk = ((et >> 24) == 0x02u) ? (et & 0x00FFFFFFu) : 0;
+                        }
+                        base2 = walk;
+                        (void)base2;
+                        if ((int)o->img != saveb) {
+                            vm->img[o->img].rt = vm->rt;
+                            img_switch(vm, saveb);
+                        }
+                    }
                     if (sid3) {
                         wet_ilv oargv[17];
                         for (int i = 0; i < np + 1; i++) oargv[i] = f.st[f.sp - np - 1 + i];
@@ -11409,6 +11717,56 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                             if (!tt4) { fail(vm, "out of memory"); ok = 0; break; }
                             if (!bplain) tt4->pri = 1;
                             f.st[f.sp++] = ref_of(tt4);
+                            break;
+                        }
+                        if (sn2 >= 2 && sb2[0] == 0x1D) {
+                            /* `ldtoken int32[]`: an SZARRAY TypeSpec. The element is what the
+                             * handle needs -- the array's own name is the element's name plus
+                             * "[]" -- so the marker records the element type and says with pri 2
+                             * that it is the array of it. */
+                            size_t eo = 1;
+                            int8_t ei2 = 0;
+                            uint32_t el = decode_type_arg(vm, sb2, sn2, &eo, &ei2);
+                            if (!el) {
+                                fail(vm, "ldtoken of an array whose element type cannot be named");
+                                ok = 0;
+                                break;
+                            }
+                            uint32_t erow = 0;
+                            int eimg = (int)vm->cur;
+                            int gotel = 0;
+                            if ((el >> 24) == 0x02u) { erow = el & 0x00FFFFFFu; gotel = 1; }
+                            else if ((el >> 24) == 0x01u) {
+                                char ew[160];
+                                ew[0] = 0;
+                                gotel = type_row_of_typeref(vm, el & 0x00FFFFFFu, &erow, &eimg,
+                                                            ew, sizeof ew);
+                            } else if ((el >> 24) == 0xFFu) {
+                                static const struct { uint8_t e; const char *nm; } eprim[] = {
+                                    {0x02, "Boolean"}, {0x03, "Char"}, {0x04, "SByte"},
+                                    {0x05, "Byte"}, {0x06, "Int16"}, {0x07, "UInt16"},
+                                    {0x08, "Int32"}, {0x09, "UInt32"}, {0x0A, "Int64"},
+                                    {0x0B, "UInt64"}, {0x0C, "Single"}, {0x0D, "Double"},
+                                    {0x0E, "String"}, {0x1C, "Object"},
+                                };
+                                const char *enm = NULL;
+                                for (size_t q2 = 0; q2 < sizeof eprim / sizeof eprim[0]; q2++)
+                                    if (eprim[q2].e == (uint8_t)(el & 0xFF)) enm = eprim[q2].nm;
+                                char ewhy[160];
+                                ewhy[0] = 0;
+                                if (enm)
+                                    gotel = type_row_of_name(vm, "System", enm, &erow, &eimg,
+                                                             ewhy, sizeof ewhy);
+                            }
+                            if (!gotel) {
+                                fail(vm, "ldtoken of an array whose element type cannot be named");
+                                ok = 0;
+                                break;
+                            }
+                            wobj *tt5 = mk_type_token(vm, rt, erow, eimg);
+                            if (!tt5) { fail(vm, "out of memory"); ok = 0; break; }
+                            tt5->pri = 2;
+                            f.st[f.sp++] = ref_of(tt5);
                             break;
                         }
                         if (sn2 < 2 || sb2[0] != 0x15) {

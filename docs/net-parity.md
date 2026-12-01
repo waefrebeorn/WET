@@ -1755,3 +1755,38 @@ nothing about the interpreter.
 
 Measured: corpus **33 programs: 33 same, 0 differ, 0 refused**; probes **98/98**; all nine unit
 suites 0 failed.
+
+## Reflection: the questions are about metadata, and the natives were missing
+
+`reflection.cs` asks `System.Type` what a type is. `Type.IsValueType`, `IsPrimitive`, `IsArray`,
+`IsSealed`, `IsClass` and `BaseType` are ordinary IL properties; what refused was the InternalCall
+each of them ends in (`IsValueTypeImpl`, `IsPrimitiveImpl`, `IsArrayImpl`). Each answer is a fact
+about the TypeDef row the handle carries -- value-type flag, `flags & 0x0100` for sealed,
+`flags & 0x0020` for an interface, the extends token for the base -- so each is answered from the
+metadata this runtime already parses.
+
+Three things were needed to make the rest of it work, and each is a rule rather than a patch:
+
+**A type handle is a System.Type whatever its row names.** The marker carries the token's row so
+that `Name` can answer, but a call like `GetEnumNames` is a member of `Type` and has to be looked
+up there -- looking it up on the marker's own row asks mscorlib's own type what a *program's* enum
+declares.
+
+**An intrinsic declared on a base type covers its derived instances.** `Enum.GetNames` reaches
+`RuntimeType.GetEnumNames`, and `RuntimeType` declares no `GetEnumNames` because `System.Type`
+does. The name chain is walked from the extends tokens, so an intrinsic is found at the level that
+actually declares it.
+
+**`GetType` on a boxed primitive and on a string.** A boxed primitive deliberately carries no type
+row (a row makes `Int32.Equals`' IL compare types instead of values), but `GetType` still has to
+answer, and the box records which primitive it holds -- so the row is stamped at the moment the
+question is asked, not at the moment of boxing. A string is the same shape of question with a
+different answer.
+
+`ldtoken` of an `int32[]` TypeSpec had been refused outright as "not a generic instantiation". An
+SZARRAY handle is modelled by naming its ELEMENT and marking the marker with pri 2: the array's
+name is the element's plus "[]", and `IsArray` is a question about the marker rather than about the
+row.
+
+Measured: corpus **34 programs: 34 same, 0 differ, 0 refused**; probes **98/98**; all nine unit
+suites 0 failed.
