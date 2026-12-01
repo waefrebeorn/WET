@@ -125,3 +125,23 @@ Two deviations found by the comparison, both now written down rather than papere
   and drifted every later table by 105,584 bytes; the Assembly name came out empty and the
   method ranges overlapped. The failure was invisible in the counts (they were right) and
   only showed up as garbage where a known row should have been.
+
+### Nested names: the flat diff is now exact, and it was the NestedClass table
+
+`wet_netmeta_types()` now fills `enclosing` from NestedClass (0x29), and the gate rebuilds the
+CLR's `Outer+Inner` form (enclosing chain joined by `+`, outermost type's namespace in front).
+
+Comparing the FULL name multiset against `[Reflection.Assembly]::LoadFrom(mscorlib).GetTypes()
+| % FullName` for the same file:
+
+    rows ours: 3356      clr: 3354      multiset equal: False
+    ours-only: <Module>, System.Runtime.Remoting.Proxies.__TransparentProxy
+    clr-only : (none)
+
+Nothing the CLR reports is missing, and the two extras are exactly the two rows reflection
+does not surface. That is the strongest form the check can take without executing IL: every
+namespace, every nesting edge and every generic arity in mscorlib 4.8 matches.
+
+`make test` now: 76 framework + 45 Lua binding + 22 framebuffer + 25 metadata = **168 checks,
+0 failures**.
+

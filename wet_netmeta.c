@@ -409,6 +409,7 @@ int wet_netmeta_parse(const uint8_t *buf, size_t len, wet_netmeta *out) {
     out->nrows_memberref = d->nrows[T_MEMBERREF];
     out->nrows_assembly = d->nrows[T_ASSEMBLY];
     out->nrows_typespec = d->nrows[T_TYPESPEC];
+    out->nrows_nestedclass = d->nrows[T_NESTEDCLASS];
     out->strings_size = (uint32_t)d->strsz;
     out->blob_size = (uint32_t)d->blobsz;
     int present = 0;
@@ -495,6 +496,24 @@ int wet_netmeta_types(const uint8_t *buf, size_t len, wet_netmeta_type *out, int
         copy_name(t->name, sizeof t->name, heap_str(&img, nameidx));
         t->methods_first = first;
         t->methods_last = (nextfirst > first) ? nextfirst - 1 : 0;
+    }
+
+    /* NestedClass (0x29): NestedClass(tab), EnclosingClass(tab). Metadata gives a nested
+     * type an EMPTY namespace and a bare name; the CLR's reflection instead reports the
+     * enclosing namespace and an "Outer+Inner" name. That is why a flat name diff did not
+     * match reflection -- this table is what closes it. */
+    if (d->nrows[T_NESTEDCLASS] && d->rowsize[T_NESTEDCLASS]) {
+        size_t nrs = d->rowsize[T_NESTEDCLASS];
+        size_t twid = idxsz(d, T_TYPEDEF);
+        for (uint32_t row = 1; row <= d->nrows[T_NESTEDCLASS]; row++) {
+            size_t o = d->off[T_NESTEDCLASS] + (size_t)(row - 1) * nrs;
+            int ok = 1;
+            uint32_t nested = rd_idx(img.tbl, img.tblsz, o, twid == 4, &ok);
+            uint32_t encl = rd_idx(img.tbl, img.tblsz, o + twid, twid == 4, &ok);
+            if (!ok) break;
+            if (nested >= 1 && nested <= (uint32_t)n && encl >= 1 && encl <= (uint32_t)n)
+                out[nested - 1].enclosing = encl;
+        }
     }
     return n;
 }

@@ -24,6 +24,27 @@ static void ck(int cond, const char *what) {
     else printf("  ok   %s\n", what);
 }
 
+
+/* Reflection-style FullName: the enclosing chain joined with '+', the OUTERMOST type's
+ * namespace in front. This is the form the CLR reports and the form a name-level parity
+ * check has to use; the metadata's own view is a bare name plus an empty namespace. */
+static void full_name(const wet_netmeta_type *types, int nt, int idx, char *dst, size_t cap) {
+    uint32_t chain[32];
+    int cn = 0, guard = 0;
+    (void)nt;
+    uint32_t cur = types[idx].row;
+    while (cur && guard++ < 32) { chain[cn++] = cur; cur = types[cur - 1].enclosing; }
+    dst[0] = 0;
+    if (!cn) return;
+    const wet_netmeta_type *outer = &types[chain[cn - 1] - 1];
+    if (outer->ns[0]) snprintf(dst, cap, "%s.", outer->ns);
+    for (int k = cn - 1; k >= 0; k--) {
+        size_t used = strlen(dst);
+        snprintf(dst + used, cap > used ? cap - used : 0, "%s%s", (k == cn - 1) ? "" : "+",
+                 types[chain[k] - 1].name);
+    }
+}
+
 static uint8_t *slurp(const char *path, size_t *len) {
     FILE *f = fopen(path, "rb");
     if (!f) return NULL;
@@ -104,6 +125,54 @@ int main(int argc, char **argv) {
     }
     ck(shown > 0, "at least one type exposes its methods");
 
+    /* NestedClass (0x29): metadata keeps a nested type's namespace empty and its name
+     * bare, while reflection reports "Outer+Inner" in the ENCLOSING namespace. The table
+     * is the difference, so it is checked directly rather than assumed. */
+    ck(m.nrows_nestedclass > 0, "NestedClass rows exist");
+    int badedge = 0, nested = 0;
+    for (int i = 0; i < nt; i++) {
+        if (!types[i].enclosing) continue;
+        nested++;
+        if (types[i].enclosing >= types[i].row) badedge++;      /* II.22: enclosing precedes */
+        if (types[i].enclosing > (uint32_t)nt) badedge++;
+    }
+    ck(nested > 0, "at least one type is nested");
+    ck(!badedge, "every nesting edge points at an earlier, existing TypeDef row");
+
+    int printed_nested = 0;
+    for (int i = 0; i < nt && printed_nested < 3; i++) {
+        if (!types[i].enclosing) continue;
+        char full[2 * WET_NET_NAME_MAX];
+        const wet_netmeta_type *en = &types[types[i].enclosing - 1];
+        snprintf(full, sizeof full, "%s%s%s+%s", en->ns, en->ns[0] ? "." : "", en->name,
+                 types[i].name);
+        printf("  nested %s (namespace in metadata: '%s')\n", full, types[i].ns);
+        ck(types[i].ns[0] == 0, "a nested type carries an empty namespace in metadata");
+        printed_nested++;
+    }
+
+
+    /* Full-name parity: these are the names the CLR reports for the same rows, including
+     * the nested types whose namespace is empty in metadata. */
+    {
+        static const char *expect[] = {
+            "System.Object", "System.String", "System.Exception", "System.Collections.Hashtable",
+            "Microsoft.Win32.Win32Native+SystemTime",
+            "Microsoft.Win32.Win32Native+TimeZoneInformation",
+            "System.Collections.Generic.List`1", "System.Array", "System.Type",
+        };
+        int have = 0;
+        for (size_t e = 0; e < sizeof expect / sizeof expect[0]; e++) {
+            for (int i = 0; i < nt; i++) {
+                char fn[512];
+                full_name(types, nt, i, fn, sizeof fn);
+                if (!strcmp(fn, expect[e])) { have++; break; }
+            }
+        }
+        ck(have == (int)(sizeof expect / sizeof expect[0]),
+           "every expected CLR full name is reconstructed from the metadata rows");
+        printf("  full names matched: %d/%d\n", have, (int)(sizeof expect / sizeof expect[0]));
+    }
     /* System.Object must exist in an assembly that defines the BCL root */
     int have_object = 0, have_string = 0;
     for (int i = 0; i < nt; i++) {

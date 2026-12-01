@@ -23,7 +23,7 @@ typedef struct {
     uint32_t nstreams;
     uint32_t ntables_present;
     uint32_t nrows_typedef, nrows_methoddef, nrows_typeref, nrows_field, nrows_param;
-    uint32_t nrows_memberref, nrows_assembly, nrows_typespec;
+    uint32_t nrows_memberref, nrows_assembly, nrows_typespec, nrows_nestedclass;
     uint32_t strings_size, blob_size;
     char assembly_name[128];
 } wet_netmeta;
@@ -33,6 +33,7 @@ typedef struct {
     uint32_t flags;
     char ns[WET_NET_NAME_MAX];
     char name[WET_NET_NAME_MAX];
+    uint32_t enclosing;           /* enclosing TypeDef row from NestedClass (0x29), or 0 */
     uint32_t methods_first;       /* first MethodDef row */
     uint32_t methods_last;        /* last MethodDef row (inclusive), 0 when none */
 } wet_netmeta_type;
