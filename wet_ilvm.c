@@ -2449,7 +2449,11 @@ static int fmt_prim(wet_ilvm *vm, wet_rt *rt, int pri, wet_ilv v, wet_ilv *out) 
             return 1;
         }
         if (d == 0.0) { int64_t u = '0'; *out = mk_str(vm, rt, &u, 1); return 1; }
-        len = snprintf(buf, sizeof buf, "%.15G", d);
+        /* Single.ToString() is G7 -- seven significant digits, the shortest that round-trips a
+         * float -- while Double.ToString() is G15. Widening the float to a double and printing 15
+         * digits answers "0.100000001490116" where the CLR answers "0.1": the extra digits are
+         * the widening, not the value. */
+        len = snprintf(buf, sizeof buf, pri == PRI_R4 ? "%.7G" : "%.15G", d);
         if (len <= 0) { fail(vm, "ToString produced no digits"); return 0; }
         int64_t u[40];
         for (int i = 0; i < len && i < 40; i++) u[i] = (unsigned char)buf[i];
@@ -2583,8 +2587,14 @@ static int wetdec_shrink(wetdec *d, int drop) {
     return 1;
 }
 
-/* Bring a result back into range. */
+/* Bring a result back into range. A negative scale means the value is an integer times a power
+ * of ten, which a decimal has no place to keep: it has to be multiplied in, or refused. */
 static int wetdec_fit(wetdec *d) {
+    while (d->scale < 0) {
+        if (d->mag > WETDEC_MAX / 10) return 0;
+        d->mag *= 10;
+        d->scale++;
+    }
     while (d->scale > WETDEC_SCALE_MAX || d->mag > WETDEC_MAX) {
         if (d->scale == 0) return 0;
         int drop = d->scale - WETDEC_SCALE_MAX;
@@ -3080,6 +3090,34 @@ static int i_dec_tostring(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *
     return 1;
 }
 
+/* CultureInfo.InvariantCulture. A real CultureInfo is built by nativeInitCultureData, an
+ * InternalCall, so this runtime has exactly one CultureInfo: the invariant one, marked by an empty
+ * name in slot 0. Any other culture refuses at the API, by name. */
+static int i_culture_invariant(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)a; (void)n;
+    uint32_t row = 0;
+    int img = vm->cur;
+    if (!type_row_by_fullname(vm, "System.Globalization.CultureInfo", &row, &img)) {
+        fail(vm, "this image has no System.Globalization.CultureInfo to name");
+        return 0;
+    }
+    wet_rt *r2 = rt;
+    if (img != vm->cur) {
+        wet_rt *rr = rt_for(vm, img);
+        if (rr) r2 = rr;
+    }
+    wobj *o = obj_new(vm, r2, WOBJ_OBJ, row, 1, 0);
+    if (!o) { fail(vm, "out of memory"); return 0; }
+    o->img = (uint8_t)img;
+    int64_t empty = 0;
+    o->n = 1;
+    o->v[0] = mk_str(vm, rt, &empty, 0);
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_REF;
+    out->i = (int64_t)(intptr_t)o;
+    return 1;
+}
+
 /* A fresh decimal value whose type row is the real System.Decimal, so a later box, cast or
  * ToString can name it. A value built with row 0 would print as "no type row". */
 static int dec_make(wet_ilvm *vm, wet_rt *rt, wetdec d, wet_ilv *out) {
@@ -3105,73 +3143,199 @@ static int dec_make(wet_ilvm *vm, wet_rt *rt, wetdec d, wet_ilv *out) {
     return 1;
 }
 
-/* Decimal.Parse: digits, an optional sign, the culture's decimal separator and an optional
- * exponent. A scale above 28 or a coefficient above 96 bits is a FormatException, not a guess. */
-static int i_dec_parse(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+/* NumberStyles, which is what decides whether an exponent, a group separator or a sign is even
+ * legal input. Parse without styles uses NumberStyles.Number -- NO exponent -- which is why
+ * decimal.Parse("1.5e3") is a FormatException in the CLR. */
+#define NS_LEADWHITE 0x001
+#define NS_TRAILWHITE 0x002
+#define NS_LEADSIGN 0x004
+#define NS_TRAILSIGN 0x008
+#define NS_PARENS 0x010
+#define NS_DECPOINT 0x020
+#define NS_THOUSANDS 0x040
+#define NS_EXPONENT 0x080
+#define NS_NUMBER 0x06F
+
+/* The separators a format provider implies. A CultureInfo names a culture this runtime would have
+ * to model, so anything but null and the invariant culture refuses by name rather than pretending
+ * the host's separators are the caller's. */
+static int dec_separators(wet_ilvm *vm, wet_ilv prov, char *dsep, size_t dcap, char *gsep, size_t gcap) {
+    if (prov.kind == ILV_REF && !obj_of(&prov)) {
+        snprintf(dsep, dcap, "%s", vm->cul.dec[0] ? vm->cul.dec : ".");
+        snprintf(gsep, gcap, "%s", vm->cul.grp[0] ? vm->cul.grp : ",");
+        return 1;
+    }
+    wobj *o = obj_of(&prov);
+    if (!o) {
+        snprintf(dsep, dcap, "%s", vm->cul.dec[0] ? vm->cul.dec : ".");
+        snprintf(gsep, gcap, "%s", vm->cul.grp[0] ? vm->cul.grp : ",");
+        return 1;
+    }
+    /* The only CultureInfo this runtime can hold is the invariant one (see i_culture_invariant);
+     * its separators are '.' and ','. */
+    {
+        char fq[2 * WET_NET_NAME_MAX + 2];
+        if (full_name_of(vm, o, fq, sizeof fq) &&
+            !strcmp(fq, "System.Globalization.CultureInfo")) {
+            snprintf(dsep, dcap, ".");
+            snprintf(gsep, gcap, ",");
+            return 1;
+        }
+    }
+    for (int i = 0; i < o->n; i++) {
+        wobj *n = obj_of(&o->v[i]);
+        if (!n || n->kind != WOBJ_STR) continue;
+        if (n->n == 0) {
+            snprintf(dsep, dcap, ".");
+            snprintf(gsep, gcap, ",");
+            return 1;
+        }
+        fail(vm, "Decimal.Parse with a CultureInfo other than the invariant one: this runtime has "
+                 "the host's culture and no CultureInfo model to compare it with");
+        return 0;
+    }
+    fail(vm, "Decimal.Parse with a format provider this runtime cannot read");
+    return 0;
+}
+
+/* Decimal.Parse / TryParse. `want` is 1 for Parse and 0 for TryParse: TryParse answers false
+ * instead of raising, and writes the out argument on success. */
+static int dec_parse_impl(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out, int want) {
     if (n < 1 || !is_str(&a[0])) { fail(vm, "Decimal.Parse without a string"); return 0; }
     wobj *s2 = obj_of(&a[0]);
     if (!s2) { fail(vm, "Decimal.Parse of null"); return 0; }
-    const char *dsep = vm->cul.dec[0] ? vm->cul.dec : ".";
-    size_t dl = strlen(dsep);
-    unsigned __int128 mag = 0;
-    int neg = 0, scale = 0, seen = 0, expn = 0, esign = 1;
-    size_t i = 0;
-    while (i < (size_t)s2->n) {
-        int ch = (int)s2->v[i].i;
-        if (ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n') { i++; continue; }
-        break;
+    unsigned styles = NS_NUMBER;
+    wet_ilv prov;
+    memset(&prov, 0, sizeof prov);
+    if (n == 3) {
+        styles = (unsigned)as_i(&a[1]);
+        prov = a[2];
+    } else if (n == 2) {
+        /* Parse(string, NumberStyles) and Parse(string, IFormatProvider) are both arity 2, and
+         * TryParse(string, out decimal) is too: the argument's KIND is what tells them apart. */
+        if (!want) styles = NS_NUMBER;                       /* TryParse: the out decimal */
+        else if (a[1].kind == ILV_I4) styles = (unsigned)as_i(&a[1]);
+        else prov = a[1];
     }
-    if (i < (size_t)s2->n && ((int)s2->v[i].i == '-' || (int)s2->v[i].i == '+')) {
-        neg = (int)s2->v[i].i == '-';
+    if (!vm->cul.got) wet_culture_from_host(&vm->cul);
+    char dsep[8], gsep[8];
+    if (!dec_separators(vm, prov, dsep, sizeof dsep, gsep, sizeof gsep)) return 0;
+    size_t dl = strlen(dsep), gl2 = strlen(gsep);
+    unsigned __int128 mag = 0;
+    int neg = 0, scale = 0, afterpoint = 0, expn = 0, esign = 1, anydigit = 0, seen_exp = 0;
+    size_t i = 0;
+    size_t N = (size_t)s2->n;
+#define DECCH(k) ((int)s2->v[(k)].i)
+    if (styles & NS_LEADWHITE)
+        while (i < N && (DECCH(i) == ' ' || DECCH(i) == '\t' || DECCH(i) == '\n' || DECCH(i) == '\r')) i++;
+    if (i < N && DECCH(i) == '(' && (styles & NS_PARENS)) { neg = 1; i++; }
+    if (i < N && (DECCH(i) == '-' || DECCH(i) == '+')) {
+        if (DECCH(i) == '-') {
+            if (!(styles & NS_LEADSIGN) && !(styles & NS_TRAILSIGN)) goto bad;
+            neg = 1;
+        } else if (!(styles & NS_LEADSIGN) && !(styles & NS_TRAILSIGN)) goto bad;
         i++;
     }
-    int afterpoint = 0;
-    for (; i < (size_t)s2->n; i++) {
-        int ch = (int)s2->v[i].i;
+    for (; i < N; i++) {
+        int ch = DECCH(i);
         if (ch >= '0' && ch <= '9') {
             if (mag > (WETDEC_MAX - (unsigned)(ch - '0')) / 10) {
+                if (!want) goto bad;
                 return wetdec_raise(vm, rt, "System.OverflowException",
                                     "Value was either too large or too small for a Decimal.");
             }
             mag = mag * 10 + (unsigned)(ch - '0');
             if (afterpoint) scale++;
-            seen = 1;
-        } else if (dl > 0 && ch == (int)(unsigned char)dsep[0] && !afterpoint) {
+            anydigit = 1;
+        } else if (dl && ch == (int)(unsigned char)dsep[0] && !afterpoint) {
+            if (!(styles & NS_DECPOINT)) goto bad;
             int same = 1;
             for (size_t k = 1; k < dl; k++)
-                if (i + k >= (size_t)s2->n || (int)s2->v[i + k].i != (int)(unsigned char)dsep[k]) same = 0;
-            if (!same) break;
+                if (i + k >= N || DECCH(i + k) != (int)(unsigned char)dsep[k]) same = 0;
+            if (!same) goto bad;
             i += dl - 1;
             afterpoint = 1;
-        } else if (ch == 'e' || ch == 'E') {
+        } else if (gl2 && ch == (int)(unsigned char)gsep[0] && (styles & NS_THOUSANDS)) {
+            int same = 1;
+            for (size_t k = 1; k < gl2; k++)
+                if (i + k >= N || DECCH(i + k) != (int)(unsigned char)gsep[k]) same = 0;
+            if (!same) goto bad;
+            i += gl2 - 1;
+        } else if ((ch == 'e' || ch == 'E') && (styles & NS_EXPONENT) && !seen_exp) {
+            seen_exp = 1;
             i++;
-            if (i < (size_t)s2->n && (int)s2->v[i].i == '-') { esign = -1; i++; }
-            else if (i < (size_t)s2->n && (int)s2->v[i].i == '+') i++;
-            for (; i < (size_t)s2->n && (int)s2->v[i].i >= '0' && (int)s2->v[i].i <= '9'; i++)
-                expn = expn * 10 + ((int)s2->v[i].i - '0');
+            if (i < N && DECCH(i) == '-') { esign = -1; i++; }
+            else if (i < N && DECCH(i) == '+') i++;
+            if (i >= N || DECCH(i) < '0' || DECCH(i) > '9') goto bad;
+            for (; i < N && DECCH(i) >= '0' && DECCH(i) <= '9'; i++)
+                expn = expn * 10 + (DECCH(i) - '0');
+            i--;
+        } else if (ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n') {
+            if (!(styles & NS_TRAILWHITE)) goto bad;
+        } else if ((ch == '-' || ch == '+') && (styles & NS_TRAILSIGN)) {
+            if (ch == '-') neg = !neg;
+        } else if (ch == ')' && (styles & NS_PARENS)) {
             break;
-        } else if (ch == ' ') {
-            continue;
         } else {
-            break;
+            goto bad;
         }
     }
-    (void)seen;
+#undef DECCH
+    if (!anydigit) goto bad;
     if (expn) {
         int e2 = expn * esign;
-        while (e2 > 0) { mag *= 10; scale--; e2--; }
-        while (e2 < 0) { if (scale > 0) { scale--; } else if (mag % 10 == 0) mag /= 10; else { mag /= 10; } e2++; }
+        while (e2 > 0) { scale--; e2--; }
+
+        while (e2 < 0) {
+            if (scale > 0) scale--;
+            else if (mag % 10 == 0) mag /= 10;
+            else {
+                /* a digit leaves the coefficient: it is a rounding of the input, which the CLR
+                 * answers by refusing the value as not representable at this scale */
+                goto bad;
+            }
+            e2++;
+        }
     }
-    wetdec d;
-    d.mag = mag;
-    d.scale = scale;
-    d.neg = neg;
-    if (d.mag == 0) d.neg = 0;
-    if (!wetdec_fit(&d)) {
-        return wetdec_raise(vm, rt, "System.OverflowException",
-                            "Value was either too large or too small for a Decimal.");
+    {
+        wetdec d;
+        d.mag = mag;
+        d.scale = scale;
+        d.neg = neg;
+        if (d.mag == 0) d.neg = 0;
+        if (!wetdec_fit(&d)) {
+            if (!want) goto bad;
+            return wetdec_raise(vm, rt, "System.OverflowException",
+                                "Value was either too large or too small for a Decimal.");
+        }
+        if (want) return dec_make(vm, rt, d, out);
+        /* TryParse: write through the out argument and answer true */
+        wet_ilv cellv;
+        if (n < 2) { fail(vm, "Decimal.TryParse without an out argument"); return 0; }
+        wet_ilv *cell = cell_of(&a[1]);
+        if (!cell) { fail(vm, "Decimal.TryParse: the out argument is not a managed pointer"); return 0; }
+        if (!dec_make(vm, rt, d, &cellv)) return 0;
+        *cell = cellv;
+        memset(out, 0, sizeof *out);
+        out->kind = ILV_I4;
+        out->i = 1;
+        return 1;
     }
-    return dec_make(vm, rt, d, out);
+bad:
+    if (want) return wetdec_raise(vm, rt, "System.FormatException",
+                                  "Input string was not in a correct format.");
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_I4;
+    out->i = 0;
+    return 1;
+}
+
+static int i_dec_parse(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    return dec_parse_impl(vm, rt, a, n, out, 1);
+}
+
+static int i_dec_tryparse(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    return dec_parse_impl(vm, rt, a, n, out, 0);
 }
 
 /* Decimal.GetBits: { lo, mid, hi, flags } as an int[4]. */
@@ -3788,6 +3952,24 @@ static int num_format(wet_ilvm *vm, wet_rt *rt, const wet_ilv *vin, const char *
             }
             buf[bl] = 0;
         }
+        goto sign;
+    }
+    if (L == 'R') {
+        /* "R" is the shortest spelling that reads back as the same value: 0.1 prints as "0.1",
+         * not as the 17 digits that would also be correct. 15 digits is tried first because
+         * that is the double's G format, then 16 and 17 for the values that need them. */
+        double x = isdbl ? as_d(&v) : (double)as_i(&v);
+        char cand[64];
+        cand[0] = 0;
+        for (int p2 = 15; p2 <= 17; p2++) {
+            char one[64];
+            snprintf(one, sizeof one, "%.*G", p2, x);
+            snprintf(cand, sizeof cand, "%s", one);
+            double back = strtod(one, NULL);
+            if (back == x || (x != x && back != back)) break;
+        }
+        snprintf(buf, sizeof buf, "%s", cand);
+        bl = (int)strlen(buf);
         goto sign;
     }
     fail(vm, "a numeric format specifier this interpreter does not implement");
@@ -4541,7 +4723,13 @@ static int i_console_out(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *o
     } else if (!strcmp(pt, "object") || !strcmp(pt, "class System.Object")) {
         if (!write_object_tostring(vm, rt, v)) return 0;
     } else if (is_str(&v)) put_units(obj_of(&v));
-    else if (v.kind == ILV_I4) printf("%d", (int)(int32_t)v.i);
+    else if (!strcmp(pt, "float32") || !strcmp(pt, "single")) {
+        /* A Single argument arrives as an ILV_R8, since the value is a double in this runtime;
+         * printing it with the double's 15 digits would answer the widening, not the float. */
+        wet_ilv s;
+        if (!fmt_prim(vm, rt, PRI_R4, v, &s)) return 0;
+        put_units(obj_of(&s));
+    } else if (v.kind == ILV_I4) printf("%d", (int)(int32_t)v.i);
     else if (v.kind == ILV_I8) printf("%lld", (long long)v.i);
     else if (v.kind == ILV_R8) {
         wet_ilv s;
@@ -5379,6 +5567,11 @@ static const wet_intrin g_intrin[] = {
     {"System.Decimal", "ToString", 0, 1, i_dec_tostring, 1},
     {"System.Decimal", "ToString", 1, 1, i_dec_tostring, 1},
     {"System.Decimal", "Parse", 1, 0, i_dec_parse, 1},
+    {"System.Decimal", "Parse", 2, 0, i_dec_parse, 1},
+    {"System.Decimal", "Parse", 3, 0, i_dec_parse, 1},
+    {"System.Decimal", "TryParse", 2, 0, i_dec_tryparse, 1},
+    {"System.Decimal", "TryParse", 3, 0, i_dec_tryparse, 1},
+    {"System.Globalization.CultureInfo", "get_InvariantCulture", 0, 0, i_culture_invariant, 1},
     {"System.Decimal", "GetBits", 0, 1, i_dec_getbits, 1},
     {"System.Decimal", "Remainder", 2, 0, i_dec_remainder, 1},
     {"System.Text.StringBuilder", ".ctor", 1, 1, i_sb_ctor, 1},
@@ -6721,6 +6914,57 @@ static int sig_generic_ok(const wet_sig_method *a, const wet_sig_method *b) {
  * per-image, so `Append` returning StringBuilder is "class ref#4" at the call site and
  * "class ref#57" inside mscorlib. Comparing that text refused every fluent StringBuilder method.
  * A name carrying '#' is compared by KIND only; primitives must still agree exactly. */
+/* A signature type spelled with a row number ("valuetype type#212", "class ref#4", "spec#17")
+ * names a row of ONE image's tables. Two images can only be compared by name, so this turns such
+ * a string into the type's full name using the image it belongs to, and leaves primitives alone. */
+static void sig_type_name(wet_ilvm *vm, int img, const char *in, char *out, size_t cap) {
+    const char *h = strchr(in, '#');
+    if (!h) { snprintf(out, cap, "%s", in); return; }
+    const char *b = h;
+    while (b > in && b[-1] >= '0' && b[-1] <= '9') b--;
+    while (b > in && ((b[-1] >= 'a' && b[-1] <= 'z') || (b[-1] >= 'A' && b[-1] <= 'Z'))) b--;
+    uint32_t row = (uint32_t)strtoul(h + 1, NULL, 10);
+    uint32_t table = 0;
+    if (!strncmp(b, "ref#", 4)) table = 0x01000000u;
+    else if (!strncmp(b, "type#", 5)) table = 0x02000000u;
+    else if (!strncmp(b, "spec#", 5)) table = 0x1B000000u;
+    else if (!strncmp(b, "mref#", 5)) table = 0x0A000000u;
+    else { snprintf(out, cap, "%s", in); return; }
+    int save = vm->cur;
+    wet_rt *srt = vm->rt;
+    if (img != save) {
+        vm->img[save].rt = vm->rt;
+        if (!img_switch(vm, img)) { snprintf(out, cap, "%s", in); return; }
+    }
+    char nm[WET_NET_NAME_MAX * 2];
+    nm[0] = 0;
+    int ok = 0;
+    if (table == 0x02000000u) {
+        /* a TypeDef's row knows its namespace and name separately, and a bare name would not
+         * compare with the TypeRef spelling of the same type */
+        wet_netmeta_type ty;
+        if (wet_netmeta_type_row(vm->buf, vm->len, row, &ty)) {
+            snprintf(nm, sizeof nm, "%s%s%s", ty.ns, ty.ns[0] ? "." : "", ty.name);
+            ok = 1;
+        }
+    } else if (table == 0x01000000u) {
+        char trns[WET_NET_NAME_MAX], trnm[WET_NET_NAME_MAX];
+        if (wet_netmeta_typeref_name(vm->buf, vm->len, row, trns, sizeof trns, trnm, sizeof trnm)) {
+            snprintf(nm, sizeof nm, "%s%s%s", trns, trns[0] ? "." : "", trnm);
+            ok = 1;
+        }
+    }
+    if (!ok) ok = wet_netmeta_token_name(vm->buf, vm->len, table | row, nm, sizeof nm);
+    if (img != save) {
+        vm->img[img].rt = vm->rt;
+        img_switch(vm, save);
+        vm->rt = srt;
+    }
+    if (!ok) { snprintf(out, cap, "%s", in); return; }
+    const char *kind = strncmp(in, "valuetype", 9) ? "class" : "valuetype";
+    snprintf(out, cap, "%s %s", kind, nm);
+}
+
 static int ret_ok(const char *a, const char *b) {
     if (!strcmp(a, b)) return 1;
     return strchr(a, '#') != NULL || strchr(b, '#') != NULL;
@@ -6735,7 +6979,22 @@ static int sig_same(const wet_sig_method *a, const wet_sig_method *b) {
     return 1;
 }
 
-static int resolve_call(wet_ilvm *vm, wet_rt *rt, uint32_t token, call_t *out) {
+/* Spell out the placeholders in a parsed signature. A signature blob is written in ONE image and
+ * its row numbers mean nothing in another, so the only comparison two images can make is by name. */
+static void sig_expand_sig(wet_ilvm *vm, int img, wet_sig_method *sg) {
+    char tmp[WET_SIG_NAME_MAX];
+    sig_type_name(vm, img, sg->ret, tmp, sizeof tmp);
+    if (strcmp(tmp, sg->ret)) snprintf(sg->ret, sizeof sg->ret, "%s", tmp);
+    uint32_t np = sg->nparams < 8 ? sg->nparams : 8;
+    for (uint32_t i = 0; i < np; i++) {
+        sig_type_name(vm, img, sg->params[i], tmp, sizeof tmp);
+        if (strcmp(tmp, sg->params[i])) snprintf(sg->params[i], sizeof sg->params[i], "%s", tmp);
+    }
+}
+
+static int resolve_call(wet_ilvm *vm, wet_rt *rt, uint32_t token, call_t *out);
+
+static int resolve_call_raw(wet_ilvm *vm, wet_rt *rt, uint32_t token, call_t *out) {
     if (getenv("WET_TRACE"))
         fprintf(stderr, "[rcall] token=0x%08X cur=%d\n", (unsigned)token, vm->cur);
     uint32_t table = (token >> 24) & 0xFF, row = token & 0x00FFFFFFu;
@@ -7183,6 +7442,14 @@ static int resolve_call(wet_ilvm *vm, wet_rt *rt, uint32_t token, call_t *out) {
     return 0;
 }
 
+/* The caller's signature is spelled in the caller's image -- and that image is the current one
+ * right now, which is the only moment its row numbers can be turned into names. */
+static int resolve_call(wet_ilvm *vm, wet_rt *rt, uint32_t token, call_t *out) {
+    if (!resolve_call_raw(vm, rt, token, out)) return 0;
+    sig_expand_sig(vm, vm->cur, &out->sig);
+    return 1;
+}
+
 /* Walk a runtime type's chain for the method the caller named. A virtual call resolves to
  * the most-derived body; a method with no IL body (abstract, or an internal call) makes the
  * dispatch fail honestly instead of running an empty body. */
@@ -7337,6 +7604,9 @@ static int dispatch_method(wet_ilvm *vm, wet_rt *rt, const call_t *c, uint32_t r
     {
         uint32_t only = 0, nfound = 0, t2 = rtype, last2 = 0;
         int oimg = *img, guard2 = 0;
+        const char *sret = c->sig.ret;
+        uint32_t np_site = c->sig.nparams < 8 ? c->sig.nparams : 8;
+        const char (*sprm)[WET_SIG_NAME_MAX] = c->sig.params;
         for (int k = 0; k < vm->nimg && nfound < 2; k++) {
             int save = vm->cur;
             if (k != save) {
@@ -7357,6 +7627,20 @@ static int dispatch_method(wet_ilvm *vm, wet_rt *rt, const call_t *c, uint32_t r
                     if (!wet_netmeta_blob(vm->buf, vm->len, ms2[i2].sig_idx, &bl2, &bln2) ||
                         !wet_sig_parse_method(bl2, bln2, &sg2)) continue;
                     if (sg2.nparams != c->sig.nparams) continue;
+                    /* Compare by NAME, because a row number is a row of one image's tables: the
+                     * site says `valuetype ref#4` and mscorlib's own method says
+                     * `valuetype type#212` about the same type. */
+                    char cret[WET_NET_NAME_MAX * 2];
+                    sig_type_name(vm, k, sg2.ret, cret, sizeof cret);
+                    if (strcmp(cret, sret)) continue;
+                    int allok = 1;
+                    uint32_t np2 = sg2.nparams < 8 ? sg2.nparams : 8;
+                    for (uint32_t q = 0; q < np2; q++) {
+                        char cp[WET_NET_NAME_MAX * 2];
+                        sig_type_name(vm, k, sg2.params[q], cp, sizeof cp);
+                        if (strcmp(cp, sprm[q])) { allok = 0; break; }
+                    }
+                    if (!allok) continue;
                     only = ms2[i2].row;
                     oimg = k;
                     nfound++;
@@ -7375,11 +7659,6 @@ static int dispatch_method(wet_ilvm *vm, wet_rt *rt, const call_t *c, uint32_t r
             *img = oimg;
             return 1;
         }
-    }
-    if (getenv("WET_TRACE")) {
-        fprintf(stderr, "[dispatch]   site sig ret='%s' p0='%s' p1='%s'\n", c->sig.ret,
-                c->sig.nparams > 0 ? c->sig.params[0] : "",
-                c->sig.nparams > 1 ? c->sig.params[1] : "");
     }
     if (getenv("WET_TRACE"))
         fprintf(stderr, "[dispatch] miss name=%s arity=%d row=%u rtype=%u\n",

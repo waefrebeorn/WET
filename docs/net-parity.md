@@ -1600,3 +1600,48 @@ suites 0 failed. `decimal.cs` is 17 lines covering `+ - * /`, `Round` to 2 and 3
 `Parse`, `MaxValue`, `MinValue`, `== 0m`, `>`, `(int)` of a value with a fraction, `Negate`,
 `Truncate`, the 28-digit quotient, `GetBits(a)[3]` and `Remainder` -- identical to the desktop CLR
 byte for byte.
+
+## Conversions, NumberStyles, and the two formats that answered the wrong digits
+
+`decimal2.cs` went after the edges: `decimal <-> double/float/int/long`, `TryParse`, `NumberStyles`,
+`0.1m + 0.2m == 0.3m`, a checked overflow, `Divide` by zero, `ToString("R")`, `%`, `Compare`,
+`N2` and `C`. Three refusals came out of it, and each was a different kind of mistake.
+
+**`op_Explicit` with thirteen overloads is not ambiguous, it is unreadable by text.** The site says
+`p0='valuetype ref#4' ret='int32'`; mscorlib's own method says `p0='valuetype type#212'
+ret='valuetype type#212'`. Same type, different table, different row -- so comparing the strings
+compares the numberings. The fix is to turn a row into a NAME before comparing, in the image the
+row belongs to (`sig_type_name`), and to do the caller's half of that at the only moment it is
+possible: inside `resolve_call`, while the caller's image is still current. With that, dispatch
+matches signatures across images and the "exactly one of this name and arity" rule is no longer
+carrying the weight -- it stays as the last resort for a call whose own signature is unusable.
+
+**`decimal.Parse("1.5e3")` is a `FormatException`, and `Parse("1.5e3", NumberStyles.Float)` is
+1500.** The default is `NumberStyles.Number`, which has no `AllowExponent` -- so an exponent is not
+a legal digit sequence unless the caller says so. A parse that accepts a superset of the grammar is
+wrong in the same direction as one that accepts a subset: it answers a value the program should
+have been told it does not have. `Parse(string, NumberStyles)` and `Parse(string, IFormatProvider)`
+are both arity 2, and `TryParse(string, out decimal)` is arity 2 as well; the ARGUMENT'S KIND is
+what separates them, which is why the intrinsic reads `a[1].kind` rather than trusting the count.
+
+**A positive exponent shifts the point; it does not also scale the coefficient.** `"1.5e3"` is
+digits 15 at scale 1; an exponent of 3 makes the scale -2, and normalisation appends the zeros
+exactly once. Multiplying in the exponent loop AND again in normalisation answered `1500000` where
+the CLR answers `1500` -- a bug that only exists because both steps "look" right on their own.
+
+Two formatting answers were wrong for the same underlying reason -- the value we held was not the
+value the CLR held:
+
+- `(float)0.1m` printed `0.100000001490116`. `Single.ToString()` is **G7**, not G15 of the widened
+  double; the extra digits are the widening. `Double.ToString()` stays G15.
+- `decimal.ToDouble(0.1m).ToString("R")` refused. `R` is the shortest spelling that reads back as
+  the same value: 15 digits, then 16, then 17, taking the first that round-trips through `strtod`.
+
+`CultureInfo.InvariantCulture` was the last refusal: a real `CultureInfo` is built by
+`nativeInitCultureData`, an InternalCall, so this runtime can hold exactly one -- the invariant one,
+marked by an empty name and recognised by its type. `Parse` reads its separators (`.` and `,`) and
+any other culture still refuses by name: answering the host's culture for a caller who asked for
+`tr-TR` would be a wrong answer dressed as a right one.
+
+Measured: corpus **30 programs: 30 same, 0 differ, 0 refused**; probes **98/98**; all nine unit
+suites 0 failed.
