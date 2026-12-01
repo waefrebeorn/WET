@@ -712,18 +712,22 @@ the thing this runtime does not have:
   same     collections.cs   List<int>: Add, indexer, Count, foreach -- all mscorlib IL
   same     delegates.cs  exceptions.cs  generics_own.cs  interfaces.cs
   same     strings.cs  structs.cs  switch_loops.cs
-  REFUSED  dict.cs   ldtoken of a type parameter with no binding in flight: this runtime
-                     resolves a generic type's methods by name but does not carry that type's
-                     ARGUMENTS into the call, so !T has no type to name   (typeof(TKey))
+  REFUSED  dict.cs   constrained. !0 holds a value type at runtime: a box for a type parameter
+                     has no layout this interpreter can name   (Dictionary<int,string> now gets
+                     as far as EqualityComparer<TKey>.get_Default, having already answered
+                     Type.IsAssignableFrom, IsGenericType, GetGenericTypeDefinition and
+                     MakeGenericType from metadata)
   REFUSED  sb.cs     method row 2656 (__Memmove) has no body: it is abstract or native
                      (InternalCall)   (StringBuilder::ToString copies chars through
                      Buffer.Memmove, a raw BYTE-range copy, and this runtime's storage is one
                      wet_ilv slot per element)
 ```
 
-The two refusals are the next slice, and they are different problems: one is *type identity*
-(a generic type's arguments are not part of the call frame), the other is *memory* (there is no
-byte-addressable storage to memmove through). Neither is a parser gap.
+The two refusals are the next slice, and they are different problems: one is *layout* (a `!T`
+that holds a value has no box whose layout this interpreter can name, though it does now know
+which type it is), the other is *memory* (there is no byte-addressable storage to memmove
+through). Neither is a parser gap: type identity and the argument list are carried now, and
+`IsAssignableFrom` walks the real interface graph.
 
 `collections.cs` was the last refusal and it took four separate obstacles to clear; each one is
 recorded here because each was a *wrong answer waiting to happen*, not just a missing feature:
