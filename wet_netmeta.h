@@ -93,6 +93,17 @@ int wet_netmeta_method_sig_blob(const uint8_t *buf, size_t len, uint32_t token,
 int wet_netmeta_standalonesig_blob(const uint8_t *buf, size_t len, uint32_t row,
                                    const uint8_t **out, size_t *outlen);
 
+/* A MethodSpec row (0x2B): the generic method it instantiates and the instantiation blob.
+ * `method_tok` comes back as a MethodDef (0x06...) or MemberRef (0x0A...) token, ready to be
+ * resolved again; `inst` points at the GenArg* list that binds the method's `!!T`s. */
+int wet_netmeta_methodspec(const uint8_t *buf, size_t len, uint32_t row,
+                           uint32_t *method_tok, const uint8_t **inst, size_t *instlen);
+
+/* The signature blob of a TypeSpec row (0x1B). `constrained. !!T` names its type through one:
+ * the blob begins with ELEMENT_TYPE_MVAR, not with a TypeDef handle. */
+int wet_netmeta_typespec_blob(const uint8_t *buf, size_t len, uint32_t row,
+                              const uint8_t **out, size_t *outlen);
+
 /* A NUL-terminated string from the #Strings heap, or "" when out of range. */
 const char *wet_netmeta_heap_string(const uint8_t *buf, size_t len, uint32_t idx);
 

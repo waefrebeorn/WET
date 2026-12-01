@@ -515,6 +515,40 @@ int wet_netmeta_method_sig_blob(const uint8_t *buf, size_t len, uint32_t token,
     return wet_netmeta_blob(buf, len, idx, out, outlen);
 }
 
+int wet_netmeta_methodspec(const uint8_t *buf, size_t len, uint32_t row,
+                           uint32_t *method_tok, const uint8_t **inst, size_t *instlen) {
+    const netimg *img = NULL;
+    const char *why = "ok";
+    if (!row || !method_tok || !inst || !instlen) return 0;
+    if (!(img = net_load(buf, len, &why))) return 0;
+    const deftables *d = &img->d;
+    if (row > d->nrows[T_METHODSPEC] || !d->rowsize[T_METHODSPEC]) return 0;
+    size_t o = d->off[T_METHODSPEC] + (size_t)(row - 1) * d->rowsize[T_METHODSPEC];
+    int wide = codedsz(d, &CODED_METHODDEF_OR_REF) == 4;
+    int ok = 1;
+    uint32_t coded = rd_idx(img->tbl, img->tblsz, o, wide, &ok);
+    if (!ok) return 0;
+    /* MethodDefOrRef: tag 0 is MethodDef (0x06), tag 1 is MemberRef (0x0A). */
+    *method_tok = ((coded & 1) ? 0x0A000000u : 0x06000000u) | (coded >> 1);
+    uint32_t bidx = rd_idx(img->tbl, img->tblsz, o + (wide ? 4 : 2), d->wide_blob, &ok);
+    if (!ok) return 0;
+    return wet_netmeta_blob(buf, len, bidx, inst, instlen);
+}
+
+int wet_netmeta_typespec_blob(const uint8_t *buf, size_t len, uint32_t row,
+                              const uint8_t **out, size_t *outlen) {
+    const netimg *img = NULL;
+    const char *why = "ok";
+    if (!row || !out || !(img = net_load(buf, len, &why))) return 0;
+    const deftables *d = &img->d;
+    if (row > d->nrows[T_TYPESPEC] || !d->rowsize[T_TYPESPEC]) return 0;
+    size_t o = d->off[T_TYPESPEC] + (size_t)(row - 1) * d->rowsize[T_TYPESPEC];
+    int ok = 1;
+    uint32_t idx = rd_idx(img->tbl, img->tblsz, o, d->wide_blob, &ok);
+    if (!ok) return 0;
+    return wet_netmeta_blob(buf, len, idx, out, outlen);
+}
+
 int wet_netmeta_param_sequence(const uint8_t *buf, size_t len, uint32_t row, uint32_t *seq) {
     const netimg *img = NULL;
     const char *why = "ok";

@@ -716,6 +716,79 @@ static wet_ilv *statics_of(wet_rt *rt, uint32_t t) {
     return rt->statics[t];
 }
 
+/* ---- generic method bindings ----------------------------------------------------- */
+
+/* A MethodSpec's Instantiation column: a GenArg* list, each a type signature. Only concrete
+ * handles are modelled -- `valuetype <TypeDefOrRef>` and `class <TypeDefOrRef>` -- because a
+ * binding for `!!U` would need a substitution map this interpreter does not build. Refusing
+ * by name beats binding the wrong type. */
+static int parse_geninst(const uint8_t *b, size_t n, uint32_t *out, int *nout) {
+    /* ELEMENT_TYPE_* values used here (II.23.1.16); wet_sig.h keeps its enum private. */
+    enum { ET_VALUETYPE = 0x11, ET_CLASS = 0x12 };
+    if (!b || !out || !nout) return 0;
+    if (getenv("WET_TRACE")) {
+        fprintf(stderr, "[geninst] blob len=%zu bytes=", n);
+        for (size_t i = 0; i < n && i < 12; i++) fprintf(stderr, "%02X ", b[i]);
+        fprintf(stderr, "\n");
+    }
+    wet_sig r;
+    memset(&r, 0, sizeof r);
+    r.p = b; r.n = n; r.i = 0;
+    /* Roslyn writes the Instantiation column as a GENERICINST-headed signature: 0x0A (the
+     * GENERICINST calling-convention byte), then the argument count, then that many GenArgs
+     * (`0A 01 11 80 90` is `Show<Tagged>` -- one argument, valuetype TypeDef#36). ECMA-335
+     * II.23.2.15 describes it as a bare GenArg*, so accept that too rather than insist on
+     * the compiler's habit. */
+    if (r.i < n && b[r.i] == 0x0A) r.i++;
+    uint32_t count = 0;
+    if (!wet_sig_compressed(&r, &count) || count == 0) return 0;
+    int k = 0;
+    while (k < (int)count && r.i < n) {
+        if (k >= 4) return 0;
+        uint8_t e = b[r.i++];
+        /* A primitive generic argument is legal -- `Show<string>("abcd")` instantiates over
+         * ELEMENT_TYPE_STRING with no handle at all. It is recorded as 0xFF0000<element> so the
+         * constrained path can tell "a reference type, nothing to box" from "a value type this
+         * interpreter cannot box" without inventing a TypeDef row. */
+        if (e != ET_VALUETYPE && e != ET_CLASS) {
+            switch (e) {
+            case 0x02: case 0x03: case 0x04: case 0x05: case 0x06: case 0x07: case 0x08:
+            case 0x09: case 0x0A: case 0x0B: case 0x0C: case 0x0D: case 0x0E: case 0x18:
+            case 0x19: case 0x1C:
+                out[k++] = 0xFF000000u | e;
+                continue;
+            default:
+                return 0;
+            }
+        }
+        uint32_t code = 0;
+        if (!wet_sig_compressed(&r, &code)) return 0;
+        uint32_t tag = code & 3u, idx = code >> 2;
+        if (tag == 0) out[k++] = 0x02000000u | idx;        /* TypeDef, this image */
+        else if (tag == 1) out[k++] = 0x01000000u | idx;   /* TypeRef, another assembly */
+        else return 0;                                     /* a nested spec: refused above */
+    }
+    *nout = k;
+    return k == (int)count;                                /* a short list is not a binding */
+}
+
+/* Returns 1 when a binding was pushed, so the caller pops exactly what it pushed: a call
+ * with no instantiation must not decrement someone else's binding. */
+static int gen_push(wet_ilvm *vm, const uint32_t *t, int n) {
+    if (!vm || n <= 0 || vm->ngbind >= WET_ILVM_GENSTACK) return 0;
+    vm->gbind[vm->ngbind].n = n;
+    memset(vm->gbind[vm->ngbind].t, 0, sizeof vm->gbind[vm->ngbind].t);
+    memcpy(vm->gbind[vm->ngbind].t, t, sizeof(uint32_t) * (size_t)n);
+    vm->ngbind++;
+    if (getenv("WET_TRACE")) fprintf(stderr, "[gbind] push n=%d depth now %d\n", n, vm->ngbind);
+    return 1;
+}
+
+static void gen_pop(wet_ilvm *vm) {
+    if (vm && vm->ngbind > 0) vm->ngbind--;
+    if (getenv("WET_TRACE") && vm) fprintf(stderr, "[gbind] pop depth now %d\n", vm->ngbind);
+}
+
 /* ---- tokens: resolving a call target, a field, an element type ------------------- */
 
 typedef struct {
@@ -725,6 +798,10 @@ typedef struct {
     int      intrin;                 /* 1 = a runtime-provided no-op (see below) */
     char     name[WET_NET_NAME_MAX];
     wet_sig_method sig;
+    /* A MethodSpec call: the generic arguments the callee runs under. Resolved type tokens
+     * (0x02 TypeDef / 0x01 TypeRef), not type names -- `constrained. !!T` needs the handle. */
+    uint32_t mv[4];
+    int      nmv;
 } call_t;
 
 static int sig_same(const wet_sig_method *a, const wet_sig_method *b) {
@@ -859,7 +936,29 @@ static int resolve_call(wet_ilvm *vm, wet_rt *rt, uint32_t token, call_t *out) {
         }
         return 1;
     }
-    fail(vm, "call to a token table this interpreter does not resolve (only MethodDef and MemberRef)");
+    if (table == 0x2B) {
+        /* A generic method instantiation: `Show<Tagged>(...)` calls a MethodSpec whose Method
+         * column names the MethodDef of `Show` and whose Instantiation column binds its `!!T`s.
+         * Resolve the method through the first column (so name, signature, owner and row are
+         * the ordinary ones) and carry the binding alongside it. */
+        uint32_t mtok = 0;
+        const uint8_t *inst = NULL;
+        size_t ilen = 0;
+        if (trace) fprintf(stderr, "[resolve] MethodSpec row=%u\n", row);
+        if (!wet_netmeta_methodspec(vm->buf, vm->len, row, &mtok, &inst, &ilen)) {
+            fail(vm, "MethodSpec row not readable");
+            return 0;
+        }
+        if (!resolve_call(vm, rt, mtok, out)) return 0;
+        if (!parse_geninst(inst, ilen, out->mv, &out->nmv)) {
+            fail(vm, "generic method instantiation names an argument this interpreter does not model "
+                     "(only concrete valuetype/class handles are bound)");
+            return 0;
+        }
+        return 1;
+    }
+    fail(vm, "call to a token table this interpreter does not resolve (only MethodDef, MemberRef "
+             "and MethodSpec)");
     return 0;
 }
 
@@ -1209,7 +1308,9 @@ static int do_call(wet_ilvm *vm, frame *f, uint32_t token, wet_ilv *out) {
         *out = rv;
         return 1;
     }
+    int pushed = gen_push(vm, c.mv, c.nmv); /* a MethodSpec call binds the callee's !!T's */
     int rr = run_in_image(vm, c.img, row, argv, np, &rv);
+    if (pushed) gen_pop(vm);
     if (rr == 2) return 2;                  /* an exception left the callee */
     if (!rr) return 0;
     if (strcmp(sg.ret, "void")) *out = rv; else memset(out, 0, sizeof *out);
@@ -1612,6 +1713,44 @@ static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_i
                     uint32_t ctype = constrained_tok;
                     constrained_tok = 0;
                     uint32_t crow = (ctype >> 24) == 2 ? (ctype & 0xFFFFFFu) : 0;
+                    /* `constrained. !!T` names its type through a TypeSpec whose signature is
+                     * ELEMENT_TYPE_MVAR: there is no TypeDef row in the token, so the row has to
+                     * come from the generic binding the caller pushed. Without this the prefix
+                     * silently degraded to a no-op and the callvirt then failed on a managed
+                     * pointer receiver -- the last probe in the matrix that disagreed. */
+                    if ((ctype >> 24) == 0x1B) {
+                        const uint8_t *tb = NULL;
+                        size_t tbn = 0;
+                        if (!wet_netmeta_typespec_blob(vm->buf, vm->len, ctype & 0xFFFFFFu, &tb, &tbn) ||
+                            tbn < 1 || tb[0] != 0x1E) {          /* ELEMENT_TYPE_MVAR */
+                            fail(vm, "constrained. names a TypeSpec that is not a generic parameter");
+                            ok = 0;
+                            break;
+                        }
+                        uint32_t midx = (tbn >= 2) ? tb[1] : 0;   /* compressed; < 128 in practice */
+                        if (vm->ngbind <= 0 || (int)midx >= vm->gbind[vm->ngbind - 1].n) {
+                            fail(vm, "constrained. !!T where no generic instantiation is in flight");
+                            ok = 0;
+                            break;
+                        }
+                        uint32_t btok = vm->gbind[vm->ngbind - 1].t[midx];
+                        if ((btok >> 24) == 0x02) crow = btok & 0xFFFFFFu;
+                        else if ((btok >> 24) == 0xFF) {
+                            /* a primitive argument: string/object are reference types and the
+                             * prefix is a no-op (crow stays 0); a primitive VALUE type would
+                             * need a box with no TypeDef row to name */
+                            uint8_t pe = (uint8_t)(btok & 0xFF);
+                            if (pe != 0x0E && pe != 0x1C && pe != 0x18 && pe != 0x19) {
+                                fail(vm, "constrained. over a primitive value type: this "
+                                         "interpreter has no box layout for it");
+                                ok = 0;
+                                break;
+                            }
+                        }
+                        if (getenv("WET_TRACE"))
+                            fprintf(stderr, "[constrained] !!%u -> token 0x%08X row=%u\n",
+                                    midx, btok, crow);
+                    }
                     /* Does the constrained type itself provide the called method? The IL token
                      * names the method on Object/the interface (`object::ToString`), so ask the
                      * value type's own chain: a hit that lands back in THIS image is T's own
@@ -1640,7 +1779,9 @@ static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_i
                         f.sp -= npc0 + 1;
                         wet_ilv crv;
                         memset(&crv, 0, sizeof crv);
+                        int pushed = gen_push(vm, c.mv, c.nmv);
                         int rr = run_in_image(vm, (int)c.img, ctarget, cargv, npc0 + 1, &crv);
+                        if (pushed) gen_pop(vm);
                         if (rr == 2) {
                             uint32_t npc = pc;
                             int h = eh_throw(vm, rt, &f, pc, vm->exc_value, &npc);
@@ -1679,7 +1820,28 @@ static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_i
                         box->v[0] = copy_val(vm, rt, inner);
                         f.st[f.sp - npb - 1] = ref_of(box);
                     }
-                    /* a reference type: the constrained prefix is a no-op, fall through */
+                    /* A reference type: the prefix is a no-op EXCEPT that the receiver is a
+                     * managed pointer to the reference (`ldarga.s 0` before `constrained.`), and
+                     * the callee wants the object itself. Without this deref the callvirt saw
+                     * ILV_ADDR, obj_of returned NULL, and `Show<string>("abcd")` reported a
+                     * NullReferenceException on a string that was never null. */
+                    else {
+                        int npd = (int)c.sig.nparams;
+                        if (f.sp >= npd + 1) {
+                            wet_ilv *recvd = &f.st[f.sp - npd - 1];
+                            if (recvd->kind == ILV_ADDR) {
+                                wet_ilv *cellp = cell_of(recvd);
+                                if (!cellp) {
+                                    fail(vm, "constrained. on a reference type: the receiver is a "
+                                             "managed pointer to storage this interpreter does not model");
+                                    ok = 0;
+                                    break;
+                                }
+                                *recvd = *cellp;
+                            }
+                        }
+                    }
+                    /* fall through to the ordinary callvirt */
                 }
                 if (c.intrin == 1) { f.sp -= (int)c.sig.nparams + 1; break; }   /* Object::.ctor() */
                 int np = (int)c.sig.nparams;
@@ -1699,7 +1861,9 @@ static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_i
                     f.sp -= np + 1;
                     wet_ilv drv;
                     memset(&drv, 0, sizeof drv);
+                    int pushed = gen_push(vm, c.mv, c.nmv);
                     int rr = run_in_image(vm, (int)o->img, (uint32_t)o->n, dargv, dn, &drv);
+                    if (pushed) gen_pop(vm);
                     if (rr == 2) {
                         uint32_t npc = pc;
                         int h = eh_throw(vm, rt, &f, pc, vm->exc_value, &npc);
@@ -1749,7 +1913,9 @@ static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_i
                 f.sp -= np + 1;
                 wet_ilv rv;
                 memset(&rv, 0, sizeof rv);
+                int pushed = gen_push(vm, c.mv, c.nmv);
                 int rr = run_in_image(vm, timg, target, argv, np + 1, &rv);
+                if (pushed) gen_pop(vm);
                 if (rr == 2) {
                     uint32_t npc = pc;
                     int h = eh_throw(vm, rt, &f, pc, vm->exc_value, &npc);

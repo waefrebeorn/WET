@@ -713,4 +713,22 @@ public static class ConstrainedProbes
     {
         return v.ToString().Length;
     }
+
+    /* two type parameters, so the binding has to carry a LIST and `!!1` has to index it */
+    public static int TwoArgProbe()
+    {
+        return Pair<Tagged, Tagged>(new Tagged(1), new Tagged(-2));
+    }
+
+    private static int Pair<T, U>(T a, U b)
+    {
+        return a.ToString().Length * 100 + b.ToString().Length;
+    }
+
+    /* the same generic method over a REFERENCE type: `constrained. !!T` on a class is a
+     * no-op and the callvirt runs on the pointer directly, so this must not take the box */
+    public static int RefArgProbe()
+    {
+        return Show<string>("abcd");
+    }
 }

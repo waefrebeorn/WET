@@ -37,6 +37,10 @@ typedef struct {
     void *rt;               /* that image's lazily built type/field cache */
 } wet_ilvm_image;
 
+/* Depth of the generic-binding stack. Four instantaneous arguments is what a MethodSpec in
+ * this corpus carries; a deeper one is refused by name rather than truncated. */
+#define WET_ILVM_GENSTACK 8
+
 typedef struct {
     const uint8_t *buf;
     size_t len;
@@ -51,6 +55,12 @@ typedef struct {
     wet_ilvm_image img[WET_ILVM_IMAGES];
     int nimg;
     int cur;
+    /* Generic method instantiations in flight, outermost first. A MethodSpec call binds the
+     * callee's `!!T`s here; the callee's `constrained. !!T` reads the top frame's binding.
+     * A stack, not a field on the frame, because run_in_image recurses in C: the binding is
+     * pushed immediately before the call and popped immediately after it returns. */
+    struct { uint32_t t[4]; int n; } gbind[WET_ILVM_GENSTACK];
+    int ngbind;
 } wet_ilvm;
 
 /* Register another assembly whose types and methods calls may resolve into. Image 0 is the

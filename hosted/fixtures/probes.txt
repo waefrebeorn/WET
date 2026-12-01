@@ -52,3 +52,5 @@ bcl FlowProbes UsingProbe
 own FlowProbes StructToStringProbe
 own ConstrainedProbes OverrideProbe
 own ConstrainedProbes GenericProbe
+own ConstrainedProbes TwoArgProbe
+own ConstrainedProbes RefArgProbe
