@@ -1689,16 +1689,36 @@ static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_i
                     case 0x58: r = x + y; break;
                     case 0x59: r = x - y; break;
                     case 0x5A: r = x * y; break;
-                    case 0x5B: if (!y) { fail(vm, "division by zero"); ok = 0; break; } r = x / y; break;
+                    case 0x5B:
+                        if (!y) { int rz = raise_bcl(vm, rt, &f, "System.DivideByZeroException",
+                                                    "Attempted to divide by zero.", &pc, &esc);
+                                  if (rz < 0) { ok = 0; break; }
+                                  if (rz == 0) { ok = 3; break; }
+                                  continue; }
+                        r = x / y; break;
                     case 0x5C: { /* div.un */
-                        if (!y) { fail(vm, "division by zero"); ok = 0; break; }
+                        if (!y) { int rz = raise_bcl(vm, rt, &f, "System.DivideByZeroException",
+                                                     "Attempted to divide by zero.", &pc, &esc);
+                                  if (rz < 0) { ok = 0; break; }
+                                  if (rz == 0) { ok = 3; break; }
+                                  continue; }
                         uint64_t ux = (uint64_t)x, uy = (uint64_t)y;
                         r = wide ? (int64_t)(ux / uy) : (int64_t)(uint32_t)((uint32_t)ux / (uint32_t)uy);
                         break;
                     }
-                    case 0x5D: if (!y) { fail(vm, "remainder by zero"); ok = 0; break; } r = x % y; break;
+                    case 0x5D:
+                        if (!y) { int rz = raise_bcl(vm, rt, &f, "System.DivideByZeroException",
+                                                    "Attempted to divide by zero.", &pc, &esc);
+                                  if (rz < 0) { ok = 0; break; }
+                                  if (rz == 0) { ok = 3; break; }
+                                  continue; }
+                        r = x % y; break;
                     case 0x5E: { /* rem.un */
-                        if (!y) { fail(vm, "remainder by zero"); ok = 0; break; }
+                        if (!y) { int rz = raise_bcl(vm, rt, &f, "System.DivideByZeroException",
+                                                     "Attempted to divide by zero.", &pc, &esc);
+                                  if (rz < 0) { ok = 0; break; }
+                                  if (rz == 0) { ok = 3; break; }
+                                  continue; }
                         uint64_t ux = (uint64_t)x, uy = (uint64_t)y;
                         r = wide ? (int64_t)(ux % uy) : (int64_t)(uint32_t)((uint32_t)ux % (uint32_t)uy);
                         break;
@@ -1911,7 +1931,14 @@ static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_i
                 if (f.sp < np + 1) { fail(vm, "callvirt with too few arguments on the stack"); ok = 0; break; }
                 wet_ilv self = f.st[f.sp - np - 1];
                 wobj *o = obj_of(&self);
-                if (!o) { fail(vm, "NullReferenceException (callvirt on null or a non-reference)"); ok = 0; break; }
+                if (!o) {
+                    /* a null receiver is a MANAGED exception, not a refusal: C# catches it */
+                    int rz = raise_bcl(vm, rt, &f, "System.NullReferenceException", "",
+                                       &pc, &esc);
+                    if (rz < 0) { ok = 0; break; }
+                    if (rz == 0) { ok = 3; break; }
+                    continue;
+                }
                 /* Invoke on a delegate: the callee is the method the delegate carries, and the
                  * `this` it expects is the delegate's target -- nothing for a static method. */
                 if (o->kind == WOBJ_DELEGATE) {
@@ -2164,7 +2191,14 @@ static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_i
                 NEED(2);
                 int64_t idx = as_i(&f.st[--f.sp]);
                 wobj *arr = obj_of(&f.st[--f.sp]);
-                if (!arr || arr->kind != WOBJ_ARR) { fail(vm, "ldelema on a value that is not an array"); ok = 0; break; }
+                if (!arr || arr->kind != WOBJ_ARR) {
+                    /* a null array is NullReferenceException in the CLR, catchable */
+                    int rz = raise_bcl(vm, rt, &f, "System.NullReferenceException", "",
+                                       &pc, &esc);
+                    if (rz < 0) { ok = 0; break; }
+                    if (rz == 0) { ok = 3; break; }
+                    continue;
+                }
                 if (idx < 0 || idx >= arr->n) {
                     int rr = raise_bcl(vm, rt, &f, "System.IndexOutOfRangeException",
                                        "Index was outside the bounds of the array.", &pc, &esc);
@@ -2304,7 +2338,14 @@ static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_i
             case 0x8E: {                                                       /* ldlen */
                 NEED(1);
                 wobj *arr = obj_of(&f.st[f.sp - 1]);
-                if (!arr || arr->kind != WOBJ_ARR) { fail(vm, "ldlen on a value that is not an array"); ok = 0; break; }
+                if (!arr || arr->kind != WOBJ_ARR) {
+                    /* a null array is NullReferenceException in the CLR, catchable */
+                    int rz = raise_bcl(vm, rt, &f, "System.NullReferenceException", "",
+                                       &pc, &esc);
+                    if (rz < 0) { ok = 0; break; }
+                    if (rz == 0) { ok = 3; break; }
+                    continue;
+                }
                 f.st[f.sp - 1].kind = ILV_I4;
                 f.st[f.sp - 1].i = arr->n;
                 f.st[f.sp - 1].d = 0;
@@ -2315,7 +2356,14 @@ static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_i
                 NEED(2);                                                       /* ldelem.* */
                 int64_t idx = as_i(&f.st[--f.sp]);
                 wobj *arr = obj_of(&f.st[--f.sp]);
-                if (!arr || arr->kind != WOBJ_ARR) { fail(vm, "ldelem on a value that is not an array"); ok = 0; break; }
+                if (!arr || arr->kind != WOBJ_ARR) {
+                    /* a null array is NullReferenceException in the CLR, catchable */
+                    int rz = raise_bcl(vm, rt, &f, "System.NullReferenceException", "",
+                                       &pc, &esc);
+                    if (rz < 0) { ok = 0; break; }
+                    if (rz == 0) { ok = 3; break; }
+                    continue;
+                }
                 /* A bounds violation is a MANAGED exception: `try { a[5] } catch
                  * (IndexOutOfRangeException)` in C# must catch it. It used to be a VM refusal,
                  * so the catch clause never ran and the probe reported an error where the CLR
@@ -2349,7 +2397,14 @@ static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_i
                 wet_ilv v = f.st[--f.sp];
                 int64_t idx = as_i(&f.st[--f.sp]);
                 wobj *arr = obj_of(&f.st[--f.sp]);
-                if (!arr || arr->kind != WOBJ_ARR) { fail(vm, "stelem on a value that is not an array"); ok = 0; break; }
+                if (!arr || arr->kind != WOBJ_ARR) {
+                    /* a null array is NullReferenceException in the CLR, catchable */
+                    int rz = raise_bcl(vm, rt, &f, "System.NullReferenceException", "",
+                                       &pc, &esc);
+                    if (rz < 0) { ok = 0; break; }
+                    if (rz == 0) { ok = 3; break; }
+                    continue;
+                }
                 if (idx < 0 || idx >= arr->n) {
                     int rr = raise_bcl(vm, rt, &f, "System.IndexOutOfRangeException",
                                        "Index was outside the bounds of the array.", &pc, &esc);

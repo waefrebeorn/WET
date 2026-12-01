@@ -839,6 +839,29 @@ public static class WideProbes
         return (int)d * 10 + (int)e;
     }
 
+    /* the CLR raises these itself, and C# catches them: a null receiver and a zero divisor
+     * must be managed exceptions rather than interpreter refusals */
+    public static int NullCatchProbe()
+    {
+        string s = null;
+        try { return s.Length; }
+        catch (System.NullReferenceException) { return 7; }
+    }
+
+    public static int DivZeroProbe()
+    {
+        int z = 0;
+        try { return 100 / z; }
+        catch (System.DivideByZeroException) { return 9; }
+    }
+
+    public static int NullArrayProbe()
+    {
+        int[] a = null;
+        try { return a.Length; }
+        catch (System.NullReferenceException) { return 5; }
+    }
+
     /* an explicit interface implementation: the call must reach the interface slot of a
      * method whose metadata name is `WideProbes.IFace.Do`, with `this` as the receiver */
     public static int ExplicitIfaceProbe()
