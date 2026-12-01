@@ -703,13 +703,21 @@ stated here with what it did:
 `hosted/progs/*.cs` is six whole programs -- exceptions with `finally`, structs by ref,
 delegates and closures, switch/loop shapes, strings, and a `List<int>` -- each compiled by the
 framework `csc`, run by the CLR and by this interpreter, with the two stdouts compared line for
-line (`make programs`, part of `make test`). Its first state was **4 same, 2 refused**:
+line (`make programs`, part of `make test`). Nine programs now, and the state is **5 same,
+4 refused**, every refusal naming its own obstacle:
 
 ```
-  same     delegates.cs   structs.cs   switch_loops.cs   strings.cs
-  REFUSED  collections.cs  newobj on a type outside this assembly
-  REFUSED  exceptions.cs   newobj of a type in another image
+  same     delegates.cs  interfaces.cs  strings.cs  structs.cs  switch_loops.cs
+  REFUSED  arrays.cs       newobj delegate: the method handle is not a MethodDef token from
+                           this image (2-D array construction goes through a TypeSpec ctor)
+  REFUSED  collections.cs  newobj on a type outside this assembly           (List<int>)
+  REFUSED  exceptions.cs   newobj of a type in another image                (Exception objects)
+  REFUSED  generics_own.cs newobj on a type outside this assembly           (Box<int>)
 ```
+
+`interfaces.cs` -- a vtable-shaped call through `IShape[]` on two implementation classes --
+produced identical output on its first run, which is what the "bodyless instance member
+dispatches by name" fix above bought.
 
 And it found two defects that no single-method probe had:
 
