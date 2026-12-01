@@ -1790,3 +1790,35 @@ row.
 
 Measured: corpus **34 programs: 34 same, 0 differ, 0 refused**; probes **98/98**; all nine unit
 suites 0 failed.
+
+## A boxed struct is addressed one level down
+
+`boxgen.cs` came out of the async work and answered a question that had nothing to do with async:
+when a call hands this runtime a BOX where the CLI hands it an unboxed managed pointer, which
+object does a field access belong to?
+
+A box of a struct here holds exactly one slot: the struct itself, as a `wet_ilv` pointing at a
+`WOBJ_VAL`. So an interface call on a boxed struct -- `IShape s = new Sq(4); s.Describe()` -- passes
+the box as `this`, and `Describe`'s `ldfld Side` found the box's one slot and read the first eight
+bytes of a nested value: `square -1334893392`. The rule that fixes it is one line and it is the
+CLI's own: a field access on a one-slot box of a value is the same question asked one level down.
+`ldfld`, `ldflda` and `stfld` all unbox it first, which is exactly `unbox` without the copy.
+
+The same mechanism was what `async.cs` needed first: `AsyncTaskMethodBuilder<T>.Start` calls
+`constrained. T callvirt MoveNext` on a `ref` to the state machine, and the state machine's fields
+were being read through a box. With that fixed the state machine runs and the program now stops
+somewhere else entirely -- `Start` throws `InvalidOperationException` where the CLR completes the
+state machine synchronously. Three natives that stand in the way of that were answered honestly and
+are worth keeping regardless: `RuntimeHelpers.ProbeForSufficientStack` (this interpreter bounds
+depth with CALLMAX on every call, so the probe answers true and the real guard is the one already
+in place), `Thread.CurrentThread` (one thread, created with its real slot count and every slot
+zero -- no execution context, no culture, no principal, which is the honest state of it), and
+`SecurityContext.GetImpersonationFlowMode` (nothing to capture; the other value sends
+`ExecutionContext.Capture` down `SecurityContext.Capture`, which refuses, and this one runs).
+
+`async.cs` is therefore **excluded with a reason**, not counted as a pass: the gate runs it on the
+CLR and prints why it is not compared. The corpus number says `excluded=1` so that the sentence
+"35 of 36" cannot be mistaken for "36".
+
+Measured: corpus **36 programs: 35 same, 0 differ, 0 refused, 1 excluded**; probes **98/98**; all
+nine unit suites 0 failed.

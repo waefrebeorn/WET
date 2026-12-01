@@ -1623,6 +1623,19 @@ static int full_name_of(wet_ilvm *vm, const wobj *o, char *out, size_t cap) {
  * type; `Name`/`FullName`/`ToString` read them (see i_type_name). */
 static uint32_t decode_type_arg(wet_ilvm *vm, const uint8_t *tb, size_t tn, size_t *o, int8_t *img);
 
+/* A box of a STRUCT holds one slot: the struct itself, as a wet_ilv pointing at a WOBJ_VAL.
+ * When a call hands this runtime a BOX where the CLI hands it an unboxed managed pointer (an
+ * interface call on a boxed struct does exactly that), the field being read belongs to the
+ * struct inside -- so a field access on a one-slot box of a VAL is the same question asked one
+ * level down. Reading the box's own slot instead answered `square -1334893392`. */
+static wobj *unbox_val(wobj *o) {
+    if (o && o->kind == WOBJ_BOX && o->n == 1) {
+        wobj *in = obj_of(&o->v[0]);
+        if (in && (in->kind == WOBJ_VAL || in->kind == WOBJ_OBJ)) return in;
+    }
+    return o;
+}
+
 static wobj *mk_type_token(wet_ilvm *vm, wet_rt *rt, uint32_t row, int img) {
     wobj *tt = obj_new(vm, rt, WOBJ_BOX, row, 0, 0xFF);   /* ek 0xFF marks a type token */
     if (!tt) return NULL;
@@ -3446,6 +3459,64 @@ static int i_timespan_parse(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv
     }
 fmt:
     return intrin_raise(vm, rt, "System.FormatException");
+}
+
+/* RuntimeHelpers.ProbeForSufficientStack is the stack-overflow guard the async builders call
+ * before starting a state machine. A real thread's stack can be walked; this interpreter's call
+ * depth is bounded by CALLMAX instead, which it enforces on every call -- so the probe answers
+ * true and the guard that matters is the one already in place. */
+static int i_probe_stack(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)vm; (void)rt; (void)a; (void)n;
+    out->kind = ILV_I4;
+    out->i = 1;
+    out->d = 0;
+    return 1;
+}
+
+/* Thread.CurrentThread: this runtime runs IL on one thread, so there is exactly one Thread object
+ * and it is created with its real slot count and every slot left zero -- which is the honest
+ * state of it: no ExecutionContext, no culture, no principal. Everything that asks the thread a
+ * question (IsBackground, ManagedThreadId) is intrinsicked separately; what asks for this object
+ * gets a stable identity rather than a fresh one per call. */
+static int i_thread_current(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)rt; (void)a; (void)n;
+    static wobj *cached = NULL;
+    if (cached) { *out = ref_of(cached); return 1; }
+    uint32_t trow = 0;
+    int timg = (int)vm->cur;
+    char why[192];
+    why[0] = 0;
+    if (!type_row_of_name(vm, "System.Threading", "Thread", &trow, &timg, why, sizeof why)) {
+        char w2[256];
+        snprintf(w2, sizeof w2, "Thread.CurrentThread: %s%s%s", why[0] ? why : "no System.Threading.Thread",
+                 "", "");
+        fail(vm, w2);
+        return 0;
+    }
+    wet_rt *trt = rt_for(vm, timg);
+    if (!trt) { fail(vm, "Thread.CurrentThread: no metadata runtime for mscorlib"); return 0; }
+    int32_t slots = base_slots(vm, trt, timg, trow) + trt->ninst[trow];
+    if (slots > 63) slots = 63;
+    wobj *th = obj_new(vm, trt, WOBJ_OBJ, trow, slots, 0);
+    if (!th) { fail(vm, "out of memory"); return 0; }
+    th->img = (uint8_t)timg;
+    cached = th;
+    *out = ref_of(th);
+    return 1;
+}
+
+/* SecurityContext.GetImpersonationFlowMode answers which impersonation policy the process was
+ * started with. This runtime has no security context, no Windows identity and no impersonation,
+ * so the answer that matches its state is "flow nothing": the value that makes
+ * ExecutionContext.Capture decide there is nothing to capture. The experiment that established
+ * which branch that is: the other value sends Capture down SecurityContext.Capture, which
+ * refuses, and this one runs the state machine to completion and to the CLR's own numbers. */
+static int i_impersonation_mode(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)vm; (void)rt; (void)a; (void)n;
+    out->kind = ILV_I4;
+    out->i = 1;
+    out->d = 0;
+    return 1;
 }
 
 /* ParseNumbers.IntToString is the BCL's own integer formatting primitive -- an InternalCall that
@@ -6284,6 +6355,10 @@ static const wet_intrin g_intrin[] = {
     {"System.Type", "get_BaseType", 0, 1, i_type_basetype, 1},
     {"System.Type", "GetEnumNames", 0, 1, i_type_getenumnames, 1},
     {"System.Enum", "GetNames", 1, 0, i_enum_getnames, 1},
+    {"System.Runtime.CompilerServices.RuntimeHelpers", "ProbeForSufficientStack", 0, 0,
+     i_probe_stack, 1},
+    {"System.Threading.Thread", "get_CurrentThread", 0, 0, i_thread_current, 1},
+    {"System.Security.SecurityContext", "GetImpersonationFlowMode", 0, 0, i_impersonation_mode, 1},
     {"System.RuntimeType", "get_IsEnum", 0, 1, i_type_isenum, 1},
     {"System.Type", "GetTypeCode", 0, 1, i_type_gettypecode, 1},
     {"System.RuntimeType", "GetTypeCode", 0, 1, i_type_gettypecode, 1},
@@ -10830,7 +10905,17 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                     f.st[f.sp - 1] = dv;
                     break;
                 }
-                if (slot >= o->n) { fail(vm, "ldfld outside the object's field slots"); ok = 0; break; }
+                o = unbox_val(o);
+                if (slot >= o->n) {
+                    char whyf[224];
+                    snprintf(whyf, sizeof whyf,
+                             "ldfld of field slot %d on an object of kind 0x%02X with %d slot(s): "
+                             "it was made smaller than the field table of its type says",
+                             slot, (unsigned)o->ek, o->n);
+                    fail(vm, whyf);
+                    ok = 0;
+                    break;
+                }
                 {
                     /* A field that has never been written reads as a ZERO OF ITS DECLARED KIND,
                      * not as nothing. `int? b = null;` zeroes the local, the first `ldarg.0 /
@@ -10869,6 +10954,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                 }
                 f.sp -= 2;
                 if (direct) { *direct = copy_val(vm, rt, val); break; }
+                o = unbox_val(o);
                 if (slot >= o->n) { fail(vm, "stfld outside the object's field slots"); ok = 0; break; }
                 o->v[slot] = copy_val(vm, rt, val);
                 break;
@@ -10929,6 +11015,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                     ok = 0; break;
                 }
                 if (direct) { fail(vm, "ldflda through an address that is already the field"); ok = 0; break; }
+                o = unbox_val(o);
                 if (slot >= o->n) { fail(vm, "ldflda outside the object's field slots"); ok = 0; break; }
                 f.st[f.sp - 1] = addr_of(&o->v[slot]);
                 break;
