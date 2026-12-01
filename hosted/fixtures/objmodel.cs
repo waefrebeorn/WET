@@ -458,3 +458,23 @@ public static class StrProbes
         return t.Length * 100 + t[1];
     }
 }
+
+/* ToString on a type that does not override it is the type's own name -- an intrinsic in any
+ * runtime, because System.Object::ToString is an InternalCall method.
+ */
+public static class ObjProbes
+{
+    public static int ToStringProbe()
+    {
+        Point p = new Point(1, 2);
+        string s = p.ToString();
+        return s.Length * 1000 + s[0];
+    }
+
+    public static int StrToStringProbe()
+    {
+        string a = "abc";
+        string b = a.ToString();
+        return b.Length * 1000 + b[2];
+    }
+}

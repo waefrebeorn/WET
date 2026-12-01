@@ -293,6 +293,8 @@ int main(int argc, char **argv) {
             {"StrProbes", "EqualsProbe", 111},      /* op_Equality/op_Inequality/GetHash  */
             {"StrProbes", "SubstringProbe", 399},   /* Substring(int,int)                */
             {"StrProbes", "SubstringOpenProbe", 302}, /* Substring(int)                  */
+            {"ObjProbes", "ToStringProbe", 5080},   /* Object::ToString = the type name  */
+            {"ObjProbes", "StrToStringProbe", 3099},/* String::ToString = identity       */
         };
         size_t flen = 0;
         uint8_t *fbuf = slurp((argc > 2) ? argv[2] : "build/objmodel.dll", &flen);

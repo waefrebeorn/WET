@@ -449,6 +449,14 @@ static int i_str_equals2(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *o
     return 1;
 }
 
+/* String.ToString is the string itself, and a string's `callvirt object::ToString()` lands in
+ * the string fallback path of callvirt, so both names need an entry. */
+static int i_str_self(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)vm; (void)rt; (void)n;
+    *out = a[0];
+    return 1;
+}
+
 static int i_str_nequals2(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     if (!i_str_equals2(vm, rt, a, n, out)) return 0;
     out->i = out->i ? 0 : 1;
@@ -486,6 +494,26 @@ static int i_str_substring(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv 
     return 1;
 }
 
+/* System.Object::ToString on a type that does not override it is the type's own name. The name
+ * comes from this image's metadata, so an object's own type row is what answers it. */
+static int i_obj_tostring(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)n;
+    wobj *o = obj_of(&a[0]);
+    if (!o) { fail(vm, "NullReferenceException (ToString on null)"); return 0; }
+    if (o->kind == WOBJ_STR) { *out = a[0]; return 1; }   /* String overrides it: identity */
+    char full[WET_NET_NAME_MAX * 2];
+    if (!o->type_row || !wet_netmeta_token_name(vm->buf, vm->len, (0x02u << 24) | o->type_row,
+                                                full, sizeof full)) {
+        fail(vm, "ToString on a runtime type outside this image");
+        return 0;
+    }
+    int len = (int)strlen(full);
+    int64_t u[WET_NET_NAME_MAX * 2];
+    for (int i = 0; i < len; i++) u[i] = (unsigned char)full[i];
+    *out = mk_str(vm, rt, u, len);
+    return 1;
+}
+
 typedef struct {
     const char *type;      /* "System.String" */
     const char *method;
@@ -504,6 +532,8 @@ static const wet_intrin g_intrin[] = {
     {"System.String", "GetHashCode", 0, 1, i_str_get_hash},
     {"System.String", "Substring", 1, 1, i_str_substring},
     {"System.String", "Substring", 2, 1, i_str_substring},
+    {"System.String", "ToString", 0, 1, i_str_self},
+    {"System.Object", "ToString", 0, 1, i_obj_tostring},
 };
 
 static int intrin_find(const char *type, const char *method, int nparams) {
