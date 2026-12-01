@@ -4425,6 +4425,17 @@ static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_i
                                 ok = 0;
                                 break;
                             }
+                        } else {
+                            /* The binding names neither a TypeDef of this image nor a primitive
+                             * (a TypeRef encoding, or an instantiation). Proceeding with row 0
+                             * left the managed pointer on the stack and the following callvirt
+                             * read it as a null reference -- an unhandled NRE where the honest
+                             * answer is "this prefix has no type to ask". */
+                            fail(vm, "constrained. !!T: the in-flight binding names a type this "
+                                     "interpreter cannot resolve to a row (not a TypeDef of this "
+                                     "image, not a primitive)");
+                            ok = 0;
+                            break;
                         }
                         if (getenv("WET_TRACE"))
                             fprintf(stderr, "[constrained] !!%u -> token 0x%08X row=%u\n",
