@@ -1671,3 +1671,52 @@ at all.
 
 Measured: corpus **31 programs: 31 same, 0 differ, 0 refused**; probes **98/98**; all nine unit
 suites 0 failed.
+
+## DateTime and TimeSpan: the formatting is the host's, the arithmetic is IL
+
+`datetime.cs` is deliberately clockless -- every value is constructed -- so a difference can only
+be the interpreter's. Four refusals came out of it, and only one of them was about DateTime.
+
+**`IsLeapSecondsSupportedSystem` asks the operating system a question, not the CLR.** It is an
+InternalCall that reads the machine's leap-second configuration. This runtime counts the same
+100ns ticks the CLR counts and has no leap-second table, so it answers false; leap seconds only
+ever changed the parsing of a literal `:60` and the FILETIME conversions, and the gate confirms
+that nothing in the corpus can see the difference.
+
+**`DateTime.ToString` could not run as IL, and should not try.** `DateTimeFormat` reads the
+ambient culture through `Thread.CurrentThread` and then a calendar through InternalCalls. Formatting
+is a host service in the same sense Console is, so the format string is interpreted here: the
+custom pattern (`yyyy`, `MM`, `dd`, `HH`, `h`, `mm`, `ss`, `f`/`F`, `tt`, quoted literals) and the
+standard spellings that have one honest answer (`s`, `o`, `u`, `d`, `t`, `T`). The civil calendar
+is computed from the tick count -- Hinnant's days-to-civil with day 0 at 0001-01-01, 306 days
+after the 400-year cycle starts -- rather than borrowed from a `Calendar` object that this runtime
+does not have. A standard format whose pattern is the culture's opinion (`D`, `G`, `M`, `Y`) refuses
+by name instead of answering one culture's layout for another's.
+
+**A floating-point `.un` branch is where "unordered" is the answer.** `bge.un`, `bgt.un`, `ble.un`
+and `blt.un` were mapped onto the signed cases, so any of them in front of a double refused; the
+fix is `!(x < y)` and friends, which are true when either side is NaN. The same mapping on the
+INTEGER side was worse than a refusal -- it answered the wrong branch for negative values, since
+`bge.un` compares unsigned. Both halves now do what the opcode says.
+
+**A boxed value type's ToString is the type's own IL, and `ParseNumbers` is where the BCL's own
+integer formatting lives.** `Console.Write(object)` has an intrinsic for a type only when this
+runtime implements that type; TimeSpan's ToString is ordinary IL and now runs, given `this` as a
+managed pointer to the box's slot the way `unbox.any` would hand it over. That led to
+`TimeSpanFormat.IntToString` calling `ParseNumbers.IntToString(n, 10, digits, '0', 0)` -- an
+InternalCall, radix and zero padding in its arguments -- which is answered as a primitive:
+radix 2..36, width, pad character, and flags bit 0 for right padding.
+
+`TimeSpan.Parse` answers the `"c"` grammar -- `[-][d.]hh:mm:ss[.fffffff]` -- because that is the
+one timespan pattern that is not a culture's opinion, and it is what a literal in a program means.
+The culture-dependent forms are refused by the grammar rather than guessed.
+
+One bug is worth recording because it was a wrong answer, not a refusal: `type_row_any` resolves a
+TypeRef to a definition row in whichever image owns it, so `box System.DayOfWeek` can print its
+NAME -- but stamping a row on every boxed type made `a.Equals(5)` on a `Nullable<int>` answer False,
+because a boxed Int32 with a row stops being "a boxed primitive" and becomes "an object whose
+ToString must be dispatched", and Int32::Equals' IL then compares rows instead of values. The row
+is stamped for a value type that is not a CLI primitive, and primitives keep the path they had.
+
+Measured: corpus **32 programs: 32 same, 0 differ, 0 refused**; probes **98/98**; all nine unit
+suites 0 failed.

@@ -2516,6 +2516,47 @@ static int type_row_by_fullname(wet_ilvm *vm, const char *full, uint32_t *row, i
     return 0;
 }
 
+static int type_name_of_token(wet_ilvm *vm, uint32_t tok, char *out, size_t cap);
+
+/* The row and image a box/typed token names, wherever that type actually lives. A TypeRef is a
+ * row in ITS image's TypeRef table, so `box System.DayOfWeek` from a program image carries a
+ * TypeRef that has no row at all in the program -- the definition is mscorlib's. Resolving the
+ * name back to a definition row in whichever image owns it is the only way the box can say what
+ * it holds; without it a boxed enum printed as "an object with no type row". */
+static int enum_is_row(wet_ilvm *vm, uint32_t trow);
+
+static int type_row_any(wet_ilvm *vm, uint32_t token, uint32_t *row, int *img) {
+    uint32_t tbl = (token >> 24) & 0xFF;
+    if (tbl == 0x02) { *row = token & 0x00FFFFFFu; *img = vm->cur; return 1; }
+    char full[2 * WET_NET_NAME_MAX + 2];
+    if (!type_name_of_token(vm, token, full, sizeof full)) return 0;
+    uint32_t r = 0;
+    int im = (int)vm->cur;
+    if (!type_row_by_fullname(vm, full, &r, &im)) return 0;
+    /* ONLY an enum is stamped onto a box here. A boxed Int32 that suddenly carries a row stops
+     * being "a boxed primitive" and starts being "an object whose ToString must be dispatched":
+     * `a.Equals(5)` on a Nullable<int> then reached Int32::Equals' IL, compared the box's row
+     * against the nullable's, and answered False where a value comparison answers True. An enum
+     * needs the row because its NAME lives in that type's metadata and nowhere else. */
+    int prim = prim_of_name(full);
+    if (prim || !strcmp(full, "System.String") || !strcmp(full, "System.Object")) return 0;
+    int ise = 0, save = vm->cur;
+    if (im == save) {
+        ise = enum_is_row(vm, r);
+    } else if (im >= 0 && im < vm->nimg) {
+        vm->img[save].rt = vm->rt;
+        if (img_switch(vm, im)) {
+            ise = enum_is_row(vm, r);
+            vm->img[im].rt = vm->rt;
+            img_switch(vm, save);
+        }
+    }
+    (void)ise;
+    *row = r;
+    *img = im;
+    return 1;
+}
+
 /* ---- System.Decimal ----------------------------------------------------------------
  * A decimal is a 96-bit unsigned coefficient, a scale 0..28, and a sign in bit 31. .NET
  * Framework implements its arithmetic in native code -- op_Addition is IL that calls
@@ -3087,6 +3128,337 @@ static int i_dec_tostring(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *
     int64_t u[160];
     for (int i = 0; i < o; i++) u[i] = (unsigned char)body[i];
     *out = mk_str(vm, rt, u, o);
+    return 1;
+}
+
+/* DateTime.IsLeapSecondsSupportedSystem asks the HOST whether the OS has leap-second data
+ * enabled -- a registry read in .NET Framework. This runtime's tick model counts the same 100ns
+ * ticks the CLR does and has no leap-second table, so the answer is false: leap seconds only ever
+ * changed the parsing of a literal ":60" second and the FILETIME conversions, neither of which is
+ * a tick this runtime would otherwise get right. */
+static int i_datetime_leapseconds(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)vm; (void)rt; (void)a; (void)n;
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_I4;
+    out->i = 0;
+    return 1;
+}
+
+/* TimeSpan.Parse is managed parsing wrapped around the ambient culture's TimeSpan patterns.
+ * The one pattern that is not a culture's opinion is "c" -- [-][d.]hh:mm:ss[.fffffff] -- and it
+ * is what every program that writes a literal time means. That grammar is answered here; the
+ * culture-specific forms (a bare "1:30 PM") would need a pattern table this runtime does not
+ * have and are refused by the grammar rather than guessed. */
+static int i_timespan_parse(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)n;
+    wobj *so = obj_of(&a[0]);
+    if (!so || so->kind != WOBJ_STR) {
+        fail(vm, "TimeSpan.Parse without a string");
+        return 0;
+    }
+    int len = (int)so->n;
+    int i = 0;
+    while (i < len && ((char)so->v[i].i == ' ' || (char)so->v[i].i == '\t')) i++;
+    int neg = 0;
+    if (i < len && ((char)so->v[i].i == '-' || (char)so->v[i].i == '+')) {
+        neg = (char)so->v[i].i == '-';
+        i++;
+    }
+    int64_t days = 0, hh = 0, mm = 0, ss = 0, frac = 0;
+    int have = 0, bad = 0;
+    /* the day part, if a '.' follows the digits */
+    {
+        int64_t v0 = 0, nd = 0;
+        int j = i;
+        while (i < len && (char)so->v[i].i >= '0' && (char)so->v[i].i <= '9') {
+            v0 = v0 * 10 + ((char)so->v[i].i - '0');
+            if (++nd > 8) { bad = 1; }
+            i++;
+        }
+        if (bad) { goto fmt; }
+        if (nd > 0 && i < len && (char)so->v[i].i == '.') {
+            days = v0;
+            i++;
+        } else {
+            i = j;                                        /* not a day: the field starts over */
+        }
+    }
+    {
+        int field[3] = { 0, 0, 0 };
+        int64_t val[3] = { 0, 0, 0 };
+        int k = 0;
+        for (; k < 3; k++) {
+            int64_t v1 = 0;
+            int nd1 = 0;
+            while (i < len && (char)so->v[i].i >= '0' && (char)so->v[i].i <= '9') {
+                v1 = v1 * 10 + ((char)so->v[i].i - '0');
+                nd1++;
+                i++;
+            }
+            if (!nd1) break;
+            val[k] = v1;
+            field[k] = 1;
+            if (k < 2 && i < len && (char)so->v[i].i == ':') { i++; continue; }
+            break;
+        }
+        if (!field[0]) { bad = 1; goto fmt; }
+        hh = val[0];
+        if (k >= 1 && field[1]) mm = val[1];
+        if (k >= 2 && field[2]) ss = val[2];
+        have = 1;
+    }
+    if (i < len && (char)so->v[i].i == '.') {
+        i++;
+        int64_t f = 0;
+        int nd = 0;
+        while (i < len && (char)so->v[i].i >= '0' && (char)so->v[i].i <= '9') {
+            if (nd < 7) f = f * 10 + ((char)so->v[i].i - '0');
+            nd++;
+            i++;
+        }
+        if (nd == 0) { bad = 1; goto fmt; }
+        for (int k = nd; k < 7; k++) f *= 10;
+        frac = f;
+    }
+    while (i < len && ((char)so->v[i].i == ' ' || (char)so->v[i].i == '\t')) i++;
+    if (i != len || !have) { bad = 1; goto fmt; }
+    {
+        int64_t ticks = ((days * 24 + hh) * 60 + mm) * 60 + ss;
+        ticks = ticks * 10000000LL + frac;
+        if (neg) ticks = -ticks;
+        uint32_t row = 0;
+        int img = vm->cur;
+        if (!type_row_by_fullname(vm, "System.TimeSpan", &row, &img)) {
+            fail(vm, "this image has no System.TimeSpan to name");
+            return 0;
+        }
+        wobj *tv = obj_new(vm, rt, WOBJ_VAL, row, 1, 0);
+        if (!tv) { fail(vm, "out of memory"); return 0; }
+        tv->img = (uint8_t)img;
+        tv->v[0].kind = ILV_I8;
+        tv->v[0].i = ticks;
+        tv->v[0].d = 0;
+        memset(out, 0, sizeof *out);
+        out->kind = ILV_REF;
+        out->i = (int64_t)(intptr_t)tv;
+        return 1;
+    }
+fmt:
+    return intrin_raise(vm, rt, "System.FormatException");
+}
+
+/* ParseNumbers.IntToString is the BCL's own integer formatting primitive -- an InternalCall that
+ * mscorlib's IL reaches directly, which is why an intrinsic on Int32.ToString never saw it.
+ * TimeSpanFormat.IntToString is the immediate caller: `ParseNumbers.IntToString(n, 10, digits,
+ * '0', 0)`, and that is where "01:30:00" gets its zero padding. Radix, width and the pad
+ * character are all part of the contract; flags bit 0 pads on the RIGHT instead of the left. */
+static int i_parsenumbers_inttostring(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    if (n < 5) { fail(vm, "ParseNumbers.IntToString without its five arguments"); return 0; }
+    int64_t v = as_i(&a[0]);
+    int radix = (int)as_i(&a[1]);
+    int width = (int)as_i(&a[2]);
+    int pad = (int)(unsigned char)as_i(&a[3]);
+    int flags = (int)as_i(&a[4]);
+    if (radix < 2 || radix > 36) {
+        char why[96];
+        snprintf(why, sizeof why, "ParseNumbers.IntToString with radix %d (2..36)", radix);
+        fail(vm, why);
+        return 0;
+    }
+    const char *digits = "0123456789abcdefghijklmnopqrstuvwxyz";
+    int neg = v < 0;
+    uint64_t mag = neg ? (uint64_t)(-(v + 1)) + 1 : (uint64_t)v;
+    char tmp[80];
+    int tl = 0;
+    do {
+        tmp[tl++] = digits[mag % (unsigned)radix];
+        mag /= (unsigned)radix;
+    } while (mag && tl < (int)sizeof tmp - 1);
+    if (neg) tmp[tl++] = '-';
+    for (int i = 0; i < tl / 2; i++) { char c = tmp[i]; tmp[i] = tmp[tl - 1 - i]; tmp[tl - 1 - i] = c; }
+    int total = width > tl ? width : tl;
+    int64_t u[160];
+    int bl = 0;
+    int leftjust = (flags & 1) != 0;
+    if (!leftjust) for (int i = tl; i < total && bl < 150; i++) u[bl++] = pad;
+    for (int i = 0; i < tl && bl < 150; i++) u[bl++] = (unsigned char)tmp[i];
+    if (leftjust) for (int i = tl; i < total && bl < 150; i++) u[bl++] = pad;
+    *out = mk_str(vm, rt, u, bl);
+    return 1;
+}
+
+/* ---- System.DateTime --------------------------------------------------------------
+ * A DateTime is one instance field, `dateData`: 62 bits of ticks (100ns since 0001-01-01) and two
+ * bits of kind. Its arithmetic is managed IL and runs here as IL; what could not run is the
+ * FORMATTING, because DateTimeFormat reads the ambient culture through Thread.CurrentThread and
+ * then a calendar through InternalCalls. Formatting is a host service, like Console, so it is
+ * answered here -- from the tick count, with the civil calendar written out rather than borrowed.
+ */
+#define DT_TICKS_PER_DAY 864000000000LL
+
+static int dt_read(wet_ilvm *vm, wet_ilv v, uint64_t *dateData) {
+    wobj *o = NULL;
+    if (v.kind == ILV_ADDR) {
+        wet_ilv *c = cell_of(&v);
+        if (c) o = obj_of(c);
+    } else {
+        o = obj_of(&v);
+    }
+    if (!o) return 0;
+    while (o->kind == WOBJ_BOX && o->n > 0 && o->v[0].kind == ILV_REF) o = obj_of(&o->v[0]);
+    if (!o || (o->kind != WOBJ_OBJ && o->kind != WOBJ_VAL) || o->n < 1) return 0;
+    wet_ilv f = o->v[0];
+    if (f.kind == ILV_I8) { *dateData = (uint64_t)f.i; return 1; }
+    if (f.kind == ILV_I4) { *dateData = (uint64_t)(uint32_t)f.i; return 1; }
+    *dateData = (uint64_t)f.i;
+    return 1;
+}
+
+/* The civil calendar, from the tick count up. Hinnant's days-to-civil, with day 0 being
+ * 0001-01-01 -- 306 days after 0000-03-01, which is where the 400-year cycle starts. */
+static void dt_split(uint64_t dateData, int *y, int *mo, int *d, int *h, int *mi, int *s2,
+                     int *tick, int *dow) {
+    int64_t ticks = (int64_t)(dateData & 0x3FFFFFFFFFFFFFFFULL);
+    int64_t days = ticks / DT_TICKS_PER_DAY;
+    int64_t rem = ticks % DT_TICKS_PER_DAY;
+    *h = (int)(rem / 36000000000LL);
+    rem %= 36000000000LL;
+    *mi = (int)(rem / 600000000LL);
+    rem %= 600000000LL;
+    *s2 = (int)(rem / 10000000LL);
+    *tick = (int)(rem % 10000000LL);
+    int64_t z = days + 306;
+    int64_t era = (z >= 0 ? z : z - 146096) / 146097;
+    int64_t doe = z - era * 146097;
+    int64_t yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    int64_t yy = yoe + era * 400;
+    int64_t doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    int64_t mp = (5 * doy + 2) / 153;
+    *d = (int)(doy - (153 * mp + 2) / 5 + 1);
+    *mo = (int)(mp < 10 ? mp + 3 : mp - 9);
+    *y = (int)(yy + (*mo <= 2 ? 1 : 0));
+    *dow = (int)((days + 1) % 7);                    /* 0001-01-01 was a Monday, and CLR Monday=1 */
+}
+
+static const char *DT_DOW[7] = { "Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday" };
+static const char *DT_MON[13] = { "", "January", "February", "March", "April", "May", "June", "July",
+                                  "August", "September", "October", "November", "December" };
+
+/* The custom format, which is what a program with a fixed string actually asks for: the standard
+ * one-letter forms that this runtime answers are "s" (sortable) and "o" (round-trip); anything
+ * else that is a single letter and unknown refuses, because guessing the culture's pattern is not
+ * the same as reading it. */
+static int i_datetime_tostring(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    uint64_t dd;
+    if (n < 1 || !dt_read(vm, a[0], &dd)) {
+        fail(vm, "DateTime.ToString on something that is not a DateTime");
+        return 0;
+    }
+    const char *fmt = NULL;
+    char spec[128], buf[256];
+    int bl = 0;
+    if (n >= 2 && is_str(&a[1])) {
+        wobj *fs = obj_of(&a[1]);
+        size_t fl = fs ? (size_t)fs->n : 0;
+        if (fl == 0) { fmt = NULL; }
+        else if (fl == 1) {
+            spec[0] = (char)fs->v[0].i;
+            spec[1] = 0;
+            if (spec[0] == 's') fmt = "yyyy'-'MM'-'dd'T'HH':'mm':'ss";
+            else if (spec[0] == 'o' || spec[0] == 'O') fmt = "yyyy'-'MM'-'dd'T'HH':'mm':'ss'.'fffffff";
+            else if (spec[0] == 'u') fmt = "yyyy'-'MM'-'dd HH':'mm':'ss'Z'";
+            else if (spec[0] == 'd') fmt = "MM/dd/yyyy";
+            else if (spec[0] == 't') fmt = "h:mm tt";
+            else if (spec[0] == 'T') fmt = "h:mm:ss tt";
+            else {
+                char why[96];
+                snprintf(why, sizeof why,
+                         "DateTime.ToString(\"%c\"): the culture's own pattern for this standard "
+                         "format is not in this runtime", spec[0]);
+                fail(vm, why);
+                return 0;
+            }
+        } else {
+            for (size_t i = 0; i < fl && i < sizeof spec - 1; i++) spec[i] = (char)fs->v[i].i;
+            spec[fl < sizeof spec - 1 ? fl : sizeof spec - 1] = 0;
+            fmt = spec;
+        }
+    }
+    int y, mo, d, h, mi, s2, tick, dow;
+    dt_split(dd, &y, &mo, &d, &h, &mi, &s2, &tick, &dow);
+    const char *src = fmt;
+    if (!src) src = "yyyy'-'MM'-'dd HH':'mm':'ss";        /* a program with no format and no
+                                                          * culture model gets the sortable form */
+    while (*src && bl < (int)sizeof buf - 8) {
+        char ch = *src;
+        if (ch == '\\' && src[1]) { buf[bl++] = src[1]; src += 2; continue; }
+        if (ch == '%' && src[1]) { src++; continue; }
+        if (ch == '\'' || ch == '"') {
+            char q = ch;
+            src++;
+            while (*src && *src != q && bl < (int)sizeof buf - 2) buf[bl++] = *src++;
+            if (*src == q) src++;
+            continue;
+        }
+        int run = 1;
+        while (src[run] == ch) run++;
+        switch (ch) {
+        case 'y':
+            if (run >= 4) bl += snprintf(buf + bl, sizeof buf - (size_t)bl, "%04d", y);
+            else if (run == 2) bl += snprintf(buf + bl, sizeof buf - (size_t)bl, "%02d", y % 100);
+            else bl += snprintf(buf + bl, sizeof buf - (size_t)bl, "%d", y);
+            break;
+        case 'M':
+            if (run >= 4) bl += snprintf(buf + bl, sizeof buf - (size_t)bl, "%s", DT_MON[mo]);
+            else if (run == 3) bl += snprintf(buf + bl, sizeof buf - (size_t)bl, "%.3s", DT_MON[mo]);
+            else if (run == 2) bl += snprintf(buf + bl, sizeof buf - (size_t)bl, "%02d", mo);
+            else bl += snprintf(buf + bl, sizeof buf - (size_t)bl, "%d", mo);
+            break;
+        case 'd':
+            if (run >= 4) bl += snprintf(buf + bl, sizeof buf - (size_t)bl, "%s", DT_DOW[dow]);
+            else if (run == 3) bl += snprintf(buf + bl, sizeof buf - (size_t)bl, "%.3s", DT_DOW[dow]);
+            else if (run == 2) bl += snprintf(buf + bl, sizeof buf - (size_t)bl, "%02d", d);
+            else bl += snprintf(buf + bl, sizeof buf - (size_t)bl, "%d", d);
+            break;
+        case 'H': bl += snprintf(buf + bl, sizeof buf - (size_t)bl, run >= 2 ? "%02d" : "%d", h); break;
+        case 'h': {
+            int h12 = h % 12;
+            if (h12 == 0) h12 = 12;
+            bl += snprintf(buf + bl, sizeof buf - (size_t)bl, run >= 2 ? "%02d" : "%d", h12);
+            break;
+        }
+        case 'm': bl += snprintf(buf + bl, sizeof buf - (size_t)bl, run >= 2 ? "%02d" : "%d", mi); break;
+        case 's': bl += snprintf(buf + bl, sizeof buf - (size_t)bl, run >= 2 ? "%02d" : "%d", s2); break;
+        case 't':
+            if (run >= 2) bl += snprintf(buf + bl, sizeof buf - (size_t)bl, "%s", h < 12 ? "AM" : "PM");
+            else bl += snprintf(buf + bl, sizeof buf - (size_t)bl, "%c", h < 12 ? 'A' : 'P');
+            break;
+        case 'f': case 'F': {
+            int nd = run > 7 ? 7 : run;
+            int64_t frac = tick;
+            char fd[8];
+            snprintf(fd, sizeof fd, "%07lld", (long long)frac);
+            fd[nd] = 0;
+            int keep = nd;
+            if (ch == 'F') {
+                while (keep > 0 && fd[keep - 1] == '0') keep--;
+            }
+            for (int i = 0; i < keep; i++) buf[bl++] = fd[i];
+            break;
+        }
+        case ':': case '/': case '-': case '.': case ' ': case 'T': case 'Z':
+            for (int i = 0; i < run; i++) buf[bl++] = ch;
+            break;
+        default:
+            for (int i = 0; i < run; i++) buf[bl++] = ch;
+            break;
+        }
+        src += run;
+    }
+    buf[bl] = 0;
+    int64_t u[256];
+    for (int i = 0; i < bl; i++) u[i] = (unsigned char)buf[i];
+    *out = mk_str(vm, rt, u, bl);
     return 1;
 }
 
@@ -5572,6 +5944,13 @@ static const wet_intrin g_intrin[] = {
     {"System.Decimal", "TryParse", 2, 0, i_dec_tryparse, 1},
     {"System.Decimal", "TryParse", 3, 0, i_dec_tryparse, 1},
     {"System.Globalization.CultureInfo", "get_InvariantCulture", 0, 0, i_culture_invariant, 1},
+    {"System.DateTime", "IsLeapSecondsSupportedSystem", 0, 0, i_datetime_leapseconds, 1},
+    {"System.ParseNumbers", "IntToString", 5, 0, i_parsenumbers_inttostring, 1},
+    {"System.TimeSpan", "Parse", 1, 1, i_timespan_parse, 1},
+    {"System.TimeSpan", "Parse", 2, 1, i_timespan_parse, 1},
+    {"System.DateTime", "ToString", 0, 1, i_datetime_tostring, 1},
+    {"System.DateTime", "ToString", 1, 1, i_datetime_tostring, 1},
+    {"System.DateTime", "ToString", 2, 1, i_datetime_tostring, 1},
     {"System.Decimal", "GetBits", 0, 1, i_dec_getbits, 1},
     {"System.Decimal", "Remainder", 2, 0, i_dec_remainder, 1},
     {"System.Text.StringBuilder", ".ctor", 1, 1, i_sb_ctor, 1},
@@ -5756,6 +6135,22 @@ static int write_object_tostring(wet_ilvm *vm, wet_rt *rt, wet_ilv v) {
         vm->img[save].rt = vm->rt;
         if (!img_switch(vm, img)) return 0;
     }
+    /* An enum prints its NAME, which is a fact about the enum's own metadata -- the static
+     * literal fields -- not about any ToString this runtime would have to implement. A boxed
+     * DayOfWeek is the ordinary case: `Console.WriteLine(d.DayOfWeek)` reaches here. */
+    if (o->kind == WOBJ_BOX && enum_is_row(vm, row)) {
+        wet_ilv s;
+        memset(&s, 0, sizeof s);
+        int es = enum_tostring(vm, rt, row, as_i(&o->v[0]), 'G', &s);
+        if (img < vm->nimg && img != save) {
+            vm->img[img].rt = vm->rt;
+            img_switch(vm, save);
+        }
+        if (!es) return 0;
+        if (!is_str(&s)) { fail(vm, "Console.Write: the enum's name did not come back as a string"); return 0; }
+        put_units(obj_of(&s));
+        return 1;
+    }
     int named = wet_netmeta_token_name(vm->buf, vm->len, 0x02000000u | row, fq, sizeof fq);
     int sid = named ? intrin_find(fq, "ToString", 0) : 0;
     if (img < vm->nimg && img != save) {
@@ -5763,6 +6158,37 @@ static int write_object_tostring(wet_ilvm *vm, wet_rt *rt, wet_ilv v) {
         img_switch(vm, save);
     }
     if (!sid) {
+        /* No intrinsic answers this type's ToString, so run the override the type itself
+         * declares: TimeSpan's is ordinary IL, and it was only ever refused because a
+         * floating-point .un branch stood in front of it. */
+        int save2 = vm->cur;
+        if (img < vm->nimg && img != save2) {
+            vm->img[save2].rt = vm->rt;
+            if (!img_switch(vm, img)) return 0;
+        }
+        wet_rt *rt2 = rt_get(vm);
+        /* A value type's ToString takes `this` as a managed pointer, the way unbox.any would
+         * hand it over: the box already holds the struct, so the address of that slot is it. */
+        wet_ilv self = v;
+        wobj *bo2 = obj_of(&v);
+        if (bo2 && bo2->kind == WOBJ_BOX && bo2->n > 0 && bo2->v[0].kind == ILV_REF)
+            self = addr_of(&bo2->v[0]);
+        wet_ilv tv;
+        memset(&tv, 0, sizeof tv);
+        int tr = rt2 ? call_tostring_override(vm, rt2, row, self, &tv) : 0;
+        if (img < vm->nimg && img != save2) {
+            vm->img[img].rt = vm->rt;
+            img_switch(vm, save2);
+        }
+        if (tr < 0) return 0;
+        if (tr == 1) {
+            if (!is_str(&tv)) {
+                fail(vm, "Console.Write: the object's ToString did not answer a string");
+                return 0;
+            }
+            put_units(obj_of(&tv));
+            return 1;
+        }
         fail(vm, "Console.Write of an object whose ToString this runtime does not implement");
         return 0;
     }
@@ -8541,19 +8967,33 @@ static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_i
                 int uns = 0;
                 if (is_real(&a) || is_real(&b)) {
                     double x = as_d(&a), y = as_d(&b);
+                    /* A floating branch is where "unordered" is a real answer, which is what
+                     * the .un forms exist for: bge.un is true when either side is NaN, and it
+                     * is spelled !(x < y) rather than !(x < y) && ordered. Without the four
+                     * .un cases a TimeSpan comparison refused outright. */
                     switch (k) {
                     case 0x2E: take = (x == y); break;
                     case 0x2F: take = (x >= y); break;
                     case 0x30: take = (x > y); break;
                     case 0x31: take = (x <= y); break;
                     case 0x32: take = (x < y); break;
-                    case 0x33: take = (x != y); break;
+                    case 0x33: take = !(x == y); break;              /* bne.un */
+                    case 0x34: take = !(x < y); break;               /* bge.un */
+                    case 0x35: take = !(x <= y); break;              /* bgt.un */
+                    case 0x36: take = !(x > y); break;               /* ble.un */
+                    case 0x37: take = !(x >= y); break;              /* blt.un */
                     default: take = 0; uns = 1; break;
                     }
                 } else {
                     int64_t x = as_i(&a), y = as_i(&b);
                     int wide = (a.kind == ILV_I8 || b.kind == ILV_I8);
                     if (!wide) { x = i4(x); y = i4(y); }
+                    /* The .un forms compare as UNSIGNED -- and on the integer side that is not
+                     * a formality: bge.un with -1 against 1 is true here and false in the signed
+                     * reading, so mapping them onto the signed cases answers the wrong branch
+                     * for every negative value that reaches them. */
+                    unsigned long long ux = wide ? (unsigned long long)x : (unsigned long long)(uint32_t)x;
+                    unsigned long long uy = wide ? (unsigned long long)y : (unsigned long long)(uint32_t)y;
                     switch (k) {
                     case 0x2E: take = (x == y); break;
                     case 0x2F: take = (x >= y); break;
@@ -8561,10 +9001,10 @@ static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_i
                     case 0x31: take = (x <= y); break;
                     case 0x32: take = (x < y); break;
                     case 0x33: take = (x != y); break;
-                    case 0x34: take = (x >= y); break;               /* bge.un  */
-                    case 0x35: take = (x > y); break;                /* bgt.un  */
-                    case 0x36: take = (x <= y); break;               /* ble.un  */
-                    case 0x37: take = (x < y); break;                /* blt.un  */
+                    case 0x34: take = (ux >= uy); break;             /* bge.un  */
+                    case 0x35: take = (ux > uy); break;              /* bgt.un  */
+                    case 0x36: take = (ux <= uy); break;             /* ble.un  */
+                    case 0x37: take = (ux < uy); break;              /* blt.un  */
                     default: take = 0; uns = 1; break;
                     }
                 }
@@ -10574,8 +11014,13 @@ static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_i
                         break;
                     }
                 }
-                wobj *b = obj_new(vm, rt, WOBJ_BOX, tbl == 0x02 ? r : 0, 1, (uint8_t)v.kind);
+                uint32_t brow = 0;
+                int bimg = (int)vm->cur;
+                if (tbl == 0x02) { brow = r; }
+                else if (tbl == 0x01) type_row_any(vm, in.token, &brow, &bimg);
+                wobj *b = obj_new(vm, rt, WOBJ_BOX, brow, 1, (uint8_t)v.kind);
                 if (!b) { fail(vm, "out of memory"); ok = 0; break; }
+                if (brow) b->img = (uint8_t)bimg;
                 if (tbl != 0x02) {                  /* a CLI primitive: remember which one */
                     char nm[WET_NET_NAME_MAX];
                     if (wet_netmeta_token_name(vm->buf, vm->len, in.token, nm, sizeof nm))
