@@ -41,6 +41,7 @@ static int implemented(uint8_t prefix, uint8_t op) {
         case 0x01: case 0x02: case 0x03: case 0x04: case 0x05:
         case 0x09: case 0x0C: case 0x0E: case 0x0A: case 0x0D:   /* ldarga/ldloca */
         case 0x12: case 0x13: case 0x14:      /* unaligned. volatile. tail. -- markers */
+        case 0x1E:                            /* readonly. -- marker */
         case 0x1A:                            /* rethrow */
             return 1;
         default: return 0;

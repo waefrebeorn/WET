@@ -1308,6 +1308,10 @@ static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_i
                          if (!o) { fail(vm, "initobj on a null reference"); ok = 0; break; }
                          for (int i = 0; i < o->n; i++) { o->v[i].kind = ILV_I4; o->v[i].i = 0; o->v[i].d = 0; }
                          break; }
+            case 0x1E:                                                        /* readonly. */
+                /* A marker: it constrains what the JIT may do with a byref, not what the
+                 * value is, so a byte-copying interpreter has nothing to enforce. */
+                break;
             case 0x12: case 0x13:                                             /* unaligned. volatile. */
                 /* Markers with no effect in a single-threaded interpreter: `unaligned.` is a
                  * hint to the JIT, and `volatile.` constrains memory ordering that one
