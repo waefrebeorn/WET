@@ -2011,6 +2011,73 @@ static int prim_of_name(const char *nm) {
     return PRI_NONE;
 }
 
+/* The PRI_* of a CLI element type, for the places that know a type only as the element byte a
+ * signature or a generic binding carries (0x08 int32 ... 0x0D float64). 0 = not a primitive. */
+static int pri_of_elem(uint8_t e) {
+    switch (e) {
+        case 0x02: return PRI_BOOL;
+        case 0x03: return PRI_CHAR;
+        case 0x04: return PRI_I1;
+        case 0x05: return PRI_U1;
+        case 0x06: return PRI_I2;
+        case 0x07: return PRI_U2;
+        case 0x08: return PRI_I4;
+        case 0x09: return PRI_U4;
+        case 0x0A: return PRI_I8;
+        case 0x0B: return PRI_U8;
+        case 0x0C: return PRI_R4;
+        case 0x0D: return PRI_R8;
+        default: return 0;
+    }
+}
+
+/* A boxed primitive's own GetHashCode, which the CLR reaches virtually as Int32::GetHashCode ->
+ * `return m_value`. Only two families are not the raw number: Int64/UInt64 are low^high, and
+ * Single/Double are the bit pattern with zero folded to zero. */
+static int prim_hash(int pri, const wet_ilv *v, int32_t *out) {
+    int64_t i = as_i(v);
+    switch (pri) {
+        case PRI_BOOL: *out = i ? 1 : 0; return 1;
+        case PRI_CHAR: case PRI_I1: case PRI_U1: case PRI_I2: case PRI_U2:
+        case PRI_I4: case PRI_U4: *out = (int32_t)i; return 1;
+        case PRI_I8: case PRI_U8: {
+            uint64_t u = (uint64_t)i;
+            *out = (int32_t)(u ^ (u >> 32));
+            return 1;
+        }
+        case PRI_R4: {
+            float f = (float)as_d(v);
+            uint32_t bits = 0;
+            memcpy(&bits, &f, sizeof bits);
+            *out = (f == 0.0f) ? 0 : (int32_t)bits;
+            return 1;
+        }
+        case PRI_R8: {
+            double d = as_d(v);
+            uint64_t bits = 0;
+            memcpy(&bits, &d, sizeof bits);
+            *out = (bits == 0) ? 0 : (int32_t)(bits ^ (bits >> 32));
+            return 1;
+        }
+        default: return 0;
+    }
+}
+
+/* The same equality the primitive's own Equals(object) applies: same primitive and the same
+ * value, where the two floating kinds call NaN equal to itself (as the BCL does) and do not fold
+ * -0.0 onto 0.0 for equality even though they fold it for the hash -- the BCL's own asymmetry. */
+static int prim_equal(int pri, const wet_ilv *a, const wet_ilv *b) {
+    if (pri == PRI_R4) {
+        float x = (float)as_d(a), y = (float)as_d(b);
+        return x == y || (x != x && y != y);
+    }
+    if (pri == PRI_R8) {
+        double x = as_d(a), y = as_d(b);
+        return x == y || (x != x && y != y);
+    }
+    return as_i(a) == as_i(b);
+}
+
 /* Decimal (or True/False, or one code unit) for a boxed primitive. 0 = refused, with the
  * reason in vm->error. */
 static int fmt_prim(wet_ilvm *vm, wet_rt *rt, int pri, wet_ilv v, wet_ilv *out) {
@@ -2348,13 +2415,65 @@ static int i_str_compareordinal(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet
  *
  * mscorlib builds its comparer by reflection: CreateComparer asks whether `IComparable<T>` is
  * assignable and then MakeGenericType + Activator.CreateInstance. That machinery is not modelled
- * here, so the getter fell through to ObjectComparer, whose Compare reaches
- * `System.Collections.Comparer.Default` and then `Thread.CurrentThread.CurrentCulture` -- a culture
- * lookup to compare two ints, which refused every `List<int>.Sort()`. The contract for a primitive
- * is exact and culture-free (int.CompareTo is the numeric order), so answering it directly is not
- * an approximation. Anything else -- a user type, a struct with its own IComparable -- still
- * refuses at this getter instead of being given a comparer that would compare wrongly.
+ * here. The contract for a primitive is exact and culture-free (int.CompareTo is the numeric
+ * order), so answering it directly is not an approximation.
  */
+/* The name behind a type token (0xFF = a primitive, 0x02 = a TypeDef row in this image), for
+ * messages that have to say which type refused. A token this runtime cannot name renders empty and
+ * the caller says "the element type" rather than a row number alone. */
+static void type_token_name(wet_rt *rt, uint32_t tok, char *out, size_t cap) {
+    out[0] = 0;
+    if ((tok >> 24) == 0xFFu) {
+        switch (tok & 0xFFu) {
+            case 0x08: snprintf(out, cap, "int32"); break;
+            case 0x0A: snprintf(out, cap, "int64"); break;
+            case 0x0B: snprintf(out, cap, "native int"); break;
+            case 0x0E: snprintf(out, cap, "System.String"); break;
+            default: snprintf(out, cap, "primitive 0x%02X", tok & 0xFFu); break;
+        }
+        return;
+    }
+    if ((tok >> 24) == 0x02u) {
+        uint32_t row = tok & 0x00FFFFFFu;
+        if (row >= 1 && row <= rt->ntypes) {
+            const wet_netmeta_type *td = &rt->types[row - 1];
+            if (td->ns[0]) snprintf(out, cap, "%s.%s", td->ns, td->name);
+            else snprintf(out, cap, "%s", td->name);
+        }
+    }
+}
+
+/* Comparer<T>.Default: a CACHED SINGLETON per type argument, and only a primitive's order is
+ * actually implemented.
+ *
+ * Identity is the contract mscorlib itself relies on. Array.Sort(T[], int, int, IComparer<T>)
+ * compares the comparer it was handed against `Comparer<T>.Default` BY REFERENCE
+ * (`if (comparer == null || comparer == Comparer<T>.Default)`) before it sorts anything, so a
+ * getter that refused made `List<string>.Sort(StringComparer.Ordinal)` die on a culture lookup it
+ * was never going to use -- the sort had an exact comparer and the getter only had to hand back a
+ * distinct object. So the getter now always answers, and Compare is the one that refuses, naming
+ * the type: the CLR's own GenericComparer.Compare reaches String.CompareTo ->
+ * Thread.CurrentThread.CurrentCulture for a string, and `IComparable<T>.CompareTo` through
+ * reflection-built machinery for anything else.
+ */
+static struct { uint32_t tok; wobj *o; } g_defcmp[16];
+static int g_ndefcmp;
+
+static wobj *default_comparer(wet_ilvm *vm, wet_rt *rt, uint32_t tok, int pri) {
+    for (int k = 0; k < g_ndefcmp; k++)
+        if (g_defcmp[k].tok == tok) return g_defcmp[k].o;
+    /* ek = 1 marks the deferred singleton: Compare refuses, identity does not. */
+    wobj *c = obj_new(vm, rt, WOBJ_CMP, 0, 1, pri ? 0 : 1);
+    if (!c) { fail(vm, "out of memory"); return NULL; }
+    c->pri = (uint8_t)pri;
+    memset(&c->v[0], 0, sizeof c->v[0]);
+    c->v[0].kind = ILV_I4;
+    c->v[0].i = (int64_t)tok;
+    if (pri == 0) c->ek = 1;
+    if (g_ndefcmp < 16) { g_defcmp[g_ndefcmp].tok = tok; g_defcmp[g_ndefcmp].o = c; g_ndefcmp++; }
+    return c;
+}
+
 static int i_comparer_default(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     (void)a;
     if (n != 0) { fail(vm, "Comparer<T>.Default takes no arguments"); return 0; }
@@ -2364,54 +2483,19 @@ static int i_comparer_default(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_i
         return 0;
     }
     uint32_t tok = vm->targ[vm->ntarg - 1].t[0];
-    if ((tok >> 24) != 0xFFu) {
-        char tn[2 * WET_NET_NAME_MAX];
-        tn[0] = 0;
-        if ((tok >> 24) == 0x02u) {
-            uint32_t row = tok & 0x00FFFFFFu;
-            if (row >= 1 && row <= rt->ntypes) {
-                const wet_netmeta_type *td = &rt->types[row - 1];
-                if (td->ns[0]) snprintf(tn, sizeof tn, "%s.%s", td->ns, td->name);
-                else snprintf(tn, sizeof tn, "%s", td->name);
-            }
-        }
-        char m[420];
-        if (!strcmp(tn, "System.String"))
-            snprintf(m, sizeof m,
-                     "Comparer<string>.Default compares with String.CompareTo, which asks "
-                     "Thread.CurrentThread.CurrentCulture -- a culture this runtime does not have, so "
-                     "the comparer refuses instead of comparing in some other order. Pass "
-                     "StringComparer.Ordinal, whose contract is exact and culture-free");
-        else
-            snprintf(m, sizeof m,
-                     "Comparer<T>.Default: '%s' is not a primitive this runtime compares (token "
-                     "0x%08X); mscorlib builds that comparer by reflection, which is not modelled, so "
-                     "the call refuses rather than return a comparer that would compare wrongly",
-                     tn[0] ? tn : "the element type", tok);
-        fail(vm, m);
-        return 0;
-    }
     int pri = 0;
-    switch (tok & 0xFFu) {
-        case 0x08: pri = 1; break;   /* int32  */
-        case 0x0A: pri = 2; break;   /* int64  */
-        case 0x0B: pri = 3; break;   /* native int */
-        case 0x0E:   /* string: `Comparer<string>.Default` is culture-sensitive, not primitive */
-            fail(vm, "Comparer<string>.Default compares with String.CompareTo, which asks "
-                     "Thread.CurrentThread.CurrentCulture -- a culture this runtime does not have, so "
-                     "the comparer refuses instead of comparing in some other order. Pass "
-                     "StringComparer.Ordinal, whose contract is exact and culture-free");
-            return 0;
-        default:
-            fail(vm, "Comparer<T>.Default: this primitive has no comparer here (only int32, int64 and "
-                     "native int), so the call refuses instead of inventing an order");
-            return 0;
+    if ((tok >> 24) == 0xFFu) {
+        switch (tok & 0xFFu) {
+            case 0x08: pri = 1; break;   /* int32  */
+            case 0x0A: pri = 2; break;   /* int64  */
+            case 0x0B: pri = 3; break;   /* native int */
+            default: break;              /* string and the rest: singleton, Compare refuses */
+        }
     }
-    wobj *c = obj_new(vm, rt, WOBJ_CMP, 0, 0, 0);
-    if (!c) { fail(vm, "out of memory"); return 0; }
-    c->pri = (uint8_t)pri;
+    wobj *c = default_comparer(vm, rt, tok, pri);
+    if (!c) return 0;
     *out = ref_of(c);
-    if (getenv("WET_TRACE")) fprintf(stderr, "[comparer] default pri=%d\n", pri);
+    if (getenv("WET_TRACE")) fprintf(stderr, "[comparer] default tok=0x%08X pri=%d\n", tok, pri);
     return 1;
 }
 
@@ -2830,13 +2914,40 @@ static int method_on_row_in_image(wet_ilvm *vm, int idx, uint32_t tyrow, const c
     return found;
 }
 
-/* The name of a parameter type without its generic arguments: `IComparer<!0>` -> `IComparer`.
- * Two overloads of one arity differ by exactly this, and a call site that names the type through a
- * generic instantiation has no other way to say which one it meant. */
-static int type_base_eq(const char *a, const char *b) {
-    if (strchr(a, '#') || strchr(b, '#')) return -1;   /* a per-image row: nothing to compare here */
-    size_t ia = strcspn(a, "<"), ib = strcspn(b, "<");
-    return ia == ib && !strncmp(a, b, ia);
+/* The TYPE NAME behind a rendered generic instantiation: `class#1233<!0>` is a TypeRef row (or a
+ * TypeDef row) in the image being read, and that row is what has a name. Two overloads of one arity
+ * differ only in this -- `List<T>.Sort(IComparer<T>)` vs `Sort(Comparison<T>)` -- and a call site
+ * that names the type through an instantiation has nothing else to say which one it meant.
+ *
+ * The row is per-image, so this must be called while the image it belongs to is current. Rendering
+ * without the table tag means a TypeDef row is tried when the TypeRef lookup finds nothing; a row
+ * that resolves to neither is reported as unknown and nothing is filtered on it. */
+static int gen_param_type_name(wet_ilvm *vm, const char *rendered, char *out, size_t cap) {
+    out[0] = 0;
+    const char *h = strchr(rendered, '#');
+    if (!h) {
+        /* a plain name (`class ref#6` is not plain, but a primitive is): nothing to resolve */
+        return 0;
+    }
+    if (!h[1] || h[1] < '0' || h[1] > '9') return 0;
+    uint32_t row = (uint32_t)strtoul(h + 1, NULL, 10);
+    if (!row) return 0;
+    char tns[WET_NET_NAME_MAX], tnm[WET_NET_NAME_MAX];
+    if (wet_netmeta_typeref_name(vm->buf, vm->len, row, tns, sizeof tns, tnm, sizeof tnm)) {
+        if (tns[0]) snprintf(out, cap, "%s.%s", tns, tnm);
+        else snprintf(out, cap, "%s", tnm);
+        return 1;
+    }
+    wet_rt *rt2 = rt_get(vm);
+    if (rt2 && row <= rt2->ntypes) {
+        const wet_netmeta_type *td = &rt2->types[row - 1];
+        if (td->name[0]) {
+            if (td->ns[0]) snprintf(out, cap, "%s.%s", td->ns, td->name);
+            else snprintf(out, cap, "%s", td->name);
+            return 1;
+        }
+    }
+    return 0;
 }
 
 /* A method on a type in image `idx` by name and PARAMETER COUNT only. This exists for generic
@@ -2874,13 +2985,14 @@ static int find_loose_in_image(wet_ilvm *vm, int idx, const char *ns, const char
                 /* One parameter, two overloads: the parameter TYPE decides, when the call site
                  * states it. `List<T>.Sort(IComparer<T>)` and `Sort(Comparison<T>)` are the case
                  * that matters -- both take one argument and both are reached through `List<T>`. */
-                if (getenv("WET_TRACE") && nparams >= 1)
-                    fprintf(stderr, "[loose] %s param0='%.70s' call='%.70s' eq=%d\n", mname,
-                            sg.params[0], p0 ? p0 : "(none)",
-                            p0 ? type_base_eq(sg.params[0], p0) : -1);
-                if (p0 && p0[0] && nparams >= 1 && sg.params[0][0] &&
-                    type_base_eq(sg.params[0], p0) == 0)
-                    continue;
+                if (p0 && p0[0] && nparams >= 1 && sg.params[0][0]) {
+                    char cand[2 * WET_NET_NAME_MAX];
+                    int known = gen_param_type_name(vm, sg.params[0], cand, sizeof cand);
+                    if (getenv("WET_TRACE"))
+                        fprintf(stderr, "[loose] %s param0='%.60s' -> '%.60s' call='%.60s'\n",
+                                mname, sg.params[0], known ? cand : "(unresolved)", p0);
+                    if (known && strcmp(cand, p0)) continue;
+                }
                 if (!ms[k].rva) {
                     if (why && whycap)
                         snprintf(why, whycap, "%s%s%s.%s is declared native (InternalCall/abstract) "
@@ -3530,8 +3642,13 @@ static int resolve_call(wet_ilvm *vm, wet_rt *rt, uint32_t token, call_t *out) {
                             /* Fall back to name + parameter count, which is what a method whose
                              * signature mentions `!0` needs. Unique candidate only. */
                             gwhy[0] = 0;
+                            char p0name[2 * WET_NET_NAME_MAX];
+                            p0name[0] = 0;
+                            if (out->sig.nparams >= 1 && out->sig.params[0][0])
+                                (void)gen_param_type_name(vm, out->sig.params[0], p0name,
+                                                          sizeof p0name);
                             if (find_loose_in_image(vm, k, gns, gnm, nm, (int)out->sig.nparams,
-                                                    out->sig.nparams ? out->sig.params[0] : NULL,
+                                                    p0name[0] ? p0name : NULL,
                                                     &gowner, &grow2, gwhy, sizeof gwhy)) {
                                 out->owner = gowner;
                                 out->row = grow2;
@@ -3699,6 +3816,17 @@ static int dispatch_once(wet_ilvm *vm, wet_rt *rt, const call_t *c, uint32_t rty
             wet_sig_method sg;
             if (!wet_netmeta_blob(vm->buf, vm->len, ms[k].sig_idx, &blob, &blen) ||
                 !wet_sig_parse_method(blob, blen, &sg)) continue;
+            /* The resolver already chose a row for this call -- it is the only place that can,
+             * because two overloads of one arity differ by a parameter type whose signature
+             * strings are per-image rows. A row the caller named wins over name+arity guessing. */
+            if (c->row && ms[k].row == c->row) {
+                if (!ms[k].rva) {
+                    fail(vm, "dispatch found the method but it has no IL body (abstract or native)");
+                    return 0;
+                }
+                *row = ms[k].row;
+                return 1;
+            }
             /* An exact signature match first. A generic type's instantiated call-site
              * signature spells the type argument (int32) where the MethodDef spells the
              * generic parameter (!0), so the same name and arity is accepted as a second
@@ -3829,7 +3957,39 @@ static int dispatch_method(wet_ilvm *vm, wet_rt *rt, const call_t *c, uint32_t r
             }
         }
     }
-    fail(vm, "dispatch: no method with this name and arity on the runtime type chain");
+    {
+        /* Name what the reader needs: the receiver's type, the method, and how many candidates of
+         * that name and arity it declares. A bare "no method" hid that `List<T>` declares
+         * `Sort(IComparer<T>)` and `Sort(Comparison<T>)` both with one parameter, which is an
+         * overload the CALL SITE has to choose, not something dispatch can decide. */
+        char tm[2 * WET_NET_NAME_MAX];
+        int nc = 0;
+        tm[0] = 0;
+        if (rtype >= 1 && rtype <= rt->ntypes) {
+            const wet_netmeta_type *td = &rt->types[rtype - 1];
+            if (td->ns[0]) snprintf(tm, sizeof tm, "%s.%s", td->ns, td->name);
+            else snprintf(tm, sizeof tm, "%s", td->name);
+            wet_netmeta_method ms2[256];
+            int nm2 = wet_netmeta_methods(vm->buf, vm->len, td, ms2, 256);
+            for (int k2 = 0; k2 < nm2; k2++) {
+                if (strcmp(ms2[k2].name, c->name)) continue;
+                const uint8_t *b2 = NULL;
+                size_t n2 = 0;
+                wet_sig_method s2;
+                if (!wet_netmeta_blob(vm->buf, vm->len, ms2[k2].sig_idx, &b2, &n2) ||
+                    !wet_sig_parse_method(b2, n2, &s2))
+                    continue;
+                if ((int)s2.nparams == (int)c->sig.nparams) nc++;
+            }
+        }
+        char msg[640];
+        snprintf(msg, sizeof msg,
+                 "dispatch: '%s' with %d argument(s) has no body on the runtime type chain; type "
+                 "'%s' declares %d method(s) of that name and arity, so the overload had to be "
+                 "chosen at the call site and was not",
+                 c->name, (int)c->sig.nparams, tm[0] ? tm : "?", nc);
+        fail(vm, msg);
+    }
     return 0;
 }
 
@@ -4668,6 +4828,10 @@ static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_i
                      * method, not about a method the constrained type declares itself. */
                     uint32_t c_xrow = 0;
                     int c_ximg = -1;
+                    /* A primitive TYPE ARGUMENT (the binding names it as 0xFF|element-type) is a
+                     * value type whose layout this runtime knows exactly, so a constrained call on
+                     * it boxes instead of refusing. 0 = no primitive is named here. */
+                    int cprim = 0;
                     /* `constrained. !!T` names its type through a TypeSpec whose signature is
                      * ELEMENT_TYPE_MVAR: there is no TypeDef row in the token, so the row has to
                      * come from the generic binding the caller pushed. Without this the prefix
@@ -4728,30 +4892,67 @@ static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_i
                                 break;
                             }
                         } else if (tb[0] == 0x13) {
-                            /* A TYPE parameter (`!0`) inside a generic TYPE. The instantiation
-                             * of the enclosing type is not tracked here -- Box<int> and
-                             * Box<string> objects carry the same TypeDef row -- so the only
-                             * honest evidence is what the field cell holds. A reference there
-                             * makes the prefix a no-op (deref and dispatch normally); a value
-                             * makes it "the address is this", which needs a box this model
-                             * cannot name, so it refuses instead of guessing. */
-                            wet_ilv *cell = (f.sp >= 1) ? cell_of(&f.st[f.sp - 1]) : NULL;
+                            /* A TYPE parameter (`!0`) inside a generic TYPE. The instantiation of
+                             * the enclosing type is in flight when the method was entered through
+                             * the call that named it (`targ_push`), and `typeof(TKey)` already reads
+                             * it that way -- so ask it for the argument rather than guess from the
+                             * value. Dictionary<int,string> reaches
+                             * `constrained. !0 callvirt object::GetHashCode` from
+                             * EqualityComparer<TKey>, and the answer settles whether the prefix is a
+                             * no-op (a reference argument), a box over a known primitive layout, or
+                             * a call into a value type's own method (a TypeDef row). */
+                            size_t voff = 0;
+                            int8_t vimg = (int8_t)vm->cur;
+                            uint32_t vtok = decode_type_arg(vm, tb, tbn, &voff, &vimg);
+                            /* The RECEIVER, not the top of the stack: callvirt pushes the
+                             * receiver first and its arguments after, so `x.Equals(y)` on a
+                             * constrained value looks at sp-2, and reading sp-1 found the argument
+                             * and reported a missing managed pointer. */
+                            int npr = (int)c.sig.nparams;
+                            wet_ilv *rslot = (f.sp >= npr + 1) ? &f.st[f.sp - npr - 1] : NULL;
+                            wet_ilv *cell = rslot ? cell_of(rslot) : NULL;
                             if (!cell) {
                                 fail(vm, "constrained. !0 without a managed pointer on the stack");
                                 ok = 0;
                                 break;
                             }
-                            if (cell->kind != ILV_REF && cell->kind != ILV_VOID) {
-                                fail(vm, "constrained. !0 holds a value type at runtime: a box for "
-                                         "a type parameter has no layout this interpreter can name");
+                            if ((vtok >> 24) == 0xFFu) {
+                                uint8_t pe = (uint8_t)(vtok & 0xFF);
+                                if (pe == 0x0E || pe == 0x1C || pe == 0x18 || pe == 0x19) {
+                                    *rslot = *cell;               /* a reference: the prefix is a no-op */
+                                    crow = 0;
+                                } else if ((cprim = pri_of_elem(pe)) != 0) {
+                                    crow = 0;                     /* boxed below, layout is exact */
+                                } else if (cell->kind == ILV_REF || cell->kind == ILV_VOID) {
+                                    *rslot = *cell;               /* no binding: the value decides */
+                                    crow = 0;
+                                } else {
+                                    fail(vm, "constrained. !0 holds a value type at runtime: a box for "
+                                             "a type parameter has no layout this interpreter can name");
+                                    ok = 0;
+                                    break;
+                                }
+                            } else if ((vtok >> 24) == 0x02u) {
+                                if ((int)vimg == vm->cur) crow = vtok & 0xFFFFFFu;
+                                else {
+                                    fail(vm, "constrained. !0 names a value type in another image, "
+                                             "whose method row this interpreter does not follow");
+                                    ok = 0;
+                                    break;
+                                }
+                            } else if (cell->kind == ILV_REF || cell->kind == ILV_VOID) {
+                                *rslot = *cell;                   /* no instantiation in flight */
+                                crow = 0;
+                            } else {
+                                fail(vm, "constrained. !0 holds a value type at runtime and no "
+                                         "instantiation is in flight to name its layout");
                                 ok = 0;
                                 break;
                             }
-                            f.st[f.sp - 1] = *cell;           /* reference type: prefix is a no-op */
                             if (getenv("WET_TRACE"))
-                                fprintf(stderr, "[constrained] !%d is a reference here off=%u\n",
-                                        (tbn >= 2) ? tb[1] : 0, (unsigned)pc);
-                            crow = 0;
+                                fprintf(stderr, "[constrained] !%d tok=0x%08X crow=%u cprim=%d "
+                                        "off=%u\n",
+                                        (tbn >= 2) ? tb[1] : 0, vtok, crow, cprim, (unsigned)pc);
                         } else {
                         uint32_t midx = (tbn >= 2) ? tb[1] : 0;   /* compressed; < 128 in practice */
                         if (vm->ngbind <= 0 || (int)midx >= vm->gbind[vm->ngbind - 1].n) {
@@ -4763,14 +4964,18 @@ static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_i
                         if ((btok >> 24) == 0x02) crow = btok & 0xFFFFFFu;
                         else if ((btok >> 24) == 0xFF) {
                             /* a primitive argument: string/object are reference types and the
-                             * prefix is a no-op (crow stays 0); a primitive VALUE type would
-                             * need a box with no TypeDef row to name */
+                             * prefix is a no-op (crow stays 0); a primitive VALUE type is boxed
+                             * with the layout its element type names -- `GH<int>(7)`'s
+                             * `v.GetHashCode()` is exactly that call. */
                             uint8_t pe = (uint8_t)(btok & 0xFF);
                             if (pe != 0x0E && pe != 0x1C && pe != 0x18 && pe != 0x19) {
-                                fail(vm, "constrained. over a primitive value type: this "
-                                         "interpreter has no box layout for it");
-                                ok = 0;
-                                break;
+                                cprim = pri_of_elem(pe);
+                                if (!cprim) {
+                                    fail(vm, "constrained. over a primitive value type: this "
+                                             "interpreter has no box layout for it");
+                                    ok = 0;
+                                    break;
+                                }
                             }
                         } else {
                             /* The binding names neither a TypeDef of this image nor a primitive
@@ -4845,7 +5050,7 @@ static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_i
                      * that box and let the normal callvirt path run -- its intrinsic dispatch
                      * for Object::ToString then sees a box whose type is T, which is exactly
                      * what the CLR prints. */
-                    if (crow) {
+                    if (crow || cprim) {
                         int npb = (int)c.sig.nparams;
                         if (f.sp < npb + 1) { fail(vm, "constrained. box: stack underflow"); ok = 0; break; }
                         wet_ilv recv = f.st[f.sp - npb - 1];
@@ -4861,11 +5066,7 @@ static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_i
                             inner = *cellp;
                         }
                         wobj *box = obj_new(vm, rt, WOBJ_BOX, crow, 1, (uint8_t)inner.kind);
-                        if (box && !crow && constrained_tok) {
-                            char nm[WET_NET_NAME_MAX];
-                            if (wet_netmeta_token_name(vm->buf, vm->len, constrained_tok, nm, sizeof nm))
-                                box->pri = (uint8_t)prim_of_name(nm);
-                        }
+                        if (box && cprim) box->pri = (uint8_t)cprim;   /* a primitive: no TypeDef row */
                         if (!box) { fail(vm, "out of memory"); ok = 0; break; }
                         box->v[0] = copy_val(vm, rt, inner);
                         f.st[f.sp - npb - 1] = ref_of(box);
@@ -4920,6 +5121,32 @@ static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_i
                 }
                 /* A comparer this runtime provides: Compare(x, y) is the ordinal comparison, and
                  * nothing else is claimed for it. */
+                if (o->kind == WOBJ_CMP && o->ek == 1 && !o->pri) {
+                    /* Comparer<T>.Default's singleton: identity (what mscorlib compares) is exact,
+                     * the order is not, so the refusal belongs here, on the call that would need
+                     * one, and it names the type the getter was asked about. */
+                    char tn[2 * WET_NET_NAME_MAX], dm[640];
+                    type_token_name(rt, (uint32_t)o->v[0].i, tn, sizeof tn);
+                    if (!strcmp(tn, "System.String"))
+                        snprintf(dm, sizeof dm,
+                                 "Comparer<string>.Default.%.60s compares with String.CompareTo, "
+                                 "which asks Thread.CurrentThread.CurrentCulture -- a culture this "
+                                 "runtime does not have, so the comparer refuses instead of comparing "
+                                 "in some other order. Pass StringComparer.Ordinal, whose contract is "
+                                 "exact and culture-free",
+                                 c.name ? c.name : "Compare");
+                    else
+                        snprintf(dm, sizeof dm,
+                                 "Comparer<T>.Default for '%s' (token 0x%08X): its %.60s is "
+                                 "mscorlib's reflection-built GenericComparer, which calls "
+                                 "IComparable<T>.CompareTo on the value -- not modelled here, so the "
+                                 "call refuses rather than order by something else",
+                                 tn[0] ? tn : "the element type",
+                                 (unsigned)(uint32_t)o->v[0].i, c.name ? c.name : "Compare");
+                    fail(vm, dm);
+                    ok = 0;
+                    break;
+                }
                 if (o->kind == WOBJ_CMP && o->pri) {
                     /* A primitive comparer: the order is int.CompareTo's, which returns the SIGN. */
                     if (np == 2 && strstr(c.name, "Compare")) {
@@ -5050,6 +5277,35 @@ static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_i
                     }
                     if (strcmp(c.sig.ret, "void")) f.st[f.sp++] = rv;
                     break;
+                }
+                /* A boxed primitive answers as its VALUE. The CLR resolves `object o = 5;
+                 * o.GetHashCode()` virtually to Int32::GetHashCode -> `return m_value`, and
+                 * `o.Equals(other)` to Int32::Equals -> `obj is int && m_value == (int)obj`. A box
+                 * made by `box int32` or by a constrained call has no TypeDef row (the token was a
+                 * primitive), so before this it fell to the STRING branch below and answered with
+                 * String's FNV hash over the box's own slots -- a wrong number, not a refusal. */
+                if (o->kind == WOBJ_BOX && o->pri && !o->type_row) {
+                    if (np == 0 && !strcmp(c.name, "GetHashCode")) {
+                        int32_t h = 0;
+                        if (!prim_hash(o->pri, &o->v[0], &h)) {
+                            fail(vm, "a boxed primitive has no GetHashCode here");
+                            ok = 0;
+                            break;
+                        }
+                        f.sp -= np + 1;
+                        push_i4(&f, h);
+                        break;
+                    }
+                    if (np == 1 && !strcmp(c.name, "Equals")) {
+                        wet_ilv other = f.st[f.sp - 1];
+                        wobj *bo = obj_of(&other);
+                        int eq = 0;
+                        if (bo && bo->kind == WOBJ_BOX && bo->pri == o->pri && !bo->type_row)
+                            eq = prim_equal(o->pri, &o->v[0], &bo->v[0]);
+                        f.sp -= np + 1;
+                        push_i4(&f, eq ? 1 : 0);
+                        break;
+                    }
                 }
                 if (!o->type_row || o->kind == WOBJ_STR) {
                     /* A string's runtime type is String, so its overrides are what `callvirt` on a
@@ -5475,6 +5731,14 @@ static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_i
                  * whatever type it DESCRIBES. Without this, mscorlib's own
                  * `(RuntimeType)typeof(TKey)` inside EqualityComparer.CreateComparer raised an
                  * InvalidCastException on a token that was exactly the right object. */
+                /* The comparer this runtime hands out has no TypeDef row of its own, but its
+                 * identity is exactly the interfaces it implements: IComparer, IComparer<T>,
+                 * IEqualityComparer<T>, and the Comparer<T> base. Without this a `(IComparer<T>)`
+                 * cast -- or the `comparer == null` test after it in mscorlib's List.Sort -- saw
+                 * null, so the sort fell back to Comparer<T>.Default and asked for a culture. */
+                if (o && !fits && o->kind == WOBJ_CMP && r && r <= rt->ntypes &&
+                    strstr(rt->types[r - 1].name, "Comparer"))
+                    fits = 1;
                 if (o && o->ek == 0xFF && !fits && r && r <= rt->ntypes) {
                     const char *cn = rt->types[r - 1].name;
                     if (!strcmp(cn, "RuntimeType") || !strcmp(cn, "Type") ||
@@ -5502,6 +5766,19 @@ static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_i
                     char nm[WET_NET_NAME_MAX];
                     if (wet_netmeta_token_name(vm->buf, vm->len, in.token, nm, sizeof nm))
                         b->pri = (uint8_t)prim_of_name(nm);
+                    /* `box !!T` names no primitive itself: the TypeSpec is a generic parameter and
+                     * the binding in flight says which primitive is inside. Without this a boxed
+                     * argument carried pri 0, so `3.Equals(3)` compared a typed box against an
+                     * untyped one and answered False. */
+                    else if (tbl == 0x1B) {
+                        const uint8_t *tb2 = NULL;
+                        size_t tbn2 = 0, o2 = 0;
+                        int8_t im2 = (int8_t)vm->cur;
+                        if (wet_netmeta_typespec_blob(vm->buf, vm->len, r, &tb2, &tbn2) && tbn2 > 0) {
+                            uint32_t t2 = decode_type_arg(vm, tb2, tbn2, &o2, &im2);
+                            if ((t2 >> 24) == 0xFFu) b->pri = (uint8_t)pri_of_elem((uint8_t)(t2 & 0xFF));
+                        }
+                    }
                 }
                 b->v[0] = copy_val(vm, rt, v);      /* a boxed struct is isolated from its source */
                 f.st[f.sp++] = ref_of(b);
