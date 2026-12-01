@@ -88,3 +88,40 @@ Sense B (CLR/BCL) is a separate project, not a WET milestone: metadata tables,
 CIL, a VES and a BCL subset. Nothing in the current tree is a step toward it
 except the C11 substrate itself, and pretending otherwise would make the
 roadmap unfalsifiable.
+
+## Sense B, first slice: an ECMA-335 metadata reader that agrees with the CLR
+
+`wet_netmeta.c` (reader) and `hosted/wet_netmeta_test.c` (gate) parse a managed PE end to
+end: DOS header -> PE -> CLI header -> metadata root -> `#~` table stream -> `#Strings` ->
+TypeDef (0x02) and MethodDef (0x06) rows. No execution, no allocation of the caller's.
+
+Measured on `C:\Windows\Microsoft.NET\Framework64\v4.0.30319\mscorlib.dll`
+(Windows 11, gcc 16.1.0, 2026-11-30), `make test`:
+
+    assembly=mscorlib types=3356 methods=29257 typerefs=0 fields=14718 params=38810
+    streams=5 tables=31 strings=436240 bytes blob=286012 bytes corflags=0x00000009
+    === wet_netmeta: 18 pass, 0 fail ===
+
+Oracle: the CLR itself. `[Reflection.Assembly]::LoadFrom(...).GetTypes().Count` reports
+**3354** types for the same file. The three-way reconciliation is exact and every
+difference has a named cause:
+
+| ours | CLR | cause |
+|---|---|---|
+| 3356 TypeDef rows | 3354 types | `+1` for `<Module>` (reflection omits it) and `+1` for `System.Runtime.Remoting.Proxies.__TransparentProxy`, which reflection does not surface |
+
+Method counts agree once the CLR's own exclusions are accounted for: 29,257 MethodDef rows
+against 25,443 `GetMethods(...)` results, the 3,814 difference being `.ctor`/`.cctor`,
+which `GetMethods` never returns.
+
+Two deviations found by the comparison, both now written down rather than papered over:
+
+* a NESTED type has an EMPTY namespace in metadata, while reflection reports it with the
+  enclosing type's namespace (`SystemTime` here, `Microsoft.Win32.SystemTime` there). So a
+  name-by-name diff needs the NestedClass table (0x29) to rebuild nesting; that is the next
+  slice, and until then the reader's flat names are correct-as-metadata, not as-reflection.
+* the coded-index width rule is `(max rows) << tag bits >= 65536 -> 4 bytes`, NOT
+  `max rows >= 65536`. Getting that wrong made CustomAttribute rows 8 bytes instead of 12
+  and drifted every later table by 105,584 bytes; the Assembly name came out empty and the
+  method ranges overlapped. The failure was invisible in the counts (they were right) and
+  only showed up as garbage where a known row should have been.

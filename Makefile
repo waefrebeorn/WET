@@ -31,7 +31,8 @@ WUA_SRCS := $(WUA)/wb_lv_arena.c $(WUA)/wb_lv_coro.c $(WUA)/wb_lv_eval.c \
 FRAMEWORK := wet_widget.c wet_layout.c wet_render.c wet_controls.c \
              wet_app.c wet_input.c wet_backend_vbe.c
 
-TESTS := build/test_wet$(EXE) build/test_wet_lua$(EXE) build/test_wet_fb$(EXE)
+TESTS := build/test_wet$(EXE) build/test_wet_lua$(EXE) build/test_wet_fb$(EXE) \
+         build/test_wet_netmeta$(EXE)
 
 .PHONY: all test check clean
 all: $(TESTS)
@@ -53,10 +54,16 @@ build/test_wet_lua$(EXE): wet_lua_test.c wet_lua.c $(FRAMEWORK) \
 build/test_wet_fb$(EXE): hosted/wet_fb_test.c $(FRAMEWORK) hosted/vbe_fb.c | build
 	$(CC) $(CFLAGS) -I. -Ihosted $^ $(LDLIBS) -o $@
 
+# ECMA-335 metadata reader: the CLI/BCL half of ".NET parity" (docs/net-parity.md).
+# No interpreter, no VBE -- it reads a real assembly and asserts what the metadata says.
+build/test_wet_netmeta$(EXE): hosted/wet_netmeta_test.c wet_netmeta.c | build
+	$(CC) $(CFLAGS) -I. $^ $(LDLIBS) -o $@
+
 test check: $(TESTS)
 	./build/test_wet$(EXE)
 	./build/test_wet_lua$(EXE)
 	./build/test_wet_fb$(EXE)
+	./build/test_wet_netmeta$(EXE)
 
 clean:
 	rm -rf build

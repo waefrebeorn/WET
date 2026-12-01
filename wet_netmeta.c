@@ -1,0 +1,528 @@
+/* wet_netmeta.c -- an ECMA-335 metadata reader.
+ *
+ * This is the first piece of "sense B" in docs/net-parity.md: not a WPF-shaped UI
+ * framework, but the actual .NET substrate. It opens a managed PE file, walks the CLI
+ * header to the metadata root (ECMA-335 II.24.2.1), parses the #~ table stream
+ * (II.24.2.6) and resolves rows out of TypeDef (0x02) and MethodDef (0x06).
+ *
+ * Table layouts are transcribed from ECMA-335 Partition II, clause 22. A row size is
+ * the sum of its column sizes; a heap index is 2 or 4 bytes per the HeapSizes byte, and
+ * a table index is 2 or 4 bytes according to whether the largest referenced table has
+ * 65536 or more rows (II.24.2.6).
+ *
+ * Every read is bounds-checked. A malformed file returns 0 with a reason in `why`.
+ */
+#include "wet_netmeta.h"
+
+#include <string.h>
+
+/* ---- little-endian reads, all bounds checked ------------------------------------ */
+
+static int rd_u8(const uint8_t *b, size_t n, size_t o, uint32_t *v) {
+    if (o + 1 > n) return 0;
+    *v = b[o];
+    return 1;
+}
+static int rd_u16(const uint8_t *b, size_t n, size_t o, uint32_t *v) {
+    if (o + 2 > n) return 0;
+    *v = (uint32_t)b[o] | ((uint32_t)b[o + 1] << 8);
+    return 1;
+}
+static int rd_u32(const uint8_t *b, size_t n, size_t o, uint32_t *v) {
+    if (o + 4 > n) return 0;
+    *v = (uint32_t)b[o] | ((uint32_t)b[o + 1] << 8) | ((uint32_t)b[o + 2] << 16) |
+         ((uint32_t)b[o + 3] << 24);
+    return 1;
+}
+static int rd_u64(const uint8_t *b, size_t n, size_t o, uint64_t *v) {
+    uint32_t lo, hi;
+    if (!rd_u32(b, n, o, &lo) || !rd_u32(b, n, o + 4, &hi)) return 0;
+    *v = (uint64_t)lo | ((uint64_t)hi << 32);
+    return 1;
+}
+
+/* ---- coded index descriptors ---------------------------------------------------- */
+
+typedef struct {
+    uint8_t bits;
+    uint8_t ntables;
+    uint8_t tables[8];
+} wet_coded;
+
+enum {
+    T_MODULE = 0x00, T_TYPEREF = 0x01, T_TYPEDEF = 0x02, T_FIELDPTR = 0x03, T_FIELD = 0x04,
+    T_METHODPTR = 0x05, T_METHODDEF = 0x06, T_PARAMPTR = 0x07, T_PARAM = 0x08,
+    T_INTERFACEIMPL = 0x09, T_MEMBERREF = 0x0A, T_CONSTANT = 0x0B, T_CUSTOMATTRIBUTE = 0x0C,
+    T_FIELDMARSHAL = 0x0D, T_DECLSECURITY = 0x0E, T_CLASSLAYOUT = 0x0F, T_FIELDLAYOUT = 0x10,
+    T_STANDALONESIG = 0x11, T_EVENTMAP = 0x12, T_EVENTPTR = 0x13, T_EVENT = 0x14,
+    T_PROPERTYMAP = 0x15, T_PROPERTYPTR = 0x16, T_PROPERTY = 0x17, T_METHODSEMANTICS = 0x18,
+    T_METHODIMPL = 0x19, T_MODULEREF = 0x1A, T_TYPESPEC = 0x1B, T_IMPLMAP = 0x1C,
+    T_FIELD_RVA = 0x1D, T_ENCLOG = 0x1E, T_ENCMAP = 0x1F, T_ASSEMBLY = 0x20,
+    T_ASSEMBLYPROCESSOR = 0x21, T_ASSEMBLYOS = 0x22, T_ASSEMBLYREF = 0x23,
+    T_ASSEMBLYREFPROCESSOR = 0x24, T_ASSEMBLYREFOS = 0x25, T_FILE = 0x26,
+    T_EXPORTEDTYPE = 0x27, T_MANIFESTRESOURCE = 0x28, T_NESTEDCLASS = 0x29,
+    T_GENERICPARAM = 0x2A, T_METHODSPEC = 0x2B, T_GENERICPARAMCONSTRAINT = 0x2C
+};
+
+static const wet_coded CODED_TYPEREF_OR_DEF = {2, 3, {T_TYPEDEF, T_TYPEREF, T_TYPESPEC}};
+static const wet_coded CODED_HASCONSTANT = {2, 3, {T_FIELD, T_PARAM, T_PROPERTY}};
+static const wet_coded CODED_HASFIELDMARSHAL = {1, 2, {T_FIELD, T_PARAM}};
+static const wet_coded CODED_HASDECLSECURITY = {2, 3, {T_TYPEDEF, T_METHODDEF, T_ASSEMBLY}};
+static const wet_coded CODED_MEMBERREFPARENT = {3, 4, {T_TYPEDEF, T_TYPEREF, T_MODULE, T_METHODDEF}};
+static const wet_coded CODED_HASSEMANTICS = {1, 2, {T_EVENT, T_PROPERTY}};
+static const wet_coded CODED_METHODDEF_OR_REF = {1, 2, {T_METHODDEF, T_MEMBERREF}};
+static const wet_coded CODED_MEMBERFORWARDED = {1, 2, {T_FIELD, T_METHODDEF}};
+static const wet_coded CODED_IMPLEMENTATION = {2, 3, {T_FILE, T_ASSEMBLYREF, T_EXPORTEDTYPE}};
+static const wet_coded CODED_CUSTOMATTRIBUTETYPE = {3, 2, {T_METHODDEF, T_MEMBERREF}};
+static const wet_coded CODED_TYPEORMETHODDEF = {1, 2, {T_TYPEDEF, T_METHODDEF}};
+
+/* HasCustomAttribute has 22 candidate tables (II.22). Only its WIDTH matters here, so
+ * the list is truncated to the first eight and the width rule is applied over all 22
+ * separately in hca_wid(). */
+static const uint8_t HCA_TABLES[22] = {
+    T_METHODDEF, T_FIELD,  T_TYPEREF,     T_TYPEDEF,   T_PARAM,      T_INTERFACEIMPL,
+    T_MEMBERREF, T_MODULE, T_DECLSECURITY, T_PROPERTY, T_EVENT,      T_STANDALONESIG,
+    T_MODULEREF, T_TYPESPEC, T_ASSEMBLY,  T_ASSEMBLYREF, T_FILE,    T_EXPORTEDTYPE,
+    T_MANIFESTRESOURCE, T_GENERICPARAM,   T_GENERICPARAMCONSTRAINT, T_METHODSPEC};
+
+/* ---- table parsing -------------------------------------------------------------- */
+
+typedef struct {
+    uint32_t nrows[64];
+    size_t rowsize[64];
+    size_t off[64];
+    int wide_str, wide_guid, wide_blob;
+    const uint8_t *str, *blob, *guid;
+    size_t strsz, blobsz, guidsz;
+} deftables;
+
+static size_t idxsz(const deftables *d, int t) {
+    return (t >= 0 && d->nrows[t] >= 0x10000u) ? 4u : 2u;
+}
+/* A coded index is 2 bytes only if the largest row count among the tables it can
+ * reference, SHIFTED LEFT BY ITS TAG BITS, still fits in 16 bits (II.24.2.6). Checking
+ * the row count alone is wrong and was worth 105,584 bytes of drift on mscorlib: for
+ * HasCustomAttribute (5 tag bits) the max table is Param with 38,810 rows, and
+ * 38810 << 5 = 1,241,920, so every CustomAttribute row is 12 bytes, not 8. */
+static size_t coded_wid(uint32_t maxrows, uint8_t bits) {
+    return ((uint64_t)maxrows << bits) >= 0x10000u ? 4u : 2u;
+}
+static uint32_t max_rows(const deftables *d, const uint8_t *tables, int ntables) {
+    uint32_t mx = 0;
+    for (int i = 0; i < ntables; i++)
+        if (d->nrows[tables[i]] > mx) mx = d->nrows[tables[i]];
+    return mx;
+}
+static size_t codedsz(const deftables *d, const wet_coded *c) {
+    return coded_wid(max_rows(d, c->tables, c->ntables), c->bits);
+}
+static size_t hca_wid(const deftables *d) {
+    return coded_wid(max_rows(d, HCA_TABLES, 22), 5);
+}
+
+typedef struct { size_t total; } cols;
+static void c_u1(cols *c, uint32_t n) { c->total += 1 * n; }
+static void c_u2(cols *c, uint32_t n) { c->total += 2 * n; }
+static void c_u4(cols *c, uint32_t n) { c->total += 4 * n; }
+static void c_str(cols *c, const deftables *d, uint32_t n) { c->total += (d->wide_str ? 4u : 2u) * n; }
+static void c_guid(cols *c, const deftables *d, uint32_t n) { c->total += (d->wide_guid ? 4u : 2u) * n; }
+static void c_blob(cols *c, const deftables *d, uint32_t n) { c->total += (d->wide_blob ? 4u : 2u) * n; }
+static void c_tab(cols *c, const deftables *d, int t, uint32_t n) { c->total += idxsz(d, t) * n; }
+static void c_coded(cols *c, const deftables *d, const wet_coded *cd, uint32_t n) {
+    c->total += codedsz(d, cd) * n;
+}
+
+static void table_rowsizes(deftables *d) {
+    for (int t = 0; t < 64; t++) {
+        cols c = {0};
+        switch (t) {
+        case T_MODULE: c_u2(&c,1); c_str(&c,d,1); c_guid(&c,d,1); c_guid(&c,d,1); c_guid(&c,d,1); break;
+        case T_TYPEREF: c_coded(&c,d,&CODED_TYPEREF_OR_DEF,1); c_str(&c,d,1); c_str(&c,d,1); break;
+        case T_TYPEDEF: c_u4(&c,1); c_str(&c,d,1); c_str(&c,d,1);
+                        c_coded(&c,d,&CODED_TYPEREF_OR_DEF,1);
+                        c_tab(&c,d,T_FIELD,1); c_tab(&c,d,T_METHODDEF,1); break;
+        case T_FIELDPTR: c_tab(&c,d,T_FIELD,1); break;
+        case T_FIELD: c_u2(&c,1); c_str(&c,d,1); c_blob(&c,d,1); break;
+        case T_METHODPTR: c_tab(&c,d,T_METHODDEF,1); break;
+        case T_METHODDEF: c_u4(&c,1); c_u2(&c,1); c_u2(&c,1); c_str(&c,d,1); c_blob(&c,d,1);
+                          c_tab(&c,d,T_PARAM,1); break;
+        case T_PARAMPTR: c_tab(&c,d,T_PARAM,1); break;
+        case T_PARAM: c_u2(&c,1); c_u2(&c,1); c_str(&c,d,1); break;
+        case T_INTERFACEIMPL: c_tab(&c,d,T_TYPEDEF,1); c_coded(&c,d,&CODED_TYPEREF_OR_DEF,1); break;
+        case T_MEMBERREF: c_coded(&c,d,&CODED_MEMBERREFPARENT,1); c_str(&c,d,1); c_blob(&c,d,1); break;
+        case T_CONSTANT: c_u1(&c,1); c_u1(&c,1); c_coded(&c,d,&CODED_HASCONSTANT,1);
+                         c_blob(&c,d,1); break;
+        case T_CUSTOMATTRIBUTE: c.total += hca_wid(d) + codedsz(d,&CODED_CUSTOMATTRIBUTETYPE);
+                                c_blob(&c,d,1); break;
+        case T_FIELDMARSHAL: c_coded(&c,d,&CODED_HASFIELDMARSHAL,1); c_blob(&c,d,1); break;
+        case T_DECLSECURITY: c_u2(&c,1); c_coded(&c,d,&CODED_HASDECLSECURITY,1); c_blob(&c,d,1); break;
+        case T_CLASSLAYOUT: c_u2(&c,1); c_u4(&c,1); c_tab(&c,d,T_TYPEDEF,1); break;
+        case T_FIELDLAYOUT: c_u4(&c,1); c_tab(&c,d,T_FIELD,1); break;
+        case T_STANDALONESIG: c_blob(&c,d,1); break;
+        case T_EVENTMAP: c_tab(&c,d,T_TYPEDEF,1); c_tab(&c,d,T_EVENT,1); break;
+        case T_EVENTPTR: c_tab(&c,d,T_EVENT,1); break;
+        case T_EVENT: c_u2(&c,1); c_str(&c,d,1); c_coded(&c,d,&CODED_TYPEREF_OR_DEF,1); break;
+        case T_PROPERTYMAP: c_tab(&c,d,T_TYPEDEF,1); c_tab(&c,d,T_PROPERTY,1); break;
+        case T_PROPERTYPTR: c_tab(&c,d,T_PROPERTY,1); break;
+        case T_PROPERTY: c_u2(&c,1); c_str(&c,d,1); c_blob(&c,d,1); break;
+        case T_METHODSEMANTICS: c_u2(&c,1); c_tab(&c,d,T_METHODDEF,1);
+                                c_coded(&c,d,&CODED_HASSEMANTICS,1); break;
+        case T_METHODIMPL: c_tab(&c,d,T_TYPEDEF,1); c_coded(&c,d,&CODED_METHODDEF_OR_REF,1);
+                           c_coded(&c,d,&CODED_METHODDEF_OR_REF,1); break;
+        case T_MODULEREF: c_str(&c,d,1); break;
+        case T_TYPESPEC: c_blob(&c,d,1); break;
+        case T_IMPLMAP: c_u2(&c,1); c_coded(&c,d,&CODED_MEMBERFORWARDED,1); c_str(&c,d,1);
+                        c_tab(&c,d,T_MODULEREF,1); break;
+        case T_FIELD_RVA: c_u4(&c,1); c_tab(&c,d,T_FIELD,1); break;
+        case T_ENCLOG: c_u4(&c,1); c_u4(&c,1); break;
+        case T_ENCMAP: c_u4(&c,1); break;
+        case T_ASSEMBLY: c_u4(&c,1); c_u2(&c,1); c_u2(&c,1); c_u2(&c,1); c_u2(&c,1);
+                         c_u4(&c,1); c_blob(&c,d,1); c_str(&c,d,1); c_str(&c,d,1); break;
+        case T_ASSEMBLYPROCESSOR: c_u4(&c,1); break;
+        case T_ASSEMBLYOS: c_u4(&c,1); c_u4(&c,1); c_u4(&c,1); break;
+        case T_ASSEMBLYREF: c_u2(&c,1); c_u2(&c,1); c_u2(&c,1); c_u2(&c,1); c_u4(&c,1);
+                            c_blob(&c,d,1); c_str(&c,d,1); c_str(&c,d,1); c_blob(&c,d,1); break;
+        case T_ASSEMBLYREFPROCESSOR: c_u4(&c,1); c_tab(&c,d,T_ASSEMBLYREF,1); break;
+        case T_ASSEMBLYREFOS: c_u4(&c,1); c_u4(&c,1); c_u4(&c,1); c_tab(&c,d,T_ASSEMBLYREF,1); break;
+        case T_FILE: c_u4(&c,1); c_str(&c,d,1); c_blob(&c,d,1); break;
+        case T_EXPORTEDTYPE: c_u4(&c,1); c_u4(&c,1); c_str(&c,d,1); c_str(&c,d,1);
+                             c_coded(&c,d,&CODED_IMPLEMENTATION,1); break;
+        case T_MANIFESTRESOURCE: c_u4(&c,1); c_u4(&c,1); c_str(&c,d,1);
+                                 c_coded(&c,d,&CODED_IMPLEMENTATION,1); break;
+        case T_NESTEDCLASS: c_tab(&c,d,T_TYPEDEF,1); c_tab(&c,d,T_TYPEDEF,1); break;
+        case T_GENERICPARAM: c_u2(&c,1); c_u2(&c,1); c_coded(&c,d,&CODED_TYPEORMETHODDEF,1);
+                             c_str(&c,d,1); break;
+        case T_METHODSPEC: c_coded(&c,d,&CODED_METHODDEF_OR_REF,1); c_blob(&c,d,1); break;
+        case T_GENERICPARAMCONSTRAINT: c_tab(&c,d,T_GENERICPARAM,1);
+                                       c_coded(&c,d,&CODED_TYPEREF_OR_DEF,1); break;
+        default: c.total = 0; break;
+        }
+        d->rowsize[t] = c.total;
+    }
+}
+
+/* ---- PE + CLI header ------------------------------------------------------------ */
+
+typedef struct { uint32_t va, vsize, rawptr, rawsize; } pesec;
+
+static int rva_to_off(const pesec *secs, int nsec, uint32_t rva, size_t filesz, size_t *out) {
+    for (int i = 0; i < nsec; i++) {
+        const pesec *s = &secs[i];
+        uint32_t span = s->vsize ? s->vsize : s->rawsize;
+        if (rva >= s->va && rva < s->va + span) {
+            size_t o = (size_t)s->rawptr + (rva - s->va);
+            if (o < filesz) { *out = o; return 1; }
+            return 0;
+        }
+    }
+    if (rva < filesz) { *out = rva; return 1; }
+    return 0;
+}
+
+typedef struct {
+    deftables d;
+    const uint8_t *tbl;
+    size_t tblsz;
+    const uint8_t *buf;
+    size_t len;
+    uint16_t machine;
+    uint32_t nstreams;
+} netimg;
+
+static int net_load(const uint8_t *b, size_t n, netimg *img, const char **why) {
+    if (!b || n < 0x40) { *why = "file too small for a PE image"; return 0; }
+    memset(img, 0, sizeof *img);
+    img->buf = b; img->len = n;
+
+    uint32_t lfanew = 0;
+    if (!rd_u32(b, n, 0x3c, &lfanew) || (size_t)lfanew + 24 > n) { *why = "no DOS header"; return 0; }
+    if (b[lfanew] != 'P' || b[lfanew + 1] != 'E' || b[lfanew + 2] || b[lfanew + 3]) {
+        *why = "not a PE image"; return 0;
+    }
+    size_t coff = (size_t)lfanew + 4;
+    uint32_t mach = 0, nsec = 0, optsz = 0;
+    if (!rd_u16(b, n, coff, &mach) || !rd_u16(b, n, coff + 2, &nsec) ||
+        !rd_u16(b, n, coff + 16, &optsz)) { *why = "truncated COFF header"; return 0; }
+    img->machine = (uint16_t)mach;
+    if (nsec == 0 || nsec > 96) { *why = "implausible section count"; return 0; }
+
+    size_t opt = coff + 20;
+    uint32_t magic = 0;
+    if (!rd_u16(b, n, opt, &magic)) { *why = "no optional header"; return 0; }
+    size_t dirbase;
+    if (magic == 0x10b) dirbase = opt + 96;
+    else if (magic == 0x20b) dirbase = opt + 112;
+    else { *why = "unknown optional header magic"; return 0; }
+
+    uint32_t cli_rva = 0, cli_sz = 0;
+    if (!rd_u32(b, n, dirbase + 14 * 8, &cli_rva) || !rd_u32(b, n, dirbase + 14 * 8 + 4, &cli_sz)) {
+        *why = "no data directories"; return 0;
+    }
+    if (!cli_rva || !cli_sz) { *why = "no CLI header (not a managed image)"; return 0; }
+
+    pesec secs[96];
+    size_t st = opt + optsz;
+    for (uint32_t i = 0; i < nsec; i++) {
+        size_t so = st + (size_t)i * 40;
+        if (!rd_u32(b, n, so + 8, &secs[i].vsize) || !rd_u32(b, n, so + 12, &secs[i].va) ||
+            !rd_u32(b, n, so + 16, &secs[i].rawsize) || !rd_u32(b, n, so + 20, &secs[i].rawptr)) {
+            *why = "truncated section table"; return 0;
+        }
+    }
+    size_t cli = 0;
+    if (!rva_to_off(secs, (int)nsec, cli_rva, n, &cli)) { *why = "CLI header outside image"; return 0; }
+
+    uint32_t meta_rva = 0, meta_sz = 0;
+    if (!rd_u32(b, n, cli + 8, &meta_rva) || !rd_u32(b, n, cli + 12, &meta_sz)) {
+        *why = "truncated CLI header"; return 0;
+    }
+    if (!meta_rva || !meta_sz) { *why = "no metadata directory"; return 0; }
+    size_t md = 0;
+    if (!rva_to_off(secs, (int)nsec, meta_rva, n, &md)) { *why = "metadata outside image"; return 0; }
+
+    uint32_t sig = 0;
+    if (!rd_u32(b, n, md, &sig) || sig != 0x424A5342u) { *why = "bad metadata signature"; return 0; }
+    uint32_t ver_len = 0;
+    if (!rd_u32(b, n, md + 12, &ver_len)) { *why = "truncated metadata root"; return 0; }
+    size_t p = md + 16 + ((ver_len + 3u) & ~3u);
+    uint32_t streams = 0;
+    if (!rd_u16(b, n, p + 2, &streams)) { *why = "truncated stream count"; return 0; }
+    p += 4;
+    img->nstreams = streams;
+
+    for (uint32_t i = 0; i < streams && i < 32; i++) {
+        uint32_t off = 0, sz = 0;
+        if (!rd_u32(b, n, p, &off) || !rd_u32(b, n, p + 4, &sz)) {
+            *why = "truncated stream header"; return 0;
+        }
+        const char *name = (const char *)(b + p + 8);
+        size_t namelen = 0;
+        while (p + 8 + namelen < n && name[namelen]) namelen++;
+        if (p + 8 + namelen >= n) { *why = "unterminated stream name"; return 0; }
+        size_t hdr = 8 + ((namelen + 1 + 3u) & ~3u);
+        /* Stream offsets are relative to the METADATA ROOT, not the file (II.24.2.1).
+         * Reading them as file offsets pointed the table stream at the DOS stub, which
+         * parsed "DOS mode.\r\n" as a Valid mask and produced row counts in the
+         * billions. */
+        size_t base = md + off;
+        if (base + sz > n) { *why = "stream outside metadata root"; return 0; }
+        if (!strcmp(name, "#~") || !strcmp(name, "#-")) {
+            img->tbl = b + base; img->tblsz = sz;
+        } else if (!strcmp(name, "#Strings")) {
+            img->d.str = b + base; img->d.strsz = sz;
+        } else if (!strcmp(name, "#Blob")) {
+            img->d.blob = b + base; img->d.blobsz = sz;
+        } else if (!strcmp(name, "#GUID")) {
+            img->d.guid = b + base; img->d.guidsz = sz;
+        }
+        p += hdr;
+    }
+    if (!img->tbl) { *why = "no #~ table stream"; return 0; }
+    if (!img->d.str) { img->d.str = (const uint8_t *)""; img->d.strsz = 0; }
+
+    const uint8_t *tbl = img->tbl;
+    size_t tblsz = img->tblsz;
+    uint32_t heap = 0;
+    uint64_t valid = 0;
+    if (!rd_u8(tbl, tblsz, 6, &heap) || !rd_u64(tbl, tblsz, 8, &valid)) {
+        *why = "truncated table header"; return 0;
+    }
+    img->d.wide_str = (heap & 0x01) != 0;
+    img->d.wide_guid = (heap & 0x02) != 0;
+    img->d.wide_blob = (heap & 0x04) != 0;
+
+    size_t rp = 24;
+    for (int t = 0; t < 64; t++) {
+        if (!(valid & ((uint64_t)1 << t))) continue;
+        uint32_t rows = 0;
+        if (!rd_u32(tbl, tblsz, rp, &rows)) { *why = "truncated row counts"; return 0; }
+        img->d.nrows[t] = rows;
+        rp += 4;
+    }
+    if (heap & 0x40) rp += 4;
+
+    table_rowsizes(&img->d);
+    size_t cursor = rp;
+    for (int t = 0; t < 64; t++) {
+        if (!img->d.nrows[t]) continue;
+        img->d.off[t] = cursor;
+        cursor += (size_t)img->d.nrows[t] * img->d.rowsize[t];
+        if (cursor > tblsz) { *why = "table rows overflow the stream"; return 0; }
+    }
+    *why = "ok";
+    return 1;
+}
+
+/* ---- heap + row readers --------------------------------------------------------- */
+
+static const char *heap_str(const netimg *img, uint32_t idx) {
+    const deftables *d = &img->d;
+    if (!d->str || idx >= d->strsz) return "";
+    const char *s = (const char *)(d->str + idx);
+    size_t maxn = d->strsz - idx;
+    for (size_t i = 0; i < maxn; i++)
+        if (!s[i]) return s;
+    return "";
+}
+
+static uint32_t rd_idx(const uint8_t *tbl, size_t sz, size_t o, int wide, int *ok) {
+    uint32_t v = 0;
+    if (wide) { *ok = rd_u32(tbl, sz, o, &v); return v; }
+    uint32_t t = 0;
+    *ok = rd_u16(tbl, sz, o, &t);
+    return t;
+}
+
+static void copy_name(char *dst, size_t cap, const char *src) {
+    size_t i = 0;
+    if (!src) { dst[0] = 0; return; }
+    while (src[i] && i + 1 < cap) { dst[i] = src[i]; i++; }
+    dst[i] = 0;
+}
+
+/* ---- public API ----------------------------------------------------------------- */
+
+const char *wet_netmeta_heap_string(const uint8_t *buf, size_t len, uint32_t idx) {
+    static char scratch[WET_NET_NAME_MAX];
+    netimg img;
+    const char *why = "ok";
+    if (!net_load(buf, len, &img, &why)) { scratch[0] = 0; return scratch; }
+    copy_name(scratch, sizeof scratch, heap_str(&img, idx));
+    return scratch;
+}
+
+int wet_netmeta_parse(const uint8_t *buf, size_t len, wet_netmeta *out) {
+    if (!out) return 0;
+    memset(out, 0, sizeof *out);
+    netimg img;
+    const char *why = "ok";
+    if (!net_load(buf, len, &img, &why)) { out->why = why; out->ok = 0; return 0; }
+
+    const deftables *d = &img.d;
+    out->ok = 1;
+    out->why = "ok";
+    out->nrows_typedef = d->nrows[T_TYPEDEF];
+    out->nrows_methoddef = d->nrows[T_METHODDEF];
+    out->nrows_typeref = d->nrows[T_TYPEREF];
+    out->nrows_field = d->nrows[T_FIELD];
+    out->nrows_param = d->nrows[T_PARAM];
+    out->nrows_memberref = d->nrows[T_MEMBERREF];
+    out->nrows_assembly = d->nrows[T_ASSEMBLY];
+    out->nrows_typespec = d->nrows[T_TYPESPEC];
+    out->strings_size = (uint32_t)d->strsz;
+    out->blob_size = (uint32_t)d->blobsz;
+    int present = 0;
+    for (int t = 0; t < 64; t++) if (d->nrows[t]) present++;
+    out->ntables_present = (uint32_t)present;
+    out->il_only = (img.machine != 0x14c);
+    out->nstreams = img.nstreams;
+
+    /* corflags: CLI header, offset 16 */
+    uint32_t lfanew = 0;
+    (void)rd_u32(buf, len, 0x3c, &lfanew);
+    size_t coff = (size_t)lfanew + 4;
+    uint32_t nsec = 0, optsz = 0;
+    (void)rd_u16(buf, len, coff + 2, &nsec);
+    (void)rd_u16(buf, len, coff + 16, &optsz);
+    size_t opt = coff + 20;
+    uint32_t magic = 0;
+    (void)rd_u16(buf, len, opt, &magic);
+    size_t dirbase = (magic == 0x20b) ? opt + 112 : opt + 96;
+    uint32_t cli_rva = 0;
+    (void)rd_u32(buf, len, dirbase + 14 * 8, &cli_rva);
+    pesec secs[96];
+    size_t st = opt + optsz;
+    for (uint32_t i = 0; i < nsec && i < 96; i++) {
+        size_t so = st + (size_t)i * 40;
+        (void)rd_u32(buf, len, so + 8, &secs[i].vsize);
+        (void)rd_u32(buf, len, so + 12, &secs[i].va);
+        (void)rd_u32(buf, len, so + 16, &secs[i].rawsize);
+        (void)rd_u32(buf, len, so + 20, &secs[i].rawptr);
+    }
+    size_t cli = 0;
+    if (rva_to_off(secs, (int)nsec, cli_rva, len, &cli))
+        (void)rd_u32(buf, len, cli + 16, &out->corflags);
+
+    /* assembly name: Assembly row = HashAlgId(4) Major(2) Minor(2) Build(2) Rev(2)
+     * Flags(4) PublicKey(blob) Name(str) Culture(str) */
+    if (d->nrows[T_ASSEMBLY] && d->rowsize[T_ASSEMBLY]) {
+        size_t o = d->off[T_ASSEMBLY];
+        size_t blobwid = d->wide_blob ? 4u : 2u;
+        int ok = 0;
+        uint32_t nameidx = rd_idx(img.tbl, img.tblsz, o + 16 + blobwid, d->wide_str, &ok);
+        if (ok) copy_name(out->assembly_name, sizeof out->assembly_name, heap_str(&img, nameidx));
+    }
+    return 1;
+}
+
+int wet_netmeta_types(const uint8_t *buf, size_t len, wet_netmeta_type *out, int max) {
+    netimg img;
+    const char *why = "ok";
+    if (!out || max <= 0 || !net_load(buf, len, &img, &why)) return -1;
+    const deftables *d = &img.d;
+    if (!d->nrows[T_TYPEDEF] || !d->rowsize[T_TYPEDEF]) return 0;
+
+    size_t rs = d->rowsize[T_TYPEDEF];
+    size_t strwid = d->wide_str ? 4u : 2u;
+    size_t codewid = codedsz(d, &CODED_TYPEREF_OR_DEF);
+    size_t methwid = idxsz(d, T_METHODDEF);
+    size_t fldwid = idxsz(d, T_FIELD);          /* FieldList sits before MethodList */
+    int n = 0;
+    for (uint32_t row = 1; row <= d->nrows[T_TYPEDEF] && n < max; row++) {
+        size_t o = d->off[T_TYPEDEF] + (size_t)(row - 1) * rs;
+        int ok = 1;
+        uint32_t flags = 0;
+        if (!rd_u32(img.tbl, img.tblsz, o, &flags)) continue;
+        uint32_t nameidx = rd_idx(img.tbl, img.tblsz, o + 4, d->wide_str, &ok);
+        uint32_t nsidx = rd_idx(img.tbl, img.tblsz, o + 4 + strwid, d->wide_str, &ok);
+        uint32_t first = rd_idx(img.tbl, img.tblsz, o + 4 + 2 * strwid + codewid + fldwid,
+                                methwid == 4, &ok);
+        if (!ok) return -1;
+        uint32_t nextfirst;
+        if (row < d->nrows[T_TYPEDEF]) {
+            int ok2 = 1;
+            nextfirst = rd_idx(img.tbl, img.tblsz, o + rs + 4 + 2 * strwid + codewid + fldwid,
+                               methwid == 4, &ok2);
+            if (!ok2) return -1;
+        } else {
+            nextfirst = d->nrows[T_METHODDEF] + 1;
+        }
+        wet_netmeta_type *t = &out[n++];
+        memset(t, 0, sizeof *t);
+        t->row = row;
+        t->flags = flags;
+        copy_name(t->ns, sizeof t->ns, heap_str(&img, nsidx));
+        copy_name(t->name, sizeof t->name, heap_str(&img, nameidx));
+        t->methods_first = first;
+        t->methods_last = (nextfirst > first) ? nextfirst - 1 : 0;
+    }
+    return n;
+}
+
+int wet_netmeta_methods(const uint8_t *buf, size_t len, const wet_netmeta_type *type,
+                        wet_netmeta_method *out, int max) {
+    netimg img;
+    const char *why = "ok";
+    if (!type || !out || max <= 0 || !net_load(buf, len, &img, &why)) return -1;
+    const deftables *d = &img.d;
+    if (!d->nrows[T_METHODDEF] || !d->rowsize[T_METHODDEF]) return 0;
+    size_t rs = d->rowsize[T_METHODDEF];
+    int n = 0;
+    uint32_t last = type->methods_last;
+    if (last > d->nrows[T_METHODDEF]) last = d->nrows[T_METHODDEF];
+    for (uint32_t row = type->methods_first; row && row <= last && n < max; row++) {
+        size_t o = d->off[T_METHODDEF] + (size_t)(row - 1) * rs;
+        int ok = 1;
+        wet_netmeta_method *m = &out[n];
+        memset(m, 0, sizeof *m);
+        if (!rd_u32(img.tbl, img.tblsz, o, &m->rva)) return -1;
+        (void)rd_u16(img.tbl, img.tblsz, o + 4, &m->impl_flags);
+        (void)rd_u16(img.tbl, img.tblsz, o + 6, &m->flags);
+        uint32_t nameidx = rd_idx(img.tbl, img.tblsz, o + 8, d->wide_str, &ok);
+        if (!ok) return -1;
+        m->row = row;
+        copy_name(m->name, sizeof m->name, heap_str(&img, nameidx));
+        n++;
+    }
+    return n;
+}
