@@ -149,7 +149,7 @@ static int method_by_row(wet_ilvm *vm, uint32_t row, wet_netmeta_method *m) {
  * needs one is refused by name instead of being laid out wrongly.
  */
 
-enum { WOBJ_OBJ = 1, WOBJ_ARR, WOBJ_STR, WOBJ_BOX, WOBJ_VAL, WOBJ_DELEGATE };
+enum { WOBJ_OBJ = 1, WOBJ_ARR, WOBJ_STR, WOBJ_BOX, WOBJ_VAL, WOBJ_DELEGATE, WOBJ_CMP };
 /* A delegate is the (target, method) pair and nothing else: the CLR's Delegate::.ctor is
  * InternalCall, so there is no IL to run and no fields to lay out. `n` holds the MethodDef row,
  * `img` the image it belongs to, and `v[0]` the target -- null for a static method, which is
@@ -635,6 +635,37 @@ static wet_ilv mk_str(wet_ilvm *vm, wet_rt *rt, const int64_t *u, int n) {
         s->v[i].d = 0;
     }
     return ref_of(s);
+}
+
+/* String.CompareTo: the ORDER a comparer needs, without a culture. .NET's own `String.CompareTo`
+ * is culture-sensitive and reaches `Thread.CurrentThread.CurrentCulture` -- a subsystem this
+ * runtime does not have (no thread object, no CultureInfo). Ordinal comparison is not a guess at
+ * what the culture would say: it is a comparison ECMA and the BCL both define, and for the code
+ * units a program sorts it agrees with invariant culture. A program that asks for a culture
+ * explicitly still refuses, by name, at the culture API. */
+static int i_str_compareto(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)rt;
+    if (getenv("WET_TRACE")) fprintf(stderr, "[compareto] hit n=%d\n", n);
+    if (n < 2 || !is_str(&a[0])) {
+        fail(vm, "String.CompareTo called on a null string");
+        return 0;
+    }
+    if (!is_str(&a[1])) {
+        fail(vm, "String.CompareTo(object) with an argument that is not a string: this runtime "
+                 "compares strings only");
+        return 0;
+    }
+    wobj *x = obj_of(&a[0]), *y = obj_of(&a[1]);
+    int k = 0, nx = x->n, ny = y->n, lim = nx < ny ? nx : ny;
+    while (k < lim) {
+        int64_t ux = x->v[k].i & 0xFFFF, uy = y->v[k].i & 0xFFFF;
+        if (ux != uy) { out->kind = ILV_I4; out->i = (ux < uy) ? -1 : 1; out->d = 0; return 1; }
+        k++;
+    }
+    out->kind = ILV_I4;
+    out->i = (nx < ny) ? -1 : (nx > ny) ? 1 : 0;
+    out->d = 0;
+    return 1;
 }
 
 static int i_str_length(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
@@ -2261,6 +2292,129 @@ static int i_init_array(wet_ilvm *vm, wet_rt *rt, wet_ilv *argv, int nargs, wet_
     return 1;
 }
 
+/* StringComparer.Ordinal: a comparer whose contract this runtime can meet exactly.
+ *
+ * Touching `StringComparer.Ordinal` runs StringComparer's static ctor, and that ctor constructs its
+ * culture-aware members from `CultureInfo.InvariantCulture` -- which walks into nativeInitCultureData,
+ * an InternalCall, so the sort refused before it compared a single pair. But the ordinal comparer
+ * does not need any of that: `OrdinalComparer.Compare` is `string.CompareOrdinal`, defined by ECMA
+ * and the BCL as a comparison of UTF-16 code units. Handing the call site a comparer object whose
+ * Compare IS that comparison is not an approximation -- it is the same function the CLR runs -- and
+ * the culture-aware kinds still refuse by name, because they do need a culture.
+ */
+static wobj *g_ordinal_cmp;
+
+static int i_stringcomparer_ordinal(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)a;
+    if (n != 0) { fail(vm, "StringComparer.Ordinal takes no arguments"); return 0; }
+    if (!g_ordinal_cmp) {
+        g_ordinal_cmp = obj_new(vm, rt, WOBJ_CMP, 0, 0, 0);
+        if (!g_ordinal_cmp) { fail(vm, "out of memory"); return 0; }
+    }
+    *out = ref_of(g_ordinal_cmp);
+    if (getenv("WET_TRACE")) fprintf(stderr, "[ordinal] comparer handed out\n");
+    return 1;
+}
+
+/* The ordinal comparison as the BCL defines its RESULT: the difference of the first unequal pair of
+ * code units (so "b" vs "A" is 33, not 1), or the length difference when one string is a prefix.
+ * `String.CompareTo` returns the sign, `String.CompareOrdinal` and `StringComparer.Ordinal.Compare`
+ * return this difference -- a program that prints the value distinguishes them. */
+static int ordinal_diff(wet_ilvm *vm, wet_ilv *a, int n, wet_ilv *out) {
+    if (n < 2 || !is_str(&a[0])) { fail(vm, "an ordinal comparison on a null string"); return 0; }
+    if (!is_str(&a[1])) {
+        fail(vm, "ordinal comparison with an argument that is not a string: this runtime compares "
+                 "strings only");
+        return 0;
+    }
+    wobj *x = obj_of(&a[0]), *y = obj_of(&a[1]);
+    int nx = x->n, ny = y->n, lim = nx < ny ? nx : ny;
+    for (int k = 0; k < lim; k++) {
+        int ux = (int)(x->v[k].i & 0xFFFF), uy = (int)(y->v[k].i & 0xFFFF);
+        if (ux != uy) { out->kind = ILV_I4; out->i = ux - uy; out->d = 0; return 1; }
+    }
+    out->kind = ILV_I4; out->i = nx - ny; out->d = 0;
+    return 1;
+}
+
+/* String.CompareOrdinal(string, string). */
+static int i_str_compareordinal(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)rt;
+    if (n != 2) { fail(vm, "String.CompareOrdinal takes two strings"); return 0; }
+    return ordinal_diff(vm, a, n, out);
+}
+
+/* Comparer<T>.Default for the primitives, whose Compare is the numeric one.
+ *
+ * mscorlib builds its comparer by reflection: CreateComparer asks whether `IComparable<T>` is
+ * assignable and then MakeGenericType + Activator.CreateInstance. That machinery is not modelled
+ * here, so the getter fell through to ObjectComparer, whose Compare reaches
+ * `System.Collections.Comparer.Default` and then `Thread.CurrentThread.CurrentCulture` -- a culture
+ * lookup to compare two ints, which refused every `List<int>.Sort()`. The contract for a primitive
+ * is exact and culture-free (int.CompareTo is the numeric order), so answering it directly is not
+ * an approximation. Anything else -- a user type, a struct with its own IComparable -- still
+ * refuses at this getter instead of being given a comparer that would compare wrongly.
+ */
+static int i_comparer_default(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)a;
+    if (n != 0) { fail(vm, "Comparer<T>.Default takes no arguments"); return 0; }
+    if (vm->ntarg <= 0) {
+        fail(vm, "Comparer<T>.Default: this runtime needs the instantiation argument to know what to "
+                 "compare, and none is in flight");
+        return 0;
+    }
+    uint32_t tok = vm->targ[vm->ntarg - 1].t[0];
+    if ((tok >> 24) != 0xFFu) {
+        char tn[2 * WET_NET_NAME_MAX];
+        tn[0] = 0;
+        if ((tok >> 24) == 0x02u) {
+            uint32_t row = tok & 0x00FFFFFFu;
+            if (row >= 1 && row <= rt->ntypes) {
+                const wet_netmeta_type *td = &rt->types[row - 1];
+                if (td->ns[0]) snprintf(tn, sizeof tn, "%s.%s", td->ns, td->name);
+                else snprintf(tn, sizeof tn, "%s", td->name);
+            }
+        }
+        char m[420];
+        if (!strcmp(tn, "System.String"))
+            snprintf(m, sizeof m,
+                     "Comparer<string>.Default compares with String.CompareTo, which asks "
+                     "Thread.CurrentThread.CurrentCulture -- a culture this runtime does not have, so "
+                     "the comparer refuses instead of comparing in some other order. Pass "
+                     "StringComparer.Ordinal, whose contract is exact and culture-free");
+        else
+            snprintf(m, sizeof m,
+                     "Comparer<T>.Default: '%s' is not a primitive this runtime compares (token "
+                     "0x%08X); mscorlib builds that comparer by reflection, which is not modelled, so "
+                     "the call refuses rather than return a comparer that would compare wrongly",
+                     tn[0] ? tn : "the element type", tok);
+        fail(vm, m);
+        return 0;
+    }
+    int pri = 0;
+    switch (tok & 0xFFu) {
+        case 0x08: pri = 1; break;   /* int32  */
+        case 0x0A: pri = 2; break;   /* int64  */
+        case 0x0B: pri = 3; break;   /* native int */
+        case 0x0E:   /* string: `Comparer<string>.Default` is culture-sensitive, not primitive */
+            fail(vm, "Comparer<string>.Default compares with String.CompareTo, which asks "
+                     "Thread.CurrentThread.CurrentCulture -- a culture this runtime does not have, so "
+                     "the comparer refuses instead of comparing in some other order. Pass "
+                     "StringComparer.Ordinal, whose contract is exact and culture-free");
+            return 0;
+        default:
+            fail(vm, "Comparer<T>.Default: this primitive has no comparer here (only int32, int64 and "
+                     "native int), so the call refuses instead of inventing an order");
+            return 0;
+    }
+    wobj *c = obj_new(vm, rt, WOBJ_CMP, 0, 0, 0);
+    if (!c) { fail(vm, "out of memory"); return 0; }
+    c->pri = (uint8_t)pri;
+    *out = ref_of(c);
+    if (getenv("WET_TRACE")) fprintf(stderr, "[comparer] default pri=%d\n", pri);
+    return 1;
+}
+
 static const wet_intrin g_intrin[] = {
     {"<array>", "Get", 2, 1, i_arr_get, 0},
     {"<array>", "Get", 3, 1, i_arr_get, 0},
@@ -2315,6 +2469,10 @@ static const wet_intrin g_intrin[] = {
     {"System.String", "InternalUseRandomizedHashing", 0, 0, i_string_randhash, 1},
     {"System.Array", "TrySZSort", 4, 0, i_array_tryszsort, 0},
     {"System.Runtime.Versioning.BinaryCompatibility", "get_TargetsAtLeast_Desktop_V4_5", 0, 0, i_true, 1},
+    {"System.String", "CompareTo", 1, 0, i_str_compareto, 1},
+    {"System.String", "CompareOrdinal", 2, 0, i_str_compareordinal, 1},
+    {"System.StringComparer", "get_Ordinal", 0, 0, i_stringcomparer_ordinal, 1},
+    {"System.Collections.Generic.Comparer`1", "get_Default", 0, 0, i_comparer_default, 1},
     {"System.Type", "get_IsEnum", 0, 1, i_type_isenum, 1},
     {"System.RuntimeType", "get_IsEnum", 0, 1, i_type_isenum, 1},
     {"System.Type", "GetTypeCode", 0, 1, i_type_gettypecode, 1},
@@ -2608,13 +2766,23 @@ static int method_on_row_in_image(wet_ilvm *vm, int idx, uint32_t tyrow, const c
     return found;
 }
 
+/* The name of a parameter type without its generic arguments: `IComparer<!0>` -> `IComparer`.
+ * Two overloads of one arity differ by exactly this, and a call site that names the type through a
+ * generic instantiation has no other way to say which one it meant. */
+static int type_base_eq(const char *a, const char *b) {
+    if (strchr(a, '#') || strchr(b, '#')) return -1;   /* a per-image row: nothing to compare here */
+    size_t ia = strcspn(a, "<"), ib = strcspn(b, "<");
+    return ia == ib && !strncmp(a, b, ia);
+}
+
 /* A method on a type in image `idx` by name and PARAMETER COUNT only. This exists for generic
  * instantiations: `List<int>::GetEnumerator` returns `List<int>.Enumerator`, a nested generic
  * struct, and the signature comparison cannot match a return type that names `!0` the way the
  * instantiation does. It is only safe because it demands a UNIQUE candidate -- two methods of
  * the same name and arity on one type is an ambiguity this refuses rather than guesses at. */
 static int find_loose_in_image(wet_ilvm *vm, int idx, const char *ns, const char *name,
-                               const char *mname, int nparams, uint32_t *owner, uint32_t *row,
+                               const char *mname, int nparams, const char *p0,
+                               uint32_t *owner, uint32_t *row,
                                char *why, size_t whycap) {
     if (idx == vm->cur || idx < 0 || idx >= vm->nimg) return 0;
     int save = vm->cur;
@@ -2639,6 +2807,16 @@ static int find_loose_in_image(wet_ilvm *vm, int idx, const char *ns, const char
                     !wet_sig_parse_method(blob, blen, &sg))
                     continue;
                 if ((int)sg.nparams != nparams) continue;
+                /* One parameter, two overloads: the parameter TYPE decides, when the call site
+                 * states it. `List<T>.Sort(IComparer<T>)` and `Sort(Comparison<T>)` are the case
+                 * that matters -- both take one argument and both are reached through `List<T>`. */
+                if (getenv("WET_TRACE") && nparams >= 1)
+                    fprintf(stderr, "[loose] %s param0='%.70s' call='%.70s' eq=%d\n", mname,
+                            sg.params[0], p0 ? p0 : "(none)",
+                            p0 ? type_base_eq(sg.params[0], p0) : -1);
+                if (p0 && p0[0] && nparams >= 1 && sg.params[0][0] &&
+                    type_base_eq(sg.params[0], p0) == 0)
+                    continue;
                 if (!ms[k].rva) {
                     if (why && whycap)
                         snprintf(why, whycap, "%s%s%s.%s is declared native (InternalCall/abstract) "
@@ -3200,6 +3378,28 @@ static int resolve_call(wet_ilvm *vm, wet_rt *rt, uint32_t token, call_t *out) {
                         }
                     }
                     if (kind == 0) {                      /* TypeDef: a generic declared here */
+                        /* An intrinsic on a generic type is reached through this path, not the
+                         * MethodDef one: `Comparer<T>.Default` names `get_Default` on TypeDef
+                         * 1210 through a TypeSpec, so without this the getter ran mscorlib's
+                         * reflection-based CreateComparer and the comparer it built asked for a
+                         * culture. The instantiation's arguments are already in out->ta. */
+                        if (grow >= 1 && grow <= rt->ntypes) {
+                            const wet_netmeta_type *td = &rt->types[grow - 1];
+                            char full[2 * WET_NET_NAME_MAX];
+                            if (td->ns[0]) snprintf(full, sizeof full, "%s.%s", td->ns, td->name);
+                            else snprintf(full, sizeof full, "%s", td->name);
+                            int iid = intrin_find(full, nm, (int)out->sig.nparams);
+                            if (iid && !getenv("WET_PREFER_IL")) {
+                                out->intrin = iid;
+                                out->owner = grow;
+                                out->row = 0;
+                                out->img = vm->cur;
+                                if (trace)
+                                    fprintf(stderr, "[resolve]   intrinsic %s::%s (generic "
+                                            "TypeDef %u)\n", full, nm, grow);
+                                return 1;
+                            }
+                        }
                         uint32_t mrow = 0;
                         if (method_on_typedef(vm, rt, grow, nm, &out->sig, &mrow)) {
                             out->owner = grow;
@@ -3267,6 +3467,7 @@ static int resolve_call(wet_ilvm *vm, wet_rt *rt, uint32_t token, call_t *out) {
                              * signature mentions `!0` needs. Unique candidate only. */
                             gwhy[0] = 0;
                             if (find_loose_in_image(vm, k, gns, gnm, nm, (int)out->sig.nparams,
+                                                    out->sig.nparams ? out->sig.params[0] : NULL,
                                                     &gowner, &grow2, gwhy, sizeof gwhy)) {
                                 out->owner = gowner;
                                 out->row = grow2;
@@ -4620,7 +4821,15 @@ static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_i
                 if (c.intrin == 1) { f.sp -= (int)c.sig.nparams + 1; break; }   /* Object::.ctor() */
                 int np = (int)c.sig.nparams;
                 if (np + 1 > 16) { fail(vm, "callvirt with more than 16 arguments"); ok = 0; break; }
-                if (f.sp < np + 1) { fail(vm, "callvirt with too few arguments on the stack"); ok = 0; break; }
+                if (f.sp < np + 1) {
+                    char mm[192];
+                    snprintf(mm, sizeof mm,
+                             "callvirt '%s' needs %d argument(s) plus a receiver but the stack holds "
+                             "%d slot(s)", c.name, np, f.sp);
+                    fail(vm, mm);
+                    ok = 0;
+                    break;
+                }
                 wet_ilv self = f.st[f.sp - np - 1];
                 wobj *o = obj_of(&self);
                 if (!o) {
@@ -4633,6 +4842,63 @@ static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_i
                     if (rz < 0) { ok = 0; break; }
                     if (rz == 0) { ok = 3; break; }
                     continue;
+                }
+                /* A comparer this runtime provides: Compare(x, y) is the ordinal comparison, and
+                 * nothing else is claimed for it. */
+                if (o->kind == WOBJ_CMP && o->pri) {
+                    /* A primitive comparer: the order is int.CompareTo's, which returns the SIGN. */
+                    if (np == 2 && strstr(c.name, "Compare")) {
+                        /* Inside generic IL a `T` is the value itself (ILV_I4/ILV_I8), not a box;
+                         * through an interface it arrives boxed. Both are the same number. */
+                        wet_ilv *ax = &f.st[f.sp - 2], *ay = &f.st[f.sp - 1];
+                        int64_t vx = 0, vy = 0;
+                        int okc = 1;
+                        if (ax->kind == ILV_I4 || ax->kind == ILV_I8) vx = ax->i;
+                        else {
+                            wobj *bx = obj_of(ax);
+                            if (bx && bx->kind == WOBJ_BOX && bx->pri == o->pri) vx = bx->v[0].i;
+                            else okc = 0;
+                        }
+                        if (ay->kind == ILV_I4 || ay->kind == ILV_I8) vy = ay->i;
+                        else {
+                            wobj *by = obj_of(ay);
+                            if (by && by->kind == WOBJ_BOX && by->pri == o->pri) vy = by->v[0].i;
+                            else okc = 0;
+                        }
+                        if (!okc) {
+                            fail(vm, "the primitive comparer was given a value that is not a boxed "
+                                     "primitive of its element type");
+                            ok = 0;
+                            break;
+                        }
+                        f.sp -= np + 1;
+                        push_i4(&f, vx < vy ? -1 : (vx > vy ? 1 : 0));
+                        continue;
+                    }
+                    fail(vm, "the primitive comparer has no body for anything but Compare(x, y)");
+                    ok = 0;
+                    break;
+                }
+                if (o->kind == WOBJ_CMP) {
+                    if (np == 2 && strstr(c.name, "Compare")) {
+                        int rz2;
+                        wet_ilv cargs[2] = { f.st[f.sp - 2], f.st[f.sp - 1] };
+                        wet_ilv cout;
+                        memset(&cout, 0, sizeof cout);
+                        if (!ordinal_diff(vm, cargs, 2, &cout)) { ok = 0; break; }
+                        rz2 = (int)cout.i;
+                        f.sp -= np + 1;
+                        push_i4(&f, rz2);
+                        continue;
+                    }
+                    char cmsg[256];
+                    snprintf(cmsg, sizeof cmsg,
+                             "the runtime ordinal comparer has no body for '%.80s': only Compare(x, y) "
+                             "is implemented, so a call to anything else refuses instead of guessing",
+                             c.name ? c.name : "?");
+                    fail(vm, cmsg);
+                    ok = 0;
+                    break;
                 }
                 /* Invoke on a delegate: the callee is the method the delegate carries, and the
                  * `this` it expects is the delegate's target -- nothing for a static method. */

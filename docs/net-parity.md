@@ -976,3 +976,55 @@ closes 47 of 48 bodies -- the last one is `CrossProbe`, which instantiates `List
 a generic TypeSpec parent, i.e. generics rather than intrinsics. For mscorlib it moves nothing:
 its blocked bodies call internal methods this table does not cover, which is why the table has to
 grow method by method, each behind a probe.
+
+## Sorting without a culture: what the ordinal path needed (this slice)
+
+`List<int>.Sort()` and `Array.Sort(int[])` both refused with
+`method row 15708 (GetCurrentThreadNative) has no body`. The chain was
+`ArraySortHelper<T>::Sort` (15163) -> `Comparer<T>.Default` (14885) -> `CreateComparer` (14887) ->
+`ObjectComparer`1::Compare` (14900) -> `System.Collections.Comparer::.cctor` (14391) ->
+`CultureInfo::get_CurrentCulture` (11876) -> `Thread::get_CurrentThread` (15707) -> 15708. A culture
+lookup to order two integers, because mscorlib builds that comparer by reflection
+(`MakeGenericType` + `Activator.CreateInstance`) and this runtime returns `ObjectComparer` when the
+reflective construction does not model.
+
+Four changes, each with a measured answer rather than an assumption:
+
+1. **`StringComparer.Ordinal` is answerable exactly.** Touching the property runs
+   `StringComparer::.cctor` (1412), which builds its culture-aware members from
+   `CultureInfo.InvariantCulture` (11887) and so reached `nativeInitCultureData` (13017) before a
+   single pair was compared. The ordinal comparer needs none of it: `OrdinalComparer.Compare` IS
+   `string.CompareOrdinal`, a UTF-16 code-unit comparison ECMA and the BCL both define. The getter
+   now returns a runtime-owned comparer object (`WOBJ_CMP`) whose `Compare(x, y)` is that function;
+   every other method on it refuses by name.
+2. **`String.CompareOrdinal` returns the DIFFERENCE, not the sign.** First version reused
+   `CompareTo`'s -1/0/1 and printed 1 where a desktop CLR prints 33 (`"b"` vs `"A"`). The two APIs
+   differ, and a program that prints the value can tell: now `ordinal_diff` returns
+   `ux - uy` at the first unequal code unit, else the length difference. `StringComparer.Ordinal.Compare`
+   uses the same function (25 for `"zeta"` vs `"alpha"`).
+3. **`Comparer<T>.Default` for `int32`/`int64`/native int.** `int.CompareTo` is the numeric order and
+   needs no culture, so the getter answers with a comparer whose `Compare` is that order (sign, as
+   `CompareTo` returns). A `string` element refuses with the culture message and names the fix
+   (`StringComparer.Ordinal`); any other element type refuses naming reflection as the missing piece.
+4. **Intrinsics on a generic TypeDef were unreachable.** `Comparer<T>.Default` is `get_Default` on
+   TypeDef 1210 reached through a TypeSpec, and that resolve path went straight to IL -- the
+   intrinsic table was only consulted for MethodDef targets. It is consulted there now, which is what
+   makes (3) fire at all, and it is the path any future generic static intrinsic needs.
+
+Also: `find_loose_in_image` now breaks an arity tie on the call site's first parameter TYPE, but only
+when both names are real names -- a signature renders per-image rows (`class#1233<!0>` vs
+`class#6<!0>`), and comparing those would turn a resolvable call into a refusal, so a name carrying
+`#` is treated as unknown and nothing is filtered on it.
+
+Measured after the slice: probes **93 agree / 0 differ / 0 known / 0 missing**; corpus
+**13 programs -> 9 same, 0 differ, 4 refused** (`dict.cs`, `ordinal.cs`, `queue.cs`, `sb.cs`).
+`queue.cs`'s reason moved from the raw InternalCall row to
+`Comparer<string>.Default compares with String.CompareTo, which asks Thread.CurrentThread.CurrentCulture`
+-- the obstacle a reader can act on.
+
+Open, with the exact number: the generic comparer call site pushes one slot for a two-argument
+`Compare`, so `ordinal.cs` stops at
+`callvirt 'Compare' needs 2 argument(s) plus a receiver but the stack holds 1 slot(s)`
+(`ArraySortHelper<T>.IntroSort` -> `InsertionSort`, rows 15170/15174). That is a value-type element
+loaded as a managed pointer and consumed by the prefix that follows, not a missing intrinsic: the
+next slice reads that instruction pair.
