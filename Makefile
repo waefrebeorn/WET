@@ -109,6 +109,15 @@ build/test_wet_clilayout$(EXE): hosted/wet_clilayout_test.c wet_clilayout.c wet_
 build/layoutdump$(EXE): tools/layoutdump.c wet_clilayout.c wet_netmeta.c wet_sig.c | build
 	$(CC) $(CFLAGS) -I. $^ $(LDLIBS) -o $@
 
+# The differential gate: every probe, the CLR's answer against the interpreter's. The expected
+# values are produced by the CLR at run time -- they are not written down anywhere.
+probe-run: build/probe_run$(EXE) | build
+build/probe_run$(EXE): tools/probe_run.c wet_ilvm.c wet_cil.c wet_sig.c wet_netmeta.c wet_clilayout.c | build
+	$(CC) $(CFLAGS) -I. $^ $(LDLIBS) -o $@
+
+probe-matrix: probe-run fixture
+	python tools/probe_matrix.py build/objmodel.dll
+
 layout-check: build/layoutdump$(EXE) | build
 	./build/layoutdump$(EXE) "$(MSLIB)" > build/our_sizes.tsv
 	powershell -NoProfile -ExecutionPolicy Bypass -File tools/clr_marshal_sizes.ps1 \

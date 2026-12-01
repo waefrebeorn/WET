@@ -730,6 +730,25 @@ static int resolve_call(wet_ilvm *vm, wet_rt *rt, uint32_t token, call_t *out) {
              * whole point of registering a second assembly -- `call Math.Abs` stops being an
              * external method and becomes a MethodDef with IL that this interpreter runs. */
             if (have) {
+                /* INTRINSIC FIRST, and the order is deliberate. With mscorlib registered as a
+                 * second image, `String.Concat` and `String.Equals` DO have IL there -- but that
+                 * IL is written against mscorlib's own allocation primitives
+                 * (`String.FastAllocateString` is an InternalCall with no body) and against
+                 * vectorised `ref char` loops (`EqualsHelper`, which reads through ldind in ways
+                 * this interpreter does not model). Running it is not more honest than running a
+                 * verified intrinsic; it is a longer path to a refusal. The intrinsic table holds
+                 * only methods a probe has proved against the CLR, so it goes first. Any method
+                 * NOT in the table still resolves to its IL in another image, which is what
+                 * makes cross-image calls work at all. */
+                char fulltype[WET_NET_NAME_MAX * 2];
+                snprintf(fulltype, sizeof fulltype, "%s.%s", tns, tnm);
+                int id = intrin_find(fulltype, nm, (int)out->sig.nparams);
+                if (id && !getenv("WET_PREFER_IL")) {
+                    out->intrin = id;
+                    out->owner = 0;
+                    if (trace) fprintf(stderr, "[resolve]   intrinsic %s::%s\n", fulltype, nm);
+                    return 1;
+                }
                 for (int k = 0; k < vm->nimg; k++) {
                     uint32_t owner = 0, row = 0;
                     if (!find_in_image(vm, k, tns, tnm, nm, &out->sig, &owner, &row)) continue;
@@ -739,16 +758,6 @@ static int resolve_call(wet_ilvm *vm, wet_rt *rt, uint32_t token, call_t *out) {
                     if (trace)
                         fprintf(stderr, "[resolve]   found in image %d: type %u row %u\n", k,
                                 owner, row);
-                    return 1;
-                }
-                /* No IL anywhere: an InternalCall method can only come from the intrinsic table. */
-                char fulltype[WET_NET_NAME_MAX * 2];
-                snprintf(fulltype, sizeof fulltype, "%s.%s", tns, tnm);
-                int id = intrin_find(fulltype, nm, (int)out->sig.nparams);
-                if (id) {
-                    out->intrin = id;
-                    out->owner = 0;
-                    if (trace) fprintf(stderr, "[resolve]   intrinsic %s::%s\n", fulltype, nm);
                     return 1;
                 }
             }

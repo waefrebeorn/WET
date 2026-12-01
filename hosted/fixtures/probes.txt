@@ -1,0 +1,37 @@
+# probes.txt -- every fixture probe that has a CLR oracle, one "Type Method" per line.
+#
+# own: a probe in hosted/fixtures/objmodel.cs
+# bcl: a probe in the same fixture that calls into mscorlib, so it needs the second image
+#
+# The point of this file is that the expected values are NOT here: tools/probe_matrix.py asks
+# the CLR for each one at run time and compares. A number copied by hand into a test can be
+# wrong in the same way the implementation is wrong; a number the CLR printed cannot.
+own Probes ObjectProbe
+own Probes FieldProbe
+own Probes VirtualProbe
+own Probes StaticProbe
+own Probes ArrayProbe
+own Probes ChunkProbe
+own Probes NodeProbe
+own Probes GrowProbe
+own EhProbes FinallyProbe
+own EhProbes FinallyLoopProbe
+own EhProbes NestedFinallyProbe
+own RefProbes RefParamProbe
+own RefProbes ElemAddrProbe
+own RefProbes ObjCopyProbe
+own StructProbes CopyProbe
+own StructProbes InitObjProbe
+own StructProbes FieldProbe
+own StructProbes NestedProbe
+own StructProbes MethodProbe
+own StrProbes LengthProbe
+own StrProbes CharProbe
+own StrProbes ConcatProbe
+own StrProbes EqualsProbe
+own StrProbes SubstringProbe
+own StrProbes SubstringOpenProbe
+own ObjProbes ToStringProbe
+own ObjProbes StrToStringProbe
+bcl BclProbes AbsProbe
+bcl BclProbes MinProbe

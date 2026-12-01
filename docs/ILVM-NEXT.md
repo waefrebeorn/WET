@@ -5,9 +5,16 @@ this machine; the narrative and the reasons live in `docs/net-parity.md`.
 
 ## Measure first, always
 
-    make test CC=gcc                 # 8 gates, all of them must print 0 fail
-    make dotnet-coverage CC=gcc      # the two coverage numbers and the blocker ranking
+    make test CC=gcc                 # 9 gates, all of them must print 0 fail
+    make probe-matrix CC=gcc         # every probe: CLR vs interpreter, values from the CLR
+    make dotnet-coverage CC=gcc      # the coverage numbers and the blocker ranking
+    make layout-check CC=gcc         # struct sizes against Marshal.SizeOf
     make fixture CC=gcc              # objmodel.dll (csc) + throwfix.dll (ilasm)
+
+`make probe-matrix` is the strongest of these: `hosted/fixtures/probes.txt` names the probes
+and the expected values come from the CLR at run time via Reflection. A number copied by hand
+into a test can be wrong in the same way the implementation is wrong; a number the CLR printed
+cannot.
 
 Last measured (mscorlib): **`bodies=25252 opcode_clean=23980 (94.96%) call_closed=16691 (66.10%)`**.
 An application assembly with mscorlib as a second image: `bodies=48 opcode_clean=48 (100%)
@@ -49,7 +56,13 @@ offset. `WET_TRACE=1` in the environment prints the call/dispatch/stop trace.
 
 ## The next three slices, in the order the counts support
 
-0a. **IN PROGRESS: intrinsics.** `System.String`'s InternalCall members are in `g_intrin`
+0a. **IN PROGRESS: intrinsics.** Precedence rule, measured and deliberate: the intrinsic table
+   is consulted BEFORE image IL (`WET_PREFER_IL=1` flips it, for experiments). mscorlib's
+   `String.Concat` does have IL in that image, but it allocates through
+   `String.FastAllocateString` -- another InternalCall with no body -- and its `EqualsHelper`
+   reads through `ref char` loops with `ldind` in ways this interpreter does not model. A
+   verified intrinsic beats a longer path to a refusal.
+    `System.String`'s InternalCall members are in `g_intrin`
    (see wet_ilvm.c), each proved by a fixture probe the CLR also runs. The rule for adding
    one: a probe exists, the CLR computes the number, and both agree -- except
    `String.GetHashCode`, which is documented as ours and not the runtime's.
