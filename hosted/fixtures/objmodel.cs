@@ -234,3 +234,39 @@ public static class EhProbes
         return Log.N;
     }
 }
+
+/* ---- managed pointers ------------------------------------------------------------
+ * A byref is a first-class value in this interpreter: `ref` parameters, `ref` locals and
+ * element addresses all go through the same representation, so a callee writing through a
+ * caller's `ref` argument is the same code path as a field store.
+ */
+public static class RefProbes
+{
+    /* ldarga + ldind + stind through a ref parameter */
+    public static void Inc(ref int x) { x = x + 1; }
+
+    public static int RefParamProbe()
+    {
+        int v = 41;
+        Inc(ref v);
+        Inc(ref v);
+        return v;
+    }
+
+    /* ldelema: write through an element address, not through stelem */
+    public static int ElemAddrProbe()
+    {
+        int[] t = new int[4];
+        Inc(ref t[2]);
+        Inc(ref t[2]);
+        return t[2] * 10 + t[0];
+    }
+
+    /* ldobj/stobj on a field address: the copy path, not the field path */
+    public static int ObjCopyProbe()
+    {
+        Point p = new Point(5, 6);
+        Inc(ref p.Y);
+        return p.Y * 10 + p.X;
+    }
+}

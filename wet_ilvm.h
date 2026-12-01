@@ -17,7 +17,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-typedef enum { ILV_VOID = 0, ILV_I4, ILV_I8, ILV_R8, ILV_REF } wet_ilv_kind;
+typedef enum { ILV_VOID = 0, ILV_I4, ILV_I8, ILV_R8, ILV_REF, ILV_ADDR } wet_ilv_kind;
 
 typedef struct {
     wet_ilv_kind kind;

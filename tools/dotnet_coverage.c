@@ -39,7 +39,7 @@ static int implemented(uint8_t prefix, uint8_t op) {
     if (prefix == 0xFE) {
         switch (op) {
         case 0x01: case 0x02: case 0x03: case 0x04: case 0x05:
-        case 0x09: case 0x0C: case 0x0E:
+        case 0x09: case 0x0C: case 0x0E: case 0x0A: case 0x0D:   /* ldarga/ldloca */
         case 0x12: case 0x13: case 0x14:      /* unaligned. volatile. tail. -- markers */
         case 0x1A:                            /* rethrow */
             return 1;
@@ -61,6 +61,12 @@ static int implemented(uint8_t prefix, uint8_t op) {
     if (op == 0x8C || op == 0x8D || op == 0x8E) return 1;
     /* exception handling: throw, endfinally, leave / leave.s */
     if (op == 0x7A || op == 0xDC || op == 0xDD || op == 0xDE) return 1;
+    /* managed pointers: addresses, indirection, and the copy forms */
+    if (op == 0x0F || op == 0x12) return 1;                 /* ldarga.s, ldloca.s */
+    if (op >= 0x46 && op <= 0x57) return 1;                 /* ldind.*, stind.ref/i1..r8 */
+    if (op == 0xDF) return 1;                               /* stind.i */
+    if (op == 0x7C || op == 0x7F || op == 0x8F) return 1;   /* ldflda, ldsflda, ldelema */
+    if (op == 0x70 || op == 0x71 || op == 0x81) return 1;   /* cpobj, ldobj, stobj */
     if (op >= 0x90 && op <= 0xA5) return 1;
     return 0;
 }

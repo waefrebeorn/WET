@@ -279,6 +279,9 @@ int main(int argc, char **argv) {
             {"EhProbes", "FinallyProbe", 5},        /* leave runs the finally, returns 5 */
             {"EhProbes", "FinallyLoopProbe", 6},    /* three iterations, six increments  */
             {"EhProbes", "NestedFinallyProbe", 133},/* inner finally first: 1 12 13 133 */
+            {"RefProbes", "RefParamProbe", 43},     /* ldarga + ldind + stind via ref    */
+            {"RefProbes", "ElemAddrProbe", 20},     /* ldelema through a call site       */
+            {"RefProbes", "ObjCopyProbe", 75},      /* ldflda through a call site        */
         };
         size_t flen = 0;
         uint8_t *fbuf = slurp((argc > 2) ? argv[2] : "build/objmodel.dll", &flen);

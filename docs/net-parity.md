@@ -438,3 +438,40 @@ flow:
 
 That is the next slice: an address (`&field`, `&elem`, `ldtoken` handles) as a first-class value,
 and real struct layout instead of one slot per field.
+
+## Sense B, ninth slice: managed pointers, and 93% of bodies opcode-clean
+
+The blocker list after EH was all one feature: `ldflda` 827, `ldelema` 321, `stind.*` ~700,
+`ldind.*` ~550, `ldsflda` 152.
+
+A managed pointer (`ILV_ADDR`) is **a pointer to the `wet_ilv` that holds the value**. Object
+fields, array elements, static slots and frame locals are all contiguous `wet_ilv` storage, so
+one representation covers every addressable location, and `ldind`/`stind` are a typed load and
+store against it. A byref to a local stays valid because a callee runs while its caller's frame
+is alive.
+
+Implemented: `ldarga`/`ldloca`, `ldind.i1/u1/i2/u2/i4/u4/i8/i/r4/r8/ref`, `stind.*` (all),
+`ldflda`, `ldsflda`, `ldelema`, `ldobj`, `stobj`, `cpobj`. Three CLR-compared probes:
+`RefParamProbe` 43 (a `ref` parameter written through `ldarga`), `ElemAddrProbe` 20 (`ref t[2]` at
+a call site) and `ObjCopyProbe` 75 (`ref p.Y`).
+
+**A one-byte table error worth recording.** `stind.i4` is 0x54 and `ldind.ref` is 0x50; the first
+version of this slice listed `ldind` as 0x46..0x52 and `stind` as 0xDF..0xE9, which both shifted
+the table. The symptom was `unsupported opcode 0x54` reported from *inside the callee* -- the
+caller's `call` looked fine. Refusals now name their opcode and IL offset, which is what made
+this a two-minute diagnosis instead of a bisect.
+
+### Coverage
+
+    bodies=25252 opcode_clean=23478 (92.97%) call_closed=16496 (65.33%) instructions=590346
+
+19.99% -> 66.22% (object model) -> 85.28% (EH) -> 92.97% (managed pointers). What is left is no
+longer control flow or memory access:
+
+    ldtoken 788   initobj 541   constrained. 201   ldftn 152   localloc 76
+    sizeof 69     add/sub/mul.ovf ~87   ldvirtftn 10   readonly. 9
+
+Three different features remain: **runtime handles** (`ldtoken`, `ldftn`, `ldvirtftn` -- delegates
+and reflection, which need function pointers as values), **value-type storage** (`initobj`,
+`constrained.`, `sizeof`, and struct fields generally), and checked arithmetic (`.ovf`, whose
+overflow path needs an `OverflowException` this one-image interpreter cannot construct).

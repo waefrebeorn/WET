@@ -56,6 +56,10 @@ typedef struct {
     int nfin;
 } frame;
 
+/* A static message buffer: one interpreter per process here, and the string is read
+ * immediately by the caller. This is what lets a refusal name its own opcode. */
+static char g_msg[128];
+
 static void fail(wet_ilvm *vm, const char *msg) {
     if (!vm->error) vm->error = msg;
 }
@@ -273,6 +277,23 @@ static wet_ilv ref_of(const wobj *o) {
 static wobj *obj_of(const wet_ilv *v) {
     if (v->kind != ILV_REF) return NULL;
     return (wobj *)(intptr_t)v->i;
+}
+
+/* A managed pointer (ILV_ADDR) is a pointer to the wet_ilv that holds the value: object
+ * fields, array elements, static slots and frame locals are all contiguous wet_ilv storage,
+ * so one representation covers every addressable location. A byref to a local stays valid
+ * for as long as its frame is: a callee runs while the caller's frame is alive. */
+static wet_ilv addr_of(wet_ilv *cell) {
+    wet_ilv v;
+    v.kind = ILV_ADDR;
+    v.i = (int64_t)(intptr_t)cell;
+    v.d = 0;
+    return v;
+}
+
+static wet_ilv *cell_of(const wet_ilv *v) {
+    if (v->kind != ILV_ADDR) return NULL;
+    return (wet_ilv *)(intptr_t)v->i;
 }
 
 /* A type's static storage, zeroed on first use (CLI statics start zeroed). */
@@ -678,7 +699,9 @@ static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_i
                 f.loc[op - 0x0A] = f.st[--f.sp];
                 break;
             case 0x0E: f.st[f.sp++] = f.arg[(int)in.imm]; break;               /* ldarg.s */
+            case 0x0F: f.st[f.sp++] = addr_of(&f.arg[(int)in.imm]); break;     /* ldarga.s */
             case 0x11: f.st[f.sp++] = f.loc[(int)in.imm]; break;               /* ldloc.s */
+            case 0x12: f.st[f.sp++] = addr_of(&f.loc[(int)in.imm]); break;     /* ldloca.s */
             case 0x13: NEED(1); f.loc[(int)in.imm] = f.st[--f.sp]; break;      /* stloc.s */
             case 0x10: NEED(1); f.arg[(int)in.imm] = f.st[--f.sp]; break;      /* starg.s */
             case 0x14: push_i4(&f, 0); break;                                  /* ldnull  */
@@ -1039,10 +1062,104 @@ static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_i
                 *cell = f.st[--f.sp];
                 break;
             }
-            case 0x7C: case 0x7F: case 0x8F: case 0xC2:                        /* ldflda ldsflda ldelema refanyval */
-                fail(vm, "the address of a field or element is not modelled (no managed pointers)");
+            case 0x7C: {                                                       /* ldflda */
+                if (((in.token >> 24) & 0xFF) != 0x04) { fail(vm, "ldflda with a non-FieldDef token"); ok = 0; break; }
+                NEED(1);
+                wobj *o = obj_of(&f.st[f.sp - 1]);
+                if (!o) { fail(vm, "NullReferenceException (ldflda on a null reference)"); ok = 0; break; }
+                int slot = field_slot(vm, rt, in.token & 0x00FFFFFFu);
+                if (slot < 0) { ok = 0; break; }
+                if (slot >= o->n) { fail(vm, "ldflda outside the object's field slots"); ok = 0; break; }
+                f.st[f.sp - 1] = addr_of(&o->v[slot]);
+                break;
+            }
+            case 0x7F: {                                                       /* ldsflda */
+                if (((in.token >> 24) & 0xFF) != 0x04) { fail(vm, "ldsflda with a non-FieldDef token"); ok = 0; break; }
+                wet_ilv *cell = static_slot(vm, rt, in.token & 0x00FFFFFFu);
+                if (!cell) { ok = 0; break; }
+                f.st[f.sp++] = addr_of(cell);
+                break;
+            }
+            case 0x8F: {                                                       /* ldelema */
+                NEED(2);
+                int64_t idx = as_i(&f.st[--f.sp]);
+                wobj *arr = obj_of(&f.st[--f.sp]);
+                if (!arr || arr->kind != WOBJ_ARR) { fail(vm, "ldelema on a value that is not an array"); ok = 0; break; }
+                if (idx < 0 || idx >= arr->n) { fail(vm, "IndexOutOfRangeException (ldelema)"); ok = 0; break; }
+                f.st[f.sp++] = addr_of(&arr->v[idx]);
+                break;
+            }
+            case 0xC2:                                                        /* refanyval */
+                fail(vm, "typed references (refanyval/mkrefany) are not modelled");
                 ok = 0;
                 break;
+            /* ldind.* / stind.*: the pointee is the value, so these are a typed load/store. */
+            /* ldind.i1 46, u1 47, i2 48, u2 49, i4 4A, u4 4B, i8 4C, i 4D, r4 4E, r8 4F, ref 50
+             * (0x51 starts stind: getting one byte of that table wrong executes stind.i4 as
+             * ldind and reports "unsupported opcode 0x54" from inside the callee.) */
+            case 0x46: case 0x47: case 0x48: case 0x49: case 0x4A: case 0x4B: case 0x4C:
+            case 0x4D: case 0x4E: case 0x4F: case 0x50: {
+                NEED(1);
+                wet_ilv *cell = cell_of(&f.st[f.sp - 1]);
+                if (!cell) { fail(vm, "ldind on a value that is not a managed pointer"); ok = 0; break; }
+                wet_ilv v = *cell;
+                int64_t x = as_i(&v);
+                switch (op) {
+                case 0x46: f.st[f.sp - 1] = (wet_ilv){ILV_I4, (int64_t)(int8_t)x, 0}; break;
+                case 0x47: f.st[f.sp - 1] = (wet_ilv){ILV_I4, (int64_t)(uint8_t)x, 0}; break;
+                case 0x48: f.st[f.sp - 1] = (wet_ilv){ILV_I4, (int64_t)(int16_t)x, 0}; break;
+                case 0x49: f.st[f.sp - 1] = (wet_ilv){ILV_I4, (int64_t)(uint16_t)x, 0}; break;
+                case 0x4A: f.st[f.sp - 1] = (wet_ilv){ILV_I4, i4(x), 0}; break;
+                case 0x4B: f.st[f.sp - 1] = (wet_ilv){ILV_I4, (int64_t)(uint32_t)x, 0}; break;
+                case 0x4C: case 0x4D: f.st[f.sp - 1] = (wet_ilv){ILV_I8, x, 0}; break;
+                case 0x4E: f.st[f.sp - 1] = (wet_ilv){ILV_R8, 0, (double)(float)as_d(&v)}; break;
+                case 0x4F: f.st[f.sp - 1] = (wet_ilv){ILV_R8, 0, as_d(&v)}; break;
+                default: f.st[f.sp - 1] = v; break;               /* ldind.ref */
+                }
+                break;
+            }
+            /* stind.ref 51, i1 52, i2 53, i4 54, i8 55, r4 56, r8 57, i DF */
+            case 0x51: case 0x52: case 0x53: case 0x54: case 0x55: case 0x56: case 0x57:
+            case 0xDF: {
+                NEED(2);
+                wet_ilv v = f.st[--f.sp];
+                wet_ilv *cell = cell_of(&f.st[--f.sp]);
+                if (!cell) { fail(vm, "stind on a value that is not a managed pointer"); ok = 0; break; }
+                int64_t x = as_i(&v);
+                switch (op) {
+                case 0x52: *cell = (wet_ilv){ILV_I4, (int64_t)(int8_t)x, 0}; break;
+                case 0x53: *cell = (wet_ilv){ILV_I4, (int64_t)(int16_t)x, 0}; break;
+                case 0x54: *cell = (wet_ilv){ILV_I4, i4(x), 0}; break;
+                case 0x55: case 0xDF: *cell = (wet_ilv){ILV_I8, x, 0}; break;
+                case 0x56: *cell = (wet_ilv){ILV_R8, 0, (double)(float)as_d(&v)}; break;
+                case 0x57: *cell = (wet_ilv){ILV_R8, 0, as_d(&v)}; break;
+                default: *cell = v; break;                        /* stind.ref */
+                }
+                break;
+            }
+            case 0x70: case 0x71: case 0x81: {                                 /* cpobj ldobj stobj */
+                if (op == 0x70) {                                              /* cpobj */
+                    NEED(2);
+                    wet_ilv *dst = cell_of(&f.st[--f.sp]);
+                    wet_ilv *src = cell_of(&f.st[--f.sp]);
+                    if (!dst || !src) { fail(vm, "cpobj between non-pointers"); ok = 0; break; }
+                    *dst = *src;
+                    break;
+                }
+                if (op == 0x71) {                                              /* ldobj */
+                    NEED(1);
+                    wet_ilv *cell = cell_of(&f.st[f.sp - 1]);
+                    if (!cell) { fail(vm, "ldobj on a value that is not a managed pointer"); ok = 0; break; }
+                    f.st[f.sp - 1] = *cell;
+                    break;
+                }
+                NEED(2);                                                        /* stobj */
+                wet_ilv v = f.st[--f.sp];
+                wet_ilv *cell = cell_of(&f.st[--f.sp]);
+                if (!cell) { fail(vm, "stobj on a value that is not a managed pointer"); ok = 0; break; }
+                *cell = v;
+                break;
+            }
             case 0x74: case 0x75: {                                            /* castclass, isinst */
                 uint32_t tbl = (in.token >> 24) & 0xFF, r = in.token & 0x00FFFFFFu;
                 if (tbl != 0x02) { fail(vm, "castclass/isinst on a type outside this assembly"); ok = 0; break; }
@@ -1144,12 +1261,13 @@ static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_i
                 arr->v[idx] = v;
                 break;
             }
-            case 0x70: case 0x71: case 0x81: case 0xD0: case 0xC6:             /* cpobj ldobj stobj ldtoken mkrefany */
-                fail(vm, "value-type object operations (cpobj/ldobj/stobj/ldtoken) are not modelled");
+            case 0xD0: case 0xC6:                                             /* ldtoken mkrefany */
+                fail(vm, "runtime handles (ldtoken) and typed references (mkrefany) are not modelled");
                 ok = 0;
                 break;
             default:
-                fail(vm, "unsupported opcode");
+                snprintf(g_msg, sizeof g_msg, "unsupported opcode 0x%02X at il offset %u", op, pc);
+                fail(vm, g_msg);
                 ok = 0;
                 break;
             }
@@ -1177,7 +1295,9 @@ static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_i
                 break;
             }
             case 0x09: f.st[f.sp++] = f.arg[(int)in.imm]; break;               /* ldarg  */
+            case 0x0A: f.st[f.sp++] = addr_of(&f.arg[(int)in.imm]); break;     /* ldarga */
             case 0x0C: f.st[f.sp++] = f.loc[(int)in.imm]; break;               /* ldloc  */
+            case 0x0D: f.st[f.sp++] = addr_of(&f.loc[(int)in.imm]); break;     /* ldloca */
             case 0x0E: NEED(1); f.loc[(int)in.imm] = f.st[--f.sp]; break;      /* stloc  */
             case 0x15: { NEED(1); wobj *o = obj_of(&f.st[--f.sp]);            /* initobj */
                          uint32_t t = in.token & 0x00FFFFFFu;
@@ -1219,7 +1339,9 @@ static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_i
                 ok = 0;
                 break;
             default:
-                fail(vm, "unsupported prefixed opcode");
+                snprintf(g_msg, sizeof g_msg, "unsupported prefixed opcode FE%02X at il offset %u",
+                         op, pc);
+                fail(vm, g_msg);
                 ok = 0;
                 break;
             }
