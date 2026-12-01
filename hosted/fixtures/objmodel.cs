@@ -478,3 +478,34 @@ public static class ObjProbes
         return b.Length * 1000 + b[2];
     }
 }
+
+/* A loop, so interpreter throughput is measurable: this is 2000 iterations of arithmetic and
+ * one call, and the CLR's answer is the oracle for both speed and correctness.
+ */
+public static class LoopProbes
+{
+    public static int SumProbe()
+    {
+        int s = 0;
+        for (int i = 0; i < 2000; i++) s += i & 7;
+        return s;
+    }
+
+    public static int CallProbe()
+    {
+        int s = 0;
+        for (int i = 0; i < 500; i++) s += Helper(i);
+        return s;
+    }
+
+    private static int Helper(int x) { return (x & 3) + 1; }
+
+    /* Throughput: 20,000 interpreted calls, which is where the metadata parse cost showed up
+     * before the parse cache (each call used to re-parse the whole assembly). */
+    public static int BenchProbe()
+    {
+        int s = 0;
+        for (int i = 0; i < 20000; i++) s += Helper(i);
+        return s;
+    }
+}

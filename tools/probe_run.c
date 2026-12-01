@@ -93,6 +93,10 @@ int main(int argc, char **argv) {
         }
     }
     fclose(mf);
+    if (getenv("WET_TRACE")) {
+        extern unsigned long g_net_parses, g_net_hits;
+        fprintf(stderr, "[netmeta] parses=%lu cache_hits=%lu\n", g_net_parses, g_net_hits);
+    }
     wet_ilvm_free(&vm);
     free(ts);
     free(abuf);
