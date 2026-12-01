@@ -69,4 +69,15 @@ int wet_cil_walk(const uint8_t *buf, size_t len, const wet_cil_body *body, wet_c
 
 const char *wet_cil_opname(const wet_cil_ins *ins);
 
+/* Stack-effect of a callee token. Returns 0 when the token cannot be resolved. */
+typedef int (*wet_cil_callee)(uint32_t token, uint32_t *pop, uint32_t *push, void *ud);
+
+/* Abstract-verify the evaluation stack: every path from offset 0 must keep the depth
+ * non-negative, every merge point must agree, and the body must end with depth 0.
+ * `returns_value` is 1 when the method's signature returns a value (that is what `ret`
+ * pops). Returns 1 when the body verifies, 0 otherwise with `bad_off` set. */
+int wet_cil_verify_stack(const uint8_t *buf, size_t len, const wet_cil_body *body,
+                         int returns_value, wet_cil_callee callee, void *ud,
+                         uint32_t *bad_off);
+
 #endif /* WET_CIL_H */

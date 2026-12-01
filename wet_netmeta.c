@@ -410,6 +410,43 @@ int wet_netmeta_blob(const uint8_t *buf, size_t len, uint32_t idx, const uint8_t
     }
 }
 
+int wet_netmeta_method_sig_blob(const uint8_t *buf, size_t len, uint32_t token,
+                                const uint8_t **out, size_t *outlen) {
+    netimg img;
+    const char *why = "ok";
+    if (!token || !out || !net_load(buf, len, &img, &why)) return 0;
+    const deftables *d = &img.d;
+    uint32_t table = (token >> 24) & 0xFF, row = token & 0x00FFFFFFu;
+    /* A generic instantiation is called through a MethodSpec (0x2B) token: its Method
+     * column is a coded MethodDefOrRef, so resolve through it. 836 bodies failed to
+     * verify until this indirection existed. */
+    if (table == 0x2B) {
+        if (!row || row > d->nrows[T_METHODSPEC] || !d->rowsize[T_METHODSPEC]) return 0;
+        size_t mo = d->off[T_METHODSPEC] + (size_t)(row - 1) * d->rowsize[T_METHODSPEC];
+        int okm = 1;
+        uint32_t coded = rd_idx(img.tbl, img.tblsz, mo,
+                                codedsz(d, &CODED_METHODDEF_OR_REF) == 4, &okm);
+        if (!okm) return 0;
+        uint32_t inner = (coded & 1) ? 0x0A000000u : 0x06000000u;
+        return wet_netmeta_method_sig_blob(buf, len, inner | (coded >> 1), out, outlen);
+    }
+    size_t o = 0;
+    if (table == 0x06 && row && row <= d->nrows[T_METHODDEF] && d->rowsize[T_METHODDEF])
+        o = d->off[T_METHODDEF] + (size_t)(row - 1) * d->rowsize[T_METHODDEF];  /* +8+str */
+    else if (table == 0x0A && row && row <= d->nrows[T_MEMBERREF] && d->rowsize[T_MEMBERREF])
+        o = d->off[T_MEMBERREF] + (size_t)(row - 1) * d->rowsize[T_MEMBERREF];  /* +coded+str */
+    else return 0;
+    size_t strwid = d->wide_str ? 4u : 2u;
+    size_t blobwid = d->wide_blob ? 4u : 2u;
+    size_t skip;
+    if (table == 0x06) skip = 8 + strwid;                   /* RVA ImplFlags Flags Name */
+    else skip = codedsz(d, &CODED_MEMBERREFPARENT) + strwid; /* Class Name */
+    int ok = 1;
+    uint32_t idx = rd_idx(img.tbl, img.tblsz, o + skip, blobwid == 4, &ok);
+    if (!ok) return 0;
+    return wet_netmeta_blob(buf, len, idx, out, outlen);
+}
+
 int wet_netmeta_param_sequence(const uint8_t *buf, size_t len, uint32_t row, uint32_t *seq) {
     netimg img;
     const char *why = "ok";

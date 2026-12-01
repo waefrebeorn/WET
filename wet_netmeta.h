@@ -69,6 +69,11 @@ int wet_netmeta_blob(const uint8_t *buf, size_t len, uint32_t idx, const uint8_t
  * the parameters in order (II.22). Returns 1 on success. */
 int wet_netmeta_param_sequence(const uint8_t *buf, size_t len, uint32_t row, uint32_t *seq);
 
+/* The signature blob behind a method token: MethodDef (0x06) or MemberRef (0x0A).
+ * Returns 1 on success. */
+int wet_netmeta_method_sig_blob(const uint8_t *buf, size_t len, uint32_t token,
+                                const uint8_t **out, size_t *outlen);
+
 /* The blob of a StandAloneSig row (0x11). Returns 1 on success. */
 int wet_netmeta_standalonesig_blob(const uint8_t *buf, size_t len, uint32_t row,
                                    const uint8_t **out, size_t *outlen);

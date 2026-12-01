@@ -202,3 +202,31 @@ signature stream is unforgiving in the same way the opcode stream is -- one wron
 everything after it is noise -- which is why the count cross-check is worth more than the
 "it parsed" result.
 
+## Sense B, fourth slice: every body abstract-verifies (23,047 / 23,047)
+
+`wet_cil_verify_stack()` walks a body's control-flow graph and proves three things without
+running it: the evaluation stack never goes negative on any path, every merge point agrees
+on its depth, and every `ret` leaves the stack empty. On mscorlib 4.8:
+
+    bodies=23047 verified=23047 failed=0
+    === wet_cil_stack: 5 pass, 0 fail ===
+
+The gate also asserts it can FAIL: a body that returns a value from a void method, and one
+that leaves a value on the stack at `ret`, are both refused. A verifier that accepts
+everything would pass a suite of real assemblies without proving anything.
+
+Getting to 23,047 took four corrections, each found by the count rather than by reading:
+
+| what was wrong | bodies failing |
+|---|---|
+| conditional branches treated as terminal (they fall through) | 1,205 |
+| `leave.s` (0xDE) missing from the terminal list, so a catch handler was entered by fallthrough with an empty stack | 836 |
+| generic calls (`MethodSpec` 0x2B tokens) not resolved to their signature, so the callee's pop count was unknown | 158 |
+| `switch` base computed as `next + 4 + n*4` when `ins.size` already covered the whole instruction | 0 after the fix |
+
+The lesson that keeps repeating in this repo: the aggregate count is the instrument. Each of
+those four was invisible in a spot check and obvious as "1,205 of 23,047 differ".
+
+Stack effects for `call`, `callvirt`, `calli` and `newobj` come from the callee's SIGNATURE,
+which is why this slice needed the previous one; `ret` pops this method's own return value.
+

@@ -8,7 +8,10 @@
 #include "wet_cil.h"
 #include "wet_netmeta.h"
 #include "wet_cil_tables.h"
+#include "wet_cil_stack.h"
+#include "wet_sig.h"
 
+#include <stdlib.h>
 #include <string.h>
 
 static int rd16(const uint8_t *b, size_t n, size_t o, uint32_t *v) {
@@ -186,4 +189,152 @@ const char *wet_cil_opname(const wet_cil_ins *ins) {
     if (!ins) return "?";
     if (ins->prefix == 0xFE) return CIL_OP_NAME_FE[ins->op];
     return CIL_OP_NAME[ins->op];
+}
+
+/* ---- abstract stack verification ------------------------------------------------
+ *
+ * The stack effect of most opcodes is a constant (CIL_POP / CIL_PUSH). Five are not:
+ * call, callvirt, calli and newobj take their pop count from the callee's signature, and
+ * ret pops the caller's own return value. A body that cannot be verified this way is not
+ * runnable, so this is the last static gate before anything executes IL.
+ */
+
+typedef struct { uint32_t off; int depth; } vframe;
+
+static int no_fallthrough(const wet_cil_ins *ins) {
+    /* prefixed terminals: endfilter (FE 11) and rethrow (FE 1A) end the block */
+    if (ins->prefix == 0xFE) return ins->op == 0x11 || ins->op == 0x1A;
+    if (ins->prefix) return 0;
+    switch (ins->op) {
+    case 0x2A:                                  /* ret          */
+    case 0x27:                                  /* jmp          */
+    case 0x38: case 0x39: case 0x3A:            /* br brfalse brtrue */
+    case 0x3B: case 0x3C: case 0x3D: case 0x3E: case 0x3F: case 0x40: case 0x41:
+    case 0x42: case 0x43: case 0x44:            /* the long conditional branches */
+    case 0xDD:                                  /* leave        */
+    case 0xDE:                                  /* leave.s      */
+    case 0x7A:                                  /* throw        */
+    case 0xDC:                                  /* endfinally   */
+        return 1;
+    default: return 0;
+    }
+}
+
+/* Branch classification. Only br.s (0x2B) and br (0x38) transfer unconditionally; the
+ * conditional forms from 0x2C-0x37 and 0x39-0x44 both jump AND fall through, and treating
+ * them as terminal was worth 962 unverifiable bodies in mscorlib. */
+static int is_uncond_branch(uint8_t op) { return op == 0x2B || op == 0x38; }
+static int is_cond_branch(uint8_t op) {
+    return (op >= 0x2C && op <= 0x37) || (op >= 0x39 && op <= 0x44);
+}
+
+int wet_cil_verify_stack(const uint8_t *buf, size_t len, const wet_cil_body *body,
+                         int returns_value, wet_cil_callee callee, void *ud, uint32_t *bad_off) {
+    if (!body || !body->ok) return 0;
+    uint32_t n = body->code_size;
+    if (!n) return 0;
+    if (bad_off) *bad_off = 0;
+
+    int *depth = (int *)malloc((size_t)n * sizeof(int));
+    uint8_t *seen = (uint8_t *)calloc((size_t)n, 1);
+    uint32_t *queue = (uint32_t *)malloc((size_t)n * sizeof(uint32_t));
+    if (!depth || !seen || !queue) { free(depth); free(seen); free(queue); return 0; }
+    for (uint32_t i = 0; i < n; i++) depth[i] = -1;
+
+    uint32_t qh = 0, qt = 0;
+    depth[0] = 0;
+    seen[0] = 1;
+    queue[qt++] = 0;
+    int ok = 1;
+
+    while (qh < qt && ok) {
+        uint32_t off = queue[qh++];
+        wet_cil_ins ins;
+        int sz = wet_cil_decode(buf, len, body, off, &ins);
+        if (sz <= 0) { ok = 0; if (bad_off) *bad_off = off; break; }
+
+        int cur = depth[off];
+        uint32_t pop, push;
+        if (ins.prefix == 0) { pop = CIL_POP[ins.op]; push = CIL_PUSH[ins.op]; }
+        else { pop = CIL_POP_FE[ins.op]; push = CIL_PUSH_FE[ins.op]; }
+
+        if (pop == 250 || push == 251) {        /* VARPOP / VARPUSH */
+            uint32_t cp = 0, cu = 0;
+            int special = 1;
+            if (ins.prefix == 0 && (ins.op == 0x2A)) {          /* ret */
+                cp = (uint32_t)(returns_value ? 1 : 0);
+                cu = 0;
+            } else if (ins.prefix == 0 &&
+                       (ins.op == 0x28 || ins.op == 0x6F || ins.op == 0x29 || ins.op == 0x73)) {
+                if (!callee || !callee(ins.token, &cp, &cu, ud)) special = 0;
+            } else {
+                special = 0;
+            }
+            if (!special) { ok = 0; if (bad_off) *bad_off = off; break; }
+            if (ins.prefix == 0 && ins.op == 0x73) {
+                /* newobj's signature is an instance .ctor: it CONSUMES the arguments and
+                 * CREATES the object, so `this` is neither popped nor taken from the stack */
+                if (cp > 0) cp -= 1;
+                cu = 1;
+            }
+            pop = cp;
+            push = cu;
+        }
+
+        if (cur < (int)pop) { ok = 0; if (bad_off) *bad_off = off; break; }
+        int next = cur - (int)pop + (int)push;
+        if (next < 0) { ok = 0; if (bad_off) *bad_off = off; break; }
+
+        uint32_t nextoff = off + (uint32_t)sz;
+        int uncond = (ins.prefix == 0) && (is_uncond_branch(ins.op) || ins.op == 0x45);
+        int cond = (ins.prefix == 0) && is_cond_branch(ins.op);
+        int falls = !no_fallthrough(&ins) && !uncond;
+
+        /* a `ret` must leave the stack EMPTY: that is the type-safety rule this check
+         * exists for, and without it the verifier accepts any body that ends in ret */
+        if (ins.prefix == 0 && ins.op == 0x2A && next != 0) {
+            ok = 0;
+            if (bad_off) *bad_off = off;
+            break;
+        }
+
+        /* merge helper */
+        #define MERGE(t, d)                                                          \
+            do {                                                                     \
+                uint32_t _t = (t); int _d = (d);                                     \
+                if (_t >= n) { ok = 0; if (bad_off) *bad_off = off; break; }         \
+                if (!seen[_t]) { seen[_t] = 1; depth[_t] = _d; queue[qt++] = _t; }   \
+                else if (depth[_t] != _d) { ok = 0; if (bad_off) *bad_off = off; }   \
+            } while (0)
+
+        if (ins.prefix == 0 && (ins.kind == WET_CIL_BR || ins.kind == WET_CIL_SHORTBR ||
+                                ins.op == 0xDD || ins.op == 0xDE || cond)) {
+            /* leave clears the stack on the way to the handler: its target starts empty */
+            int target_depth = (ins.op == 0xDD || ins.op == 0xDE) ? 0 : next;
+            MERGE(ins.target, target_depth);
+        } else if (ins.prefix == 0 && ins.op == 0x45) {         /* switch */
+            /* ins.size already covers the 4-byte count AND the deltas, so the target
+             * base is simply the next instruction and the table starts 4*nswitch earlier */
+            uint32_t base = nextoff;
+            uint32_t p = body->code_off + nextoff - ins.nswitch * 4;
+            for (uint32_t i = 0; i < ins.nswitch && ok; i++) {
+                uint32_t d = (uint32_t)buf[p] | ((uint32_t)buf[p + 1] << 8) |
+                             ((uint32_t)buf[p + 2] << 16) | ((uint32_t)buf[p + 3] << 24);
+                p += 4;
+                MERGE(base + (uint32_t)(int32_t)d, next);
+            }
+        }
+
+        if (falls && ok) MERGE(nextoff, next);
+        #undef MERGE
+
+        if (falls && nextoff == n && next != 0) {
+            /* running off the end with a non-empty stack is a malformed body */
+            ok = 0;
+            if (bad_off) *bad_off = off;
+        }
+    }
+
+    free(depth); free(seen); free(queue);
+    return ok;
 }
