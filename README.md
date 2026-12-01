@@ -88,7 +88,7 @@ git submodule update --init --recursive   # fetches Wua
 make test
 ```
 
-`make test` builds and runs two suites: `test_wet` (framework geometry, layout,
+`make test` builds and runs three suites: `test_wet` (framework geometry, layout,
 input routing, rendering — 51 checks) and `test_wet_lua` (script-driven build,
 proxies, handlers, error isolation — 38 checks).
 

@@ -32,11 +32,14 @@ anyone can check.
 Conditions: `git describe` at the commit that added this file, `wc -l` over the
 repo's `*.c`/`*.h`, `make test` on Windows/gcc 16.1.
 
-- **Size**: 4,190 lines of C11 across 7 sources — 10 controls (`label`,
+- **Size**: 1,822 lines of C11 in the 7 framework sources (2,489 with the
+  public and internal headers), measured 2026-11-30 with `wc -l` — 10 controls (`label`,
   `button`, `textbox`, `checkbox`, `listbox`, `progress`, `slider`,
   `separator`, `groupbox`, `image`), 4 panels (`stack`, `dock`, `canvas`,
   `grid`), 13 events, one `messagebox`.
-- **Tests**: 76 framework checks + 45 Lua-binding checks, 0 failures.
+- **Tests**: 143 checks, 0 failures — 76 framework, 45 Lua-binding, 22 framebuffer
+  pixel/hit-test. Conditions: Windows 11, gcc 16.1.0 (WinLibs POSIX UCRT),
+  `mingw32-make test CC=gcc`, 2026-11-30.
 - **Present and WPF-shaped**: two-pass measure/arrange, panel-owned layout,
   bubbling handlers, `wet.find(id)` proxy over the live widget, Lua table DSL in
   place of XAML.
@@ -58,16 +61,19 @@ WPF's counterpart surface, absent here:
 
 ## What a gate would have to assert
 
-The repo's own docs already name the missing one: a **headless applet host** that
-loads a fixture `.wet` file, runs layout, renders, and asserts both the resulting
-pixels and the hit-test rects. The current suites assert the tree shape and
-geometry in C, which cannot catch a regression that renders the wrong thing in
-the right place.
+The repo's own docs named the missing one: a **headless applet host** that loads a
+fixture, runs layout, renders, and asserts both the pixels and the hit-test rects.
+That gate now exists -- `hosted/vbe_fb.c` plus `hosted/wet_fb_test.c`, 22 checks.
+The in-memory framebuffer rasterises what the framework paints, so the tests read
+back concrete themed colours at concrete coordinates instead of only asserting the
+tree shape and geometry.
 
 Order that follows from the table:
 
-1. **Headless fixture host** (declared gap, cheap, makes every later change
-   testable): fixture `.wet` → tree → layout rects → framebuffer bytes → assert.
+1. ~~**Headless fixture host**~~ — **done** (`test_wet_fb`, 22 checks):
+   fixture tree → layout rects → framebuffer bytes in `hosted/vbe_fb.c` →
+   assert colour and hit rects. A regression that paints the wrong pixels now
+   fails a test instead of passing silently.
 2. **Property/notification layer** — the prerequisite for binding, styling and
    animation; without dependency-property semantics each of those is a re-write.
 3. **Templates + resources** — the difference between a widget kit and a
