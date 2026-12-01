@@ -551,3 +551,45 @@ managed assembly. Two different walls, and only one of them is an image boundary
 
 **Still refused, with a reason:** `newobj` of a type outside the current image (object storage is
 per-image), and `constrained.`/`ldtoken`/`ldftn` as before.
+
+## Sense B, twelfth slice: intrinsics, for the methods that have no IL anywhere
+
+`[MethodImpl(MethodImplOptions.InternalCall)]` means the runtime implements the method in native
+code: there is no IL body in any managed assembly, so no amount of image loading will reach it.
+The only way to support one is to implement it, and the only honest way to implement it is to
+prove it against the CLR on the same IL.
+
+The table starts with `System.String`: `get_Length`, `get_Chars`, `Concat(string,string)`,
+`op_Equality`, `op_Inequality`, `Equals(string,string)`, `GetHashCode`, `Substring(int)`,
+`Substring(int,int)`. Our strings are `WOBJ_STR` -- a wobj whose slots are UTF-16 code units -- so
+each of these is a few lines over that representation, and `Concat`/`Substring` allocate a new
+string rather than aliasing, because the CLR's strings are immutable.
+
+An intrinsic is consulted **after** every loaded image has been searched, so real IL always wins.
+Two dispatch paths needed it: `call` through a `MemberRef` (`a + b` is `String::Concat`), and
+`callvirt` on a *string*, whose runtime type row is 0 -- `a.GetHashCode()` compiles to
+`callvirt object::GetHashCode()` and lands in the "no type row" branch, which is exactly right:
+the CLR dispatches it to String's override, so the interpreter does too.
+
+### Probes (CLR numbers, computed from the same IL)
+
+    LengthProbe 5   CharProbe 212   ConcatProbe 5101   EqualsProbe 111
+    SubstringProbe 399   SubstringOpenProbe 302
+
+`GetHashCode` is the one entry in this table that is **not** the CLR's value: .NET Framework's
+string hash is unspecified and version-dependent, so the interpreter uses FNV-1a over the code
+units and the probe only asserts that equal strings hash equal on both sides. That is stated in
+the table's comment rather than left for a reader to discover.
+
+### Measured
+
+| assembly | bodies | call_closed | call_2img | call_any |
+|---|---|---|---|---|
+| `objmodel.dll` (app) | 48 | 68.75% | 87.50% | **97.92%** |
+| `mscorlib.dll` (BCL) | 25252 | 66.10% | 66.10% | 66.10% |
+
+`call_any` also accepts a call whose target is in the intrinsic table. For the app assembly it
+closes 47 of 48 bodies -- the last one is `CrossProbe`, which instantiates `List<int>` and so needs
+a generic TypeSpec parent, i.e. generics rather than intrinsics. For mscorlib it moves nothing:
+its blocked bodies call internal methods this table does not cover, which is why the table has to
+grow method by method, each behind a probe.

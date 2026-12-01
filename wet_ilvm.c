@@ -360,6 +360,161 @@ static int resolve_obj(wet_ilvm *vm, wet_rt *rt, wet_ilv *v, uint32_t owner, wob
 static int sig_same(const wet_sig_method *a, const wet_sig_method *b);
 static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_ilv *result);
 
+
+/* ---- intrinsics -------------------------------------------------------------------
+ * Some methods exist in no managed assembly: `[MethodImpl(MethodImplOptions.InternalCall)]` says
+ * the runtime implements them in native code, so there is no IL anywhere to interpret. This is
+ * the first table of them, and the rule for belonging here is that a fixture probe runs the same
+ * call on the CLR and on this interpreter and the two numbers must agree.
+ *
+ * An intrinsic is only consulted after every loaded image has been searched, so real IL always
+ * wins over an entry in this table.
+ */
+
+#define STR_MAX 4096
+
+static int is_str(const wet_ilv *v) {
+    wobj *o = obj_of(v);
+    return o && o->kind == WOBJ_STR;
+}
+
+static int str_len(const wet_ilv *v) {
+    wobj *o = obj_of(v);
+    return (o && o->kind == WOBJ_STR) ? o->n : 0;
+}
+
+static wet_ilv mk_str(wet_ilvm *vm, wet_rt *rt, const int64_t *u, int n) {
+    wet_ilv v;
+    memset(&v, 0, sizeof v);
+    if (n < 0) n = 0;
+    wobj *s = obj_new(vm, rt, WOBJ_STR, 0, n, 0);
+    if (!s) return v;
+    for (int i = 0; i < n; i++) {
+        s->v[i].kind = ILV_I4;
+        s->v[i].i = u[i] & 0xFFFF;
+        s->v[i].d = 0;
+    }
+    return ref_of(s);
+}
+
+static int i_str_length(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)rt; (void)n;
+    if (!is_str(&a[0])) { fail(vm, "NullReferenceException (String.Length on a null string)"); return 0; }
+    out->kind = ILV_I4;
+    out->i = str_len(&a[0]);
+    return 1;
+}
+
+static int i_str_chars(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)rt; (void)n;
+    if (!is_str(&a[0])) { fail(vm, "NullReferenceException (String.Chars on a null string)"); return 0; }
+    wobj *s = obj_of(&a[0]);
+    int64_t idx = as_i(&a[1]);
+    if (idx < 0 || idx >= s->n) { fail(vm, "IndexOutOfRangeException (String.Chars)"); return 0; }
+    out->kind = ILV_I4;
+    out->i = s->v[idx].i;
+    return 1;
+}
+
+/* String.Concat(string, string): a new string, because the CLI's strings are immutable and a
+ * probe that concatenates and then indexes would see the difference immediately. */
+static int i_str_concat2(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)n;
+    int la = is_str(&a[0]) ? str_len(&a[0]) : 0;
+    int lb = is_str(&a[1]) ? str_len(&a[1]) : 0;
+    if (la + lb > STR_MAX) { fail(vm, "String.Concat result longer than the intrinsic buffer"); return 0; }
+    int64_t *u = (int64_t *)malloc((size_t)(la + lb + 1) * sizeof *u);
+    if (!u) { fail(vm, "out of memory"); return 0; }
+    for (int i = 0; i < la; i++) u[i] = obj_of(&a[0])->v[i].i;
+    for (int i = 0; i < lb; i++) u[la + i] = obj_of(&a[1])->v[i].i;
+    *out = mk_str(vm, rt, u, la + lb);
+    free(u);
+    return 1;
+}
+
+static int str_eq(const wet_ilv *x, const wet_ilv *y) {
+    int nx = is_str(x) ? str_len(x) : 0, ny = is_str(y) ? str_len(y) : 0;
+    if (!is_str(x) || !is_str(y)) return !is_str(x) && !is_str(y);
+    if (nx != ny) return 0;
+    wobj *a = obj_of(x), *b = obj_of(y);
+    for (int i = 0; i < nx; i++)
+        if (a->v[i].i != b->v[i].i) return 0;
+    return 1;
+}
+
+static int i_str_equals2(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)vm; (void)rt; (void)n;
+    out->kind = ILV_I4;
+    out->i = str_eq(&a[0], &a[1]) ? 1 : 0;
+    return 1;
+}
+
+static int i_str_nequals2(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    if (!i_str_equals2(vm, rt, a, n, out)) return 0;
+    out->i = out->i ? 0 : 1;
+    return 1;
+}
+
+static int i_str_get_hash(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)vm; (void)rt; (void)n;
+    /* .NET Framework's String.GetHashCode is not specified and changes between versions, so this
+     * is a stable FNV-1a over the code units -- a hash, not the runtime's number. It is here so a
+     * dictionary-shaped probe can run, and it is NOT claimed to equal the CLR's value. */
+    uint32_t h = 2166136261u;
+    if (is_str(&a[0])) {
+        wobj *s = obj_of(&a[0]);
+        for (int i = 0; i < s->n; i++) { h ^= (uint32_t)(s->v[i].i & 0xFFFF); h *= 16777619u; }
+    }
+    out->kind = ILV_I4;
+    out->i = (int32_t)h;
+    return 1;
+}
+
+static int i_str_substring(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    wet_ilvm *v = vm;
+    if (!is_str(&a[0])) { fail(v, "NullReferenceException (String.Substring on a null string)"); return 0; }
+    wobj *s = obj_of(&a[0]);
+    int64_t start = as_i(&a[1]);
+    int64_t len = (n > 2) ? as_i(&a[2]) : (int64_t)s->n - start;
+    if (start < 0 || len < 0 || start + len > s->n) {
+        fail(v, "ArgumentOutOfRangeException (String.Substring)");
+        return 0;
+    }
+    int64_t u[STR_MAX];
+    for (int64_t i = 0; i < len && i < STR_MAX; i++) u[i] = s->v[start + i].i;
+    *out = mk_str(v, rt, u, (int)len);
+    return 1;
+}
+
+typedef struct {
+    const char *type;      /* "System.String" */
+    const char *method;
+    int nargs;             /* declared parameters, NOT counting `this` */
+    int hasthis;
+    int (*fn)(wet_ilvm *, wet_rt *, wet_ilv *argv, int nargs, wet_ilv *out);
+} wet_intrin;
+
+static const wet_intrin g_intrin[] = {
+    {"System.String", "get_Length", 0, 1, i_str_length},
+    {"System.String", "get_Chars", 1, 1, i_str_chars},
+    {"System.String", "Concat", 2, 0, i_str_concat2},
+    {"System.String", "op_Equality", 2, 0, i_str_equals2},
+    {"System.String", "op_Inequality", 2, 0, i_str_nequals2},
+    {"System.String", "Equals", 2, 0, i_str_equals2},
+    {"System.String", "GetHashCode", 0, 1, i_str_get_hash},
+    {"System.String", "Substring", 1, 1, i_str_substring},
+    {"System.String", "Substring", 2, 1, i_str_substring},
+};
+
+static int intrin_find(const char *type, const char *method, int nparams) {
+    for (size_t i = 0; i < sizeof g_intrin / sizeof g_intrin[0]; i++) {
+        if (strcmp(g_intrin[i].type, type) || strcmp(g_intrin[i].method, method)) continue;
+        if (g_intrin[i].nargs != nparams) continue;
+        return (int)i + 2;                     /* 0 = none, 1 = Object::.ctor no-op */
+    }
+    return 0;
+}
+
 /* ---- images ---------------------------------------------------------------------
  * The interpreter runs one image at a time. `vm->buf/len/rt` are the CURRENT image; a call into
  * another assembly swaps them, runs the callee to completion and swaps back. A frame captured
@@ -554,6 +709,16 @@ static int resolve_call(wet_ilvm *vm, wet_rt *rt, uint32_t token, call_t *out) {
                     if (trace)
                         fprintf(stderr, "[resolve]   found in image %d: type %u row %u\n", k,
                                 owner, row);
+                    return 1;
+                }
+                /* No IL anywhere: an InternalCall method can only come from the intrinsic table. */
+                char fulltype[WET_NET_NAME_MAX * 2];
+                snprintf(fulltype, sizeof fulltype, "%s.%s", tns, tnm);
+                int id = intrin_find(fulltype, nm, (int)out->sig.nparams);
+                if (id) {
+                    out->intrin = id;
+                    out->owner = 0;
+                    if (trace) fprintf(stderr, "[resolve]   intrinsic %s::%s\n", fulltype, nm);
                     return 1;
                 }
             }
@@ -795,9 +960,9 @@ static int do_call(wet_ilvm *vm, frame *f, uint32_t token, wet_ilv *out) {
     if (!resolve_call(vm, rt, token, &c)) return 0;
     /* `call` is non-virtual: a MethodDef row is the target itself; a MemberRef names a type
      * and a method, so the row is looked up on that exact type. */
-    if (c.intrin) { out->kind = ILV_VOID; out->i = 0; out->d = 0; return 1; }
+    if (c.intrin == 1) { out->kind = ILV_VOID; out->i = 0; out->d = 0; return 1; }  /* Object::.ctor */
     uint32_t row = c.row;
-    if (!row && !dispatch_method(vm, rt, &c, c.owner, &row)) return 0;
+    if (!row && c.intrin < 2 && !dispatch_method(vm, rt, &c, c.owner, &row)) return 0;
     wet_sig_method sg = c.sig;
     /* An instance method pops its `this` as well: the HASTHIS bit (II.23.2.1) in the
      * calling convention is what says so. Counting only the declared parameters left the
@@ -811,6 +976,13 @@ static int do_call(wet_ilvm *vm, frame *f, uint32_t token, wet_ilv *out) {
     f->sp -= np;
     wet_ilv rv;
     memset(&rv, 0, sizeof rv);
+    if (c.intrin >= 2) {                       /* a native method the runtime owns */
+        const wet_intrin *it = &g_intrin[c.intrin - 2];
+        if (!it->fn(vm, rt, argv, np, &rv)) return 0;
+        if (!strcmp(sg.ret, "void")) { memset(out, 0, sizeof *out); return 1; }
+        *out = rv;
+        return 1;
+    }
     int rr = run_in_image(vm, c.img, row, argv, np, &rv);
     if (rr == 2) return 2;                  /* an exception left the callee */
     if (!rr) return 0;
@@ -1142,16 +1314,40 @@ static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_i
             case 0x6F: {                                                       /* callvirt */
                 call_t c;
                 if (!resolve_call(vm, rt, in.token, &c)) { ok = 0; break; }
-                if (c.intrin) { f.sp -= (int)c.sig.nparams + 1; break; }   /* Object::.ctor() */
+                if (c.intrin == 1) { f.sp -= (int)c.sig.nparams + 1; break; }   /* Object::.ctor() */
                 int np = (int)c.sig.nparams;
                 if (np + 1 > 16) { fail(vm, "callvirt with more than 16 arguments"); ok = 0; break; }
                 if (f.sp < np + 1) { fail(vm, "callvirt with too few arguments on the stack"); ok = 0; break; }
                 wet_ilv self = f.st[f.sp - np - 1];
                 wobj *o = obj_of(&self);
                 if (!o) { fail(vm, "NullReferenceException (callvirt on null or a non-reference)"); ok = 0; break; }
+                if (c.intrin >= 2) {                        /* a native method on any receiver */
+                    wet_ilv argv[17];
+                    for (int i = 0; i < np + 1; i++) argv[i] = f.st[f.sp - np - 1 + i];
+                    f.sp -= np + 1;
+                    wet_ilv rv;
+                    memset(&rv, 0, sizeof rv);
+                    if (!g_intrin[c.intrin - 2].fn(vm, rt, argv, np + 1, &rv)) { ok = 0; break; }
+                    if (strcmp(c.sig.ret, "void")) f.st[f.sp++] = rv;
+                    break;
+                }
                 if (!o->type_row) {
-                    fail(vm, "callvirt on a string: this assembly's String methods have no IL body");
-                    ok = 0;
+                    /* A string's runtime type is String, so its overrides are what `callvirt` on a
+                     * String virtual reaches -- `a.GetHashCode()` compiles to
+                     * `callvirt object::GetHashCode()` and lands here. */
+                    int sid = intrin_find("System.String", c.name, (int)c.sig.nparams);
+                    if (!sid) {
+                        fail(vm, "callvirt on a string: no intrinsic covers this String method");
+                        ok = 0;
+                        break;
+                    }
+                    wet_ilv sargv[17];
+                    for (int i = 0; i < np + 1; i++) sargv[i] = f.st[f.sp - np - 1 + i];
+                    f.sp -= np + 1;
+                    wet_ilv srv;
+                    memset(&srv, 0, sizeof srv);
+                    if (!g_intrin[sid - 2].fn(vm, rt, sargv, np + 1, &srv)) { ok = 0; break; }
+                    if (strcmp(c.sig.ret, "void")) f.st[f.sp++] = srv;
                     break;
                 }
                 uint32_t target = 0;

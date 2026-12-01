@@ -9,7 +9,9 @@ this machine; the narrative and the reasons live in `docs/net-parity.md`.
     make dotnet-coverage CC=gcc      # the two coverage numbers and the blocker ranking
     make fixture CC=gcc              # objmodel.dll (csc) + throwfix.dll (ilasm)
 
-Last measured: **`bodies=25252 opcode_clean=23980 (94.96%) call_closed=16691 (66.10%)`**.
+Last measured (mscorlib): **`bodies=25252 opcode_clean=23980 (94.96%) call_closed=16691 (66.10%)`**.
+An application assembly with mscorlib as a second image: `bodies=48 opcode_clean=48 (100%)
+call_any=47 (97.92%)`.
 
 `opcode_clean` counts bodies whose every opcode is implemented. `call_closed` also requires every
 `call`/`callvirt`/`newobj` target to be a MethodDef with an IL body in this image. Never quote one
@@ -47,6 +49,13 @@ offset. `WET_TRACE=1` in the environment prints the call/dispatch/stop trace.
 
 ## The next three slices, in the order the counts support
 
+0a. **IN PROGRESS: intrinsics.** `System.String`'s InternalCall members are in `g_intrin`
+   (see wet_ilvm.c), each proved by a fixture probe the CLR also runs. The rule for adding
+   one: a probe exists, the CLR computes the number, and both agree -- except
+   `String.GetHashCode`, which is documented as ours and not the runtime's.
+   Next candidates by what app assemblies actually call: `System.Object::ToString`/
+   `GetType`, `System.Array` (`get_Length`, `GetValue`/`SetValue`), `System.Buffer`,
+   `System.Char`, `System.Math`'s native paths, `System.Environment`.
 0. **DONE: the image boundary.** `wet_ilvm_add_image` registers another assembly and calls
    resolve into it. Measured: an app assembly goes 78.57% -> 97.62% call-resolvable, mscorlib
    stays at 66.10% because *its* remaining calls are internal calls with no IL body anywhere.

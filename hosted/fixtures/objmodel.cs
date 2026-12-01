@@ -406,3 +406,55 @@ public static class BclProbes
         return System.Math.Min(11, 4) * 100 + System.Math.Max(11, 4);
     }
 }
+
+/* ---- string intrinsics -------------------------------------------------------------
+ * System.String's members are [MethodImpl(InternalCall)]: no IL body exists in any managed
+ * assembly, so the interpreter supplies them from a table and the CLR supplies the oracle.
+ * Every probe here compares a number the CLR computed from the same IL.
+ */
+public static class StrProbes
+{
+    public static int LengthProbe()
+    {
+        string s = "hello";
+        return s.Length;
+    }
+
+    public static int CharProbe()
+    {
+        string s = "hello";
+        return s[1] + s[4];
+    }
+
+    public static int ConcatProbe()
+    {
+        string a = "ab";
+        string b = "cde";
+        string c = a + b;
+        return c.Length * 1000 + c[4];
+    }
+
+    public static int EqualsProbe()
+    {
+        string a = "abc";
+        string b = a.Substring(0);          /* same content, a different object */
+        int r = (a == b) ? 100 : 0;
+        r += (a != "abd") ? 10 : 0;
+        r += (a.GetHashCode() == b.GetHashCode()) ? 1 : 0;
+        return r;
+    }
+
+    public static int SubstringProbe()
+    {
+        string s = "abcdef";
+        string t = s.Substring(2, 3);
+        return t.Length * 100 + t[0];
+    }
+
+    public static int SubstringOpenProbe()
+    {
+        string s = "abcdef";
+        string t = s.Substring(4);
+        return t.Length * 100 + t[1];
+    }
+}

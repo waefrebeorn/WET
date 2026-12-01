@@ -287,6 +287,12 @@ int main(int argc, char **argv) {
             {"StructProbes", "FieldProbe", 56},     /* h.P.X = 50 through an address    */
             {"StructProbes", "NestedProbe", 901},   /* struct inside a struct           */
             {"StructProbes", "MethodProbe", 33},    /* instance method: `this` is an addr*/
+            {"StrProbes", "LengthProbe", 5},        /* String.get_Length intrinsic       */
+            {"StrProbes", "CharProbe", 212},        /* String.get_Chars intrinsic        */
+            {"StrProbes", "ConcatProbe", 5101},     /* String.Concat into a new string   */
+            {"StrProbes", "EqualsProbe", 111},      /* op_Equality/op_Inequality/GetHash  */
+            {"StrProbes", "SubstringProbe", 399},   /* Substring(int,int)                */
+            {"StrProbes", "SubstringOpenProbe", 302}, /* Substring(int)                  */
         };
         size_t flen = 0;
         uint8_t *fbuf = slurp((argc > 2) ? argv[2] : "build/objmodel.dll", &flen);
