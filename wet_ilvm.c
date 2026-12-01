@@ -2915,6 +2915,311 @@ static int i_create_for_generic_param(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int 
     return make_instance_of_row(vm, rt, tt->type_row, (int)tt->img, out);
 }
 
+
+/* ---- StringBuilder ---------------------------------------------------------------
+ * mscorlib's StringBuilder moves characters with `fixed (char* p = s)` and
+ * `String.wstrcpy`, i.e. raw pointer arithmetic over a layout this runtime does not share: a
+ * string here is a wobj whose slots are its chars, not a length-prefixed block of UTF-16. So the
+ * type is modelled by its STATE instead of by its IL -- slot 0 is a char array, slot 1 is the
+ * length -- and every method that touches that state is an intrinsic. Methods that do not
+ * (`Append(int)`, `Append(bool)`, `AppendLine`) run the BCL's own IL and come back through
+ * `Append(string)`, which lands here.
+ */
+static int sb_state(wet_ilvm *vm, wet_rt *rt, wobj *sb, wobj **arr, int32_t *len) {
+    if (!sb || sb->kind != WOBJ_OBJ || sb->n < 2) return 0;
+    wobj *a = obj_of(&sb->v[0]);
+    if (!a || a->kind != WOBJ_ARR) {
+        int cap = 16;
+        wobj *na = obj_new(vm, rt, WOBJ_ARR, 0, cap, ILV_I4);
+        if (!na) return 0;
+        for (int i = 0; i < cap; i++) {
+            na->v[i].kind = ILV_I4;
+            na->v[i].i = 0;
+            na->v[i].d = 0;
+        }
+        sb->v[0] = ref_of(na);
+        sb->v[1] = (wet_ilv){ILV_I4, 0, 0};
+        a = na;
+    }
+    *arr = a;
+    *len = (int32_t)as_i(&sb->v[1]);
+    return 1;
+}
+
+/* Room for `need` chars, growing by doubling. The array is private to the builder, so a new one
+ * with the old contents is the same answer the BCL gives -- only Capacity, which is >= Length,
+ * is observable. */
+static int sb_reserve(wet_ilvm *vm, wet_rt *rt, wobj *sb, int32_t need) {
+    wobj *arr = NULL;
+    int32_t len = 0;
+    if (!sb_state(vm, rt, sb, &arr, &len)) return 0;
+    if (need <= arr->n) return 1;
+    int32_t cap = arr->n > 0 ? arr->n : 16;
+    while (cap < need) cap *= 2;
+    wobj *na = obj_new(vm, rt, WOBJ_ARR, 0, cap, ILV_I4);
+    if (!na) { fail(vm, "out of memory growing a StringBuilder"); return 0; }
+    for (int32_t i = 0; i < cap; i++) {
+        na->v[i].kind = ILV_I4;
+        na->v[i].i = i < len ? arr->v[i].i : 0;
+        na->v[i].d = 0;
+    }
+    sb->v[0] = ref_of(na);
+    sb->v[1] = (wet_ilv){ILV_I4, len, 0};
+    return 1;
+}
+
+static int sb_append_chars(wet_ilvm *vm, wet_rt *rt, wobj *sb, const int64_t *u, int32_t n) {
+    wobj *arr = NULL;
+    int32_t len = 0;
+    if (!sb_state(vm, rt, sb, &arr, &len)) return 0;
+    if (n <= 0) return 1;
+    if (!sb_reserve(vm, rt, sb, len + n)) return 0;
+    if (!sb_state(vm, rt, sb, &arr, &len)) return 0;
+    for (int32_t i = 0; i < n; i++) {
+        arr->v[len + i].kind = ILV_I4;
+        arr->v[len + i].i = u[i] & 0xFFFF;
+        arr->v[len + i].d = 0;
+    }
+    sb->v[1] = (wet_ilv){ILV_I4, len + n, 0};
+    return 1;
+}
+
+static int sb_append_str(wet_ilvm *vm, wet_rt *rt, wobj *sb, wobj *s) {
+    if (!s || s->kind != WOBJ_STR) return sb_append_chars(vm, rt, sb, NULL, 0);
+    int64_t u[1024];
+    int32_t done = 0;
+    while (done < s->n) {
+        int32_t chunk = s->n - done;
+        if (chunk > 1024) chunk = 1024;
+        for (int32_t i = 0; i < chunk; i++) u[i] = s->v[done + i].i;
+        if (!sb_append_chars(vm, rt, sb, u, chunk)) return 0;
+        done += chunk;
+    }
+    return 1;
+}
+
+static int i_sb_ctor(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)out;
+    wobj *sb = n >= 1 ? obj_of(&a[0]) : NULL;
+    if (!sb || sb->kind != WOBJ_OBJ) { fail(vm, "StringBuilder.ctor on something that is not an object"); return 0; }
+    int32_t cap = 16;
+    if (n >= 2) {
+        if (a[1].kind == ILV_REF && is_str(&a[1])) cap = 16;          /* (string value) */
+        else {
+            int64_t v = as_i(&a[1]);
+            if (v > 0 && v < (1 << 24)) cap = (int32_t)v;             /* (int capacity) */
+        }
+    }
+    wobj *arr = obj_new(vm, rt, WOBJ_ARR, 0, cap, ILV_I4);
+    if (!arr) { fail(vm, "out of memory"); return 0; }
+    for (int32_t i = 0; i < cap; i++) { arr->v[i].kind = ILV_I4; arr->v[i].i = 0; arr->v[i].d = 0; }
+    sb->v[0] = ref_of(arr);
+    sb->v[1] = (wet_ilv){ILV_I4, 0, 0};
+    if (n >= 2 && is_str(&a[1])) {
+        wobj *s = obj_of(&a[1]);
+        if (s && s->kind == WOBJ_STR && !sb_append_str(vm, rt, sb, s)) return 0;
+    } else if (n >= 2 && a[1].kind == ILV_REF) {
+        wobj *arr2 = obj_of(&a[1]);
+        if (arr2 && arr2->kind == WOBJ_ARR) {
+            int64_t u[1024];
+            for (int32_t i = 0; i < arr2->n && i < 1024; i++) u[i] = as_i(&arr2->v[i]);
+            if (!sb_append_chars(vm, rt, sb, u, arr2->n < 1024 ? arr2->n : 1024)) return 0;
+        }
+    }
+    return 1;
+}
+
+/* Append: one intrinsic covers every single-argument overload, because the ARGUMENT says which
+ * one was called -- a string, a char array, or a scalar character. */
+static int i_sb_append(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    if (n < 1) { fail(vm, "StringBuilder.Append with no receiver"); return 0; }
+    wobj *sb = obj_of(&a[0]);
+    *out = a[0];
+    if (n == 1) return 1;
+    wet_ilv v = a[1];
+    int reps = n >= 3 ? (int)as_i(&a[2]) : 1;
+    if (v.kind == ILV_REF) {
+        wobj *o = obj_of(&v);
+        if (o && o->kind == WOBJ_STR) {
+            for (int r = 0; r < reps; r++)
+                if (!sb_append_str(vm, rt, sb, o)) return 0;
+            return 1;
+        }
+        if (o && o->kind == WOBJ_ARR) {
+            int64_t u[1024];
+            int32_t total = o->n < 1024 ? o->n : 1024;
+            for (int32_t i = 0; i < total; i++) u[i] = as_i(&o->v[i]);
+            for (int r = 0; r < reps; r++)
+                if (!sb_append_chars(vm, rt, sb, u, total)) return 0;
+            return 1;
+        }
+        if (!o) return 1;                                    /* null appends nothing */
+        fail(vm, "StringBuilder.Append of a reference this runtime cannot lay out as characters");
+        return 0;
+    }
+    int64_t ch = as_i(&v) & 0xFFFF;
+    for (int r = 0; r < reps; r++)
+        if (!sb_append_chars(vm, rt, sb, &ch, 1)) return 0;
+    return 1;
+}
+
+static int i_sb_tostring(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)n;
+    wobj *sb = obj_of(&a[0]);
+    wobj *arr = NULL;
+    int32_t len = 0;
+    if (!sb || !sb_state(vm, rt, sb, &arr, &len)) { fail(vm, "StringBuilder.ToString on something that is not a builder"); return 0; }
+    int64_t u[1024];
+    if (len <= 1024) {
+        for (int32_t i = 0; i < len; i++) u[i] = arr->v[i].i;
+        *out = mk_str(vm, rt, u, len);
+        return 1;
+    }
+    /* longer than the scratch: build the string in place */
+    wobj *s = obj_new(vm, rt, WOBJ_STR, 0, len, 0);
+    if (!s) { fail(vm, "out of memory"); return 0; }
+    for (int32_t i = 0; i < len; i++) {
+        s->v[i].kind = ILV_I4;
+        s->v[i].i = arr->v[i].i & 0xFFFF;
+        s->v[i].d = 0;
+    }
+    *out = ref_of(s);
+    return 1;
+}
+
+static int i_sb_length(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    wobj *sb = obj_of(&a[0]);
+    wobj *arr = NULL;
+    int32_t len = 0;
+    if (!sb || !sb_state(vm, rt, sb, &arr, &len)) { fail(vm, "StringBuilder.Length on something that is not a builder"); return 0; }
+    if (n >= 2) {
+        int64_t want = as_i(&a[1]);
+        if (want < 0 || want > (int64_t)arr->n) {
+            fail(vm, "StringBuilder.set_Length outside the builder's capacity");
+            return 0;
+        }
+        for (int32_t i = len; i < (int32_t)want; i++) arr->v[i].i = 0;
+        sb->v[1] = (wet_ilv){ILV_I4, (int32_t)want, 0};
+        *out = a[0];
+        return 1;
+    }
+    out->kind = ILV_I4;
+    out->i = len;
+    out->d = 0;
+    return 1;
+}
+
+static int i_sb_capacity(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    wobj *sb = obj_of(&a[0]);
+    wobj *arr = NULL;
+    int32_t len = 0;
+    if (!sb || !sb_state(vm, rt, sb, &arr, &len)) { fail(vm, "StringBuilder.Capacity on something that is not a builder"); return 0; }
+    if (n >= 2) {
+        int64_t want = as_i(&a[1]);
+        if (want < len) { fail(vm, "StringBuilder.set_Capacity below the current length"); return 0; }
+        if (!sb_reserve(vm, rt, sb, (int32_t)want)) return 0;
+        *out = a[0];
+        return 1;
+    }
+    out->kind = ILV_I4;
+    out->i = arr->n;
+    out->d = 0;
+    return 1;
+}
+
+static int i_sb_insert(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    if (n < 3) { fail(vm, "StringBuilder.Insert without an index and a value"); return 0; }
+    wobj *sb = obj_of(&a[0]);
+    wobj *arr = NULL;
+    int32_t len = 0;
+    if (!sb || !sb_state(vm, rt, sb, &arr, &len)) { fail(vm, "StringBuilder.Insert on something that is not a builder"); return 0; }
+    int32_t at = (int32_t)as_i(&a[1]);
+    if (at < 0 || at > len) { fail(vm, "StringBuilder.Insert at an index outside the builder"); return 0; }
+    wobj *s = obj_of(&a[2]);
+    int32_t m = (s && s->kind == WOBJ_STR) ? s->n : 0;
+    if (!m) { *out = a[0]; return 1; }
+    if (!sb_reserve(vm, rt, sb, len + m)) return 0;
+    if (!sb_state(vm, rt, sb, &arr, &len)) return 0;
+    for (int32_t i = len - 1; i >= at; i--) arr->v[i + m] = arr->v[i];
+    for (int32_t i = 0; i < m; i++) {
+        arr->v[at + i].kind = ILV_I4;
+        arr->v[at + i].i = s->v[i].i & 0xFFFF;
+        arr->v[at + i].d = 0;
+    }
+    sb->v[1] = (wet_ilv){ILV_I4, len + m, 0};
+    *out = a[0];
+    return 1;
+}
+
+static int i_sb_remove(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    if (n < 3) { fail(vm, "StringBuilder.Remove without a start and a length"); return 0; }
+    wobj *sb = obj_of(&a[0]);
+    wobj *arr = NULL;
+    int32_t len = 0;
+    if (!sb || !sb_state(vm, rt, sb, &arr, &len)) { fail(vm, "StringBuilder.Remove on something that is not a builder"); return 0; }
+    int32_t at = (int32_t)as_i(&a[1]), cnt = (int32_t)as_i(&a[2]);
+    if (at < 0 || cnt < 0 || at > len || len - at < cnt) {
+        fail(vm, "StringBuilder.Remove outside the builder's contents");
+        return 0;
+    }
+    for (int32_t i = at; i + cnt < len; i++) arr->v[i] = arr->v[i + cnt];
+    sb->v[1] = (wet_ilv){ILV_I4, len - cnt, 0};
+    *out = a[0];
+    return 1;
+}
+
+/* Replace(string, string): every non-overlapping occurrence, left to right, and the scan resumes
+ * AFTER what was just written -- the BCL's order, which decides `"aa".Replace("a","aa")`. */
+static int i_sb_replace(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    if (n < 3) { fail(vm, "StringBuilder.Replace without an old and a new value"); return 0; }
+    wobj *sb = obj_of(&a[0]);
+    wobj *old = obj_of(&a[1]), *nw = obj_of(&a[2]);
+    if (!old || old->kind != WOBJ_STR || !nw || nw->kind != WOBJ_STR) {
+        fail(vm, "StringBuilder.Replace of something that is not a string");
+        return 0;
+    }
+    wobj *arr = NULL;
+    int32_t len = 0;
+    if (!sb_state(vm, rt, sb, &arr, &len)) return 0;
+    int32_t m = old->n, k = nw->n;
+    int64_t u[4096];
+    int32_t o = 0;
+    for (int32_t i = 0; i < len;) {
+        int hit = (m > 0 && i + m <= len);
+        for (int32_t j = 0; hit && j < m; j++)
+            if ((arr->v[i + j].i & 0xFFFF) != (old->v[j].i & 0xFFFF)) hit = 0;
+        if (hit) {
+            for (int32_t j = 0; j < k && o < 4096; j++) u[o++] = nw->v[j].i & 0xFFFF;
+            i += m;
+        } else {
+            if (o < 4096) u[o++] = arr->v[i].i & 0xFFFF;
+            i++;
+        }
+    }
+    if (o > 4096) { fail(vm, "StringBuilder.Replace would need a scratch buffer this runtime does not have"); return 0; }
+    if (!sb_reserve(vm, rt, sb, o)) return 0;
+    if (!sb_state(vm, rt, sb, &arr, &len)) return 0;
+    for (int32_t i = 0; i < o; i++) {
+        arr->v[i].kind = ILV_I4;
+        arr->v[i].i = u[i];
+        arr->v[i].d = 0;
+    }
+    sb->v[1] = (wet_ilv){ILV_I4, o, 0};
+    *out = a[0];
+    return 1;
+}
+
+static int i_sb_clear(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)n;
+    wobj *sb = obj_of(&a[0]);
+    wobj *arr = NULL;
+    int32_t len = 0;
+    if (!sb || !sb_state(vm, rt, sb, &arr, &len)) { fail(vm, "StringBuilder.Clear on something that is not a builder"); return 0; }
+    sb->v[1] = (wet_ilv){ILV_I4, 0, 0};
+    *out = a[0];
+    return 1;
+}
+
 /* `Interlocked.CompareExchange<T>(ref T loc, T value, T comparand)`: a compare-and-swap on a
  * location the caller hands over as a managed pointer. This runtime runs ONE thread, so the
  * operation is exactly the read-compare-write the CLR's lock makes atomic -- the answer is the
@@ -3918,6 +4223,20 @@ static const wet_intrin g_intrin[] = {
     {"System.String", "get_Length", 0, 1, i_str_length, 0},
     {"System.String", "IsAscii", 0, 1, i_str_isascii, 0},
     {"System.String", "get_Chars", 1, 1, i_str_chars, 0},
+    {"System.Text.StringBuilder", ".ctor", 1, 1, i_sb_ctor, 1},
+    {"System.Text.StringBuilder", ".ctor", 2, 1, i_sb_ctor, 1},
+    {"System.Text.StringBuilder", "Append", 1, 1, i_sb_append, 1},
+    {"System.Text.StringBuilder", "Append", 2, 1, i_sb_append, 1},
+    {"System.Text.StringBuilder", "Append", 3, 1, i_sb_append, 1},
+    {"System.Text.StringBuilder", "ToString", 0, 1, i_sb_tostring, 1},
+    {"System.Text.StringBuilder", "get_Length", 0, 1, i_sb_length, 1},
+    {"System.Text.StringBuilder", "set_Length", 1, 1, i_sb_length, 1},
+    {"System.Text.StringBuilder", "get_Capacity", 0, 1, i_sb_capacity, 1},
+    {"System.Text.StringBuilder", "set_Capacity", 1, 1, i_sb_capacity, 1},
+    {"System.Text.StringBuilder", "Insert", 2, 1, i_sb_insert, 1},
+    {"System.Text.StringBuilder", "Remove", 2, 1, i_sb_remove, 1},
+    {"System.Text.StringBuilder", "Replace", 2, 1, i_sb_replace, 1},
+    {"System.Text.StringBuilder", "Clear", 0, 1, i_sb_clear, 1},
     {"System.Collections.Generic.ArraySortHelper`1", "CreateArraySortHelper", 0, 0,
      i_create_sort_helper, 1},
     {"System.RuntimeTypeHandle", "CreateInstanceForAnotherGenericParameter", 2, 0,
@@ -7661,6 +7980,46 @@ static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_i
                     }
                     if (strcmp(c.sig.ret, "void")) f.st[f.sp++] = srv;
                     break;
+                }
+                /* An intrinsic IS this runtime's implementation of a type's method, so a
+                 * virtual call whose receiver names a type with one runs the intrinsic instead
+                 * of dispatching into IL. Without this `StringBuilder.ToString()` was dispatched
+                 * to mscorlib's override, whose copy loops are pointers over a string layout this
+                 * runtime does not share. */
+                if (o->type_row) {
+                    char fq3[2 * WET_NET_NAME_MAX + 2];
+                    int save3 = vm->cur;
+                    if ((int)o->img != save3) {
+                        vm->img[save3].rt = vm->rt;
+                        if (!img_switch(vm, (int)o->img)) { ok = 0; break; }
+                    }
+                    int named3 = wet_netmeta_token_name(vm->buf, vm->len, 0x02000000u | o->type_row,
+                                                        fq3, sizeof fq3);
+                    if ((int)o->img != save3) {
+                        vm->img[o->img].rt = vm->rt;
+                        img_switch(vm, save3);
+                    }
+                    int sid3 = named3 ? intrin_find(fq3, c.name, np) : 0;
+                    if (sid3) {
+                        wet_ilv oargv[17];
+                        for (int i = 0; i < np + 1; i++) oargv[i] = f.st[f.sp - np - 1 + i];
+                        f.sp -= np + 1;
+                        wet_ilv orv;
+                        memset(&orv, 0, sizeof orv);
+                        set_cparams(vm, &c.sig);
+                        int ors = g_intrin[sid3 - 2].fn(vm, rt, oargv, np + 1, &orv);
+                        if (ors != 1 && ors != 2) { ok = 0; break; }
+                        if (ors == 2) {
+                            uint32_t npc = pc;
+                            int h = eh_throw(vm, rt, &f, pc, vm->exc_value, &npc);
+                            if (h < 0) { ok = 0; break; }
+                            if (h == 0) { esc = vm->exc_value; ok = 3; break; }
+                            pc = npc;
+                            continue;
+                        }
+                        if (strcmp(c.sig.ret, "void")) f.st[f.sp++] = orv;
+                        break;
+                    }
                 }
                 uint32_t target = 0;
                 int timg = o->img;

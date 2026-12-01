@@ -1448,3 +1448,35 @@ wet_netmeta 41, wet 76 checks, all suites 0 failed), corpus **27 programs: 24 sa
 3 refused** -- `format_culture.cs` (N/P/C), `queue.cs` (`Comparer<string>.Default` reaches
 `Thread.CurrentThread.CurrentCulture`), `sb.cs` (`OffsetToStringData`). New fixtures `dict.cs` and
 `hash.cs` agree line for line, and so does `linq2.cs`, which is what opened this slice.
+
+## StringBuilder, and the intrinsic that a virtual call has to respect
+
+**`Array.Reverse` was an InternalCall away from working, and so was every other "fast path" in the
+BCL.** `TrySZSort` and `TrySZReverse` share one contract: return true only if the runtime did the
+work. Answering false is not a stub -- it is the honest answer for a runtime that does not, and it
+sends the caller down the managed loop that this interpreter runs.
+
+**An array cast is answered by the element kind an array records.** `Array.Reverse(Array)` asks
+`array as object[]` to pick its fast path. A `string[]` IS an `object[]` by covariance and an
+`int[]` is not, and the only thing an array here stores is its element kind -- so that is what
+answers, for `object[]`, `string[]` and the primitive arrays. Anything else still refuses rather
+than guessing.
+
+**`StringBuilder` moves characters with pointers over a layout this runtime does not share.** Its
+`Append(string)` and `ToString` copy through `fixed (char* p = s)` and `String.wstrcpy`; a string
+here is a wobj whose slots are its chars, so `conv.u` of a string is a lie waiting to corrupt
+memory. The type is therefore modelled by its STATE (slot 0 a char array, slot 1 the length) and
+every method that touches that state is an intrinsic. Methods that do not -- `Append(int)`,
+`Append(bool)`, `AppendLine` -- run the BCL's own IL and come back through `Append(string)`.
+
+**A virtual call must respect the intrinsic table.** `sb.ToString()` is `callvirt object::ToString`,
+whose dispatch lands on StringBuilder's own override -- straight past the intrinsic that exists
+precisely because that override cannot run here. A call whose receiver names a type with an
+intrinsic for the requested name and arity now runs the intrinsic. This is not a shortcut around
+the CLR's rules: the intrinsic IS this runtime's implementation of that method, and the CLR would
+reach the same body.
+
+Measured after this slice: probes **98 agree / 0 differ**, unit tests unchanged (all nine suites 0
+failed), corpus **27 programs: 26 same, 0 differ, 1 refused** -- `format_culture.cs`, where the CLR
+answer is a culture object this runtime does not have. `sb.cs`, `queue.cs`, `dict.cs`, `hash.cs`
+and `linq2.cs` all agree line for line.
