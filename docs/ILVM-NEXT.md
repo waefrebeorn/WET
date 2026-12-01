@@ -56,6 +56,10 @@ offset. `WET_TRACE=1` in the environment prints the call/dispatch/stop trace.
 
 ## The next three slices, in the order the counts support
 
+0. **DONE (accuracy, caught by a probe):** string literals are interned. `ldstr` used to
+   allocate a fresh object per execution, so `ReferenceEquals("x", "x")` was false where the
+   CLR says true. The pool is process-wide and keyed by content; the negative direction is a
+   probe too (`BoxIdentityProbe` boxes 5 twice and must stay false).
 0a. **IN PROGRESS: intrinsics.** Precedence rule, measured and deliberate: the intrinsic table
    is consulted BEFORE image IL (`WET_PREFER_IL=1` flips it, for experiments). mscorlib's
    `String.Concat` does have IL in that image, but it allocates through
