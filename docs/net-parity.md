@@ -596,10 +596,34 @@ gate red. Two failure modes are worse than a stated gap: deleting the probe hide
 a permanently red gate teaches everyone to ignore red. The runner also prints `STALE` for an
 entry that no longer disagrees, so the list cannot rot: an entry has to be earned each run.
 
-The first entry is `WideProbes.BoxedIntProbe`: `((object)12345).ToString()` needs mscorlib's
-numeric formatting, which .NET Framework implements as an InternalCall, so the interpreter
-refuses by name (`ToString on a runtime type outside this image`) instead of inventing "12345".
-`UnboxProbe` -- `(int)(object)4321` -- agrees, so the box itself round-trips.
+The entry is `WideProbes.BoxedDoubleProbe`: shortest-round-trip Double formatting is a real
+algorithm (Ryu/Grisu) and a `%g` would print something that parses back to a different value.
+The interpreter refuses by name rather than rounding.
+
+That entry used to be `BoxedIntProbe`, until the integer formatter was implemented (see below);
+the runner's `STALE` report is what forces the list to be re-earned instead of accumulating.
+
+### Boxed and direct primitive ToString
+
+`((object)12345).ToString()` and `v.ToString()` on a primitive are two different calls that
+both end in mscorlib code this repo cannot execute: `Int32::ToString` reaches
+`Number.FormatInt32`, which is an InternalCall in .NET Framework, so there is no IL to run and
+no TypeDef row in the fixture's image to name.
+
+`fmt_prim` therefore formats the value itself, and only where the answer is unambiguous:
+`Boolean` (True/False), `Char` (one UTF-16 code unit), and the eight integer families in
+invariant decimal, each through its own width so `(byte)200` prints 200 while `(sbyte)-56`
+prints -56. `pri` on the box records WHICH primitive it holds, because `(object)(byte)200` and
+`(object)(sbyte)200` are the same 32-bit slot and different answers. Single and Double refuse.
+
+The direct call needed one more thing: `v.ToString()` on a value type compiles to
+`ldloca.s 0; call instance string System.Int32::ToString()`, so the receiver is a managed
+pointer and not the value -- `i_prim_tostring` dereferences it, which is the same rule the
+`constrained.` path follows.
+
+Probes: BoxedInt, BoxedNeg, BoxedMin (int.MinValue), BoxedUInt (4000000000), BoxedLong (5e9),
+BoxedBool, BoxedChar, BoxedByte (byte vs sbyte identity), IntToString (direct call),
+PrimToString (long/byte/uint/char/bool in one expression).
 
 `call_any` also accepts a call whose target is in the intrinsic table. For the app assembly it
 closes 47 of 48 bodies -- the last one is `CrossProbe`, which instantiates `List<int>` and so needs

@@ -108,7 +108,7 @@ def main(argv):
             print("  DIFFER %-28s interpreter=%-12s CLR=%s" % (n, a, b))
     for n, v in missing:
         print("  MISSING %-27s %s" % (n, v))
-    stale = sorted(known - set(known_hit) - set(agree))
+    stale = sorted(known - set(known_hit))   # listed as a gap but no longer differing
     for n in stale:
         print("  STALE  %-28s listed as a known gap but agrees (or does not exist)" % n)
     print("probes=%d agree=%d differ=%d known=%d missing=%d"

@@ -849,6 +849,85 @@ public static class WideProbes
         return s.Length * 100 + (s[0] - '0');
     }
 
+    /* the edges of the integer formatter: a negative, the minimum, an unsigned value whose
+     * digits do not fit in 31 bits, and a long above 2^32 */
+    public static int BoxedNegProbe()
+    {
+        object o = -42;
+        return o.ToString().Length * 100 + (o.ToString()[0] == '-' ? 1 : 0);
+    }
+
+    public static int BoxedMinProbe()
+    {
+        object o = int.MinValue;
+        return o.ToString().Length;
+    }
+
+    public static int BoxedUIntProbe()
+    {
+        object o = 4000000000u;
+        return o.ToString().Length;
+    }
+
+    public static int BoxedLongProbe()
+    {
+        object o = 5000000000L;
+        return o.ToString().Length * 10 + (int)(o.ToString()[0] - '0');
+    }
+
+    /* bool and char are formatted by the CLR as True/False and as one code unit */
+    public static int BoxedBoolProbe()
+    {
+        object o = true;
+        return o.ToString().Length * 10 + (o.ToString()[0] == 'T' ? 1 : 0);
+    }
+
+    public static int BoxedCharProbe()
+    {
+        object o = 'Q';
+        return (int)o.ToString()[0];
+    }
+
+    /* a byte keeps its own identity: 200 is 200, and the same box as an sbyte is -56 */
+    public static int BoxedByteProbe()
+    {
+        object b = (byte)200;
+        object s = (sbyte)-56;
+        return b.ToString().Length * 100 + s.ToString().Length;
+    }
+
+    /* REFUSED BY DESIGN: shortest-round-trip double formatting is not implemented, and a
+     * "%g" would be a wrong answer dressed as a right one -- kept as a stated known gap */
+    public static int BoxedDoubleProbe()
+    {
+        object o = 2.5;
+        return o.ToString().Length;
+    }
+
+    /* a direct call, no box: `(12345).ToString()` is `call instance string
+     * System.Int32::ToString()`, a MemberRef on an external type */
+    public static int IntToStringProbe()
+    {
+        int v = 12345;
+        string s = v.ToString();
+        return s.Length * 100 + (s[4] - '0');
+    }
+
+    /* direct calls on the other primitive families, each through `ldloca` + call */
+    public static int PrimToStringProbe()
+    {
+        long l = 5000000000L;
+        byte b = (byte)200;
+        uint u = 4000000000u;
+        char c = 'Z';
+        bool t = false;
+        return l.ToString().Length * 10000
+             + b.ToString().Length * 1000
+             + u.ToString().Length * 100
+             + ((int)c.ToString()[0] % 10) * 10
+             + (t.ToString().Length);
+    }
+
     /* unbox.any back to int: the value must round-trip through the box */
     public static int UnboxProbe()
     {

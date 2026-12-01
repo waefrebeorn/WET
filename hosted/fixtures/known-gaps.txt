@@ -5,4 +5,4 @@
 # without a note would train everyone to ignore a red gate. One line per gap, with the
 # reason. Remove the line the moment the probe agrees -- the runner reports a STALE entry
 # that no longer disagrees, so the list cannot quietly rot.
-WideProbes.BoxedIntProbe   ToString on a boxed primitive needs mscorlib's numeric formatting, which is an InternalCall in .NET Framework; the interpreter refuses by name rather than inventing "12345"
+WideProbes.BoxedDoubleProbe  shortest-round-trip Double formatting is a real algorithm (Ryu/Grisu); the interpreter refuses by name rather than printing a "%g" approximation

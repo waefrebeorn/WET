@@ -135,6 +135,7 @@ enum { WOBJ_OBJ = 1, WOBJ_ARR, WOBJ_STR, WOBJ_BOX, WOBJ_VAL, WOBJ_DELEGATE };
 typedef struct {
     uint8_t  kind;
     uint8_t  ek;        /* array element kind / boxed value kind */
+    uint8_t  pri;       /* for a boxed CLI primitive: which one (0 = not a primitive) */
     uint32_t type_row;  /* runtime TypeDef row (0 for a string) */
     int32_t  n;         /* field slots / array length / character count */
     uint8_t  img;       /* which loaded image type_row belongs to */
@@ -524,11 +525,105 @@ static int i_str_substring(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv 
 
 /* System.Object::ToString on a type that does not override it is the type's own name. The name
  * comes from this image's metadata, so an object's own type row is what answers it. */
+/* ---- boxed CLI primitives ---------------------------------------------------------
+ * `(object)12345` boxes a System.Int32, whose type lives in mscorlib, so the box carries no
+ * TypeDef row in this image and ToString had nothing to name. Neither is there IL to run:
+ * Int32::ToString reaches Number.FormatInt32, an InternalCall in .NET Framework. Formatting
+ * the value here is the only way to answer without inventing one.
+ *
+ * Only what is unambiguous is implemented: the integer families and bool/char, all of which
+ * print invariant decimal digits. Single and Double are REFUSED by name, because their
+ * shortest-round-trip formatting is a substantial algorithm and a "%g" would be a wrong
+ * answer dressed as a right one.
+ */
+enum { PRI_NONE = 0, PRI_BOOL, PRI_CHAR, PRI_I1, PRI_U1, PRI_I2, PRI_U2, PRI_I4, PRI_U4,
+       PRI_I8, PRI_U8, PRI_R4, PRI_R8 };
+
+static int prim_of_name(const char *nm) {
+    static const struct { const char *n; int p; } t[] = {
+        {"System.Boolean", PRI_BOOL}, {"System.Char", PRI_CHAR},
+        {"System.SByte", PRI_I1}, {"System.Byte", PRI_U1},
+        {"System.Int16", PRI_I2}, {"System.UInt16", PRI_U2},
+        {"System.Int32", PRI_I4}, {"System.UInt32", PRI_U4},
+        {"System.Int64", PRI_I8}, {"System.UInt64", PRI_U8},
+        {"System.Single", PRI_R4}, {"System.Double", PRI_R8},
+    };
+    for (size_t i = 0; i < sizeof t / sizeof t[0]; i++)
+        if (!strcmp(t[i].n, nm)) return t[i].p;
+    return PRI_NONE;
+}
+
+/* Decimal (or True/False, or one code unit) for a boxed primitive. 0 = refused, with the
+ * reason in vm->error. */
+static int fmt_prim(wet_ilvm *vm, wet_rt *rt, int pri, wet_ilv v, wet_ilv *out) {
+    char buf[32];
+    int len = 0;
+    if (pri == PRI_BOOL) {
+        const char *s = as_i(&v) ? "True" : "False";
+        int64_t u[5];
+        for (int i = 0; s[i]; i++) u[i] = (unsigned char)s[i];
+        *out = mk_str(vm, rt, u, (int)strlen(s));
+        return 1;
+    }
+    if (pri == PRI_CHAR) {
+        int64_t u = (int64_t)(uint16_t)as_i(&v);
+        *out = mk_str(vm, rt, &u, 1);
+        return 1;
+    }
+    if (pri == PRI_R4 || pri == PRI_R8) {
+        fail(vm, "ToString on a boxed floating-point value needs shortest-round-trip formatting, "
+                 "which this interpreter does not implement (refusing rather than rounding)");
+        return 0;
+    }
+    if (pri == PRI_U1 || pri == PRI_U2 || pri == PRI_U4 || pri == PRI_U8) {
+        unsigned long long u = (unsigned long long)(unsigned long long)as_i(&v);
+        if (pri == PRI_U1) u &= 0xFFULL;
+        else if (pri == PRI_U2) u &= 0xFFFFULL;
+        else if (pri == PRI_U4) u &= 0xFFFFFFFFULL;
+        len = snprintf(buf, sizeof buf, "%llu", u);
+    } else if (pri == PRI_I1) len = snprintf(buf, sizeof buf, "%d", (int)(int8_t)as_i(&v));
+    else if (pri == PRI_I2) len = snprintf(buf, sizeof buf, "%d", (int)(int16_t)as_i(&v));
+    else if (pri == PRI_I4) len = snprintf(buf, sizeof buf, "%d", (int)(int32_t)as_i(&v));
+    else if (pri == PRI_I8) len = snprintf(buf, sizeof buf, "%lld", (long long)as_i(&v));
+    else { fail(vm, "ToString on a boxed value whose primitive type is unknown"); return 0; }
+    if (len <= 0) { fail(vm, "ToString produced no digits"); return 0; }
+    int64_t u[32];
+    for (int i = 0; i < len; i++) u[i] = (unsigned char)buf[i];
+    *out = mk_str(vm, rt, u, len);
+    return 1;
+}
+
+/* `v.ToString()` on a primitive is a call to an EXTERNAL method with no IL body in reach
+ * (Int32::ToString -> Number.FormatInt32, an InternalCall). One wrapper per type so the
+ * intrinsic table can carry the identity that the value itself does not. */
+static int i_prim_tostring(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out, int pri) {
+    if (n < 1) { fail(vm, "ToString without a receiver"); return 0; }
+    /* `v.ToString()` on a value type loads the address of the local (`ldloca.s 0`) and calls
+     * with that as `this`, so the receiver here is a managed pointer, not the value. */
+    wet_ilv v = a[0];
+    if (v.kind == ILV_ADDR) {
+        wet_ilv *cell = cell_of(&v);
+        if (!cell) { fail(vm, "ToString receiver is a managed pointer to storage this "
+                              "interpreter does not model"); return 0; }
+        v = *cell;
+    }
+    return fmt_prim(vm, rt, pri, v, out);
+}
+#define PRIM_TS(name, pri) \
+    static int i_##name##_tostring(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) { \
+        return i_prim_tostring(vm, rt, a, n, out, pri); \
+    }
+PRIM_TS(i32, PRI_I4)  PRIM_TS(i64, PRI_I8)  PRIM_TS(u32, PRI_U4)  PRIM_TS(u64, PRI_U8)
+PRIM_TS(i8,  PRI_I1)  PRIM_TS(u8,  PRI_U1)  PRIM_TS(i16, PRI_I2)  PRIM_TS(u16, PRI_U2)
+PRIM_TS(bool, PRI_BOOL)  PRIM_TS(ch, PRI_CHAR)
+#undef PRIM_TS
+
 static int i_obj_tostring(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     (void)n;
     wobj *o = obj_of(&a[0]);
     if (!o) { fail(vm, "NullReferenceException (ToString on null)"); return 0; }
     if (o->kind == WOBJ_STR) { *out = a[0]; return 1; }   /* String overrides it: identity */
+    if (o->kind == WOBJ_BOX && o->pri) return fmt_prim(vm, rt, o->pri, o->v[0], out);
     char full[WET_NET_NAME_MAX * 2];
     if (!o->type_row || !wet_netmeta_token_name(vm->buf, vm->len, (0x02u << 24) | o->type_row,
                                                 full, sizeof full)) {
@@ -605,6 +700,16 @@ static const wet_intrin g_intrin[] = {
     {"System.String", "Substring", 2, 1, i_str_substring},
     {"System.String", "ToString", 0, 1, i_str_self},
     {"System.Object", "ToString", 0, 1, i_obj_tostring},
+    {"System.Int32", "ToString", 0, 1, i_i32_tostring},
+    {"System.Int64", "ToString", 0, 1, i_i64_tostring},
+    {"System.UInt32", "ToString", 0, 1, i_u32_tostring},
+    {"System.UInt64", "ToString", 0, 1, i_u64_tostring},
+    {"System.SByte", "ToString", 0, 1, i_i8_tostring},
+    {"System.Byte", "ToString", 0, 1, i_u8_tostring},
+    {"System.Int16", "ToString", 0, 1, i_i16_tostring},
+    {"System.UInt16", "ToString", 0, 1, i_u16_tostring},
+    {"System.Boolean", "ToString", 0, 1, i_bool_tostring},
+    {"System.Char", "ToString", 0, 1, i_ch_tostring},
     {"System.Runtime.CompilerServices.RuntimeHelpers", "InitializeArray", 2, 0, i_init_array},
 };
 
@@ -1898,6 +2003,11 @@ static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_i
                             inner = *cellp;
                         }
                         wobj *box = obj_new(vm, rt, WOBJ_BOX, crow, 1, (uint8_t)inner.kind);
+                        if (box && !crow && constrained_tok) {
+                            char nm[WET_NET_NAME_MAX];
+                            if (wet_netmeta_token_name(vm->buf, vm->len, constrained_tok, nm, sizeof nm))
+                                box->pri = (uint8_t)prim_of_name(nm);
+                        }
                         if (!box) { fail(vm, "out of memory"); ok = 0; break; }
                         box->v[0] = copy_val(vm, rt, inner);
                         f.st[f.sp - npb - 1] = ref_of(box);
@@ -2304,6 +2414,11 @@ static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_i
                 if (tbl == 0x02 && !rt->isval[r]) { f.st[f.sp++] = v; break; }   /* boxing a ref is identity */
                 wobj *b = obj_new(vm, rt, WOBJ_BOX, tbl == 0x02 ? r : 0, 1, (uint8_t)v.kind);
                 if (!b) { fail(vm, "out of memory"); ok = 0; break; }
+                if (tbl != 0x02) {                  /* a CLI primitive: remember which one */
+                    char nm[WET_NET_NAME_MAX];
+                    if (wet_netmeta_token_name(vm->buf, vm->len, in.token, nm, sizeof nm))
+                        b->pri = (uint8_t)prim_of_name(nm);
+                }
                 b->v[0] = copy_val(vm, rt, v);      /* a boxed struct is isolated from its source */
                 f.st[f.sp++] = ref_of(b);
                 break;

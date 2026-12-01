@@ -68,7 +68,17 @@ own WideProbes CharArithProbe
 own WideProbes TruncProbe
 own WideProbes ExplicitIfaceProbe
 own WideProbes BoxedIntProbe
+own WideProbes BoxedNegProbe
+own WideProbes BoxedMinProbe
+own WideProbes BoxedUIntProbe
+own WideProbes BoxedLongProbe
+own WideProbes BoxedBoolProbe
+own WideProbes BoxedCharProbe
+own WideProbes BoxedByteProbe
+own WideProbes BoxedDoubleProbe
 own WideProbes UnboxProbe
+own WideProbes IntToStringProbe
+own WideProbes PrimToStringProbe
 own WideProbes NullCatchProbe
 own WideProbes DivZeroProbe
 own WideProbes NullArrayProbe
