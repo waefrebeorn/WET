@@ -649,6 +649,26 @@ Two defects came out of testing them:
   ArgumentOutOfRangeException and a C# `catch` sees it, so it now raises through `intrin_raise`.
   The program gate prints `sub=-1,4`: the failure was caught, the valid call still answered.
 
+### Calling into another image executes that image's IL. Creating its objects does not.
+
+`runmain` loads mscorlib as image 1, so a `call` to a framework method with a real body runs
+*mscorlib's own instructions*: `Math.Abs(-7)`, `Math.Max(3,9)` and `Math.Min(-2,5)` print
+`7, 9, -2`, same as the CLR. Nothing about `Math` is intrinsic -- the IL is executed.
+
+Two things are NOT true yet, both measured:
+
+- `Math.Sqrt` refused. It exists, its signature matched, and it has no body: it is
+  `InternalCall`. `find_in_image` used to skip such a match *silently*, so the failure surfaced
+  as `dispatch: no method with this name and arity on the runtime type chain`, which points at
+  the wrong thing. The refusal now reads `System.Math.Sqrt is declared native
+  (InternalCall/abstract) in image 1: there is no IL to run`.
+- `new StringBuilder()` refused. The constructor DOES resolve in image 1, and the allocation in
+  that image's type table is enough for the ctor to run -- and then StringBuilder's own IL loops
+  forever on `get_Length`, because the field layout this interpreter derives for a framework
+  class is not the layout that class's IL expects. A hang is worse than a refusal, so a
+  cross-image `newobj` refuses and says exactly that. `List<int>`, `Nullable<int>` and `int[,]`
+  stop earlier still, at the TypeSpec handle.
+
 The last two are the real frontier: an OBJECT whose type lives in another assembly needs that
 assembly's image loaded and its IL run (`wet_ilvm_add_image` exists, and the coverage tool runs
 mscorlib bodies), which is a much larger step than another intrinsic. The two static-field

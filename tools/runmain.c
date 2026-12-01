@@ -34,6 +34,11 @@ int main(int argc, char **argv) {
     const char *asm_path = (argc > 1) ? argv[1] : "build/app.exe";
     const char *want_type = (argc > 2) ? argv[2] : "Program";
     const char *want_name = (argc > 3) ? argv[3] : "Main";
+    /* mscorlib as a SECOND image: without it every `call` into the framework is an external
+     * method with no body, which is the honest boundary for a one-image interpreter and a
+     * useless one for a program that uses StringBuilder. */
+    const char *ref_path = (argc > 4) ? argv[4]
+                                      : "C:/Windows/Microsoft.NET/Framework64/v4.0.30319/mscorlib.dll";
 
     size_t alen = 0;
     uint8_t *abuf = slurp(asm_path, &alen);
@@ -74,20 +79,29 @@ int main(int argc, char **argv) {
         return 2;
     }
 
+    size_t rlen = 0;
+    uint8_t *rbuf = slurp(ref_path, &rlen);
+
     wet_ilvm vm;
     memset(&vm, 0, sizeof vm);
     vm.buf = abuf;
     vm.len = alen;
-    vm.budget = 400000000;              /* a program, not a probe: no loop guard tripping early */
+    if (rbuf) wet_ilvm_add_image(&vm, rbuf, rlen);
+    /* A program, not a probe: the guard is generous. WET_BUDGET lowers it, which is how a hang
+     * gets a location instead of a timeout. */
+    vm.budget = 400000000;
+    if (getenv("WET_BUDGET")) vm.budget = atoi(getenv("WET_BUDGET"));
     wet_ilv rv;
     memset(&rv, 0, sizeof rv);
     if (!wet_ilvm_call(&vm, row, NULL, 0, &rv)) {
         fprintf(stderr, "REFUSED: %s\n", vm.error ? vm.error : "(no reason)");
         wet_ilvm_free(&vm);
         free(abuf);
+        free(rbuf);
         return 1;
     }
     wet_ilvm_free(&vm);
     free(abuf);
+    free(rbuf);
     return 0;
 }

@@ -163,6 +163,11 @@ static class Program
         Console.WriteLine("sub=" + SafeSub("abcdef", 10).ToString()
                           + "," + SafeSub("abcdef", 2).ToString());
 
+        // cross-image execution: Math.Abs/Max/Min are mscorlib methods with real IL bodies, so
+        // these run image 1's instructions on image 0's stack
+        Console.WriteLine("abs=" + Math.Abs(-7).ToString() + " max=" + Math.Max(3, 9).ToString()
+                          + " min=" + Math.Min(-2, 5).ToString());
+
         double d = 1.0 / 3.0;
         Console.WriteLine("third=" + d.ToString());
         // the overloads whose arguments share one ILV_I4 slot: bool and char must print as

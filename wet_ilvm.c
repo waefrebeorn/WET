@@ -1153,7 +1153,7 @@ static int img_switch(wet_ilvm *vm, int idx) {
  * signature. Returns 1 and fills owner/row when both are found there. */
 static int find_in_image(wet_ilvm *vm, int idx, const char *ns, const char *name,
                          const char *mname, const wet_sig_method *sig, uint32_t *owner,
-                         uint32_t *row) {
+                         uint32_t *row, char *why, size_t whycap) {
     if (idx == vm->cur || idx < 0 || idx >= vm->nimg) return 0;
     int save = vm->cur;
     vm->img[save].rt = vm->rt;
@@ -1177,7 +1177,20 @@ static int find_in_image(wet_ilvm *vm, int idx, const char *ns, const char *name
                     !wet_sig_parse_method(blob, blen, &sg))
                     continue;
                 if (!sig_same(&sg, sig)) continue;
-                if (!ms[k].rva) continue;                 /* abstract/native: no IL to run */
+                if (!ms[k].rva) {
+                    /* The method EXISTS and its signature matches, but it has no IL: it is
+                     * InternalCall (or abstract). Skipping it silently made the caller report
+                     * "no method with this name and arity on the runtime type chain", which
+                     * points at the wrong thing -- Math.Sqrt is right there, it is just native.
+                     * Name the real obstacle instead, and keep searching other images in case
+                     * one of them has a body. */
+                    if (why && whycap)
+                        snprintf(why, whycap,
+                                 "%s%s%s.%s is declared native (InternalCall/abstract) in image "
+                                 "%d: there is no IL to run", ns, ns[0] ? "." : "", name, mname,
+                                 idx);
+                    continue;
+                }
                 *owner = ts[i].row;
                 *row = ms[k].row;
                 found = 1;
@@ -1347,6 +1360,8 @@ static int resolve_call(wet_ilvm *vm, wet_rt *rt, uint32_t token, call_t *out) {
             return 0;
         }
         memcpy(out->name, nm, sizeof out->name);
+        char why[160];                    /* why the name was found but not usable */
+        why[0] = 0;
         if (((class_tok >> 24) & 0xFF) == 0x02) out->owner = class_tok & 0x00FFFFFFu;
         const uint8_t *blob = NULL;
         size_t blen = 0;
@@ -1397,7 +1412,8 @@ static int resolve_call(wet_ilvm *vm, wet_rt *rt, uint32_t token, call_t *out) {
                 }
                 for (int k = 0; k < vm->nimg; k++) {
                     uint32_t owner = 0, row = 0;
-                    if (!find_in_image(vm, k, tns, tnm, nm, &out->sig, &owner, &row)) continue;
+                    if (!find_in_image(vm, k, tns, tnm, nm, &out->sig, &owner, &row, why,
+                                       sizeof why)) continue;
                     out->owner = owner;
                     out->row = row;
                     out->img = k;
@@ -1415,6 +1431,7 @@ static int resolve_call(wet_ilvm *vm, wet_rt *rt, uint32_t token, call_t *out) {
          * A refusal that names the actual obstacle is the only useful answer. */
         if (trace) fprintf(stderr, "[resolve]   unresolved: parent kind 0x%02X owner=%u row=%u intrin=%d\n",
                            (unsigned)((class_tok >> 24) & 0xFF), out->owner, out->row, out->intrin);
+        if (why[0]) { fail(vm, why); return 0; }
         /* A `.ctor` on a TypeSpec parent is allowed through: `newobj Func<int,int>::.ctor` names
          * a generic instantiation, and the delegate construction is modelled, so the refusal
          * belongs to the caller (newobj). `Invoke` gets the same treatment: callvirt checks the
@@ -1515,7 +1532,8 @@ static int dispatch_once(wet_ilvm *vm, wet_rt *rt, const call_t *c, uint32_t rty
                 for (int k = 0; k < vm->nimg; k++) {
                     if (k == vm->cur) continue;
                     uint32_t owner = 0, r = 0;
-                    if (!find_in_image(vm, k, tns, tnm, c->name, &c->sig, &owner, &r)) continue;
+                    if (!find_in_image(vm, k, tns, tnm, c->name, &c->sig, &owner, &r,
+                                       NULL, 0)) continue;
                     if (trace)
                         fprintf(stderr, "[dispatch]   inherited from image %d '%s.%s'\n", k, tns,
                                 tnm);
@@ -2599,27 +2617,39 @@ static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_i
                     break;
                 }
                 if (!c.owner) { fail(vm, "newobj on a type outside this assembly"); ok = 0; break; }
-                if (c.img != vm->cur) {
-                    /* Allocating an object means its fields live in one image's type table; a
-                     * cross-image newobj needs per-image object storage, which this does not
-                     * do yet. Calling INTO another image works; creating its objects does not. */
-                    fail(vm, "newobj of a type outside this image: object storage is per-image");
-                    ok = 0;
-                    break;
-                }
                 int np = (int)c.sig.nparams;
                 if (np + 1 > 16) { fail(vm, "newobj with more than 16 arguments"); ok = 0; break; }
                 if (f.sp < np) { fail(vm, "newobj with too few arguments on the stack"); ok = 0; break; }
-                int isval = rt->isval[c.owner] != 0;
-                int32_t nslots = base_slots(rt, c.owner) + rt->ninst[c.owner];
+                /* An object whose type lives in ANOTHER image. Resolve_call DOES find the
+                 * constructor there (find_in_image), and allocating in that image's type table
+                 * works far enough for `new StringBuilder()` to run its ctor -- and then its own
+                 * IL loops forever on get_Length, because the field layout this interpreter
+                 * builds for a framework class is not the layout that class's IL expects. That
+                 * was measured, not guessed, and a hang is worse than a refusal: the honest
+                 * answer until the layout is understood is to refuse and say so. */
+                if (c.img != vm->cur) {
+                    fail(vm, "newobj of a type in another image: this interpreter can CALL into "
+                             "mscorlib's IL but cannot yet lay out its objects (measured: "
+                             "StringBuilder's constructor runs, then its own IL loops)");
+                    ok = 0;
+                    break;
+                }
+                /* From here the object is this image's, because a cross-image one was refused
+                 * above; the code reads through `trt` so that the day the layout problem is
+                 * solved, only the refusal has to go. */
+                int dimg = vm->cur;
+                wet_rt *trt = rt;
+                int isval = trt->isval[c.owner] != 0;
+                int32_t nslots = base_slots(trt, c.owner) + trt->ninst[c.owner];
                 /* A struct's constructor writes through `this`, which in CIL is the address of
                  * the destination (newobj on a value type is ldloca + call). A wobj of kind
                  * WOBJ_VAL is that destination here: its slots are the struct's fields. */
-                wobj *o = obj_new(vm, rt, isval ? WOBJ_VAL : WOBJ_OBJ, c.owner, nslots, 0);
+                wobj *o = obj_new(vm, trt, isval ? WOBJ_VAL : WOBJ_OBJ, c.owner, nslots, 0);
                 if (!o) { fail(vm, "out of memory"); ok = 0; break; }
+                o->img = (uint8_t)dimg;
                 uint32_t ctor = c.row;
-                int cimg = vm->cur;
-                if (!ctor && !dispatch_method(vm, rt, &c, c.owner, &ctor, &cimg)) { ok = 0; break; }
+                int cimg = dimg;
+                if (!ctor && !dispatch_method(vm, trt, &c, c.owner, &ctor, &cimg)) { ok = 0; break; }
                 wet_ilv argv[17];
                 wet_ilv self = ref_of(o);          /* lives until the ctor returns */
                 argv[0] = isval ? addr_of(&self) : ref_of(o);
@@ -2627,7 +2657,7 @@ static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_i
                 f.sp -= np;
                 wet_ilv rv;
                 memset(&rv, 0, sizeof rv);
-                int rr = run(vm, ctor, argv, np + 1, &rv);
+                int rr = run_in_image(vm, cimg, ctor, argv, np + 1, &rv);
                 if (rr == 2) {
                     uint32_t npc = pc;
                     int h = eh_throw(vm, rt, &f, pc, vm->exc_value, &npc);
