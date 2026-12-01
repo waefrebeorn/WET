@@ -9,6 +9,8 @@
  * every `blt` on negative numbers wrong.
  */
 #include "wet_ilvm.h"
+
+#include "wet_clilayout.h"
 #include "wet_sig.h"
 
 #include <stdio.h>
@@ -124,7 +126,7 @@ static int method_by_row(wet_ilvm *vm, uint32_t row, wet_netmeta_method *m) {
  * needs one is refused by name instead of being laid out wrongly.
  */
 
-enum { WOBJ_OBJ = 1, WOBJ_ARR, WOBJ_STR, WOBJ_BOX };
+enum { WOBJ_OBJ = 1, WOBJ_ARR, WOBJ_STR, WOBJ_BOX, WOBJ_VAL };
 
 typedef struct {
     uint8_t  kind;
@@ -199,19 +201,16 @@ static int rt_build(wet_ilvm *vm, wet_rt *rt) {
         rt->nstat[row] = stat;
     }
 
-    /* value types: anything whose chain reaches System.ValueType or System.Enum */
+    /* Value types: anything that extends System.ValueType or System.Enum, whether that base is
+     * a TypeDef in this image or a TypeRef into another one. Walking rt->ext alone is wrong:
+     * ext records only TypeDef bases, so every struct whose base lives in mscorlib came back
+     * "not a value type" -- and then its fields were read as if it were an object. */
     for (uint32_t t = 1; t <= rt->ntypes; t++) {
-        uint32_t cur = t;
-        int guard = 0;
-        while (cur && guard++ < 64) {
-            const wet_netmeta_type *ty = &rt->types[cur - 1];
-            if (!strcmp(ty->ns, "System") &&
-                (!strcmp(ty->name, "ValueType") || !strcmp(ty->name, "Enum"))) {
-                rt->isval[t] = (cur != t);      /* ValueType itself is not one */
-                break;
-            }
-            cur = rt->ext[cur];
-        }
+        const wet_netmeta_type *ty = &rt->types[t - 1];
+        if (!strcmp(ty->ns, "System") &&
+            (!strcmp(ty->name, "ValueType") || !strcmp(ty->name, "Enum")))
+            continue;                            /* the base types are not themselves instances */
+        rt->isval[t] = (int8_t)wet_layout_is_value_type(vm->buf, vm->len, t);
     }
     return 1;
 }
@@ -291,9 +290,69 @@ static wet_ilv addr_of(wet_ilv *cell) {
     return v;
 }
 
+/* A struct value is a wobj whose slots ARE its fields -- one slot per field, nested structs as
+ * nested wobjs -- and a *copy* is what gives it value semantics. Every load and every store
+ * copies, so no two locations ever share one struct value; without that, `Pt b = a` would alias
+ * and `b.X = 9` would change `a` too.
+ *
+ * The cost is one allocation per struct read. The alternative is byte offsets and inline
+ * structs on the evaluation stack; this is the representation that keeps ILV_ADDR (a pointer to
+ * a slot) true for both scalars and struct fields.
+ */
+static wet_ilv copy_val(wet_ilvm *vm, wet_rt *rt, wet_ilv v) {
+    wobj *o = obj_of(&v);
+    if (!o || o->kind != WOBJ_VAL) return v;         /* scalar or reference: already a value */
+    wobj *n = obj_new(vm, rt, WOBJ_VAL, o->type_row, o->n, o->ek);
+    if (!n) return v;
+    for (int i = 0; i < o->n; i++) n->v[i] = copy_val(vm, rt, o->v[i]);
+    return ref_of(n);
+}
+
 static wet_ilv *cell_of(const wet_ilv *v) {
     if (v->kind != ILV_ADDR) return NULL;
     return (wet_ilv *)(intptr_t)v->i;
+}
+
+/* The `obj` of ldfld/stfld is an object reference OR a managed pointer to a struct -- writing
+ * `h.P.X = 50` compiles to ldflda Holder::P followed by stfld Pt::X, whose object argument is
+ * that pointer.
+ *
+ * A struct reached through its address may not have been materialised yet: in the CLI the local
+ * *is* the storage, and a zeroed local is a zeroed struct. Here the storage is a wobj, so the
+ * first access through the address creates it and writes it back into the cell. That is what
+ * makes `Pt p = default(Pt); p.X = 3;` and `ldloca + call Pt::.ctor` work. */
+/* Resolve the object operand of ldfld/stfld (or the receiver of ldflda). Three cases, and the
+ * difference between the last two is the whole reason this returns `direct`:
+ *
+ *   reference                     -> the wobj behind it
+ *   address of a STRUCT           -> the struct's wobj, materialised into the cell if this is
+ *                                    the first touch (a zeroed local is a zeroed struct)
+ *   address of a SCALAR field     -> the address designates the field ITSELF (`ref p.Y`), so
+ *                                    the caller must read or write through the cell
+ *
+ * Without that third case `ref int x` became a null reference and Inc(ref p.Y) broke.
+ */
+static int resolve_obj(wet_ilvm *vm, wet_rt *rt, wet_ilv *v, uint32_t owner, wobj **o,
+                       wet_ilv **direct) {
+    *o = NULL;
+    *direct = NULL;
+    if (!v) return 0;
+    if (v->kind != ILV_ADDR) { *o = obj_of(v); return *o != NULL; }
+    wet_ilv *cell = cell_of(v);
+    if (!cell) return 0;
+    if (owner && owner <= rt->ntypes && rt->isval[owner]) {
+        wobj *z = obj_of(cell);
+        if (!z) {
+            int32_t n = rt->ninst[owner];
+            z = obj_new(vm, rt, WOBJ_VAL, owner, n > 0 ? n : 1, 0);
+            if (!z) return 0;
+            *cell = ref_of(z);
+        }
+        *o = z;
+        return 1;
+    }
+    *direct = cell;
+    return 1;
 }
 
 /* A type's static storage, zeroed on first use (CLI statics start zeroed). */
@@ -688,22 +747,24 @@ static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_i
             switch (op) {
             case 0x00: break;                                      /* nop          */
             case 0x01: break;                                      /* break: no-op */
+            /* A struct-typed local or argument holds a wobj, and both directions copy: this is
+             * where value semantics actually live. */
             case 0x02: case 0x03: case 0x04: case 0x05:            /* ldarg.0-3    */
-                f.st[f.sp++] = f.arg[op - 0x02];
+                f.st[f.sp++] = copy_val(vm, rt, f.arg[op - 0x02]);
                 break;
             case 0x06: case 0x07: case 0x08: case 0x09:            /* ldloc.0-3    */
-                f.st[f.sp++] = f.loc[op - 0x06];
+                f.st[f.sp++] = copy_val(vm, rt, f.loc[op - 0x06]);
                 break;
             case 0x0A: case 0x0B: case 0x0C: case 0x0D:            /* stloc.0-3    */
                 NEED(1);
-                f.loc[op - 0x0A] = f.st[--f.sp];
+                f.loc[op - 0x0A] = copy_val(vm, rt, f.st[--f.sp]);
                 break;
-            case 0x0E: f.st[f.sp++] = f.arg[(int)in.imm]; break;               /* ldarg.s */
+            case 0x0E: f.st[f.sp++] = copy_val(vm, rt, f.arg[(int)in.imm]); break;  /* ldarg.s */
             case 0x0F: f.st[f.sp++] = addr_of(&f.arg[(int)in.imm]); break;     /* ldarga.s */
-            case 0x11: f.st[f.sp++] = f.loc[(int)in.imm]; break;               /* ldloc.s */
+            case 0x11: f.st[f.sp++] = copy_val(vm, rt, f.loc[(int)in.imm]); break;  /* ldloc.s */
             case 0x12: f.st[f.sp++] = addr_of(&f.loc[(int)in.imm]); break;     /* ldloca.s */
-            case 0x13: NEED(1); f.loc[(int)in.imm] = f.st[--f.sp]; break;      /* stloc.s */
-            case 0x10: NEED(1); f.arg[(int)in.imm] = f.st[--f.sp]; break;      /* starg.s */
+            case 0x13: NEED(1); f.loc[(int)in.imm] = copy_val(vm, rt, f.st[--f.sp]); break; /* stloc.s */
+            case 0x10: NEED(1); f.arg[(int)in.imm] = copy_val(vm, rt, f.st[--f.sp]); break; /* starg.s */
             case 0x14: push_i4(&f, 0); break;                                  /* ldnull  */
             case 0x15: push_i4(&f, -1); break;
             case 0x16: case 0x17: case 0x18: case 0x19: case 0x1A:
@@ -981,17 +1042,21 @@ static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_i
                 if (!resolve_call(vm, rt, in.token, &c)) { ok = 0; break; }
                 if (c.intrin) { fail(vm, "newobj of System.Object's own constructor"); ok = 0; break; }
                 if (!c.owner) { fail(vm, "newobj on a type outside this assembly"); ok = 0; break; }
-                if (rt->isval[c.owner]) { fail(vm, "newobj of a value type: struct storage is not modelled"); ok = 0; break; }
                 int np = (int)c.sig.nparams;
                 if (np + 1 > 16) { fail(vm, "newobj with more than 16 arguments"); ok = 0; break; }
                 if (f.sp < np) { fail(vm, "newobj with too few arguments on the stack"); ok = 0; break; }
+                int isval = rt->isval[c.owner] != 0;
                 int32_t nslots = base_slots(rt, c.owner) + rt->ninst[c.owner];
-                wobj *o = obj_new(vm, rt, WOBJ_OBJ, c.owner, nslots, 0);
+                /* A struct's constructor writes through `this`, which in CIL is the address of
+                 * the destination (newobj on a value type is ldloca + call). A wobj of kind
+                 * WOBJ_VAL is that destination here: its slots are the struct's fields. */
+                wobj *o = obj_new(vm, rt, isval ? WOBJ_VAL : WOBJ_OBJ, c.owner, nslots, 0);
                 if (!o) { fail(vm, "out of memory"); ok = 0; break; }
                 uint32_t ctor = c.row;
                 if (!ctor && !dispatch_method(vm, rt, &c, c.owner, &ctor)) { ok = 0; break; }
                 wet_ilv argv[17];
-                argv[0] = ref_of(o);
+                wet_ilv self = ref_of(o);          /* lives until the ctor returns */
+                argv[0] = isval ? addr_of(&self) : ref_of(o);
                 for (int i = 0; i < np; i++) argv[i + 1] = f.st[f.sp - np + i];
                 f.sp -= np;
                 wet_ilv rv;
@@ -1006,7 +1071,7 @@ static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_i
                     continue;
                 }
                 if (!rr) { ok = 0; break; }
-                f.st[f.sp++] = ref_of(o);
+                f.st[f.sp++] = isval ? copy_val(vm, rt, ref_of(o)) : ref_of(o);
                 break;
             }
             case 0x72: {                                                       /* ldstr */
@@ -1027,31 +1092,51 @@ static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_i
             case 0x7B: {                                                       /* ldfld */
                 if (((in.token >> 24) & 0xFF) != 0x04) { fail(vm, "ldfld with a non-FieldDef token"); ok = 0; break; }
                 NEED(1);
-                wobj *o = obj_of(&f.st[f.sp - 1]);
-                if (!o) { fail(vm, "NullReferenceException (ldfld on a null reference)"); ok = 0; break; }
                 int slot = field_slot(vm, rt, in.token & 0x00FFFFFFu);
                 if (slot < 0) { ok = 0; break; }
+                wobj *o = NULL;
+                wet_ilv *direct = NULL;
+                if (!resolve_obj(vm, rt, &f.st[f.sp - 1], rt->fdecl[in.token & 0x00FFFFFFu], &o, &direct)) {
+                    fail(vm, "NullReferenceException (ldfld on a null reference)");
+                    ok = 0; break;
+                }
+                if (direct) { f.st[f.sp - 1] = copy_val(vm, rt, *direct); break; }
                 if (slot >= o->n) { fail(vm, "ldfld outside the object's field slots"); ok = 0; break; }
-                f.st[f.sp - 1] = o->v[slot];
+                f.st[f.sp - 1] = copy_val(vm, rt, o->v[slot]);
                 break;
             }
             case 0x7D: {                                                       /* stfld */
                 if (((in.token >> 24) & 0xFF) != 0x04) { fail(vm, "stfld with a non-FieldDef token"); ok = 0; break; }
                 NEED(2);
-                wet_ilv val = f.st[--f.sp];
-                wobj *o = obj_of(&f.st[--f.sp]);
-                if (!o) { fail(vm, "NullReferenceException (stfld on a null reference)"); ok = 0; break; }
                 int slot = field_slot(vm, rt, in.token & 0x00FFFFFFu);
                 if (slot < 0) { ok = 0; break; }
+                wet_ilv val = f.st[f.sp - 1];          /* value on top, object beneath it */
+                wobj *o = NULL;
+                wet_ilv *direct = NULL;
+                if (!resolve_obj(vm, rt, &f.st[f.sp - 2], rt->fdecl[in.token & 0x00FFFFFFu], &o, &direct)) {
+                    if (getenv("WET_TRACE"))
+                    {
+                        wet_netmeta_method mm;
+                        method_by_row(vm, row, &mm);
+                        fprintf(stderr, "[stfld] in %s pc=%u sp=%d obj kind=%d i=%lld fdecl=%u\n",
+                                mm.name, pc, f.sp, (int)f.st[f.sp - 2].kind,
+                                (long long)f.st[f.sp - 2].i,
+                                rt->fdecl[in.token & 0x00FFFFFFu]);
+                    }
+                    fail(vm, "NullReferenceException (stfld on a null reference)");
+                    ok = 0; break;
+                }
+                f.sp -= 2;
+                if (direct) { *direct = copy_val(vm, rt, val); break; }
                 if (slot >= o->n) { fail(vm, "stfld outside the object's field slots"); ok = 0; break; }
-                o->v[slot] = val;
+                o->v[slot] = copy_val(vm, rt, val);
                 break;
             }
             case 0x7E: {                                                       /* ldsfld */
                 if (((in.token >> 24) & 0xFF) != 0x04) { fail(vm, "ldsfld with a non-FieldDef token"); ok = 0; break; }
                 wet_ilv *cell = static_slot(vm, rt, in.token & 0x00FFFFFFu);
                 if (!cell) { ok = 0; break; }
-                f.st[f.sp++] = *cell;
+                f.st[f.sp++] = copy_val(vm, rt, *cell);
                 break;
             }
             case 0x80: {                                                       /* stsfld */
@@ -1059,16 +1144,21 @@ static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_i
                 NEED(1);
                 wet_ilv *cell = static_slot(vm, rt, in.token & 0x00FFFFFFu);
                 if (!cell) { ok = 0; break; }
-                *cell = f.st[--f.sp];
+                *cell = copy_val(vm, rt, f.st[--f.sp]);
                 break;
             }
             case 0x7C: {                                                       /* ldflda */
                 if (((in.token >> 24) & 0xFF) != 0x04) { fail(vm, "ldflda with a non-FieldDef token"); ok = 0; break; }
                 NEED(1);
-                wobj *o = obj_of(&f.st[f.sp - 1]);
-                if (!o) { fail(vm, "NullReferenceException (ldflda on a null reference)"); ok = 0; break; }
                 int slot = field_slot(vm, rt, in.token & 0x00FFFFFFu);
                 if (slot < 0) { ok = 0; break; }
+                wobj *o = NULL;
+                wet_ilv *direct = NULL;
+                if (!resolve_obj(vm, rt, &f.st[f.sp - 1], rt->fdecl[in.token & 0x00FFFFFFu], &o, &direct)) {
+                    fail(vm, "NullReferenceException (ldflda on a null reference)");
+                    ok = 0; break;
+                }
+                if (direct) { fail(vm, "ldflda through an address that is already the field"); ok = 0; break; }
                 if (slot >= o->n) { fail(vm, "ldflda outside the object's field slots"); ok = 0; break; }
                 f.st[f.sp - 1] = addr_of(&o->v[slot]);
                 break;
@@ -1184,7 +1274,7 @@ static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_i
                 if (tbl == 0x02 && !rt->isval[r]) { f.st[f.sp++] = v; break; }   /* boxing a ref is identity */
                 wobj *b = obj_new(vm, rt, WOBJ_BOX, tbl == 0x02 ? r : 0, 1, (uint8_t)v.kind);
                 if (!b) { fail(vm, "out of memory"); ok = 0; break; }
-                b->v[0] = v;
+                b->v[0] = copy_val(vm, rt, v);      /* a boxed struct is isolated from its source */
                 f.st[f.sp++] = ref_of(b);
                 break;
             }
@@ -1196,7 +1286,7 @@ static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_i
                 NEED(1);
                 wobj *b = obj_of(&f.st[f.sp - 1]);
                 if (!b || b->kind != WOBJ_BOX) { fail(vm, "unbox.any on a value that is not a boxed value type"); ok = 0; break; }
-                f.st[f.sp - 1] = b->v[0];
+                f.st[f.sp - 1] = copy_val(vm, rt, b->v[0]);
                 break;
             }
             case 0x8D: {                                                       /* newarr */
@@ -1294,20 +1384,47 @@ static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_i
                 push_i4(&f, take ? 1 : 0);
                 break;
             }
-            case 0x09: f.st[f.sp++] = f.arg[(int)in.imm]; break;               /* ldarg  */
+            case 0x09: f.st[f.sp++] = copy_val(vm, rt, f.arg[(int)in.imm]); break;   /* ldarg  */
             case 0x0A: f.st[f.sp++] = addr_of(&f.arg[(int)in.imm]); break;     /* ldarga */
-            case 0x0C: f.st[f.sp++] = f.loc[(int)in.imm]; break;               /* ldloc  */
+            case 0x0C: f.st[f.sp++] = copy_val(vm, rt, f.loc[(int)in.imm]); break;   /* ldloc  */
             case 0x0D: f.st[f.sp++] = addr_of(&f.loc[(int)in.imm]); break;     /* ldloca */
-            case 0x0E: NEED(1); f.loc[(int)in.imm] = f.st[--f.sp]; break;      /* stloc  */
-            case 0x15: { NEED(1); wobj *o = obj_of(&f.st[--f.sp]);            /* initobj */
-                         uint32_t t = in.token & 0x00FFFFFFu;
-                         if (((in.token >> 24) & 0xFF) != 0x02 || !rt->isval[t]) {
-                             fail(vm, "initobj on something that is not a local value type");
-                             ok = 0; break;
-                         }
-                         if (!o) { fail(vm, "initobj on a null reference"); ok = 0; break; }
-                         for (int i = 0; i < o->n; i++) { o->v[i].kind = ILV_I4; o->v[i].i = 0; o->v[i].d = 0; }
-                         break; }
+            case 0x0E: NEED(1); f.loc[(int)in.imm] = copy_val(vm, rt, f.st[--f.sp]); break; /* stloc */
+            case 0x15: {                                                      /* initobj */
+                /* CIL: initobj takes the ADDRESS of the destination (III.4.9), so this zeroes
+                 * through the pointer. For a struct the destination slot gets a fresh zeroed
+                 * wobj, which is what makes the following ldfld/ldflda meaningful. */
+                NEED(1);
+                wet_ilv *cell = cell_of(&f.st[f.sp - 1]);
+                f.sp--;
+                if (!cell) { fail(vm, "initobj on a value that is not a managed pointer"); ok = 0; break; }
+                uint32_t t = in.token & 0x00FFFFFFu;
+                if (((in.token >> 24) & 0xFF) == 0x02 && t <= rt->ntypes && rt->isval[t]) {
+                    int32_t n = rt->ninst[t];
+                    wobj *z = obj_new(vm, rt, WOBJ_VAL, t, n > 0 ? n : 1, 0);
+                    if (!z) { fail(vm, "out of memory"); ok = 0; break; }
+                    *cell = ref_of(z);
+                } else {
+                    *cell = (wet_ilv){ILV_I4, 0, 0};      /* the default of a reference is null */
+                }
+                break;
+            }
+            case 0x1C: {                                                      /* sizeof   */
+                uint32_t t = in.token & 0x00FFFFFFu;
+                if (((in.token >> 24) & 0xFF) != 0x02) {
+                    fail(vm, "sizeof of a type outside this assembly");
+                    ok = 0; break;
+                }
+                wet_layout L;
+                memset(&L, 0, sizeof L);
+                if (!wet_layout_type(vm->buf, vm->len, t, &L) || L.refused) {
+                    snprintf(g_msg, sizeof g_msg, "sizeof: %s",
+                             L.refused ? L.why : "no layout");
+                    fail(vm, g_msg);
+                    ok = 0; break;
+                }
+                push_i4(&f, L.size);
+                break;
+            }
             case 0x1E:                                                        /* readonly. */
                 /* A marker: it constrains what the JIT may do with a byref, not what the
                  * value is, so a byte-copying interpreter has nothing to enforce. */
@@ -1332,10 +1449,6 @@ static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_i
             }
             case 0x16:                                                        /* constrained. */
                 fail(vm, "constrained. calls target value types, which are not modelled");
-                ok = 0;
-                break;
-            case 0x1C:                                                        /* sizeof */
-                fail(vm, "sizeof needs value-type layout, which is not modelled");
                 ok = 0;
                 break;
             case 0x0F:                                                        /* localloc */

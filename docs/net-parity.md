@@ -475,3 +475,45 @@ Three different features remain: **runtime handles** (`ldtoken`, `ldftn`, `ldvir
 and reflection, which need function pointers as values), **value-type storage** (`initobj`,
 `constrained.`, `sizeof`, and struct fields generally), and checked arithmetic (`.ovf`, whose
 overflow path needs an `OverflowException` this one-image interpreter cannot construct).
+
+## Sense B, tenth slice: structs as values, 94.96% of bodies opcode-clean
+
+Phase A gave layouts; this is phase B, where structs can actually hold values.
+
+**The representation.** A struct value is a `wobj` of kind `WOBJ_VAL` whose slots *are* its
+fields, with nested structs as nested wobjs. There are no byte offsets, so `ILV_ADDR` stays what
+it was -- a pointer to a slot -- and one address type covers both a scalar field and a struct.
+
+**Value semantics are copies.** Every load and every store copies (`copy_val`). That is what makes
+`Pt b = a; b.X = 9;` leave `a` alone: the probe returns **109** where an aliasing implementation
+returns 909. The cost is one allocation per struct read; the alternative is inline structs on the
+evaluation stack, which needs the byte model that was rejected above.
+
+**Three resolution cases for the object operand of `ldfld`/`stfld`.** A reference, an address of a
+*struct* (materialise the wobj into the cell if this is the first touch -- a zeroed local is a
+zeroed struct), or an address of a *scalar field* (`ref int x`: the address designates the field
+itself, so read/write through the cell). Collapsing the last two into one case is what broke
+`Inc(ref p.Y)` while the struct probes passed.
+
+Also: `newobj` of a value type passes an **address** as `this`, because CIL defines it as
+`ldloca` + call; passing a reference made `ldarg.0` copy the struct and the constructor's writes
+land in the copy. `initobj` zeroes *through* the pointer (III.4.9). `sizeof` reads the layout.
+`box`/`unbox.any` copy in and out, so a boxed struct is isolated from its source.
+
+### The bug that mattered
+
+`stfld` poped the value, then read the object from `f.st[f.sp]` -- which after the pop is the
+value again, not the object beneath it. Two-item opcodes must index `sp-1` and `sp-2` *before*
+adjusting `sp`. The symptom was a null-reference from inside a constructor. A `WET_TRACE` line
+printing the method name, pc, sp and the operand's kind found it in one run.
+
+### Measurements
+
+    bodies=25252 opcode_clean=23980 (94.96%) call_closed=16691 (66.10%) instructions=590346
+    CLR agreement: CopyProbe 109, InitObjProbe 7, FieldProbe 56, NestedProbe 901, MethodProbe 33
+
+19.99 -> 66.22 -> 85.28 -> 92.97 -> 94.96. The remaining opcode blockers are `ldtoken` 788,
+`constrained.` 201, `ldftn` 152, `localloc` 76, the `.ovf` forms ~87 -- and every one of them is
+consumed by a call into *another assembly*, which a one-image interpreter cannot make. The gating
+constraint is no longer the opcode set. It is the image boundary: `call_closed` (66.10%) is the
+number that says what fraction of bodies could run even with every opcode implemented.

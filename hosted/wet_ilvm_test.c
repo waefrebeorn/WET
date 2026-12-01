@@ -282,6 +282,11 @@ int main(int argc, char **argv) {
             {"RefProbes", "RefParamProbe", 43},     /* ldarga + ldind + stind via ref    */
             {"RefProbes", "ElemAddrProbe", 20},     /* ldelema through a call site       */
             {"RefProbes", "ObjCopyProbe", 75},      /* ldflda through a call site        */
+            {"StructProbes", "CopyProbe", 109},     /* `Pt b = a` copies: 109, not 909  */
+            {"StructProbes", "InitObjProbe", 7},    /* default(Pt) is initobj           */
+            {"StructProbes", "FieldProbe", 56},     /* h.P.X = 50 through an address    */
+            {"StructProbes", "NestedProbe", 901},   /* struct inside a struct           */
+            {"StructProbes", "MethodProbe", 33},    /* instance method: `this` is an addr*/
         };
         size_t flen = 0;
         uint8_t *fbuf = slurp((argc > 2) ? argv[2] : "build/objmodel.dll", &flen);

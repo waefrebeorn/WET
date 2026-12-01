@@ -312,3 +312,79 @@ public enum Colour
     Green = 2,
     Blue = 4
 }
+
+/* ---- structs as values -----------------------------------------------------------
+ * The representation is a wobj whose slots are the fields, and copies at every load and
+ * store. The probes are chosen so an aliasing bug is a wrong number, not a crash:
+ * CopyProbe returns 109 when `Pt b = a` copies and 909 when it aliases.
+ */
+public struct Pt
+{
+    public int X;
+    public int Y;
+
+    public Pt(int x, int y) { X = x; Y = y; }
+
+    public int Sum() { return X + Y; }
+}
+
+public struct Quad
+{
+    public Pt A;
+    public int Tag;
+}
+
+public class Holder
+{
+    public Pt P;
+    public Quad Q;
+}
+
+public static class StructProbes
+{
+    /* `Pt b = a; b.X = 9;` -- 109 if the assignment copied, 909 if it aliased */
+    public static int CopyProbe()
+    {
+        Pt a = new Pt(1, 2);
+        Pt b = a;
+        b.X = 9;
+        return a.X * 100 + b.X;
+    }
+
+    /* default(Pt) is initobj through the address, then fields are written */
+    public static int InitObjProbe()
+    {
+        Pt p = default(Pt);
+        p.X = 3;
+        p.Y = 4;
+        return p.Sum();
+    }
+
+    /* `h.P.X = 50` compiles to ldflda Holder::P + stfld Pt::X: the object argument of stfld
+     * is a managed pointer, not a reference */
+    public static int FieldProbe()
+    {
+        Holder h = new Holder();
+        h.P = new Pt(5, 6);
+        h.P.X = 50;
+        return h.P.Sum();
+    }
+
+    /* a struct inside a struct, mutated through a field path */
+    public static int NestedProbe()
+    {
+        Holder h = new Holder();
+        h.Q = new Quad();
+        h.Q.A = new Pt(1, 2);
+        h.Q.A.Y = 20;
+        h.Q.Tag = 7;
+        return h.Q.A.X + h.Q.A.Y * 10 + h.Q.Tag * 100;
+    }
+
+    /* an instance method called on a struct local: `this` is the address of the local */
+    public static int MethodProbe()
+    {
+        Pt p = new Pt(11, 22);
+        return p.Sum();
+    }
+}

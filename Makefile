@@ -78,7 +78,7 @@ build/test_wet_cil_stack$(EXE): hosted/wet_cil_stack_test.c wet_cil.c wet_sig.c 
 	$(CC) $(CFLAGS) -I. $^ $(LDLIBS) -o $@
 
 # The IL interpreter: real methods executed, results compared with the CLR.
-build/test_wet_ilvm$(EXE): hosted/wet_ilvm_test.c wet_ilvm.c wet_cil.c wet_sig.c wet_netmeta.c | build
+build/test_wet_ilvm$(EXE): hosted/wet_ilvm_test.c wet_ilvm.c wet_cil.c wet_sig.c wet_netmeta.c wet_clilayout.c | build
 	$(CC) $(CFLAGS) -I. $^ $(LDLIBS) -o $@
 
 # A fixture assembly the interpreter and the CLR both run. csc is resolved from the
@@ -118,7 +118,7 @@ layout-check: build/layoutdump$(EXE) | build
 # Not a gate: the honest coverage measurement. Reports how many method bodies in a real
 # assembly the interpreter can run, and which opcodes block the rest.
 dotnet-coverage: | build
-	$(CC) $(CFLAGS) -I. tools/dotnet_coverage.c wet_ilvm.c wet_cil.c wet_sig.c wet_netmeta.c \
+	$(CC) $(CFLAGS) -I. tools/dotnet_coverage.c wet_ilvm.c wet_cil.c wet_sig.c wet_netmeta.c wet_clilayout.c \
 	      $(LDLIBS) -o build/dotnet_coverage$(EXE)
 	./build/dotnet_coverage$(EXE)
 
