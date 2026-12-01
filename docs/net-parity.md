@@ -1314,3 +1314,38 @@ primary pass already uses (`!0` in the declaration against `int32` at the call s
 Measured: probes **98 agree / 0 differ**, unit tests unchanged (wet_ilvm 50, wet_netmeta 41), corpus
 **19 programs: 16 same, 0 differ, 3 refused** (`formatting.cs` specifiers, `queue.cs` culture,
 `sb.cs` object-layout offsets).
+
+## Addendum: the numeric formats, and the three that are the culture's
+
+`formatting.cs` asked for `{0:D4}`, `{0:X}`, `{0:F2}`, `{0:E1}`, `{0:G3}`, `(42).ToString("X2")`,
+`int.Parse`, `double.Parse`, `PadLeft`, `LastIndexOf` and `string.Join`.
+
+**The rounding rule is .NET's, not printf's.** `(2.125).ToString("F2")` is `"2.13"` -- round half
+away from zero -- where printf's `%.2f` gives `"2.12"` because it rounds half to even. So F, E and G
+are not `snprintf`: the exact 30-significant-digit decimal expansion of the double is produced, then
+rounded by that rule, then laid out per the letter (F: every digit down to 10^-p; E: one digit
+before the point and an exponent of at least THREE digits -- `1.2E+003`; G: scientific when the
+exponent is below -4 or reaches the precision, else fixed, and trailing zeros removed, with an
+exponent of at least two digits -- `1.23E+03`). D and X are exact integer formats; X reads the
+value's own width, so `(-42).ToString("X")` is `FFFFFFD6`.
+
+**N, P and C are refused, and this is a deliberate refusal.** They insert the culture's group
+separator, multiply by 100, or print the currency symbol. Answering invariant formatting would be
+right for an invariant process and WRONG for the en-US one the gate compares against -- `{0:C2}` is
+`$12.50` there and `¤12.50` invariant. `format_culture.cs` exists so the refusal is a counted,
+documented case instead of a blocker in the middle of a program that otherwise runs.
+
+**`Int32.Parse` asks `NumberFormatInfo.CurrentInfo`, which asks
+`Thread.CurrentThread.CurrentCulture`.** Both integer and double parsing are therefore intrinsics
+here: `NumberStyles.Integer` (leading/trailing white, a leading sign, digits) and
+`NumberStyles.Float` for a double (a decimal point, an exponent), with overflow and malformed input
+raising the same exceptions mscorlib does. The one piece refused is the GROUP SEPARATOR: it is `,`
+in en-US and `.` in de-DE, so a string containing one cannot be parsed without a culture.
+
+**A receiver that is a value type arrives as a managed pointer.** `(42).ToString("X2")` compiles to
+`ldloca.s` + `callvirt`, so the intrinsic sees `ILV_ADDR`, not an int cell; the format reads
+through it, exactly as the instance method would.
+
+Measured: unit tests unchanged (wet_ilvm 50, wet_netmeta 41, wet 76 checks), probes 98/98, corpus
+**20 programs: 17 same, 0 differ, 3 refused** (`format_culture.cs` N/P/C, `queue.cs` culture
+comparer, `sb.cs` object layout) -- from 19/16/3.

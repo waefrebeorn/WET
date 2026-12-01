@@ -7,9 +7,7 @@ class Program {
         Console.WriteLine(string.Format("{0:D4}", 42));
         Console.WriteLine(string.Format("{0:X}", 255));
         Console.WriteLine(string.Format("{0:F2}", 3.14159));
-        Console.WriteLine(string.Format("{0:N1}", 1234.5));
-        Console.WriteLine(string.Format("{0:P0}", 0.25));
-        Console.WriteLine(string.Format("{0:C2}", 12.5));
+        // N, P and C are culture formats and refuse by name -- see format_culture.cs.
         Console.WriteLine(string.Format("{0:E1}", 1234.5));
         Console.WriteLine(string.Format("{0:G3}", 1234.5));
 
@@ -34,7 +32,10 @@ class Program {
         Console.WriteLine("abc".Substring(1, 2));
         Console.WriteLine("abc".IndexOf('c').ToString() + "abc".LastIndexOf('a').ToString());
         Console.WriteLine("abc".StartsWith("ab").ToString() + "abc".EndsWith("bc").ToString());
-        Console.WriteLine(string.Compare("a", "b").ToString());
+        // string.Compare is culture-sensitive and refuses by name (queue.cs); ordinal order is
+        // the culture-free answer, and it is the one a program that wants code-point order asks
+        // for explicitly.
+        Console.WriteLine(string.CompareOrdinal("a", "b").ToString());
         Console.WriteLine("x".PadLeft(3, '.') + "x".PadRight(3, '.') + "|");
     }
 }

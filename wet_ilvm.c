@@ -612,6 +612,9 @@ static int i_obj_tostring(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *
 static int i_i32_tostring(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out);
 static int i_i64_tostring(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out);
 static int i_dbl_tostring(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out);
+static int fmt_prim(wet_ilvm *vm, wet_rt *rt, int pri, wet_ilv v, wet_ilv *out);
+static int num_format(wet_ilvm *vm, wet_rt *rt, const wet_ilv *vin, const char *spec, wet_ilv *out);
+static int i_num_tostring_fmt(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out);
 static int full_name_of(wet_ilvm *vm, const wobj *o, char *out, size_t cap);
 
 static int is_str(const wet_ilv *v) {
@@ -770,11 +773,29 @@ static int i_str_format(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *ou
                          "than guess the padding");
                 rc = 0; break;
             }
+            char fspec[24] = {0};
             if (j < f->n && f->v[j].i == ':') {
-                fail(vm, "String.Format: a format specifier ('{n:spec}') is not implemented: it is "
-                         "type- and culture-dependent, and this interpreter refuses rather than "
-                         "guess it");
-                rc = 0; break;
+                j++;
+                int sl2 = 0;
+                while (j < f->n && f->v[j].i != '}' && sl2 < (int)sizeof fspec - 1)
+                    fspec[sl2++] = (char)(f->v[j++].i & 0x7F);
+                fspec[sl2] = 0;
+                if (j >= f->n || f->v[j].i != '}') { rc = intrin_raise(vm, rt, "System.FormatException"); break; }
+                if (idx >= nargs) { rc = intrin_raise(vm, rt, "System.FormatException"); break; }
+                wet_ilv one2 = args[idx], text2;
+                int tr2 = num_format(vm, rt, &one2, fspec, &text2);
+                if (tr2 != 1) { rc = tr2 ? tr2 : 0; break; }
+                const wobj *s2 = obj_of(&text2);
+                if (!s2 || s2->kind != WOBJ_STR) { rc = 0; break; }
+                if (len + (size_t)s2->n + 1 > cap) {
+                    size_t nc = cap * 2 + (size_t)s2->n;
+                    int64_t *nu = (int64_t *)realloc(u, nc * sizeof *nu);
+                    if (!nu) { free(u); fail(vm, "out of memory"); return 0; }
+                    u = nu; cap = nc;
+                }
+                for (int32_t k = 0; k < s2->n; k++) u[len++] = s2->v[k].i & 0xFFFF;
+                i = j;
+                continue;
             }
             if (j >= f->n || f->v[j].i != '}') { rc = intrin_raise(vm, rt, "System.FormatException"); break; }
             if (idx >= nargs) { rc = intrin_raise(vm, rt, "System.FormatException"); break; }
@@ -909,6 +930,59 @@ static int i_str_index_of(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *
         int64_t ch = as_i(&a[1]);
         for (int32_t i = 0; i < s->n; i++) if (s->v[i].i == ch) { found = i; break; }
     }
+    out->kind = ILV_I4;
+    out->i = found;
+    out->d = 0;
+    return 1;
+}
+
+/* PadLeft / PadRight: padding a string with a char to a width needs no culture. The padding char
+ * defaults to ' ' and the width is a UTF-16 code-unit count, which is the length this runtime
+ * stores. A width no larger than the string returns THE SAME string, as .NET does. */
+static int str_pad(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, int right, wet_ilv *out) {
+    if (n < 2 || !is_str(&a[0])) { fail(vm, "PadLeft/PadRight without a string receiver"); return 0; }
+    const wobj *s = obj_of(&a[0]);
+    int64_t width = as_i(&a[1]);
+    int64_t pad = (n >= 3) ? as_i(&a[2]) : ' ';
+    if (width <= s->n) { *out = a[0]; return 1; }
+    if (width > 1000000) { fail(vm, "PadLeft/PadRight to a width this runtime will not allocate"); return 0; }
+    int64_t fill = width - s->n;
+    int64_t buf[4096];
+    int64_t *u = buf;
+    if (width > (int64_t)(sizeof buf / sizeof buf[0])) {
+        u = (int64_t *)malloc((size_t)width * sizeof *u);
+        if (!u) { fail(vm, "out of memory"); return 0; }
+    }
+    int64_t k = 0;
+    if (!right) for (int64_t i = 0; i < fill; i++) u[k++] = pad;
+    for (int32_t i = 0; i < s->n; i++) u[k++] = s->v[i].i & 0xFFFF;
+    if (right) for (int64_t i = 0; i < fill; i++) u[k++] = pad;
+    *out = mk_str(vm, rt, u, (int)k);
+    if (u != buf) free(u);
+    return 1;
+}
+
+static int i_str_padleft(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    return str_pad(vm, rt, a, n, 0, out);
+}
+
+static int i_str_padright(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    return str_pad(vm, rt, a, n, 1, out);
+}
+
+/* String.LastIndexOf(char) is an ORDINAL search -- a char compared with a char needs no culture --
+ * so it is exact here, the mirror of IndexOf(char). LastIndexOf(string) is culture-sensitive and
+ * refuses by name. */
+static int i_str_last_index_of(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)rt;
+    if (n < 2 || !is_str(&a[0])) { fail(vm, "String.LastIndexOf without a string receiver"); return 0; }
+    if (is_str(&a[1]))
+        { fail(vm, "String.LastIndexOf(string) is culture-sensitive (it may ignore or reorder "
+                   "characters), and this runtime has no culture"); return 0; }
+    const wobj *s = obj_of(&a[0]);
+    int64_t ch = as_i(&a[1]);
+    int32_t found = -1;
+    for (int32_t i = s->n - 1; i >= 0; i--) if (s->v[i].i == ch) { found = i; break; }
     out->kind = ILV_I4;
     out->i = found;
     out->d = 0;
@@ -2192,6 +2266,425 @@ static int fmt_prim(wet_ilvm *vm, wet_rt *rt, int pri, wet_ilv v, wet_ilv *out) 
     return 1;
 }
 
+/* ---- numeric format specifiers ---------------------------------------------------
+ *
+ * `{0:D4}`, `(42).ToString("X2")`, `{0:F2}`: the CLR's standard numeric formats for the letters
+ * that are pure functions of the value. D and X are exact on an integer. F, E and G are exact on
+ * a double once the ROUNDING RULE is .NET's -- round half away from zero -- because printf rounds
+ * half to even and `(2.125).ToString("F2")` is "2.13" there and "2.12" here; the digits are
+ * produced from the exact 30-digit decimal expansion and then rounded by that rule.
+ *
+ * N, P and C are NOT implemented and refuse by name: they insert the culture's group separator,
+ * scale by 100, or print the currency symbol, and this runtime has no culture to ask. Answering
+ * invariant formatting for them would be right for an invariant process and wrong for the en-US
+ * one the differential gate compares against -- for `{0:C2}` that is "$12.50" against "¤12.50".
+ */
+
+/* The decimal digits of |d| to 30 significant digits, and its decimal exponent. */
+static void dbl_digits(double d, char *dig, int *nd, int *e10) {
+    char t[64];
+    snprintf(t, sizeof t, "%.29e", d < 0 ? -d : d);
+    int k = 0;
+    dig[k++] = t[0];
+    for (int i = 2; t[i] && t[i] != 'e' && k < 48; i++) dig[k++] = t[i];
+    dig[k] = 0;
+    *nd = k;
+    const char *e = strchr(t, 'e');
+    *e10 = e ? atoi(e + 1) : 0;
+}
+
+/* Round a digit string to `sig` significant digits, half away from zero. */
+static void round_sig(char *dig, int *nd, int *e10, int sig) {
+    if (sig >= *nd) return;
+    if (sig <= 0) {
+        /* The value is below half a unit in the last place we keep. */
+        int up = (sig == 0 && dig[0] >= '5');
+        dig[0] = up ? '1' : '0';
+        *nd = 1;
+        *e10 = up ? -(0) : -(0);            /* the caller decides the place */
+        return;
+    }
+    int carry = (dig[sig] >= '5');
+    int i = sig - 1;
+    while (carry && i >= 0) {
+        if (dig[i] == '9') { dig[i] = '0'; i--; }
+        else { dig[i]++; carry = 0; }
+    }
+    if (carry) {                            /* 999... rounded up to 1000... */
+        for (int k = sig; k > 0; k--) dig[k] = dig[k - 1];
+        dig[0] = '1';
+        (*e10)++;
+        sig++;
+    }
+    dig[sig] = 0;
+    *nd = sig;
+}
+
+/* Format `v` (an integer or a double) with a standard numeric format specifier. */
+static int num_format(wet_ilvm *vm, wet_rt *rt, const wet_ilv *vin, const char *spec, wet_ilv *out) {
+    wet_ilv v = *vin;
+    /* `(42).ToString("X2")` compiles to ldloca + callvirt, so the receiver is a MANAGED POINTER to
+     * the value, not a copy of it. Reading through it is what the instance method would do. */
+    if (v.kind == ILV_ADDR) {
+        wet_ilv *pc = cell_of(&v);
+        if (!pc) { fail(vm, "a numeric format on an address that points at no cell"); return 0; }
+        v = *pc;
+    }
+    wobj *bx = obj_of(&v);
+    if (bx && bx->kind == WOBJ_BOX) v = bx->v[0];
+    int isint = (v.kind == ILV_I4 || v.kind == ILV_I8);
+    int isdbl = (v.kind == ILV_R8);
+    if (!isint && !isdbl && bx && bx->kind == WOBJ_BOX && bx->pri) {
+        /* a box remembers its primitive even when its value cell was never materialised */
+        switch (bx->pri) {
+        case PRI_I4: v.kind = ILV_I4; isint = 1; break;
+        case PRI_I8: v.kind = ILV_I8; isint = 1; break;
+        case PRI_R8: case PRI_R4: v.kind = ILV_R8; isdbl = 1; break;
+        default: break;
+        }
+        if (isdbl) v.d = bx->v[0].d;
+        if (isint) v.i = bx->v[0].i;
+    }
+    if (!isint && !isdbl) {
+        fail(vm, "a numeric format specifier on a value that is not a number");
+        return 0;
+    }
+    char letter = spec[0];
+    int prec = -1;
+    if (spec[0] && spec[1]) {
+        if (spec[1] < '0' || spec[1] > '9') {
+            fail(vm, "a numeric format specifier this interpreter does not implement");
+            return 0;
+        }
+        prec = atoi(spec + 1);
+        if (prec > 99) prec = 99;
+    }
+    char L = (letter >= 'a' && letter <= 'z') ? (char)(letter - 32) : letter;
+    char buf[512];
+    int bl = 0;
+    if (L == 'N' || L == 'P' || L == 'C') {
+        char why[256];
+        snprintf(why, sizeof why,
+                 "String.Format: the '%c' format is culture-dependent -- it inserts the culture's "
+                 "group separator, multiplies by 100, or prints the currency symbol, and this "
+                 "runtime has no culture. D, X, F, E and G are implemented; %c is refused rather "
+                 "than answered invariantly, which would disagree with a culture-aware process",
+                 L, L);
+        fail(vm, why);
+        return 0;
+    }
+    if (L == 'D' || L == 'X') {
+        if (!isint) {
+            fail(vm, "the D and X formats are for integers, and this value is not one");
+            return 0;
+        }
+        int64_t x = as_i(&v);
+        int neg = (x < 0);
+        uint64_t mag = neg ? (uint64_t)(-(x + 1)) + 1 : (uint64_t)x;
+        if (L == 'D') {
+            char d[32];
+            int dl = 0;
+            if (mag == 0) d[dl++] = '0';
+            while (mag) { d[dl++] = (char)('0' + (int)(mag % 10)); mag /= 10; }
+            int width = prec > 0 ? prec : dl;
+            if (neg) buf[bl++] = '-';
+            for (int k = width - 1; k >= 0; k--) buf[bl++] = (k < dl) ? d[k] : '0';
+        } else {
+            char d[32];
+            int dl = 0;
+            while (mag) { int r = (int)(mag & 0xF); d[dl++] = (char)(r < 10 ? '0' + r : 'A' + r - 10); mag >>= 4; }
+            if (!dl) d[dl++] = '0';
+            int width = prec > 0 ? prec : dl;
+            for (int k = width - 1; k >= 0; k--) buf[bl++] = (k < dl) ? d[k] : '0';
+        }
+        buf[bl] = 0;
+        goto emit;
+    }
+    /* F, E, G need a double. An integer converts exactly below 2^53. */
+    double d;
+    if (isdbl) d = as_d(&v);
+    else {
+        int64_t x = as_i(&v);
+        if (x > 9007199254740992LL || x < -9007199254740992LL) {
+            fail(vm, "the F, E and G formats on an integer this large would lose its digits");
+            return 0;
+        }
+        d = (double)x;
+    }
+    if (d != d) { const int64_t u[3] = { 'N', 'a', 'N' }; *out = mk_str(vm, rt, u, 3); return 1; }
+    int neg = (d < 0);
+    char dig[64];
+    int nd = 0, e10 = 0;
+    dbl_digits(d, dig, &nd, &e10);
+    if (L == 'F') {
+        int p = prec < 0 ? 2 : prec;
+        int sig = e10 + p + 1;                      /* keep every digit down to 10^-p */
+        if (sig < 60) round_sig(dig, &nd, &e10, sig);
+        /* Rebuild from the exponent down to 10^-p, filling missing digits with zeros. */
+        int start = e10;
+        if (start < 0) { buf[bl++] = '0'; }
+        else for (int pos = start; pos >= 0; pos--) {
+            int idx = e10 - pos;
+            buf[bl++] = (idx >= 0 && idx < nd) ? dig[idx] : '0';
+        }
+        if (p > 0) {
+            buf[bl++] = '.';
+            for (int pos = -1; pos >= -p; pos--) {
+                int idx = e10 - pos;
+                buf[bl++] = (idx >= 0 && idx < nd) ? dig[idx] : '0';
+            }
+        }
+        buf[bl] = 0;
+        /* A value that rounds away entirely still keeps its minus sign in .NET only when it is
+         * not zero afterwards, so "-0.00" cannot appear from a negative input that rounds to 0. */
+        goto sign;
+    }
+    if (L == 'E') {
+        int p = prec < 0 ? 6 : prec;
+        round_sig(dig, &nd, &e10, p + 1);
+        buf[bl++] = dig[0];
+        if (p > 0) {
+            buf[bl++] = '.';
+            for (int k = 1; k <= p; k++) buf[bl++] = (k < nd) ? dig[k] : '0';
+        }
+        int ex = e10;
+        bl += snprintf(buf + bl, sizeof buf - (size_t)bl, "E%c%03d", ex < 0 ? '-' : '+',
+                       ex < 0 ? -ex : ex);
+        buf[bl] = 0;
+        goto sign;
+    }
+    if (L == 'G') {
+        int p = prec < 0 ? 15 : prec;
+        if (p < 1) p = 1;
+        round_sig(dig, &nd, &e10, p);
+        if (e10 < -4 || e10 >= p) {
+            int last = nd - 1;
+            while (last > 0 && dig[last] == '0') last--;
+            buf[bl++] = dig[0];
+            if (last > 0) {
+                buf[bl++] = '.';
+                for (int k = 1; k <= last; k++) buf[bl++] = dig[k];
+            }
+            int ex = e10;
+            bl += snprintf(buf + bl, sizeof buf - (size_t)bl, "E%c%02d", ex < 0 ? '-' : '+',
+                           ex < 0 ? -ex : ex);
+            buf[bl] = 0;
+        } else {
+            int decimals = p - 1 - e10;
+            if (decimals < 0) decimals = 0;
+            int start = e10;
+            if (start < 0) { buf[bl++] = '0'; }
+            else for (int pos = start; pos >= 0; pos--) {
+                int idx = e10 - pos;
+                buf[bl++] = (idx >= 0 && idx < nd) ? dig[idx] : '0';
+            }
+            if (decimals > 0) {
+                int end = nd - 1;
+                while (end > e10 && dig[end] == '0') end--;
+                int noted = 0;
+                for (int pos = -1; pos >= -decimals; pos--) {
+                    int idx = e10 - pos;
+                    char c = (idx >= 0 && idx < nd) ? dig[idx] : '0';
+                    if (!noted) { buf[bl++] = '.'; noted = 1; }
+                    buf[bl++] = c;
+                }
+                /* strip trailing zeros the rounding produced */
+                while (bl > 0 && buf[bl - 1] == '0' && noted) {
+                    bl--;
+                    if (bl > 0 && buf[bl - 1] == '.') { bl--; break; }
+                }
+                (void)end;
+            }
+            buf[bl] = 0;
+        }
+        goto sign;
+    }
+    fail(vm, "a numeric format specifier this interpreter does not implement");
+    return 0;
+sign:
+    if (neg && !(bl > 0 && buf[0] == '0' && strspn(buf, "0.") == (size_t)bl)) {
+        memmove(buf + 1, buf, (size_t)bl + 1);
+        buf[0] = '-';
+        bl++;
+    }
+emit:
+    {
+        int64_t u[512];
+        for (int i = 0; i < bl; i++) u[i] = (unsigned char)buf[i];
+        *out = mk_str(vm, rt, u, bl);
+    }
+    return 1;
+}
+
+/* Int32.Parse / Double.Parse: mscorlib's own IL asks NumberFormatInfo.CurrentInfo, which reads
+ * Thread.CurrentThread.CurrentCulture -- a culture object this runtime has none of. The PARSE
+ * rules that matter are NumberStyles.Integer (leading/trailing white, a leading sign, digits) for
+ * the integers and NumberStyles.Float for a double (also a decimal point and an exponent). The one
+ * piece refused is the group separator: `AllowThousands` means `,` in en-US and `.` in de-DE, so a
+ * string that contains one cannot be parsed without a culture, and is refused by name instead of
+ * assumed to be en-US. */
+static int trim_span(const char *s, int len, int *b, int *e) {
+    int i = 0, j = len;
+    while (i < j && (s[i] == ' ' || s[i] == '\t' || s[i] == '\n' || s[i] == '\v' || s[i] == '\f' ||
+                     s[i] == '\r')) i++;
+    while (j > i && (s[j - 1] == ' ' || s[j - 1] == '\t' || s[j - 1] == '\n' || s[j - 1] == '\v' ||
+                     s[j - 1] == '\f' || s[j - 1] == '\r')) j--;
+    *b = i;
+    *e = j;
+    return j > i;
+}
+
+/* 1 = parsed, 0 = not a number (FormatException), 2 = out of range (OverflowException). */
+static int parse_int64(const char *s, int len, int64_t *out) {
+    int b, e;
+    if (!trim_span(s, len, &b, &e)) return 0;
+    int neg = 0, i = b;
+    if (s[i] == '+' || s[i] == '-') { neg = (s[i] == '-'); i++; }
+    if (i >= e) return 0;
+    int64_t acc = 0;
+    int over = 0;
+    for (; i < e; i++) {
+        if (s[i] < '0' || s[i] > '9') return 0;
+        int d = s[i] - '0';
+        if (acc > (INT64_MAX - d) / 10) { over = 1; break; }
+        acc = acc * 10 + d;
+    }
+    if (over) return 2;
+    if (neg) {
+        if (acc > 0 && acc - 1 > INT64_MAX) return 2;
+        *out = -acc;
+    } else *out = acc;
+    return 1;
+}
+
+static int parse_dbl(const char *s, int len, double *out) {
+    int b, e;
+    if (!trim_span(s, len, &b, &e)) return 0;
+    for (int i = b; i < e; i++)
+        if (s[i] == ',') {
+            return 3;                                  /* a group separator: culture, refused */
+        }
+    char tmp[128];
+    int n = e - b;
+    if (n <= 0 || n > (int)sizeof tmp - 1) return 0;
+    memcpy(tmp, s + b, (size_t)n);
+    tmp[n] = 0;
+    /* .NET spells the specials NaN, Infinity and -Infinity; strtod accepts inf/nan, so the
+     * spellings are matched here and the rest is handed to strtod, which rounds correctly. */
+    if (!strcmp(tmp, "NaN")) { *out = 0.0 / 0.0; return 1; }
+    if (!strcmp(tmp, "Infinity")) { *out = 1.0 / 0.0; return 1; }
+    if (!strcmp(tmp, "-Infinity")) { *out = -1.0 / 0.0; return 1; }
+    char *end = NULL;
+    double d = strtod(tmp, &end);
+    if (!end || end != tmp + n) return 0;
+    *out = d;
+    return 1;
+}
+
+/* The string an intrinsic was handed, as ASCII, or NULL when it is not a string. */
+static int parse_arg_str(wet_ilvm *vm, const wet_ilv *v, char *tmp, size_t cap, int *len) {
+    const wobj *so = obj_of(v);
+    if (!so || so->kind != WOBJ_STR) return 0;
+    int n = so->n;
+    if (n < 0) n = 0;
+    if ((size_t)n > cap - 1) n = (int)cap - 1;
+    for (int i = 0; i < n; i++) tmp[i] = (char)(so->v[i].i & 0x7F);
+    tmp[n] = 0;
+    *len = n;
+    return 1;
+}
+
+static int i_i32_parse(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    char tmp[512];
+    int len = 0;
+    if (n < 1) { fail(vm, "Int32.Parse without a string"); return 0; }
+    if (!parse_arg_str(vm, &a[0], tmp, sizeof tmp, &len)) {
+        if (!obj_of(&a[0]) && as_i(&a[0]) == 0) return intrin_raise(vm, rt, "System.ArgumentNullException");
+        fail(vm, "Int32.Parse of a value that is not a string");
+        return 0;
+    }
+    int64_t x = 0;
+    switch (parse_int64(tmp, len, &x)) {
+    case 3: fail(vm, "Int32.Parse of a string with a group separator: which character is the "
+                     "separator is the culture's, and this runtime has none"); return 0;
+    case 2: return intrin_raise(vm, rt, "System.OverflowException");
+    case 0: return intrin_raise(vm, rt, "System.FormatException");
+    default: break;
+    }
+    if (x > INT32_MAX || x < INT32_MIN) return intrin_raise(vm, rt, "System.OverflowException");
+    out->kind = ILV_I4;
+    out->i = x;
+    out->d = 0;
+    return 1;
+}
+
+static int i_i64_parse(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    char tmp[512];
+    int len = 0;
+    if (n < 1) { fail(vm, "Int64.Parse without a string"); return 0; }
+    if (!parse_arg_str(vm, &a[0], tmp, sizeof tmp, &len)) {
+        if (!obj_of(&a[0]) && as_i(&a[0]) == 0) return intrin_raise(vm, rt, "System.ArgumentNullException");
+        fail(vm, "Int64.Parse of a value that is not a string");
+        return 0;
+    }
+    int64_t x = 0;
+    switch (parse_int64(tmp, len, &x)) {
+    case 2: return intrin_raise(vm, rt, "System.OverflowException");
+    case 0: return intrin_raise(vm, rt, "System.FormatException");
+    default: break;
+    }
+    out->kind = ILV_I8;
+    out->i = x;
+    out->d = 0;
+    return 1;
+}
+
+static int i_dbl_parse(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    char tmp[512];
+    int len = 0;
+    if (n < 1) { fail(vm, "Double.Parse without a string"); return 0; }
+    if (!parse_arg_str(vm, &a[0], tmp, sizeof tmp, &len)) {
+        if (!obj_of(&a[0]) && as_i(&a[0]) == 0) return intrin_raise(vm, rt, "System.ArgumentNullException");
+        fail(vm, "Double.Parse of a value that is not a string");
+        return 0;
+    }
+    double d = 0;
+    switch (parse_dbl(tmp, len, &d)) {
+    case 3: fail(vm, "Double.Parse of a string with a group separator: which character is the "
+                     "separator is the culture's, and this runtime has none"); return 0;
+    case 0: return intrin_raise(vm, rt, "System.FormatException");
+    default: break;
+    }
+    out->kind = ILV_R8;
+    out->i = 0;
+    out->d = d;
+    return 1;
+}
+
+/* `(42).ToString("X2")`: Int32's own IL goes through Number.FormatInt32 and a NumberFormatInfo,
+ * a culture object this runtime does not have. The specifier itself is answered here instead. */
+static int i_num_tostring_fmt(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    if (n < 2) { fail(vm, "ToString(format) without a format"); return 0; }
+    char fspec[24] = {0};
+    int sl = str_len(&a[1]);
+    if (sl > (int)sizeof fspec - 1) { fail(vm, "a format specifier longer than this runtime reads"); return 0; }
+    const wobj *fs = obj_of(&a[1]);
+    if (!fs || fs->kind != WOBJ_STR) { fail(vm, "ToString with a format that is not a string"); return 0; }
+    for (int i = 0; i < sl; i++) fspec[i] = (char)(fs->v[i].i & 0x7F);
+    if (!sl) {                      /* "" is the default format */
+        switch (a[0].kind) {
+        case ILV_I4: return i_i32_tostring(vm, rt, a, 1, out);
+        case ILV_I8: return i_i64_tostring(vm, rt, a, 1, out);
+        case ILV_R8: return i_dbl_tostring(vm, rt, a, 1, out);
+        default: break;
+        }
+        wobj *bx = obj_of(&a[0]);
+        if (bx && bx->kind == WOBJ_BOX && bx->pri) return fmt_prim(vm, rt, bx->pri, bx->v[0], out);
+    }
+    return num_format(vm, rt, &a[0], fspec, out);
+}
+
+
 /* `v.ToString()` on a primitive is a call to an EXTERNAL method with no IL body in reach
  * (Int32::ToString -> Number.FormatInt32, an InternalCall). One wrapper per type so the
  * intrinsic table can carry the identity that the value itself does not. */
@@ -3064,6 +3557,11 @@ static const wet_intrin g_intrin[] = {
     {"System.String", "Join", 2, 0, i_str_join, 0},
     {"System.String", "ToString", 0, 1, i_str_self, 0},
     {"System.String", "IndexOf", 1, 1, i_str_index_of, 0},
+    {"System.String", "LastIndexOf", 1, 1, i_str_last_index_of, 0},
+    {"System.String", "PadLeft", 1, 1, i_str_padleft, 0},
+    {"System.String", "PadLeft", 2, 1, i_str_padleft, 0},
+    {"System.String", "PadRight", 1, 1, i_str_padright, 0},
+    {"System.String", "PadRight", 2, 1, i_str_padright, 0},
     {"System.String", "StartsWith", 1, 1, i_str_starts, 0},
     {"System.String", "EndsWith", 1, 1, i_str_ends, 0},
     {"System.String", "Contains", 1, 1, i_str_contains, 0},
@@ -3120,6 +3618,12 @@ static const wet_intrin g_intrin[] = {
     {"System.Type", "get_FullName", 0, 1, i_type_fullname, 0},
     {"System.Type", "ToString", 0, 1, i_type_fullname, 0},
     {"System.Int32", "ToString", 0, 1, i_i32_tostring, 0},
+    {"System.Int32", "ToString", 1, 1, i_num_tostring_fmt, 1},
+    {"System.Int32", "Parse", 1, 0, i_i32_parse, 1},
+    {"System.Int64", "Parse", 1, 0, i_i64_parse, 1},
+    {"System.Double", "Parse", 1, 0, i_dbl_parse, 1},
+    {"System.Int64", "ToString", 1, 1, i_num_tostring_fmt, 1},
+    {"System.Double", "ToString", 1, 1, i_num_tostring_fmt, 1},
     {"System.Int64", "ToString", 0, 1, i_i64_tostring, 0},
     {"System.UInt32", "ToString", 0, 1, i_u32_tostring, 0},
     {"System.UInt64", "ToString", 0, 1, i_u64_tostring, 0},
@@ -6283,7 +6787,13 @@ static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_i
                      * call the intrinsic table answers exactly. */
                     int sid = intrin_find("System.String", c.name, (int)c.sig.nparams);
                     if (!sid) {
-                        fail(vm, "callvirt on a string: no intrinsic covers this String method");
+                        {
+                            char why2[192];
+                            snprintf(why2, sizeof why2,
+                                     "callvirt on a string: no intrinsic covers String::%s/%u",
+                                     c.name, (unsigned)c.sig.nparams);
+                            fail(vm, why2);
+                        }
                         ok = 0;
                         break;
                     }
