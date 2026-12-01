@@ -786,6 +786,22 @@ static int resolve_call(wet_ilvm *vm, wet_rt *rt, uint32_t token, call_t *out) {
                 }
             }
         }
+        /* Nothing resolved. A MemberRef whose parent is a TypeSpec -- `newobj List<int>` names
+         * a generic instantiation -- lands here, and returning 1 with owner 0 used to send the
+         * dispatch after type row 0, which is <Module>: the failure then read "no method with
+         * this name and arity on the runtime type chain" and pointed at a type nobody named.
+         * A refusal that names the actual obstacle is the only useful answer. */
+        if (trace) fprintf(stderr, "[resolve]   unresolved: parent kind 0x%02X owner=%u row=%u intrin=%d\n",
+                           (unsigned)((class_tok >> 24) & 0xFF), out->owner, out->row, out->intrin);
+        if (((class_tok >> 24) & 0xFF) != 0x01 && ((class_tok >> 24) & 0xFF) != 0x02 &&
+            !out->owner && !out->row && out->intrin < 2) {
+            char why[WET_NET_NAME_MAX * 2];
+            snprintf(why, sizeof why, "call to member '%s' names a type token kind 0x%02X "
+                     "(a generic instantiation is 0x1B) that this interpreter cannot resolve",
+                     nm, (unsigned)((class_tok >> 24) & 0xFF));
+            fail(vm, why);
+            return 0;
+        }
         return 1;
     }
     fail(vm, "call to a token table this interpreter does not resolve (only MethodDef and MemberRef)");
@@ -954,6 +970,9 @@ static int eh_in_try(const wet_cil_eh *c, uint32_t off) {
     return off >= c->try_off && off < c->try_off + c->try_len;
 }
 
+static int bcl_catch_matches(wet_ilvm *vm, uint32_t class_token);
+static void set_exc_name_from_obj(wet_ilvm *vm, const wobj *o);
+
 static int eh_pick(frame *f) {
     int best = -1;
     uint32_t span = 0xFFFFFFFFu;
@@ -995,11 +1014,22 @@ static int eh_advance(wet_ilvm *vm, wet_rt *rt, frame *f, uint32_t *pc) {
             if (f->uw_kind != 1) continue;                  /* a leave skips catches */
             uint32_t tbl = (c->class_token >> 24) & 0xFF, row = c->class_token & 0x00FFFFFFu;
             wobj *ex = obj_of(&f->uw_exc);
-            if (!ex || tbl != 0x02) {
-                fail(vm, "catch clause names a type outside this assembly");
+            if (!ex) {
+                fail(vm, "catch clause reached with a non-object on the exception slot");
                 return -1;
             }
-            if (!is_a(rt, ex->type_row, row)) continue;      /* wrong type: keep walking */
+            if (tbl == 0x02) {
+                if (!is_a(rt, ex->type_row, row)) continue;  /* wrong type: keep walking */
+            } else if (tbl == 0x01) {
+                /* An external exception type (System.OverflowException, System.Exception) is a
+                 * TypeRef: match it by full name. A local exception carries its own name, and a
+                 * runtime-raised one carries the name it was raised with. */
+                if (ex->type_row) set_exc_name_from_obj(vm, ex);
+                if (!bcl_catch_matches(vm, c->class_token)) continue;
+            } else {
+                fail(vm, "catch clause names a token this interpreter cannot match");
+                return -1;
+            }
             f->sp = 0;
             f->st[f->sp++] = f->uw_exc;                     /* the handler receives it */
             f->cur_exc = f->uw_exc;
@@ -1034,6 +1064,57 @@ static int eh_leave(wet_ilvm *vm, wet_rt *rt, frame *f, uint32_t from, uint32_t 
     int r = eh_advance(vm, rt, f, pc);
     if (r == 0) { f->uw_active = 0; *pc = target; return 1; }   /* nothing to run */
     return r;
+}
+
+/* ---- exceptions the runtime raises itself ----------------------------------------
+ * `checked` arithmetic (add.ovf and friends) must throw System.OverflowException, and a catch
+ * clause must be able to catch it. Our exception objects carry a type_row in THIS image; a BCL
+ * exception type lives in mscorlib, so the object cannot name it that way. The cap does: an
+ * exception raised here is an object with type_row 0 and img 255, and vm->exc_name holds its
+ * full type name, which is what a catch clause naming an external TypeRef is matched against.
+ * That is the honest limit of this model and it is stated here rather than guessed at.
+ */
+static void set_exc_name(wet_ilvm *vm, const char *name) {
+    snprintf(vm->exc_name, sizeof vm->exc_name, "%.95s", name ? name : "");
+}
+
+/* The name a plain `throw` carries. A local exception names its own type; one raised by the
+ * runtime already set exc_name and keeps it. */
+static void set_exc_name_from_obj(wet_ilvm *vm, const wobj *o) {
+    char full[WET_NET_NAME_MAX * 2];
+    if (o && o->type_row && o->img < 16 &&
+        wet_netmeta_token_name(vm->buf, vm->len, (0x02u << 24) | o->type_row, full, sizeof full)) {
+        set_exc_name(vm, full);
+        return;
+    }
+    if (o && o->img == 255 && vm->exc_name[0]) return;   /* runtime-raised: name already set */
+    set_exc_name(vm, "");
+}
+
+static int bcl_catch_matches(wet_ilvm *vm, uint32_t class_token) {
+    char full[WET_NET_NAME_MAX * 2];
+    if (!wet_netmeta_token_name(vm->buf, vm->len, class_token, full, sizeof full)) return 0;
+    if (!strcmp(full, "System.Exception") || !strcmp(full, "System.Object")) return 1;
+    return vm->exc_name[0] && !strcmp(full, vm->exc_name);
+}
+
+/* 1 = caught (pc updated), 0 = escapes this frame (caller propagates), -1 = refused. */
+static int raise_bcl(wet_ilvm *vm, wet_rt *rt, frame *f, const char *name, const char *msg,
+                     uint32_t *pc, wet_ilv *esc) {
+    wobj *e = obj_new(vm, rt, WOBJ_OBJ, 0, 0, 0);
+    if (!e) { fail(vm, "out of memory while raising an exception"); return -1; }
+    e->type_row = 0;
+    e->img = 255;
+    set_exc_name(vm, name);
+    wet_ilv ex = ref_of(e);
+    uint32_t npc = *pc;
+    int h = eh_throw(vm, rt, f, *pc, ex, &npc);
+    if (h < 0) return -1;
+    /* Escaping is not an error yet: a caller may catch it. The message is kept so that an
+     * exception that nobody catches can still say what happened. */
+    if (h == 0) { *esc = ex; snprintf(vm->exc_msg, sizeof vm->exc_msg, "%s", msg ? msg : ""); return 0; }
+    *pc = npc;
+    return 1;
 }
 
 /* ---- the interpreter ------------------------------------------------------------ */
@@ -1202,6 +1283,7 @@ static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_i
                 NEED(1);
                 wet_ilv exc = f.st[--f.sp];
                 if (!obj_of(&exc)) { fail(vm, "throw of a value that is not an exception object"); ok = 0; break; }
+                set_exc_name_from_obj(vm, obj_of(&exc));
                 uint32_t npc = pc;
                 int h = eh_throw(vm, rt, &f, pc, exc, &npc);
                 if (h < 0) { ok = 0; break; }
@@ -1209,6 +1291,65 @@ static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_i
                 pc = npc;
                 continue;
             }
+            case 0xD6: case 0xD7: case 0xD8: case 0xD9: case 0xDA: case 0xDB: {
+                /* add.ovf / add.ovf.un / mul.ovf / mul.ovf.un / sub.ovf / sub.ovf.un.
+                 * `checked { }` in C# compiles to these, so a program that uses checked
+                 * arithmetic needs them to exist AND to throw OverflowException, which a catch
+                 * clause must be able to catch (see raise_bcl). The opcode is polymorphic over
+                 * int32/int64: the operand kinds decide, exactly as they do for add. */
+                NEED(2);
+                wet_ilv b = f.st[--f.sp], a = f.st[--f.sp];
+                if (is_real(&a) || is_real(&b)) {
+                    fail(vm, "checked arithmetic on a floating-point value");
+                    ok = 0;
+                    break;
+                }
+                int wide = (a.kind == ILV_I8 || b.kind == ILV_I8);
+                int64_t x = as_i(&a), y = as_i(&b);
+                if (!wide) { x = i4(x); y = i4(y); }
+                int64_t r = 0;
+                int ovf = 0;
+                switch (op) {
+                case 0xD6:
+                    if (wide) ovf = __builtin_add_overflow(x, y, &r);
+                    else { int32_t t; ovf = __builtin_add_overflow((int32_t)x, (int32_t)y, &t); r = t; }
+                    break;
+                case 0xD7: {   /* unsigned add: overflow is unsigned wraparound */
+                    if (wide) { uint64_t t; ovf = __builtin_add_overflow((uint64_t)x, (uint64_t)y, &t); r = (int64_t)t; }
+                    else { uint32_t t; ovf = __builtin_add_overflow((uint32_t)x, (uint32_t)y, &t); r = (int64_t)t; }
+                    break;
+                }
+                case 0xD8:
+                    if (wide) ovf = __builtin_mul_overflow(x, y, &r);
+                    else { int32_t t; ovf = __builtin_mul_overflow((int32_t)x, (int32_t)y, &t); r = t; }
+                    break;
+                case 0xD9: {
+                    if (wide) { uint64_t t; ovf = __builtin_mul_overflow((uint64_t)x, (uint64_t)y, &t); r = (int64_t)t; }
+                    else { uint32_t t; ovf = __builtin_mul_overflow((uint32_t)x, (uint32_t)y, &t); r = (int64_t)t; }
+                    break;
+                }
+                case 0xDA:
+                    if (wide) ovf = __builtin_sub_overflow(x, y, &r);
+                    else { int32_t t; ovf = __builtin_sub_overflow((int32_t)x, (int32_t)y, &t); r = t; }
+                    break;
+                case 0xDB: {
+                    if (wide) { uint64_t t; ovf = __builtin_sub_overflow((uint64_t)x, (uint64_t)y, &t); r = (int64_t)t; }
+                    else { uint32_t t; ovf = __builtin_sub_overflow((uint32_t)x, (uint32_t)y, &t); r = (int64_t)t; }
+                    break;
+                }
+                }
+                if (ovf) {
+                    int rr = raise_bcl(vm, rt, &f, "System.OverflowException",
+                                       "Arithmetic operation resulted in an overflow.",
+                                       &pc, &esc);
+                    if (rr < 0) { ok = 0; break; }
+                    if (rr == 0) { ok = 3; break; }
+                    continue;
+                }
+                if (wide) push_i8(&f, r); else push_i4(&f, r);
+                break;
+            }
+
             case 0xDC: {                                                       /* endfinally */
                 if (f.nfin <= 0) { fail(vm, "endfinally outside a finally handler"); ok = 0; break; }
                 uint32_t ro = f.fin[f.nfin - 1].region_off;

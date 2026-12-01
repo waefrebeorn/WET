@@ -45,6 +45,8 @@ typedef struct {
     const char *error;      /* set when the run stops */
     void *rt;               /* lazily built field/type cache (see wet_ilvm.c) + heap */
     int exc_escaped;        /* an exception left a frame: the value is in exc_value */
+    char exc_name[96];      /* full type name of a runtime-raised exception ("System.OverflowException") */
+    char exc_msg[128];      /* what the runtime said when it raised it */
     wet_ilv exc_value;
     wet_ilvm_image img[WET_ILVM_IMAGES];
     int nimg;

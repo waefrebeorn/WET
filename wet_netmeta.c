@@ -979,12 +979,18 @@ int wet_netmeta_memberref(const uint8_t *buf, size_t len, uint32_t row, uint32_t
     uint32_t sigi = rd_idx(img->tbl, img->tblsz, o + cwid + strwid, d->wide_blob, &ok);
     if (!ok) return 0;
     if (class_tok) {
-        /* MemberRefParent has FOUR tables, so its tag is THREE bits, not two (II.24.2.6):
-         * 0 TypeDef, 1 TypeRef, 2 ModuleRef, 3 MethodDef. Decoding it with two bits shifted
-         * every parent: a .ctor on System.Object came out as the *next* TypeRef row, which
-         * is how a base-constructor call got resolved to an unrelated attribute type. */
-        static const uint8_t tbl[4] = {0x02, 0x01, 0x1A, 0x06};
+        /* MemberRefParent is FIVE tables wide, not four: 0 TypeDef, 1 TypeRef, 2 ModuleRef,
+         * 3 MethodDef, 4 TypeSpec (II.24.2.6). Three bits of tag, five legal values.
+         *
+         * The table held four entries and the tag was used as an index without a bound check,
+         * so a generic instantiation -- `newobj List<int>::.ctor`, whose parent IS a TypeSpec
+         * -- read one entry past the end of the array. What came back happened to be 0x02, so
+         * the parent decoded as "TypeDef row 1", which is <Module>, and the failure surfaced
+         * far away as "no method with this name and arity on the runtime type chain" against a
+         * type the IL never mentioned. */
+        static const uint8_t tbl[5] = {0x02, 0x01, 0x1A, 0x06, 0x1B};
         uint32_t tag = raw & 7u;
+        if (tag > 4) return 0;   /* invalid metadata: not a parent this decoder can name */
         *class_tok = ((uint32_t)tbl[tag] << 24) | (raw >> 3);
     }
     if (name && cap) copy_name(name, cap, heap_str(img, nameidx));

@@ -35,6 +35,10 @@ own ObjProbes ToStringProbe
 own ObjProbes StrToStringProbe
 own LoopProbes SumProbe
 own LoopProbes BenchProbe
+own CheckedProbes AddProbe
+own CheckedProbes NoOverflowProbe
+own CheckedProbes MulProbe
+own CheckedProbes SubProbe
 own IdentityProbes InternProbe
 own IdentityProbes BoxIdentityProbe
 bcl BclProbes AbsProbe

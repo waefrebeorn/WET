@@ -11,7 +11,10 @@
 # into the kernel and links the real vbe.c instead of hosted/vbe_shim.c.
 
 CC      ?= cc
-CFLAGS  ?= -O0 -g -std=c11 -D_POSIX_C_SOURCE=200809L -Wall -Wextra
+# -O2, not -O0: the default build is what every measurement in docs/ was taken against, and
+# -O0 made the interpreter several times slower than the code being measured. Override for a
+# debug build: `make CFLAGS="-O0 -g -std=c11 -Wall -Wextra"`.
+CFLAGS  ?= -O2 -g -std=c11 -D_POSIX_C_SOURCE=200809L -Wall -Wextra
 LDLIBS  ?= -lm
 
 # MinGW's gcc appends .exe to -o build/test_wet; ELF gcc does not. Name the

@@ -537,3 +537,38 @@ public static class IdentityProbes
         return object.ReferenceEquals(a, b) ? 1 : 0;
     }
 }
+
+/* `checked` arithmetic: these compile to add.ovf / mul.ovf / sub.ovf, which throw
+ * System.OverflowException. A catch clause naming a BCL type is a TypeRef into mscorlib, so the
+ * fixture also pins that a TypeRef catch matches by name -- and that a broad
+ * `catch (System.Exception)` catches a runtime-raised exception too.
+ */
+public static class CheckedProbes
+{
+    public static int AddProbe()
+    {
+        int a = int.MaxValue;
+        try { return checked(a + 1); }
+        catch (System.OverflowException) { return 42; }
+    }
+
+    public static int NoOverflowProbe()
+    {
+        int a = 100;
+        return checked(a + 1);
+    }
+
+    public static int MulProbe()
+    {
+        long a = long.MaxValue;
+        try { long r = checked(a * 2); return (int)r; }
+        catch (System.OverflowException) { return 43; }
+    }
+
+    public static int SubProbe()
+    {
+        int a = int.MinValue;
+        try { return checked(a - 1); }
+        catch (System.Exception) { return 44; }
+    }
+}
