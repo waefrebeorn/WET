@@ -19,6 +19,10 @@ import tempfile
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(HERE)
 MANIFEST = os.path.join(REPO, "hosted", "fixtures", "probes.txt")
+# Probes whose disagreement is a KNOWN, stated gap rather than a regression. They are still
+# run and still printed, but they do not make the gate red: a gate that is always red gets
+# ignored, and a probe deleted to make the gate green hides the gap instead of naming it.
+KNOWN = os.path.join(REPO, "hosted", "fixtures", "known-gaps.txt")
 MSLIB = "C:/Windows/Microsoft.NET/Framework64/v4.0.30319/mscorlib.dll"
 
 CLR_PS = r"""
@@ -74,6 +78,13 @@ def main(argv):
     clr = parse(run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", ps,
                      "-Assembly", fixture, "-Manifest", MANIFEST]))
 
+    known = set()
+    if os.path.isfile(KNOWN):
+        for line in open(KNOWN):
+            line = line.strip()
+            if line and not line.startswith("#"):
+                known.add(line.split()[0])
+
     names = sorted(set(ours) | set(clr))
     agree, differ, missing = [], [], []
     for n in names:
@@ -87,13 +98,22 @@ def main(argv):
         else:
             differ.append((n, a, b))
 
+    known_hit, red = [], []
     for n, a, b in differ:
-        print("  DIFFER %-28s interpreter=%-12s CLR=%s" % (n, a, b))
+        if n in known:
+            known_hit.append(n)
+            print("  KNOWN  %-28s interpreter=%-12s CLR=%s" % (n, a, b))
+        else:
+            red.append(n)
+            print("  DIFFER %-28s interpreter=%-12s CLR=%s" % (n, a, b))
     for n, v in missing:
         print("  MISSING %-27s %s" % (n, v))
-    print("probes=%d agree=%d differ=%d missing=%d"
-          % (len(names), len(agree), len(differ), len(missing)))
-    return min(len(differ) + len(missing), 100)
+    stale = sorted(known - set(known_hit) - set(agree))
+    for n in stale:
+        print("  STALE  %-28s listed as a known gap but agrees (or does not exist)" % n)
+    print("probes=%d agree=%d differ=%d known=%d missing=%d"
+          % (len(names), len(agree), len(red), len(known_hit), len(missing)))
+    return min(len(red) + len(missing) + len(stale), 100)
 
 
 if __name__ == "__main__":

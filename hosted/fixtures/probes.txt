@@ -67,6 +67,8 @@ own WideProbes UIntProbe
 own WideProbes CharArithProbe
 own WideProbes TruncProbe
 own WideProbes ExplicitIfaceProbe
+own WideProbes BoxedIntProbe
+own WideProbes UnboxProbe
 own WideProbes NullCatchProbe
 own WideProbes DivZeroProbe
 own WideProbes NullArrayProbe

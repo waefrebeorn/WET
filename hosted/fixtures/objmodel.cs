@@ -839,6 +839,24 @@ public static class WideProbes
         return (int)d * 10 + (int)e;
     }
 
+    /* boxing a primitive: `(object)5` is a boxed Int32, and ToString on it is Int32::ToString
+     * -- a different path from every struct probe so far, because the box has no TypeDef row
+     * in this image (the type lives in mscorlib) */
+    public static int BoxedIntProbe()
+    {
+        object o = 12345;
+        string s = o.ToString();
+        return s.Length * 100 + (s[0] - '0');
+    }
+
+    /* unbox.any back to int: the value must round-trip through the box */
+    public static int UnboxProbe()
+    {
+        object o = 4321;
+        int v = (int)o;
+        return v / 1000;
+    }
+
     /* the CLR raises these itself, and C# catches them: a null receiver and a zero divisor
      * must be managed exceptions rather than interpreter refusals */
     public static int NullCatchProbe()

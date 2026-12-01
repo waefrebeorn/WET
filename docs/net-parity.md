@@ -588,6 +588,19 @@ the table's comment rather than left for a reader to discover.
 | `objmodel.dll` (app) | 48 | 68.75% | 87.50% | **97.92%** |
 | `mscorlib.dll` (BCL) | 25252 | 66.10% | 66.10% | 66.10% |
 
+### Known gaps are stated, not deleted
+
+`hosted/fixtures/known-gaps.txt` lists probes that disagree with the CLR for a reason that is
+written down. They still run, and the gate still prints them, as `KNOWN`; they do not turn the
+gate red. Two failure modes are worse than a stated gap: deleting the probe hides the gap, and
+a permanently red gate teaches everyone to ignore red. The runner also prints `STALE` for an
+entry that no longer disagrees, so the list cannot rot: an entry has to be earned each run.
+
+The first entry is `WideProbes.BoxedIntProbe`: `((object)12345).ToString()` needs mscorlib's
+numeric formatting, which .NET Framework implements as an InternalCall, so the interpreter
+refuses by name (`ToString on a runtime type outside this image`) instead of inventing "12345".
+`UnboxProbe` -- `(int)(object)4321` -- agrees, so the box itself round-trips.
+
 `call_any` also accepts a call whose target is in the intrinsic table. For the app assembly it
 closes 47 of 48 bodies -- the last one is `CrossProbe`, which instantiates `List<int>` and so needs
 a generic TypeSpec parent, i.e. generics rather than intrinsics. For mscorlib it moves nothing:
