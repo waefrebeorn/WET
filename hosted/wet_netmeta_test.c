@@ -261,6 +261,27 @@ int main(int argc, char **argv) {
            "every TypeRef row resolves a name (none in this image)");
     }
 
+    /* embedded .resources: the text of the BCL's own exception messages. Measured against
+     * strings the reference source names, and against the two ways this can fail -- a key that
+     * is genuinely absent, and a stream that cannot be read. */
+    {
+        uint32_t rrva = 0, rsize = 0;
+        int hasres = wet_netmeta_resources(buf, len, &rrva, &rsize);
+        printf("  resources: has=%d rva=0x%X size=%u\n", hasres, rrva, rsize);
+        ck(hasres && rsize > 0, "the image's Resources directory is found");
+        char v[2048];
+        int r = wet_netmeta_resource_string(buf, len, "Arg_ParamName_Name", v, sizeof v);
+        printf("  Arg_ParamName_Name -> r=%d '%s'\n", r, r == 1 ? v : "");
+        ck(r == 1 && !strcmp(v, "Parameter name: {0}"),
+           "a known resource key returns its text, exactly");
+        r = wet_netmeta_resource_string(buf, len, "InvalidOperation_EmptyStack", v, sizeof v);
+        ck(r == 1 && !strcmp(v, "Stack empty."), "a second key returns its text");
+        r = wet_netmeta_resource_string(buf, len, "NoSuchKey_ThisIsNotAKey_ZZZ", v, sizeof v);
+        ck(r == 0, "an absent key is reported as absent, not as empty text");
+        r = wet_netmeta_resource_string((const uint8_t *)"not a pe file", 13, "K", v, sizeof v);
+        ck(r == -1, "an unreadable stream is reported as unreadable, not as a missing key");
+    }
+
     /* a malformed buffer must be refused, not crash */
     wet_netmeta bad;
     ck(!wet_netmeta_parse(buf, 64, &bad), "a truncated image is refused");

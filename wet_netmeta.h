@@ -76,6 +76,13 @@ int wet_netmeta_field_rva(const uint8_t *buf, size_t len, uint32_t field_row, ui
 /* Map an RVA to a file offset through the section table. Returns 1 on success. */
 int wet_netmeta_rva_to_off(const uint8_t *buf, size_t len, uint32_t rva, size_t *out);
 
+/* The CLI header's Resources directory (II.24.2.3 entry 2). Returns 0 when the image carries
+ * none. `wet_netmeta_resource_string` answers a key from the RuntimeResourceSet stream: 1 found,
+ * 0 not in this image, -1 unreadable (a corrupt or unexpected stream, said out loud). */
+int wet_netmeta_resources(const uint8_t *buf, size_t len, uint32_t *rva, uint32_t *size);
+int wet_netmeta_resource_string(const uint8_t *buf, size_t len, const char *key, char *out,
+                                size_t cap);
+
 /* A blob from the #Blob heap by index: compressed length, then bytes (II.24.2.4). */
 int wet_netmeta_blob(const uint8_t *buf, size_t len, uint32_t idx, const uint8_t **out,
                      size_t *outlen);

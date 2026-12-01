@@ -703,15 +703,15 @@ stated here with what it did:
 `hosted/progs/*.cs` is six whole programs -- exceptions with `finally`, structs by ref,
 delegates and closures, switch/loop shapes, strings, and a `List<int>` -- each compiled by the
 framework `csc`, run by the CLR and by this interpreter, with the two stdouts compared line for
-line (`make programs`, part of `make test`). Nine programs now, and the state is **5 same,
-4 refused**, every refusal naming its own obstacle:
+line (`make programs`, part of `make test`). Nine programs now, and the state is **6 same,
+3 refused**, every refusal naming its own obstacle:
 
 ```
-  same     delegates.cs  interfaces.cs  strings.cs  structs.cs  switch_loops.cs
+  same     delegates.cs  exceptions.cs  interfaces.cs  strings.cs  structs.cs  switch_loops.cs
   REFUSED  arrays.cs       newobj delegate: the method handle is not a MethodDef token from
                            this image (2-D array construction goes through a TypeSpec ctor)
   REFUSED  collections.cs  newobj on a type outside this assembly           (List<int>)
-  REFUSED  exceptions.cs   method 3683 GetResourceFromDefault has no body  (default messages)
+  same     exceptions.cs   (try/catch/finally over a framework exception)
   REFUSED  generics_own.cs newobj on a type outside this assembly           (Box<int>)
 ```
 
@@ -757,11 +757,37 @@ Measured, as a gate:
   type's row and image); every other member of `System.Type` is refused by name rather than
   answered with something that is not a Type. `WideProbes.TypeNameProbe` agrees (91/91).
 
-What is still missing is named, not glossed: `new ArgumentOutOfRangeException("x")` refuses at
-`System.Environment.GetResourceFromDefault` (row 3683, `InternalCall`) -- the BCL builds default
-exception *messages* out of mscorlib's embedded resource stream, and this interpreter has no
-resource reader. Programs that pass an explicit message work; programs that rely on a default
-message stop with that method named.
+#### The BCL's own words: an embedded .resources reader
+
+`new ArgumentOutOfRangeException("x")` refused at `System.Environment.GetResourceFromDefault`
+(row 3683, `InternalCall`). Every default BCL exception message lives in mscorlib's embedded
+`.resources` stream, so answering it means reading that stream: the CLI header's Resources
+directory (entry 2), then the `RuntimeResourceSet` layout `ResourceReader._ReadResources`
+documents -- magic `0xBEEFCACE`, header version, the resource-set header, an 8-byte-aligned name
+hash table, name positions, and a data section whose values start with a 7-bit type code
+(`1` = String).
+
+Two things about the real file are worth writing down because both were wrong on the first
+attempt and the gate caught them:
+
+- **The directory points at a length prefix, not at the payload.** The bytes at the directory
+  offset are `[int32 length][0xBEEFCACE ...]`, so reading the magic there found the length. An
+  embedded resource is a length-prefixed blob.
+- **The names and values in this mscorlib are UTF-16LE, not UTF-8.** A UTF-8-only compare found
+  no key at all in a stream that parsed perfectly. Both encodings are handled now (UTF-16 is
+  recognised by an even length and a zero in every high byte).
+
+Measured, as gates in `wet_netmeta` (41 checks now, was 36): `Arg_ParamName_Name` ->
+`Parameter name: {0}`, `InvalidOperation_EmptyStack` -> `Stack empty.`, an absent key reports
+*absent* (not empty text), and an unreadable stream reports *unreadable* (not a missing key).
+`String.FastAllocateString` -- the BCL's own string allocation -- is an intrinsic for the same
+reason a String object can only be made by the runtime.
+
+What is still missing is named, not glossed: an explicit-message exception works end to end
+(`new Exception("plain").Message` is `plain`), but `ArgumentException`'s message is assembled by
+mscorlib's own `StringBuilder`, which reaches `Buffer.__Memmove` -- raw `byte*` copies into a
+managed object. Modelling a pointer into managed storage is the next slice, and until it exists
+this refuses with that method's name rather than a wrong string.
 
 ### Calling into another image executes that image's IL. Creating its objects does not.
 

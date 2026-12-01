@@ -725,6 +725,201 @@ int wet_netmeta_parse(const uint8_t *buf, size_t len, wet_netmeta *out) {
     return 1;
 }
 
+/* ---- embedded managed resources (II.24.2.6, and the RuntimeResourceSet layout) -------
+ * A .NET assembly can carry a .resources stream in the CLI header's Resources directory, and
+ * mscorlib's holds the text of every BCL exception message. Reading it is what lets an
+ * interpreter answer `new ArgumentOutOfRangeException("x").Message` with the CLR's own words
+ * instead of refusing at Environment.GetResourceFromDefault.
+ *
+ * The layout implemented here is the one ResourceReader._ReadResources documents:
+ *   magic 0xBEEFCACE, resMgrHeaderVersion, numBytesToSkip,
+ *   [v>1: skip that many bytes | v<=1: two 7-bit-prefixed type names],
+ *   version, numResources, numTypes, numTypes x 7-bit name,
+ *   align to 8, numResources x int32 name hash, numResources x int32 name offset,
+ *   int32 dataSectionOffset, then the name section.
+ * A name entry is 7-bit length + UTF-8 name + int32 data offset; a value is a 7-bit type code
+ * (1 = String) followed by 7-bit length + UTF-8.
+ */
+static int rd7(const uint8_t *b, size_t n, size_t *off, uint32_t *out) {
+    uint32_t v = 0;
+    int shift = 0;
+    for (int i = 0; i < 5; i++) {
+        if (*off >= n) return 0;
+        uint8_t byte = b[(*off)++];
+        v |= (uint32_t)(byte & 0x7F) << shift;
+        if (!(byte & 0x80)) { *out = v; return 1; }
+        shift += 7;
+    }
+    return 0;
+}
+
+static int rd32(const uint8_t *b, size_t n, size_t *off, int32_t *out) {
+    if (*off + 4 > n) return 0;
+    uint32_t v = (uint32_t)b[*off] | (uint32_t)b[*off + 1] << 8 | (uint32_t)b[*off + 2] << 16 |
+                 (uint32_t)b[*off + 3] << 24;
+    *off += 4;
+    *out = (int32_t)v;
+    return 1;
+}
+
+/* The Resources directory of the CLI header: II.24.2.3, entry 2 of the data directories, at
+ * COR20 header offset 24 (rva) and 28 (size). */
+int wet_netmeta_resources(const uint8_t *buf, size_t len, uint32_t *rva, uint32_t *size) {
+    if (!buf || len < 0x40) return 0;
+    uint32_t lfanew = 0;
+    if (!rd_u32(buf, len, 0x3c, &lfanew)) return 0;
+    size_t coff = (size_t)lfanew + 4;
+    uint32_t nsec = 0, optsz = 0;
+    if (!rd_u16(buf, len, coff + 2, &nsec) || !rd_u16(buf, len, coff + 16, &optsz)) return 0;
+    size_t opt = coff + 20;
+    uint32_t magic = 0;
+    if (!rd_u16(buf, len, opt, &magic)) return 0;
+    size_t dirbase = (magic == 0x20b) ? opt + 112 : opt + 96;
+    uint32_t cli_rva = 0;
+    if (!rd_u32(buf, len, dirbase + 14 * 8, &cli_rva) || !cli_rva) return 0;
+    pesec secs[96];
+    size_t st = opt + optsz;
+    if (nsec > 96) nsec = 96;
+    for (uint32_t i = 0; i < nsec; i++) {
+        size_t so = st + (size_t)i * 40;
+        if (!rd_u32(buf, len, so + 8, &secs[i].vsize) || !rd_u32(buf, len, so + 12, &secs[i].va) ||
+            !rd_u32(buf, len, so + 16, &secs[i].rawsize) || !rd_u32(buf, len, so + 20, &secs[i].rawptr))
+            return 0;
+    }
+    size_t cli = 0;
+    if (!rva_to_off(secs, (int)nsec, cli_rva, len, &cli)) return 0;
+    uint32_t rrva = 0, rsize = 0;
+    if (!rd_u32(buf, len, cli + 24, &rrva) || !rd_u32(buf, len, cli + 28, &rsize)) return 0;
+    *rva = rrva;
+    *size = rsize;
+    return rrva != 0 && rsize != 0;
+}
+
+/* Look `key` up in this image's .resources and copy its String value as UTF-8. Returns 1 when
+ * found, 0 when the key is not there, -1 when the stream itself is unreadable (so the caller can
+ * say which it is instead of reporting a missing string for a corrupt file). */
+int wet_netmeta_resource_string(const uint8_t *buf, size_t len, const char *key, char *out,
+                                size_t cap) {
+    uint32_t rva = 0, size = 0;
+    if (!wet_netmeta_resources(buf, len, &rva, &size)) return -1;
+    uint32_t lfanew = 0;
+    (void)rd_u32(buf, len, 0x3c, &lfanew);
+    size_t coff = (size_t)lfanew + 4;
+    uint32_t nsec = 0, optsz = 0;
+    (void)rd_u16(buf, len, coff + 2, &nsec);
+    (void)rd_u16(buf, len, coff + 16, &optsz);
+    size_t opt = coff + 20;
+    uint32_t magic = 0;
+    (void)rd_u16(buf, len, opt, &magic);
+    size_t dirbase = (magic == 0x20b) ? opt + 112 : opt + 96;
+    uint32_t cli_rva = 0;
+    (void)rd_u32(buf, len, dirbase + 14 * 8, &cli_rva);
+    pesec secs[96];
+    size_t st = opt + optsz;
+    if (nsec > 96) nsec = 96;
+    for (uint32_t i = 0; i < nsec; i++) {
+        size_t so = st + (size_t)i * 40;
+        (void)rd_u32(buf, len, so + 8, &secs[i].vsize);
+        (void)rd_u32(buf, len, so + 12, &secs[i].va);
+        (void)rd_u32(buf, len, so + 16, &secs[i].rawsize);
+        (void)rd_u32(buf, len, so + 20, &secs[i].rawptr);
+    }
+    size_t base = 0;
+    if (!rva_to_off(secs, (int)nsec, rva, len, &base)) return -1;
+    if (base + size > len) return -1;
+    /* An embedded resource is stored as a length-prefixed blob: [int32 length][bytes]. The
+     * directory points at the length, not at the payload -- reading the magic at the directory
+     * offset found the length where 0xBEEFCACE should be, which is how this was caught. */
+    int32_t plen = 0;
+    {
+        size_t o = base;
+        if (!rd32(buf, base + size, &o, &plen) || plen <= 0) return -1;
+        if ((size_t)plen > size - 4) return -1;
+        base += 4;
+        size = (uint32_t)plen;
+    }
+    size_t off = base, end = base + size;
+    int32_t magicnum = 0, hdrver = 0, skip = 0;
+    if (!rd32(buf, end, &off, &magicnum) || magicnum != (int32_t)0xBEEFCACEu) return -1;
+    if (!rd32(buf, end, &off, &hdrver) || !rd32(buf, end, &off, &skip)) return -1;
+    if (hdrver > 1) {
+        off += (size_t)skip;
+    } else {
+        uint32_t sl = 0;
+        if (!rd7(buf, end, &off, &sl)) return -1;
+        off += sl;                                  /* reader type name */
+        if (!rd7(buf, end, &off, &sl)) return -1;
+        off += sl;                                  /* resource set type name */
+    }
+    int32_t version = 0, nres = 0, ntypes = 0;
+    if (!rd32(buf, end, &off, &version) || !rd32(buf, end, &off, &nres) || !rd32(buf, end, &off, &ntypes))
+        return -1;
+    if (version != 1 && version != 2) return -1;
+    if (nres < 0 || ntypes < 0 || nres > 1000000 || ntypes > 100000) return -1;
+    for (int32_t i = 0; i < ntypes; i++) {
+        uint32_t sl = 0;
+        if (!rd7(buf, end, &off, &sl)) return -1;
+        off += sl;
+    }
+    while ((off & 7) != 0) off++;                    /* name hashes are 8-byte aligned */
+    off += (size_t)nres * 4;                         /* the hashes: not needed for a linear scan */
+    size_t posoff = off;
+    off += (size_t)nres * 4;                         /* name positions */
+    int32_t dataoff = 0;
+    if (!rd32(buf, end, &off, &dataoff)) return -1;
+    if (dataoff < 0) return -1;
+    size_t namebase = off;
+    size_t keylen = strlen(key);
+    for (int32_t i = 0; i < nres; i++) {
+        size_t po = posoff + (size_t)i * 4;
+        int32_t rel = 0;
+        if (!rd32(buf, end, &po, &rel) || rel < 0) return -1;
+        size_t no = namebase + (size_t)rel;
+        uint32_t nl = 0;
+        if (!rd7(buf, end, &no, &nl)) return -1;
+        if (no + nl + 4 > end) return -1;
+        /* Names are UTF-8 in a .resources written by the current writers, and UTF-16LE in an
+         * older one -- mscorlib's own stream is UTF-16, which is why a UTF-8-only compare found
+         * no key at all in a stream that parsed perfectly. Both are matched here: the
+         * UTF-16 case is even length with a zero in every high byte. */
+        int match = (nl == keylen) && !memcmp(buf + no, key, keylen);
+        if (!match && (nl & 1) == 0 && nl == keylen * 2) {
+            match = 1;
+            for (size_t i = 0; i < keylen && match; i++)
+                if (buf[no + i * 2] != (uint8_t)key[i] || buf[no + i * 2 + 1] != 0) match = 0;
+        }
+        no += nl;
+        int32_t voff = 0;
+        if (!rd32(buf, end, &no, &voff)) return -1;
+        if (!match || voff < 0) continue;
+        size_t vo = base + (size_t)dataoff + (size_t)voff;
+        if (vo >= end) return -1;
+        uint32_t code = 0;
+        if (!rd7(buf, end, &vo, &code)) return -1;
+        if (code != 1) return 0;                     /* 1 = ResourceTypeCode.String */
+        uint32_t vl = 0;
+        if (!rd7(buf, end, &vo, &vl)) return -1;
+        if (vo + vl > end) return -1;
+        /* Same two encodings on the value side. A UTF-16 value is stored as 2 bytes per
+         * character; the keys above say "text", so a zero high byte in every position means
+         * UTF-16 of ASCII, which is what a caller can take as UTF-8. */
+        int utf16 = (vl & 1) == 0 && vl > 0;
+        for (uint32_t i = 0; utf16 && i + 1 < vl; i += 2)
+            if (buf[vo + i + 1] != 0 || buf[vo + i] >= 0x80) utf16 = 0;
+        if (utf16) {
+            size_t nch = vl / 2, copy = nch < cap - 1 ? nch : cap - 1;
+            for (size_t i = 0; i < copy; i++) out[i] = (char)buf[vo + i * 2];
+            out[copy] = 0;
+        } else {
+            size_t copy = vl < cap - 1 ? vl : cap - 1;
+            memcpy(out, buf + vo, copy);
+            out[copy] = 0;
+        }
+        return 1;
+    }
+    return 0;
+}
+
 int wet_netmeta_types(const uint8_t *buf, size_t len, wet_netmeta_type *out, int max) {
     const netimg *img = NULL;
     const char *why = "ok";

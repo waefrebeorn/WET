@@ -982,6 +982,75 @@ static int i_str_join(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out)
     return ok;
 }
 
+/* String.FastAllocateString(int): the BCL's own string allocation, `internal static`, called
+ * by mscorlib's IL wherever a string is built (FormatHelper's StringBuilder, Exception's
+ * message assembly). It is an InternalCall because only the runtime can make a String object,
+ * which is exactly what this is; the characters are zero until the caller writes them, as the
+ * CLR leaves them. */
+static int i_str_fastalloc(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)n;
+    int64_t len = as_i(&a[0]);
+    if (len < 0) return intrin_raise(vm, rt, "System.OutOfMemoryException");
+    if (len > STR_MAX) { fail(vm, "FastAllocateString longer than the intrinsic buffer"); return 0; }
+    wobj *s = obj_new(vm, rt, WOBJ_STR, 0, (int32_t)len, 0);
+    if (!s) { fail(vm, "out of memory"); return 0; }
+    *out = ref_of(s);
+    return 1;
+}
+
+/* ---- System.Environment.GetResourceString ------------------------------------------
+ * The BCL builds default exception messages out of mscorlib's embedded .resources stream
+ * ("Specified argument was out of the range of valid values."), so a program that throws
+ * `new ArgumentOutOfRangeException("x")` refused at GetResourceFromDefault -- an InternalCall
+ * with no IL anywhere. The stream is in the image, so the answer is the image's own text.
+ *
+ * The key is looked up in every loaded image, because the caller may be mscorlib's IL asking
+ * about its own resources. A key that is in no image is refused BY NAME rather than answered
+ * with an empty string, and a stream that cannot be read is reported as that, not as "missing".
+ */
+static int i_env_resstring(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)n;
+    if (!is_str(&a[0])) {
+        fail(vm, "Environment.GetResourceString with a non-string key: this intrinsic does not "
+                 "dispatch ToString");
+        return 0;
+    }
+    const wobj *s = obj_of(&a[0]);
+    char key[512];
+    if (s->n < 0 || (size_t)s->n >= sizeof key) {
+        fail(vm, "Environment.GetResourceString with a key longer than 511 characters");
+        return 0;
+    }
+    for (int32_t i = 0; i < s->n; i++) key[i] = (char)(s->v[i].i & 0x7F);
+    key[s->n] = 0;
+    char val[2048];
+    int unreadable = 0;
+    for (int k = 0; k < vm->nimg; k++) {
+        const uint8_t *b = (k == vm->cur) ? vm->buf : vm->img[k].buf;
+        size_t bl = (k == vm->cur) ? vm->len : vm->img[k].len;
+        if (!b) continue;
+        int r = wet_netmeta_resource_string(b, bl, key, val, sizeof val);
+        if (r == 1) {
+            int len = (int)strlen(val);
+            int64_t u[2048];
+            for (int i = 0; i < len; i++) u[i] = (unsigned char)val[i];
+            *out = mk_str(vm, rt, u, len);
+            return 1;
+        }
+        if (r < 0) unreadable = 1;
+    }
+    if (unreadable) {
+        fail(vm, "Environment.GetResourceString: a loaded image has a resource stream this "
+                 "reader cannot parse (not a RuntimeResourceSet, or truncated)");
+        return 0;
+    }
+    char why[512];
+    snprintf(why, sizeof why, "Environment.GetResourceString: no resource named '%.200s' in any "
+             "loaded image", key);
+    fail(vm, why);
+    return 0;
+}
+
 /* ---- System.Type, as far as a program can observe it without reflection ------------
  * `GetType()` is InternalCall in mscorlib, so `e.GetType().Name` refused and a program that
  * prints what it caught stopped there. What such a program uses is a NAME, so the value this
@@ -1339,6 +1408,12 @@ typedef struct {
     int nargs;             /* declared parameters, NOT counting `this` */
     int hasthis;
     int (*fn)(wet_ilvm *, wet_rt *, wet_ilv *argv, int nargs, wet_ilv *out);
+    /* 1 = this intrinsic REPLACES the method even when the method has IL. Only for a runtime
+     * policy that the IL cannot express here -- Environment.GetResourceString(string) runs
+     * mscorlib IL that walks CultureInfo to find a satellite assembly, and this interpreter
+     * loads no satellites at all, so the neutral resource IS the answer. Every other intrinsic
+     * only claims a body it can see is missing. */
+    int replace_il;
 } wet_intrin;
 
 /* RuntimeHelpers.InitializeArray(Array, RuntimeFieldHandle): copy a FieldRVA blob into an
@@ -1385,63 +1460,72 @@ static int i_init_array(wet_ilvm *vm, wet_rt *rt, wet_ilv *argv, int nargs, wet_
 }
 
 static const wet_intrin g_intrin[] = {
-    {"System.String", "get_Length", 0, 1, i_str_length},
-    {"System.String", "get_Chars", 1, 1, i_str_chars},
-    {"System.String", "Format", 2, 0, i_str_format},
-    {"System.String", "Format", 3, 0, i_str_format},
-    {"System.String", "Format", 4, 0, i_str_format},
-    {"System.String", "Concat", 1, 0, i_str_concat_n},
-    {"System.String", "Concat", 2, 0, i_str_concat_n},
-    {"System.String", "Concat", 3, 0, i_str_concat_n},
-    {"System.String", "Concat", 4, 0, i_str_concat_n},
-    {"System.String", "op_Equality", 2, 0, i_str_equals2},
-    {"System.String", "op_Inequality", 2, 0, i_str_nequals2},
-    {"System.String", "Equals", 2, 0, i_str_equals2},
-    {"System.String", "Equals", 1, 1, i_str_equals1},
-    {"System.String", "GetHashCode", 0, 1, i_str_get_hash},
-    {"System.String", "Substring", 1, 1, i_str_substring},
-    {"System.String", "Substring", 2, 1, i_str_substring},
-    {"System.String", "Replace", 2, 1, i_str_replace},
-    {"System.String", "Split", 1, 1, i_str_split},
-    {"System.String", "Join", 2, 0, i_str_join},
-    {"System.String", "ToString", 0, 1, i_str_self},
-    {"System.String", "IndexOf", 1, 1, i_str_index_of},
-    {"System.String", "StartsWith", 1, 1, i_str_starts},
-    {"System.String", "EndsWith", 1, 1, i_str_ends},
-    {"System.String", "Contains", 1, 1, i_str_contains},
-    {"System.String", "CompareTo", 1, 1, i_str_compare},
-    {"System.String", "ToUpper", 0, 1, i_str_upper},
-    {"System.String", "ToUpperInvariant", 0, 1, i_str_upper},
-    {"System.String", "ToLower", 0, 1, i_str_lower},
-    {"System.String", "ToLowerInvariant", 0, 1, i_str_lower},
-    {"System.String", "Trim", 0, 1, i_str_trim},
-    {"System.Object", "ToString", 0, 1, i_obj_tostring},
-    {"System.Object", "GetType", 0, 1, i_obj_gettype},
+    {"System.String", "FastAllocateString", 1, 0, i_str_fastalloc, 0},
+    {"System.String", "get_Length", 0, 1, i_str_length, 0},
+    {"System.String", "get_Chars", 1, 1, i_str_chars, 0},
+    {"System.String", "Format", 2, 0, i_str_format, 0},
+    {"System.String", "Format", 3, 0, i_str_format, 0},
+    {"System.String", "Format", 4, 0, i_str_format, 0},
+    {"System.String", "Concat", 1, 0, i_str_concat_n, 0},
+    {"System.String", "Concat", 2, 0, i_str_concat_n, 0},
+    {"System.String", "Concat", 3, 0, i_str_concat_n, 0},
+    {"System.String", "Concat", 4, 0, i_str_concat_n, 0},
+    {"System.String", "op_Equality", 2, 0, i_str_equals2, 0},
+    {"System.String", "op_Inequality", 2, 0, i_str_nequals2, 0},
+    {"System.String", "Equals", 2, 0, i_str_equals2, 0},
+    {"System.String", "Equals", 1, 1, i_str_equals1, 0},
+    {"System.String", "GetHashCode", 0, 1, i_str_get_hash, 0},
+    {"System.String", "Substring", 1, 1, i_str_substring, 0},
+    {"System.String", "Substring", 2, 1, i_str_substring, 0},
+    {"System.String", "Replace", 2, 1, i_str_replace, 0},
+    {"System.String", "Split", 1, 1, i_str_split, 0},
+    {"System.String", "Join", 2, 0, i_str_join, 0},
+    {"System.String", "ToString", 0, 1, i_str_self, 0},
+    {"System.String", "IndexOf", 1, 1, i_str_index_of, 0},
+    {"System.String", "StartsWith", 1, 1, i_str_starts, 0},
+    {"System.String", "EndsWith", 1, 1, i_str_ends, 0},
+    {"System.String", "Contains", 1, 1, i_str_contains, 0},
+    {"System.String", "CompareTo", 1, 1, i_str_compare, 0},
+    {"System.String", "ToUpper", 0, 1, i_str_upper, 0},
+    {"System.String", "ToUpperInvariant", 0, 1, i_str_upper, 0},
+    {"System.String", "ToLower", 0, 1, i_str_lower, 0},
+    {"System.String", "ToLowerInvariant", 0, 1, i_str_lower, 0},
+    {"System.String", "Trim", 0, 1, i_str_trim, 0},
+    {"System.Object", "ToString", 0, 1, i_obj_tostring, 0},
+    {"System.Object", "GetType", 0, 1, i_obj_gettype, 0},
     /* `Name` and `FullName` are declared on MemberInfo, not on Type, so a callvirt to them
      * names MemberInfo as its parent -- a table keyed only on System.Type missed every one. */
-    {"System.Reflection.MemberInfo", "get_Name", 0, 1, i_type_name},
-    {"System.Reflection.MemberInfo", "get_FullName", 0, 1, i_type_fullname},
-    {"System.Reflection.MemberInfo", "ToString", 0, 1, i_type_fullname},
-    {"System.Type", "get_Name", 0, 1, i_type_name},
-    {"System.Type", "get_FullName", 0, 1, i_type_fullname},
-    {"System.Type", "ToString", 0, 1, i_type_fullname},
-    {"System.Int32", "ToString", 0, 1, i_i32_tostring},
-    {"System.Int64", "ToString", 0, 1, i_i64_tostring},
-    {"System.UInt32", "ToString", 0, 1, i_u32_tostring},
-    {"System.UInt64", "ToString", 0, 1, i_u64_tostring},
-    {"System.SByte", "ToString", 0, 1, i_i8_tostring},
-    {"System.Byte", "ToString", 0, 1, i_u8_tostring},
-    {"System.Int16", "ToString", 0, 1, i_i16_tostring},
-    {"System.UInt16", "ToString", 0, 1, i_u16_tostring},
-    {"System.Boolean", "ToString", 0, 1, i_bool_tostring},
-    {"System.Char", "ToString", 0, 1, i_ch_tostring},
-    {"System.Console", "WriteLine", 0, 0, i_console_writeline},
-    {"System.Console", "WriteLine", 1, 0, i_console_writeline},
-    {"System.Console", "Write", 0, 0, i_console_write},
-    {"System.Console", "Write", 1, 0, i_console_write},
-    {"System.Double", "ToString", 0, 1, i_dbl_tostring},
-    {"System.Single", "ToString", 0, 1, i_flt_tostring},
-    {"System.Runtime.CompilerServices.RuntimeHelpers", "InitializeArray", 2, 0, i_init_array},
+    /* Every arity of the lookup, because the extra parameters are a culture and a "look in
+     * satellite assemblies" flag -- and this runtime loads no satellites, so the neutral text
+     * is the only text there is. Ignoring them is the same answer the CLR gives on a machine
+     * with no satellite installed. */
+    {"System.Environment", "GetResourceString", 1, 0, i_env_resstring, 1},
+    {"System.Environment", "GetResourceString", 2, 0, i_env_resstring, 1},
+    {"System.Environment", "GetResourceString", 3, 0, i_env_resstring, 1},
+    {"System.Environment", "GetResourceFromDefault", 1, 0, i_env_resstring, 1},
+    {"System.Reflection.MemberInfo", "get_Name", 0, 1, i_type_name, 0},
+    {"System.Reflection.MemberInfo", "get_FullName", 0, 1, i_type_fullname, 0},
+    {"System.Reflection.MemberInfo", "ToString", 0, 1, i_type_fullname, 0},
+    {"System.Type", "get_Name", 0, 1, i_type_name, 0},
+    {"System.Type", "get_FullName", 0, 1, i_type_fullname, 0},
+    {"System.Type", "ToString", 0, 1, i_type_fullname, 0},
+    {"System.Int32", "ToString", 0, 1, i_i32_tostring, 0},
+    {"System.Int64", "ToString", 0, 1, i_i64_tostring, 0},
+    {"System.UInt32", "ToString", 0, 1, i_u32_tostring, 0},
+    {"System.UInt64", "ToString", 0, 1, i_u64_tostring, 0},
+    {"System.SByte", "ToString", 0, 1, i_i8_tostring, 0},
+    {"System.Byte", "ToString", 0, 1, i_u8_tostring, 0},
+    {"System.Int16", "ToString", 0, 1, i_i16_tostring, 0},
+    {"System.UInt16", "ToString", 0, 1, i_u16_tostring, 0},
+    {"System.Boolean", "ToString", 0, 1, i_bool_tostring, 0},
+    {"System.Char", "ToString", 0, 1, i_ch_tostring, 0},
+    {"System.Console", "WriteLine", 0, 0, i_console_writeline, 0},
+    {"System.Console", "WriteLine", 1, 0, i_console_writeline, 0},
+    {"System.Console", "Write", 0, 0, i_console_write, 0},
+    {"System.Console", "Write", 1, 0, i_console_write, 0},
+    {"System.Double", "ToString", 0, 1, i_dbl_tostring, 0},
+    {"System.Single", "ToString", 0, 1, i_flt_tostring, 0},
+    {"System.Runtime.CompilerServices.RuntimeHelpers", "InitializeArray", 2, 0, i_init_array, 0},
 };
 
 /* Record the call site's declared parameter types for the intrinsic about to run. */
@@ -1716,6 +1800,23 @@ static int resolve_call(wet_ilvm *vm, wet_rt *rt, uint32_t token, call_t *out) {
             !wet_sig_parse_method(blob, blen, &out->sig)) {
             fail(vm, "call target signature unreadable");
             return 0;
+        }
+        /* A framework image can reach its own InternalCall through a MethodDef -- mscorlib's
+         * GetResourceString calls GetResourceFromDefault that way, with no MemberRef in sight.
+         * A method WITH IL runs its IL unless the intrinsic is marked replace_il, which only the
+         * runtime-policy lookups are (see wet_intrin). */
+        if (out->owner && out->owner <= rt->ntypes) {
+            const wet_netmeta_type *ty = &rt->types[out->owner - 1];
+            char fulltype[WET_NET_NAME_MAX * 2];
+            snprintf(fulltype, sizeof fulltype, "%s.%s", ty->ns, ty->name);
+            int id = intrin_find(fulltype, m.name, (int)out->sig.nparams);
+            if (id && (!m.rva || g_intrin[id - 2].replace_il) && !getenv("WET_PREFER_IL")) {
+                out->intrin = id;
+                out->row = 0;
+                if (trace) fprintf(stderr, "[resolve]   intrinsic %s::%s (by MethodDef)\n",
+                                   fulltype, m.name);
+                return 1;
+            }
         }
         return 1;
     }
@@ -2115,6 +2216,7 @@ static int eh_in_try(const wet_cil_eh *c, uint32_t off) {
 
 static int bcl_catch_matches(wet_ilvm *vm, uint32_t class_token);
 static void set_exc_name_from_obj(wet_ilvm *vm, const wobj *o);
+static int full_name_of(wet_ilvm *vm, const wobj *o, char *out, size_t cap);
 
 static int eh_pick(frame *f) {
     int best = -1;
@@ -2246,8 +2348,11 @@ static void set_exc_name(wet_ilvm *vm, const char *name) {
  * runtime already set exc_name and keeps it. */
 static void set_exc_name_from_obj(wet_ilvm *vm, const wobj *o) {
     char full[WET_NET_NAME_MAX * 2];
-    if (o && o->type_row && o->img < 16 &&
-        wet_netmeta_token_name(vm->buf, vm->len, (0x02u << 24) | o->type_row, full, sizeof full)) {
+    /* The row belongs to the object's own image: an exception allocated from mscorlib has a row
+     * that means a different type here, so reading it with this image's metadata named the wrong
+     * exception -- or none at all, which is what made a thrown framework exception report
+     * "UNHANDLED: (unnamed)" instead of matching the catch clause that named it. */
+    if (o && full_name_of(vm, o, full, sizeof full)) {
         set_exc_name(vm, full);
         return;
     }
