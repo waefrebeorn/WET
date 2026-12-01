@@ -717,11 +717,14 @@ the thing this runtime does not have:
                      as far as EqualityComparer<TKey>.get_Default, having already answered
                      Type.IsAssignableFrom, IsGenericType, GetGenericTypeDefinition and
                      MakeGenericType from metadata)
-  REFUSED  queue.cs  newobj on a type outside this assembly -- `new Queue<int>()` resolves its
-                     TypeRef ('Queue`1' in System.Collections.Generic) but the method lookup by
-                     name finds no such TypeDef among the 3356 parsed rows, so the ctor has no
-                     owner. `List<int>` resolves through the TypeDef row in its TypeSpec instead.
-                     (Stack<T> is in the same program and never reached.)
+  REFUSED  queue.cs  newobj on a type outside this assembly -- and it really is: in .NET
+                     Framework `Queue<T>`/`Stack<T>` live in **System.dll**, while the only image
+                     loaded besides the program is mscorlib. Dumping every parsed TypeDef whose
+                     name contains "Queue" shows `System.Collections.Queue` (row 1167) and
+                     `System.Collections.Concurrent.ConcurrentQueue`1 (row 1199) but no generic
+                     `Queue`1` anywhere in mscorlib. So this is not a lookup defect: the loader
+                     resolves TypeRefs only against the two images it opened. The next feature is
+                     AssemblyRef-driven loading, not a name search.
   REFUSED  sb.cs     method row 2656 (__Memmove) has no body: it is abstract or native
                      (InternalCall)   (StringBuilder::ToString copies chars through
                      Buffer.Memmove, a raw BYTE-range copy, and this runtime's storage is one
