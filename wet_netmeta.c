@@ -275,23 +275,44 @@ static const netimg *net_load(const uint8_t *b, size_t n, const char **why) {
     static netimg scratch;
     return net_parse(b, n, &scratch, why) ? &scratch : NULL;
 #endif
+    int dead = -1;
     for (int i = 0; i < g_netcache_n; i++) {
+        if (!g_netcache[i].buf) { if (dead < 0) dead = i; continue; }
         if (g_netcache[i].buf == b && g_netcache[i].len == n &&
             net_same_head(b, n, g_netcache[i].head)) {
             g_net_hits++;
             return &g_netcache[i].img;
         }
     }
-    if (g_netcache_n >= NET_CACHE_MAX) {
-        *why = "more images than the parse cache holds";
-        return NULL;
+    int slot = dead;
+    if (slot < 0) {
+        if (g_netcache_n >= NET_CACHE_MAX) {
+            *why = "more images than the parse cache holds";
+            return NULL;
+        }
+        slot = g_netcache_n++;
     }
     g_net_parses++;
-    if (!net_parse(b, n, &g_netcache[g_netcache_n].img, why)) return NULL;
-    g_netcache[g_netcache_n].buf = b;
-    g_netcache[g_netcache_n].len = n;
-    memcpy(g_netcache[g_netcache_n].head, b, n < 64 ? n : 64);
-    return &g_netcache[g_netcache_n++].img;
+    if (!net_parse(b, n, &g_netcache[slot].img, why)) { g_netcache[slot].buf = NULL; return NULL; }
+    g_netcache[slot].buf = b;
+    g_netcache[slot].len = n;
+    memcpy(g_netcache[slot].head, b, n < 64 ? n : 64);
+    return &g_netcache[slot].img;
+}
+
+/* Drop the cache entry for a buffer the caller is about to free. The cache is keyed by address,
+ * length and the first 64 bytes -- and a .NET image's first 64 bytes are its DOS header, which is
+ * the same for every program csc emits. A long-running host that loads program after program at a
+ * reused address would therefore hit a STALE entry, and with the fixed eight slots it would run
+ * out of them and report "no Program.Main()" for a program that is perfectly readable. Forgetting
+ * the image when it is freed closes both: the entry cannot outlive the bytes it describes. */
+void wet_netmeta_cache_forget(const uint8_t *buf) {
+    /* The slot is MARKED DEAD, not removed: net_load hands out POINTERS into this array, and
+     * swapping the last entry into the hole moved an image a live pointer was watching -- which
+     * answered "type row is not in any loaded image's metadata" for a program that had just run
+     * fine. A dead slot is skipped on lookup and reused first. */
+    for (int i = 0; i < g_netcache_n; i++)
+        if (g_netcache[i].buf == buf) { g_netcache[i].buf = NULL; return; }
 }
 
 /* The uncached parse: the original loader, unchanged. net_load() wraps it. */

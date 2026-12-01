@@ -1151,3 +1151,36 @@ unchanged and both real: `queue.cs` needs an ambient culture, `sb.cs` needs
 at the end reported "no such method in the fixture" for a method that was there. That is the same lie
 `ildump` carried (its 256-entry cap), and the reason a cap has to be larger than any type in the
 fixture rather than larger than the last one that happened to work.
+
+### addendum: the gate is C now, and running it found a bug in the interpreter a single run could not
+
+The gates were python scripts driving two binaries. They are `tools/gate.c` now: `make programs`
+and `make probe-matrix` run it, and python is only kept as a cross-check of the same verdicts
+(both were run side by side before this was committed -- identical numbers, not "should be").
+
+What C bought, in order of size: the corpus runs in ONE interpreter process split into six chunks
+that run at the same time, and csc is cached by mtime. Fifteen programs went from **10.6 s** to
+**3.6 s** (cold compile), and to **~1.6 s** when nothing changed; the probe gate is **1.6 s** for
+98 probes.
+
+Three defects came out of doing it, all of which any host that runs two assemblies in one process
+would have hit:
+
+**The intern pool outlived its heap.** `g_intern` is process-wide and holds `wobj*` -- pointers into
+the runtime that just got freed. The second program in a batch interned a literal, was handed a
+dangling object, and reported `ToString on an object whose type row is not in any loaded image's
+metadata`. It answers correctly on its own, so no single-program gate could see it.
+`wet_ilvm_free` clears the pool (and the comparer singletons' default table) now.
+
+**The metadata parse cache had no way to release a slot.** Eight entries, and a batch of fifteen
+programs plus their assembly references ran out -- a program that reads perfectly was reported as
+`no Program.Main()`. `wet_netmeta_cache_forget()` drops an image's entry when its buffer is freed,
+and a dead slot is MARKED rather than removed: `net_load` hands out pointers into that array, and
+swapping the last entry into the hole moved an image a live pointer was watching.
+
+**A `.NET` image's first 64 bytes are its DOS header,** identical for every exe csc emits, so the
+cache's address+length+head-64 validation would have hit a stale entry the moment an address was
+reused. Forgetting the entry when the buffer is freed closes that too.
+
+Measured after the change: probes **98 agree / 0 differ / 0 known / 0 missing**; corpus
+**15 programs -> 13 same, 0 differ, 2 refused** -- the same two refusals, for the same reasons.

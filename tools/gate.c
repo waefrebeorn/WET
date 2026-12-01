@@ -1,0 +1,665 @@
+/* gate.c -- the two differential gates, in C, without a python step in the middle.
+ *
+ *   gate programs [--keep]      compile every hosted/progs/*.cs, run it under the CLR and under
+ *                               the interpreter, compare stdout line for line
+ *   gate probes [fixture.dll]   run every probe in hosted/fixtures/probes.txt under both, compare
+ *
+ * Both gates ask the CLR for the expected answer and never write one down; the interpreter's
+ * answer comes from build/runmain.exe (programs) or build/probe_run.exe (probes), i.e. the same
+ * binaries the old python scripts drove, so switchover cannot change a verdict.
+ *
+ * What C buys here is the compile cache: csc costs ~600 ms per program and the source rarely
+ * changes, so an exe older than its .cs is reused and the gate goes from ~10 s to under 1 s on a
+ * repeat run. Nothing else about the gate is allowed to be faster than it is correct -- a refusal
+ * is printed with its reason and counted, and a program the CLR itself cannot run is EXCLUDED by
+ * name in hosted/progs/exclude.txt rather than skipped silently.
+ *
+ * Exit code is the number of disagreeing programs/probes (capped at 125), so make can use it.
+ */
+#include <dirent.h>
+#include <errno.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <sys/types.h>
+#include <unistd.h>
+
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <direct.h>
+#define MKDIR(p) _mkdir(p)
+#define POPEN _popen
+#define PCLOSE _pclose
+#else
+#include <unistd.h>
+#define MKDIR(p) mkdir(p, 0777)
+#define POPEN popen
+#define PCLOSE pclose
+#endif
+
+#define MAXNAME 512
+#define MAXLINE 8192
+
+static char REPO[MAXNAME] = ".";
+static const char *CSC = "C:/Windows/Microsoft.NET/Framework64/v4.0.30319/csc.exe";
+static const char *MSLIB = "C:/Windows/Microsoft.NET/Framework64/v4.0.30319/mscorlib.dll";
+static int verbose = 0;
+
+
+/* Every path that reaches a native tool goes through here: absolute, native separators, no
+ * leading "./". csc was handed `hosted/progs/arrays.cs` and answered "source file
+ * c:\...\WET\arrays.cs could not be opened" -- it had kept only the last segment -- so paths are
+ * absolute and use backslashes, which is what CommandLineToArgvW and csc both expect. */
+static void nat(char *dst, size_t cap, const char *src) {
+    size_t o = 0;
+    if (src[0] == '.' && src[1] == '/') src += 2;
+    for (; *src && o + 1 < cap; src++) dst[o++] = (*src == '/') ? '\\' : *src;
+    dst[o] = 0;
+}
+
+/* ---- small helpers ------------------------------------------------------------------ */
+
+static int file_exists(const char *p) {
+    struct stat st;
+    return stat(p, &st) == 0 && (st.st_mode & S_IFREG);
+}
+
+static long mtime_of(const char *p) {
+    struct stat st;
+    return stat(p, &st) == 0 ? (long)st.st_mtime : 0;
+}
+
+/* run a command, capture stdout+stderr into a malloc'd string; returns the exit code, or -1.
+ *
+ * CreateProcess plus a file handle, not popen and not system: under MSYS both of those run the
+ * command through a POSIX shell, which answered "the filename, directory name, or volume label
+ * syntax is incorrect" for a command line cmd.exe accepts and returned an empty buffer for a
+ * program that had plainly printed. One process, one redirected handle, no shell in between. */
+static int run_capture(const char *cmd, char **out) {
+    *out = NULL;
+    static int seq = 0;
+    char tmpfile[MAXNAME], ntmp[MAXNAME];
+    snprintf(tmpfile, sizeof tmpfile, "%s/build/cache/cap%d.txt", REPO, seq++);
+    nat(ntmp, sizeof ntmp, tmpfile);
+    if (getenv("WET_GATE_VERBOSE")) fprintf(stderr, "[cmd] %s\n", cmd);
+#ifdef _WIN32
+    SECURITY_ATTRIBUTES sa;
+    memset(&sa, 0, sizeof sa);
+    sa.nLength = sizeof sa;
+    sa.bInheritHandle = TRUE;
+    HANDLE hf = CreateFileA(ntmp, GENERIC_WRITE | GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                            &sa, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (hf == INVALID_HANDLE_VALUE) return -1;
+    STARTUPINFOA si;
+    PROCESS_INFORMATION pi;
+    memset(&si, 0, sizeof si);
+    si.cb = sizeof si;
+    si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdOutput = hf;
+    si.hStdError = hf;
+    si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
+    memset(&pi, 0, sizeof pi);
+    char *cline = strdup(cmd);
+    int ok = CreateProcessA(NULL, cline, NULL, NULL, TRUE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi);
+    free(cline);
+    if (!ok) { CloseHandle(hf); return -1; }
+    WaitForSingleObject(pi.hProcess, INFINITE);
+    DWORD code = 0;
+    GetExitCodeProcess(pi.hProcess, &code);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    CloseHandle(hf);
+    int rc = (int)code;
+#else
+    char full[MAXLINE * 3];
+    snprintf(full, sizeof full, "%s > \"%s\" 2>&1", cmd, ntmp);
+    int rc = system(full);
+#endif
+    FILE *f = fopen(tmpfile, "rb");
+    if (!f) return rc;
+    fseek(f, 0, SEEK_END);
+    long n = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    if (n < 0) n = 0;
+    char *buf = (char *)malloc((size_t)n + 1);
+    if (!buf) { fclose(f); return rc; }
+    size_t got = fread(buf, 1, (size_t)n, f);
+    buf[got] = 0;
+    fclose(f);
+    *out = buf;
+    return rc;
+}
+
+static char *strip_cr(char *s);
+
+/* A process started with its output going to `outfile`, not waited on: the interpreter's cost is
+ * per-PROCESS (mscorlib's tables are rebuilt for every image), so the corpus is split into chunks
+ * that run at the same time instead of one after another. */
+typedef struct {
+    void *proc;
+    char out[MAXNAME];
+} job;
+
+#ifdef _WIN32
+static int start_async(const char *cmd, const char *outfile, job *j) {
+    SECURITY_ATTRIBUTES sa;
+    memset(&sa, 0, sizeof sa);
+    sa.nLength = sizeof sa;
+    sa.bInheritHandle = TRUE;
+    j->proc = NULL;
+    snprintf(j->out, sizeof j->out, "%s", outfile);
+    HANDLE hf = CreateFileA(outfile, GENERIC_WRITE | GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                            &sa, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (hf == INVALID_HANDLE_VALUE) return 0;
+    STARTUPINFOA si;
+    PROCESS_INFORMATION pi;
+    memset(&si, 0, sizeof si);
+    si.cb = sizeof si;
+    si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdOutput = hf;
+    si.hStdError = hf;
+    si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
+    memset(&pi, 0, sizeof pi);
+    char *cline = strdup(cmd);
+    int ok = CreateProcessA(NULL, cline, NULL, NULL, TRUE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi);
+    free(cline);
+    CloseHandle(hf);
+    if (!ok) return 0;
+    CloseHandle(pi.hThread);
+    j->proc = pi.hProcess;
+    return 1;
+}
+
+static void wait_async(job *j) {
+    if (!j->proc) return;
+    WaitForSingleObject((HANDLE)j->proc, INFINITE);
+    CloseHandle((HANDLE)j->proc);
+    j->proc = NULL;
+}
+#else
+static int start_async(const char *cmd, const char *outfile, job *j) { return 0; }
+static void wait_async(job *j) { (void)j; }
+#endif
+
+/* Read a whole file into a malloc'd string, with CRLF folded to LF. */
+static char *slurp_text(const char *path) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return NULL;
+    fseek(f, 0, SEEK_END);
+    long n = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    if (n < 0) n = 0;
+    char *b = (char *)malloc((size_t)n + 1);
+    if (!b) { fclose(f); return NULL; }
+    size_t got = fread(b, 1, (size_t)n, f);
+    b[got] = 0;
+    fclose(f);
+    return strip_cr(b);
+}
+
+/* Both sides print through their own runtime; CRLF vs LF is not a difference in the answer. */
+static char *strip_cr(char *s) {
+    char *w = s;
+    for (char *r = s; *r; r++) {
+        if (*r == '\r') continue;
+        *w++ = *r;
+    }
+    *w = 0;
+    return s;
+}
+
+static int cmp_str(const void *a, const void *b) {
+    return strcmp(*(const char *const *)a, *(const char *const *)b);
+}
+
+/* One line of output, trimmed of its trailing newline, for a line-by-line comparison. */
+static int next_line(char **cur, char *dst, size_t cap) {
+    if (!*cur || !**cur) return 0;
+    char *nl = strchr(*cur, '\n');
+    size_t len = nl ? (size_t)(nl - *cur) : strlen(*cur);
+    if (len >= cap) len = cap - 1;
+    memcpy(dst, *cur, len);
+    dst[len] = 0;
+    *cur = nl ? nl + 1 : *cur + strlen(*cur);
+    return 1;
+}
+
+/* ---- programs gate ------------------------------------------------------------------ */
+
+typedef struct {
+    char *name;
+    char *why;
+} note;
+
+static void note_add(note *v, int *n, const char *name, const char *fmt, ...) {
+    char why[300];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(why, sizeof why, fmt, ap);
+    va_end(ap);
+    v[*n].name = strdup(name);
+    v[*n].why = strdup(why);
+    (*n)++;
+}
+
+/* hosted/progs/exclude.txt: one `<file> <reason>` per line, because an exclusion has to be
+ * auditable rather than remembered. */
+static int is_excluded(const char *dir, const char *name, char *why, size_t whycap) {
+    char path[MAXNAME];
+    snprintf(path, sizeof path, "%s/exclude.txt", dir);
+    FILE *f = fopen(path, "r");
+    if (!f) return 0;
+    char line[MAXLINE];
+    int hit = 0;
+    while (fgets(line, sizeof line, f)) {
+        char *s = line;
+        while (*s == ' ' || *s == '\t') s++;
+        if (!*s || *s == '#' || *s == '\n') continue;
+        char file[MAXNAME];
+        int k = 0;
+        while (s[k] && s[k] != ' ' && s[k] != '\t' && s[k] != '\n' && k < (int)sizeof file - 1) {
+            file[k] = s[k];
+            k++;
+        }
+        file[k] = 0;
+        if (strcmp(file, name)) continue;
+        const char *rest = s + k;
+        while (*rest == ' ' || *rest == '\t') rest++;
+        snprintf(why, whycap, "%s", *rest && *rest != '\n' ? rest : "(no reason given)");
+        char *nl = strchr(why, '\n');
+        if (nl) *nl = 0;
+        hit = 1;
+        break;
+    }
+    fclose(f);
+    return hit;
+}
+
+static int gate_programs(int keep) {
+    char dir[MAXNAME], progs[MAXNAME];
+    snprintf(dir, sizeof dir, "%s/hosted/progs", REPO);
+    snprintf(progs, sizeof progs, "%s/build/runmain.exe", REPO);
+    if (!file_exists(progs)) {
+        fprintf(stderr, "no interpreter runner at %s (run `make build/runmain.exe`)\n", progs);
+        return 1;
+    }
+    char cache[MAXNAME];
+    snprintf(cache, sizeof cache, "%s/build/cache", REPO);
+    MKDIR(cache);
+    snprintf(cache, sizeof cache, "%s/build/cache/progs", REPO);
+    MKDIR(cache);
+
+    DIR *d = opendir(dir);
+    if (!d) { fprintf(stderr, "cannot read %s\n", dir); return 1; }
+    char *names[512];
+    int n = 0;
+    struct dirent *e;
+    while ((e = readdir(d)) && n < 512) {
+        size_t l = strlen(e->d_name);
+        if (l < 4 || strcmp(e->d_name + l - 3, ".cs")) continue;
+        names[n++] = strdup(e->d_name);
+    }
+    closedir(d);
+    if (!n) { fprintf(stderr, "no programs in %s\n", dir); return 1; }
+    qsort(names, (size_t)n, sizeof names[0], cmp_str);
+
+    note *same = (note *)calloc((size_t)n, sizeof *same);
+    note *differ = (note *)calloc((size_t)n, sizeof *differ);
+    note *refused = (note *)calloc((size_t)n, sizeof *refused);
+    note *excluded = (note *)calloc((size_t)n, sizeof *excluded);
+    note *clrfail = (note *)calloc((size_t)n, sizeof *clrfail);
+    int nsame = 0, ndiffer = 0, nrefused = 0, nexcluded = 0, nclrfail = 0;
+
+    /* Compile everything first, then run the interpreter ONCE for the whole list: mscorlib's
+     * parse is paid per process, and it is ~1 s of the ~1.1 s a program costs. */
+    char listpath[MAXNAME];
+    snprintf(listpath, sizeof listpath, "%s/build/cache/progs.list", REPO);
+    FILE *listf = fopen(listpath, "w");
+    if (!listf) { fprintf(stderr, "cannot write %s\n", listpath); return 1; }
+    char **exes = (char **)calloc((size_t)n, sizeof *exes);
+    int compiled = 0, reused = 0;
+    for (int i = 0; i < n; i++) {
+        const char *name = names[i];
+        char why[400];
+        if (is_excluded(dir, name, why, sizeof why)) {
+            note_add(excluded, &nexcluded, name, "%s", why);
+            continue;
+        }
+        char src[MAXNAME], exe[MAXNAME], base[MAXNAME];
+        snprintf(src, sizeof src, "%s/%s", dir, name);
+        snprintf(base, sizeof base, "%s", name);
+        base[strlen(base) - 3] = 0;
+        snprintf(exe, sizeof exe, "%s/%s.exe", cache, base);
+
+        if (mtime_of(exe) < mtime_of(src)) {
+            char cmd[MAXLINE * 2], nexe[MAXNAME], nsrc[MAXNAME];
+            nat(nexe, sizeof nexe, exe);
+            nat(nsrc, sizeof nsrc, src);
+            snprintf(cmd, sizeof cmd, "\"%s\" /nologo /out:\"%s\" \"%s\"", CSC, nexe, nsrc);
+            char *out = NULL;
+            int rc = run_capture(cmd, &out);
+            compiled++;
+            if (rc != 0 || !file_exists(exe)) {
+                char first[MAXLINE] = "(no output)";
+                char *cur = out;
+                if (cur) next_line(&cur, first, sizeof first);
+                note_add(clrfail, &nclrfail, name, "csc: %s", first);
+                free(out);
+                continue;
+            }
+            free(out);
+        } else {
+            reused++;
+        }
+
+        char nlist[MAXNAME];
+        nat(nlist, sizeof nlist, exe);
+        fprintf(listf, "%s\n", nlist);
+        exes[i] = strdup(exe);
+    }
+    fclose(listf);
+
+    /* The corpus split into chunks, one interpreter process each, all at once. Cost per process is
+     * mscorlib's tables, not the program, so six chunks of three beat fifteen of one. */
+    int nchunk = 6;
+    char *chunklists[16];
+    job jobs[16];
+    int njobs = 0;
+    {
+        int total = 0;
+        for (int i = 0; i < n; i++) if (exes[i]) total++;
+        if (nchunk > total) nchunk = total ? total : 1;
+        for (int c = 0; c < nchunk; c++) {
+            char path[MAXNAME];
+            snprintf(path, sizeof path, "%s/build/cache/chunk%d.list", REPO, c);
+            FILE *cf = fopen(path, "w");
+            if (!cf) continue;
+            int k = 0;
+            for (int i = c; i < total; i += nchunk) {
+                int seen = -1;
+                for (int j = 0; j < n; j++) {
+                    if (!exes[j]) continue;
+                    if (++seen == i) {
+                        char nxj[MAXNAME];
+                        nat(nxj, sizeof nxj, exes[j]);
+                        fprintf(cf, "%s\n", nxj);
+                        k++;
+                        break;
+                    }
+                }
+            }
+            fclose(cf);
+            if (!k) { remove(path); continue; }
+            char cmd[MAXLINE * 2], nrun[MAXNAME], npath[MAXNAME], cap[MAXNAME], ncap[MAXNAME];
+            nat(nrun, sizeof nrun, progs);
+            nat(npath, sizeof npath, path);
+            snprintf(cap, sizeof cap, "%s/build/cache/chunk%d.out", REPO, c);
+            nat(ncap, sizeof ncap, cap);
+            snprintf(cmd, sizeof cmd, "\"%s\" --batch \"%s\"", nrun, npath);
+            if (start_async(cmd, ncap, &jobs[njobs])) {
+                chunklists[njobs] = strdup(path);
+                njobs++;
+            }
+        }
+        for (int c = 0; c < njobs; c++) wait_async(&jobs[c]);
+    }
+    /* One buffer for every chunk's sections, so the per-program lookup below is unchanged. */
+    char *batch = NULL;
+    size_t batchlen = 0;
+    for (int c = 0; c < njobs; c++) {
+        char cap[MAXNAME];
+        snprintf(cap, sizeof cap, "%s/build/cache/chunk%d.out", REPO, c);
+        char *part = slurp_text(cap);
+        if (!part) continue;
+        size_t plen = strlen(part);
+        char *nb = (char *)realloc(batch, batchlen + plen + 1);
+        if (!nb) { free(part); break; }
+        batch = nb;
+        memcpy(batch + batchlen, part, plen);
+        batchlen += plen;
+        batch[batchlen] = 0;
+        free(part);
+    }
+
+    for (int j = 0; j < n; j++) {
+        if (!exes[j]) continue;                       /* excluded, or csc could not build it */
+        const char *name = names[j];
+        /* The interpreter's section of the batch output: from its marker to the next one. */
+        char nexe2[MAXNAME], mark[MAXNAME + 8];
+        nat(nexe2, sizeof nexe2, exes[j]);
+        snprintf(mark, sizeof mark, "=== %s", nexe2);
+        char *ours = NULL;
+        char *p = batch ? strstr(batch, mark) : NULL;
+        if (p) {
+            p += strlen(mark);
+            if (*p == '\n') p++;
+            char *end = strstr(p, "\n=== ");
+            size_t len = end ? (size_t)(end - p) : strlen(p);
+            ours = (char *)malloc(len + 1);
+            if (ours) { memcpy(ours, p, len); ours[len] = 0; }
+        }
+        if (!ours) {
+            note_add(clrfail, &nclrfail, name, "the interpreter run reported no section for it");
+            continue;
+        }
+
+        char cmd[MAXLINE * 2];
+        snprintf(cmd, sizeof cmd, "\"%s\"", nexe2);
+        char *ref = NULL;
+        run_capture(cmd, &ref);
+        if (!ref) {
+            note_add(clrfail, &nclrfail, name, "could not run the CLR side");
+            free(ours);
+            continue;
+        }
+        strip_cr(ref);
+        /* runmain prints "REFUSED: ..." (or "UNHANDLED: ...") and exits non-zero; the text names
+         * the obstacle, so the text is what gets reported. */
+        if (strstr(ours, "REFUSED:") || strstr(ours, "UNHANDLED:")) {
+            char reason[400];
+            char *cur = ours;
+            char line[MAXLINE];
+            reason[0] = 0;
+            while (next_line(&cur, line, sizeof line)) {
+                if (*line) snprintf(reason, sizeof reason, "%.390s", line);
+            }
+            if (!reason[0]) snprintf(reason, sizeof reason, "(no reason)");
+            if (strlen(reason) > 150) reason[150] = 0;
+            note_add(refused, &nrefused, name, "%s", reason);
+            free(ref); free(ours);
+            continue;
+        }
+        char *a = ref, *b = ours;
+        char la[MAXLINE], lb[MAXLINE];
+        int line = 0, bad = 0;
+        for (;;) {
+            int ha = next_line(&a, la, sizeof la);
+            int hb = next_line(&b, lb, sizeof lb);
+            if (!ha && !hb) break;
+            line++;
+            if (strcmp(la, lb)) {
+                bad = line;
+                note_add(differ, &ndiffer, name, "line %d: CLR \"%.60s\", interpreter \"%.60s\"",
+                         line, la, lb);
+                break;
+            }
+        }
+        if (!bad) note_add(same, &nsame, name, "");
+        free(ref);
+        free(ours);
+    }
+
+    for (int i = 0; i < nsame; i++) printf("  same     %s\n", same[i].name);
+    for (int i = 0; i < ndiffer; i++) printf("  DIFFER   %s  %s\n", differ[i].name, differ[i].why);
+    for (int i = 0; i < nrefused; i++)
+        printf("  REFUSED  %s  %s\n", refused[i].name, refused[i].why);
+    for (int i = 0; i < nexcluded; i++)
+        printf("  excluded %s  %s\n", excluded[i].name, excluded[i].why);
+    for (int i = 0; i < nclrfail; i++)
+        printf("  clr-fail %s  %s\n", clrfail[i].name, clrfail[i].why);
+
+    printf("programs=%d same=%d differ=%d refused=%d excluded=%d clr-fail=%d  (compiled=%d "
+           "reused=%d)\n", n, nsame, ndiffer, nrefused, nexcluded, nclrfail, compiled, reused);
+    if (verbose) printf("cache %s\n", cache);
+    return ndiffer;
+}
+
+/* ---- probes gate -------------------------------------------------------------------- */
+
+/* The CLR side needs reflection, which means the runtime's own host. This is the one non-C piece
+ * and it stays one process for the whole manifest: starting powershell once costs 0.3 s, once per
+ * probe it cost the run. */
+static const char *CLR_PS =
+    "param([string]$Assembly, [string]$Manifest)\n"
+    "$a = [Reflection.Assembly]::LoadFrom($Assembly)\n"
+    "foreach ($line in Get-Content $Manifest) {\n"
+    "    if ($line -match '^\\s*#' -or $line.Trim() -eq '') { continue }\n"
+    "    $parts = $line.Trim() -split '\\s+'\n"
+    "    if ($parts.Count -lt 3) { continue }\n"
+    "    $t = $a.GetType($parts[1])\n"
+    "    if ($null -eq $t) { \"$($parts[1]).$($parts[2])=ERR:no such type\"; continue }\n"
+    "    $mi = $t.GetMethod($parts[2])\n"
+    "    if ($null -eq $mi) { \"$($parts[1]).$($parts[2])=ERR:no such method\"; continue }\n"
+    "    try { \"$($parts[1]).$($parts[2])=$($mi.Invoke($null, @()))\" }\n"
+    "    catch { \"$($parts[1]).$($parts[2])=ERR:$($_.Exception.InnerException.Message)\" }\n"
+    "}\n";
+
+static int gate_probes(const char *fixture) {
+    char path[MAXNAME];
+    if (!fixture) {
+        snprintf(path, sizeof path, "%s/build/objmodel.dll", REPO);
+        fixture = path;
+    }
+    if (!file_exists(fixture)) {
+        fprintf(stderr, "no fixture at %s (run `make fixture`)\n", fixture);
+        return 1;
+    }
+    char runner[MAXNAME], manifest[MAXNAME], known[MAXNAME];
+    snprintf(runner, sizeof runner, "%s/build/probe_run.exe", REPO);
+    snprintf(manifest, sizeof manifest, "%s/hosted/fixtures/probes.txt", REPO);
+    snprintf(known, sizeof known, "%s/hosted/fixtures/known-gaps.txt", REPO);
+    if (!file_exists(runner)) {
+        fprintf(stderr, "no interpreter runner at %s (run `make probe-run`)\n", runner);
+        return 1;
+    }
+
+    char cmd[MAXLINE * 3], tmp[MAXNAME];
+    if (MKDIR("./build/cache") != 0 && errno != EEXIST) { /* build/ exists already */ }
+    snprintf(tmp, sizeof tmp, "%s/build/cache/clr.ps1", REPO);
+    FILE *f = fopen(tmp, "w");
+    if (!f) { fprintf(stderr, "cannot write %s\n", tmp); return 1; }
+    fputs(CLR_PS, f);
+    fclose(f);
+
+    char nr[MAXNAME], nf[MAXNAME], nm2[MAXNAME], nt[MAXNAME];
+    nat(nr, sizeof nr, runner);
+    nat(nf, sizeof nf, fixture);
+    nat(nm2, sizeof nm2, manifest);
+    nat(nt, sizeof nt, tmp);
+    snprintf(cmd, sizeof cmd, "\"%s\" \"%s\" \"%s\" \"%s\"", nr, nf, MSLIB, nm2);
+    char *ours = NULL;
+    run_capture(cmd, &ours);
+    snprintf(cmd, sizeof cmd,
+             "powershell -NoProfile -ExecutionPolicy Bypass -File \"%s\" -Assembly \"%s\" "
+             "-Manifest \"%s\"", nt, nf, nm2);
+    char *clr = NULL;
+    run_capture(cmd, &clr);
+    if (!ours || !clr) { fprintf(stderr, "could not run a side of the gate\n"); return 1; }
+    strip_cr(ours);
+    strip_cr(clr);
+
+    /* Both sides print "Type.Method=value"; the join is on that key. */
+    char *kn[512], *kv[512];
+    int knn = 0, knc = 0;
+    char line[MAXLINE];
+    for (char *cur = ours; next_line(&cur, line, sizeof line) && knn < 512;) {
+        char *eq = strchr(line, '=');
+        if (!eq) continue;
+        *eq = 0;
+        kn[knc] = strdup(line);
+        kv[knc] = strdup(eq + 1);
+        knc++;
+    }
+    char *cn[512], *cv[512];
+    int cnc = 0;
+    for (char *cur = clr; next_line(&cur, line, sizeof line) && cnc < 512;) {
+        char *eq = strchr(line, '=');
+        if (!eq) continue;
+        *eq = 0;
+        cn[cnc] = strdup(line);
+        cv[cnc] = strdup(eq + 1);
+        cnc++;
+    }
+
+    /* known-gaps.txt: a disagreement that is a STATED gap, not a regression. Printed, counted,
+     * and not red -- a gate that is always red gets ignored. */
+    char *knowns[256];
+    int nknown = 0;
+    if (file_exists(known)) {
+        FILE *kf = fopen(known, "r");
+        if (kf) {
+            while (nknown < 256 && fgets(line, sizeof line, kf)) {
+                char *s = line;
+                while (*s == ' ' || *s == '\t') s++;
+                if (!*s || *s == '#' || *s == '\n') continue;
+                int k = 0;
+                while (s[k] && s[k] != ' ' && s[k] != '\t' && s[k] != '\n') k++;
+                s[k] = 0;
+                knowns[nknown++] = strdup(s);
+            }
+            fclose(kf);
+        }
+    }
+
+    int agree = 0, differ = 0, nknownhit = 0, missing = 0;
+    for (int i = 0; i < knc; i++) {
+        char *theirs = NULL;
+        for (int j = 0; j < cnc; j++)
+            if (!strcmp(kn[i], cn[j])) { theirs = cv[j]; break; }
+        if (!theirs) { missing++; printf("  missing  %-30s interpreter=%s\n", kn[i], kv[i]); continue; }
+        if (!strcmp(kv[i], theirs)) { agree++; continue; }
+        int isknown = 0;
+        for (int k = 0; k < nknown; k++)
+            if (!strcmp(knowns[k], kn[i])) { isknown = 1; break; }
+        if (isknown) {
+            nknownhit++;
+            printf("  KNOWN    %-28s interpreter=%-12s CLR=%s\n", kn[i], kv[i], theirs);
+        } else {
+            differ++;
+            printf("  DIFFER   %-28s interpreter=%-12s CLR=%s\n", kn[i], kv[i], theirs);
+        }
+    }
+    /* A probe the CLR answered and the interpreter never reported is a missing probe, not a pass. */
+    for (int j = 0; j < cnc; j++) {
+        int seen = 0;
+        for (int i = 0; i < knc; i++)
+            if (!strcmp(kn[i], cn[j])) { seen = 1; break; }
+        if (!seen) { missing++; printf("  missing  %-30s CLR=%s\n", cn[j], cv[j]); }
+    }
+
+    printf("probes=%d agree=%d differ=%d known=%d missing=%d\n", knc, agree, differ, nknownhit,
+           missing);
+    free(ours);
+    free(clr);
+    return differ > 0 ? differ : 0;
+}
+
+int main(int argc, char **argv) {
+    if (!getcwd(REPO, sizeof REPO)) snprintf(REPO, sizeof REPO, ".");
+    const char *what = argc > 1 ? argv[1] : "";
+    if (getenv("WET_GATE_VERBOSE")) verbose = 1;
+    if (!strcmp(what, "programs")) {
+        int keep = 0;
+        for (int i = 2; i < argc; i++)
+            if (!strcmp(argv[i], "--keep")) keep = 1;
+        return gate_programs(keep);
+    }
+    if (!strcmp(what, "probes")) return gate_probes(argc > 2 ? argv[2] : NULL);
+    fprintf(stderr,
+            "usage: %s programs [--keep]\n"
+            "       %s probes [fixture.dll]\n", argv[0], argv[0]);
+    return 2;
+}

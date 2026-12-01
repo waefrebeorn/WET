@@ -62,6 +62,9 @@ typedef struct {
 /* Parse the PE + CLI header + #~ table stream. Returns 1 on success. */
 int wet_netmeta_parse(const uint8_t *buf, size_t len, wet_netmeta *out);
 
+/* Drop the parse-cache entry for a buffer that is about to be freed (see wet_netmeta.c). */
+void wet_netmeta_cache_forget(const uint8_t *buf);
+
 /* Fill up to `max` TypeDef rows starting at 1. Returns the number written, or -1. */
 int wet_netmeta_types(const uint8_t *buf, size_t len, wet_netmeta_type *out, int max);
 

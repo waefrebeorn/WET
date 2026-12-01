@@ -125,8 +125,15 @@ probe-run: build/probe_run$(EXE) | build
 build/probe_run$(EXE): tools/probe_run.c wet_ilvm.c wet_cil.c wet_sig.c wet_netmeta.c wet_clilayout.c | build
 	$(CC) $(CFLAGS) -I. $^ $(LDLIBS) -o $@
 
-probe-matrix: probe-run fixture
-	python tools/probe_matrix.py build/objmodel.dll
+# tools/gate.c is the gate itself, in C: it asks the CLR for every expected value at run time and
+# never writes one down. The python scripts remain only as the older drivers of the same two
+# binaries, so a verdict can be cross-checked; they are no longer what `make` runs.
+gate: build/gate$(EXE)
+build/gate$(EXE): tools/gate.c | build
+	$(CC) $(CFLAGS) -I. $^ $(LDLIBS) -o $@
+
+probe-matrix: probe-run fixture build/gate$(EXE)
+	./build/gate$(EXE) probes build/objmodel.dll
 
 # The strongest gate in the repo: compile a PROGRAM with csc, run it twice -- once by the CLR,
 # once by the interpreter -- and diff stdout. The expected output is the CLR's own, never
@@ -148,8 +155,8 @@ program-check: build/runmain$(EXE) | build
 # compared line for line. The single program above is a smoke test; this is the corpus, and it
 # found three defects in its first three runs (an escaping raise re-running its own call, an
 # empty string with length one, and a Split/Replace/Join surface that did not exist).
-programs: build/runmain$(EXE) | build
-	python3 tools/programs_check.py
+programs: build/runmain$(EXE) build/gate$(EXE) | build
+	./build/gate$(EXE) programs
 
 layout-check: build/layoutdump$(EXE) | build
 	./build/layoutdump$(EXE) "$(MSLIB)" > build/our_sizes.tsv

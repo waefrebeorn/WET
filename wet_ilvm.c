@@ -6386,6 +6386,15 @@ void wet_ilvm_free(wet_ilvm *vm) {
      * objects live on THIS runtime's heap, so the cache cannot outlive it. */
     g_ndefcmp = 0;
     g_ordinal_cmp = NULL;
+    /* The intern pool holds OBJECT POINTERS into this runtime's heap, and it is process-wide:
+     * after a free, the next runtime that interns the same text handed back a dangling pointer
+     * from the previous one -- which read as "ToString on an object whose type row is not in any
+     * loaded image's metadata" for a program that had just run correctly on its own. A host that
+     * runs several assemblies in one process (tools/runmain --batch, a REPL) sees this on the
+     * second program. */
+    for (int i = 0; i < g_nintern; i++) g_intern[i] = NULL;
+    g_nintern = 0;
+    memset(g_defcmp, 0, sizeof g_defcmp);
     for (int i = 0; i < rt->nheap; i++) {
         free(rt->heap[i]->dims);
         free(rt->heap[i]);

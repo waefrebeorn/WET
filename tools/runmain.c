@@ -46,16 +46,11 @@ static DWORD WINAPI watchdog(LPVOID arg) {
     return 0;
 }
 
-int main(int argc, char **argv) {
-    const char *asm_path = (argc > 1) ? argv[1] : "build/app.exe";
-    const char *want_type = (argc > 2) ? argv[2] : "Program";
-    const char *want_name = (argc > 3) ? argv[3] : "Main";
-    /* mscorlib as a SECOND image: without it every `call` into the framework is an external
-     * method with no body, which is the honest boundary for a one-image interpreter and a
-     * useless one for a program that uses StringBuilder. */
-    const char *ref_path = (argc > 4) ? argv[4]
-                                      : "C:/Windows/Microsoft.NET/Framework64/v4.0.30319/mscorlib.dll";
-
+/* One assembly, one VM. `rbuf` is passed in rather than loaded here because the batch mode below
+ * runs every program against ONE mscorlib buffer: wet_netmeta's parse cache is keyed by the
+ * buffer, so the first program pays the ~1 s mscorlib parse and the rest do not. */
+static int run_one(const char *asm_path, const char *ref_path, const char *want_type,
+                   const char *want_name, uint8_t *rbuf, size_t rlen) {
     size_t alen = 0;
     uint8_t *abuf = slurp(asm_path, &alen);
     if (!abuf) { fprintf(stderr, "cannot read %s\n", asm_path); return 2; }
@@ -63,18 +58,19 @@ int main(int argc, char **argv) {
     wet_netmeta m;
     if (!wet_netmeta_parse(abuf, alen, &m)) {
         fprintf(stderr, "not managed: %s\n", m.why);
+        free(abuf);
         return 2;
     }
     int cap = (int)m.nrows_typedef + 8;
     wet_netmeta_type *ts = (wet_netmeta_type *)calloc((size_t)cap, sizeof *ts);
-    if (!ts) return 2;
+    if (!ts) { free(abuf); return 2; }
     int nt = wet_netmeta_types(abuf, alen, ts, cap);
 
     uint32_t row = 0;
     for (int i = 0; i < nt && !row; i++) {
         if (strcmp(ts[i].name, want_type)) continue;
-        wet_netmeta_method ms[256];
-        int nm = wet_netmeta_methods(abuf, alen, &ts[i], ms, 256);
+        wet_netmeta_method ms[1024];
+        int nm = wet_netmeta_methods(abuf, alen, &ts[i], ms, 1024);
         for (int k = 0; k < nm; k++) {
             if (strcmp(ms[k].name, want_name)) continue;
             const uint8_t *blob = NULL;
@@ -95,9 +91,6 @@ int main(int argc, char **argv) {
         return 2;
     }
 
-    size_t rlen = 0;
-    uint8_t *rbuf = slurp(ref_path, &rlen);
-
     wet_ilvm vm;
     memset(&vm, 0, sizeof vm);
     vm.buf = abuf;
@@ -108,6 +101,9 @@ int main(int argc, char **argv) {
      * -- which live in System.dll in .NET Framework -- were "a type outside this assembly" even
      * though the program says exactly where it is. Bounded by the image slots the VM has; a
      * reference that is not next to mscorlib is skipped, which leaves the refusal it had before. */
+    uint8_t *extra[8];
+    size_t extralen[8];
+    int nextra = 0;
     if (rbuf && !getenv("WET_NO_ASMREF_LOAD")) {
         char refs[8][WET_NET_NAME_MAX];
         int nr = wet_netmeta_asmrefs(abuf, alen, refs, 8);
@@ -127,38 +123,90 @@ int main(int argc, char **argv) {
             snprintf(path, sizeof path, "%.480s/%.200s.dll", dir, refs[i]);
             uint8_t *b2 = slurp(path, &rl2);
             if (!b2) continue;
-            if (wet_ilvm_add_image(&vm, b2, rl2) && getenv("WET_TRACE"))
-                fprintf(stderr, "[images] loaded %s (%zu bytes)\n", refs[i], rl2);
+            if (wet_ilvm_add_image(&vm, b2, rl2)) {
+                if (nextra < 8) { extra[nextra] = b2; extralen[nextra++] = rl2; }
+                if (getenv("WET_TRACE"))
+                    fprintf(stderr, "[images] loaded %s (%zu bytes)\n", refs[i], rl2);
+            } else {
+                free(b2);
+            }
         }
     }
     /* A program, not a probe: the guard is generous. WET_BUDGET lowers it, which is how a hang
      * gets a location instead of a timeout. */
     vm.budget = 400000000;
     if (getenv("WET_BUDGET")) vm.budget = atoi(getenv("WET_BUDGET"));
-    DWORD wd_ms = 30000;
-    if (getenv("WET_TIMEOUT_MS")) wd_ms = (DWORD)atoi(getenv("WET_TIMEOUT_MS"));
-    if (wd_ms) CreateThread(NULL, 0, watchdog, (LPVOID)(uintptr_t)wd_ms, 0, NULL);
     wet_ilv rv;
     memset(&rv, 0, sizeof rv);
     int rr = wet_ilvm_call(&vm, row, NULL, 0, &rv);
+    int rc = 0;
     if (rr && vm.exc_escaped) {
         /* An unhandled exception left Main. The CLR prints it and exits non-zero; calling that
          * success would let a program that produced no output look like a program that agreed. */
         fprintf(stderr, "UNHANDLED: %s\n", vm.exc_name[0] ? vm.exc_name : "(unnamed)");
-        wet_ilvm_free(&vm);
-        free(abuf);
-        free(rbuf);
-        return 1;
-    }
-    if (!rr) {
+        rc = 1;
+    } else if (!rr) {
         fprintf(stderr, "REFUSED: %s\n", vm.error ? vm.error : "(no reason)");
-        wet_ilvm_free(&vm);
-        free(abuf);
-        free(rbuf);
-        return 1;
+        rc = 1;
     }
     wet_ilvm_free(&vm);
+    /* The parse cache is keyed by address and the caller is about to free these buffers (and the
+     * next program will very likely be loaded where this one was): forget them, or the cache hands
+     * back the PREVIOUS program's tables. */
+    wet_netmeta_cache_forget(abuf);
     free(abuf);
+    for (int i = 0; i < nextra; i++) {
+        wet_netmeta_cache_forget(extra[i]);
+        free(extra[i]);
+    }
+    (void)extralen;
+    return rc;
+}
+
+int main(int argc, char **argv) {
+    /* Batch mode: `runmain --batch <list>`, one line per assembly, with a `=== <path>` marker
+     * before each. The gate uses it to run the whole corpus in ONE process: the mscorlib parse
+     * is the interpreter's startup cost, and paying it fifteen times was the difference between
+     * a 9 s gate and a 1 s one. Each program still gets its own VM. */
+    if (argc > 2 && !strcmp(argv[1], "--batch")) {
+        const char *ref_path = argc > 3 ? argv[3]
+                                        : "C:/Windows/Microsoft.NET/Framework64/v4.0.30319/mscorlib.dll";
+        size_t rlen = 0;
+        uint8_t *rbuf = slurp(ref_path, &rlen);
+        DWORD wd_ms = 30000;
+        if (getenv("WET_TIMEOUT_MS")) wd_ms = (DWORD)atoi(getenv("WET_TIMEOUT_MS"));
+        if (wd_ms) CreateThread(NULL, 0, watchdog, (LPVOID)(uintptr_t)wd_ms, 0, NULL);
+        FILE *lf = fopen(argv[2], "r");
+        if (!lf) { fprintf(stderr, "cannot read %s\n", argv[2]); return 2; }
+        char line[2048];
+        int worst = 0;
+        while (fgets(line, sizeof line, lf)) {
+            char *nl = strpbrk(line, "\r\n");
+            if (nl) *nl = 0;
+            if (!line[0]) continue;
+            printf("=== %s\n", line);
+            fflush(stdout);
+            int rc = run_one(line, ref_path, "Program", "Main", rbuf, rlen);
+            fflush(stdout);
+            fflush(stderr);
+            if (rc > worst) worst = rc;
+        }
+        fclose(lf);
+        free(rbuf);
+        return worst;
+    }
+
+    const char *asm_path = (argc > 1) ? argv[1] : "build/app.exe";
+    const char *want_type = (argc > 2) ? argv[2] : "Program";
+    const char *want_name = (argc > 3) ? argv[3] : "Main";
+    const char *ref_path = (argc > 4) ? argv[4]
+                                      : "C:/Windows/Microsoft.NET/Framework64/v4.0.30319/mscorlib.dll";
+    DWORD wd_ms = 30000;
+    if (getenv("WET_TIMEOUT_MS")) wd_ms = (DWORD)atoi(getenv("WET_TIMEOUT_MS"));
+    if (wd_ms) CreateThread(NULL, 0, watchdog, (LPVOID)(uintptr_t)wd_ms, 0, NULL);
+    size_t rlen = 0;
+    uint8_t *rbuf = slurp(ref_path, &rlen);
+    int rc = run_one(asm_path, ref_path, want_type, want_name, rbuf, rlen);
     free(rbuf);
-    return 0;
+    return rc;
 }
