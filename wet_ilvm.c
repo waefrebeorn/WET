@@ -164,6 +164,7 @@ typedef struct {
     int32_t  n;         /* field slots / array length (TOTAL elements) / character count */
     int32_t *dims;      /* rank > 1: the element count per dimension, malloc'd */
     uint8_t  img;       /* which loaded image type_row belongs to */
+    uint8_t  esz;       /* array element size in CLR bytes; 0 = not known (see elem_size) */
     wet_ilv  v[1];
 } wobj;
 
@@ -2536,6 +2537,149 @@ static int i_comparer_default(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_i
  * range is the whole array, and a rank-1 array's answer is exact: lower 0, upper length-1. A rank
  * above one is a layout this runtime does not model, so it refuses by name rather than answer 0 for
  * a dimension it never read. */
+/* The CLR element size of the instantiation this frame is running under: `Buffer.Memmove<char>`
+ * has !!0 = char in flight, and that -- not the array's internal kind -- is what says how many
+ * bytes one element is. 0 means "cannot tell", and the caller refuses rather than guess. */
+static int targ_elem_bytes(wet_ilvm *vm) {
+    if (vm->ntarg <= 0) return 0;
+    uint32_t t = vm->targ[vm->ntarg - 1].t[0];
+    if ((t >> 24) != 0xFFu) return 0;
+    switch (t & 0xFFu) {
+        case 0x02: return 1;                                  /* boolean */
+        case 0x03: return 2;                                  /* char    */
+        case 0x04: case 0x05: return 1;                        /* i1, u1  */
+        case 0x06: case 0x07: return 2;                        /* i2, u2  */
+        case 0x08: case 0x09: case 0x0C: return 4;             /* i4, u4, r4 */
+        case 0x0A: case 0x0B: case 0x0D: case 0x18: case 0x19: return 8; /* i8,u8,r8,i,u */
+        case 0x0E: case 0x1C: return 8;                        /* string, object */
+        default: return 0;
+    }
+}
+
+/* The array an address points into, and the element index within it. Every array this runtime
+ * makes is one heap object whose cells are its elements (wobj.n of them), so the search is exact
+ * and the answer -- "cell 7 of THAT object" -- is what a byte copy needs. */
+static wobj *array_in_heap(wet_rt *rt, wet_ilv *cell, int64_t *idx) {
+    if (!rt) return NULL;
+    for (int i = 0; i < rt->nheap; i++) {
+        wobj *o = rt->heap[i];
+        /* A string is a char sequence with the same cell layout, and `fixed (char* p = s)` hands
+         * out its first character just as an array does. */
+        if (!o || (o->kind != WOBJ_ARR && o->kind != WOBJ_STR) || o->n <= 0) continue;
+        wet_ilv *first = &o->v[0];
+        wet_ilv *last = &o->v[o->n - 1];
+        if (cell >= first && cell <= last) { *idx = cell - first; return o; }
+    }
+    return NULL;
+}
+
+/* Every heap of the VM, not only the current image's: an array the PROGRAM allocated (a
+ * StringBuilder's chunk, built in the program's image) is addressed by MSCOFRLIB's IL
+ * (StringBuilder.ToString), so the runtime that is current at the copy is not the one that owns
+ * the cells. Searching one heap found the source and missed the destination. */
+static wobj *array_holding(wet_ilvm *vm, wet_rt *rt, const wet_ilv *addr, int64_t *idx) {
+    wet_ilv *cell = cell_of(addr);
+    if (!cell) return NULL;
+    wobj *o = array_in_heap(rt, cell, idx);
+    if (o) return o;
+    for (int i = 0; i < vm->nimg; i++) {
+        if (vm->img[i].rt == rt) continue;
+        o = array_in_heap((wet_rt *)vm->img[i].rt, cell, idx);
+        if (o) return o;
+    }
+    return NULL;
+}
+
+/* System.Buffer::__Memmove(dest, src, len) is InternalCall -- row 2656 of mscorlib, rva 0x0, so
+ * there is no IL to run. .NET Framework's StringBuilder.ToString reaches it with two managed
+ * pointers into a char[] and a length in BYTES; the public Buffer.Memmove is the IL wrapper above
+ * it that decides direction when the ranges overlap.
+ *
+ * It is modelled exactly, not approximated: a managed pointer here IS a pointer to the cell that
+ * holds an element (see ILV_ADDR), so a byte length divides by the element size to give a cell
+ * count, and both addresses resolve to (array, element index). Both pointers must be into arrays,
+ * the byte length must divide the element size, and the two arrays must hold the same kind of
+ * element -- otherwise the refusal names what was wrong, because a copy that is off by a cell
+ * produces a string that is wrong, and a wrong answer is worse than a refusal. */
+static int i_buffer_memmove(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)out;
+    if (n != 3) { fail(vm, "Buffer.__Memmove(dest, src, len) takes three arguments"); return 0; }
+    if (getenv("WET_TRACE"))
+        fprintf(stderr, "[memmove] ntarg=%d tok=0x%08X nbind=%d\n", vm->ntarg,
+                vm->ntarg > 0 ? vm->targ[vm->ntarg - 1].t[0] : 0u, vm->ngbind);
+    int esz = targ_elem_bytes(vm);
+    if (!esz) {
+        /* The non-generic overload `Memmove(ref byte, ref byte, uint)` is what StringBuilder calls:
+         * the framework passes `ref char` AS a byte reference and multiplies the count by two
+         * itself (`ldloc.s 6 / conv.i / ldc.i4.2 / mul`). So there is no instantiation to read the
+         * element type from -- the arrays know it, because newarr recorded the size. */
+        int64_t di0 = 0, si0 = 0;
+        wobj *d0 = array_holding(vm, rt, &a[0], &di0);
+        wobj *s0 = array_holding(vm, rt, &a[1], &si0);
+        if (getenv("WET_TRACE"))
+            fprintf(stderr, "[memmove] d0=%p esz=%d n=%d / s0=%p esz=%d n=%d\n", (void *)d0,
+                    d0 ? d0->esz : -1, d0 ? d0->n : -1, (void *)s0, s0 ? s0->esz : -1,
+                    s0 ? s0->n : -1);
+        int dz = d0 ? (d0->kind == WOBJ_STR ? 2 : d0->esz) : 0;
+        int sz2 = s0 ? (s0->kind == WOBJ_STR ? 2 : s0->esz) : 0;
+        if (dz && dz == sz2) esz = dz;
+    }
+    if (!esz) {
+        fail(vm, "Buffer.Memmove: the element size of these arrays cannot be stated exactly, so a "
+                 "byte count cannot be turned into a copy");
+        return 0;
+    }
+    int64_t len = as_i(&a[2]);
+    if (len < 0 || (len % esz)) {
+        char why[192];
+        snprintf(why, sizeof why,
+                 "Buffer.__Memmove: %lld bytes is not a whole number of %d-byte elements",
+                 (long long)len, esz);
+        fail(vm, why);
+        return 0;
+    }
+    int64_t didx = 0, sidx = 0;
+    wobj *d = array_holding(vm, rt, &a[0], &didx);
+    wobj *s = array_holding(vm, rt, &a[1], &sidx);
+    if (!d || !s) {
+        fail(vm, "Buffer.__Memmove: an address does not point into an array this runtime holds");
+        return 0;
+    }
+    if (getenv("WET_TRACE"))
+        fprintf(stderr, "[memmove] ek dest=0x%02X src=0x%02X len=%lld ndest=%d nsrc=%d\n",
+                d->ek, s->ek, (long long)len, d->n, s->n);
+    /* The destination of StringBuilder.ToString is not an array at all: the framework allocates
+     * the RESULT STRING and copies the chunks into its interior through a fixed pointer, so the
+     * two sides are a char[] and a string. Their internal `ek` differs because a string is not an
+     * array; their ELEMENT SIZE does not, and that is what decides the copy. */
+    {
+        int dz = d->kind == WOBJ_STR ? 2 : d->esz;
+        int sz2 = s->kind == WOBJ_STR ? 2 : s->esz;
+        if (dz != sz2) {
+            char why[192];
+            snprintf(why, sizeof why,
+                     "Buffer.__Memmove: the sides hold different-sized elements (%d -> %d bytes)",
+                     sz2, dz);
+            fail(vm, why);
+            return 0;
+        }
+    }
+    int64_t count = len / esz;
+    if (didx + count > d->n || sidx + count > s->n) {
+        char why[192];
+        snprintf(why, sizeof why,
+                 "Buffer.__Memmove: %lld elements at %lld/%lld do not fit (dest %d, src %d)",
+                 (long long)count, (long long)didx, (long long)sidx, d->n, s->n);
+        fail(vm, why);
+        return 0;
+    }
+    memmove(&d->v[didx], &s->v[sidx], (size_t)count * sizeof(wet_ilv));
+    if (getenv("WET_TRACE"))
+        fprintf(stderr, "[memmove] %lld elements: dest[%lld] <- src[%lld]\n",
+                (long long)count, (long long)didx, (long long)sidx);
+    return 1;
+}
+
 static int i_array_lowerbound(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     (void)rt;
     wobj *arr = n >= 2 ? obj_of(&a[0]) : NULL;
@@ -2617,6 +2761,13 @@ static const wet_intrin g_intrin[] = {
     {"System.String", "Concat", 2, 0, i_str_concat_n, 0},
     {"System.String", "Concat", 3, 0, i_str_concat_n, 0},
     {"System.String", "Concat", 4, 0, i_str_concat_n, 0},
+    {"System.Buffer", "__Memmove", 3, 0, i_buffer_memmove, 0},
+    /* Memmove<T> is the IL wrapper over __Memmove, and the one StringBuilder actually calls. It is
+     * answered here as well because THIS is where the instantiation is in flight: the intrinsic
+     * runs while the call site's MethodSpec is on the type-argument stack, so !!0 = char is
+     * readable. memmove itself is defined for overlapping ranges, which is the direction logic
+     * the wrapper's IL exists for. */
+    {"System.Buffer", "Memmove", 3, 0, i_buffer_memmove, 1},
     {"System.String", "op_Equality", 2, 0, i_str_equals2, 0},
     {"System.String", "op_Inequality", 2, 0, i_str_nequals2, 0},
     {"System.String", "Equals", 2, 0, i_str_equals2, 0},
@@ -3466,9 +3617,10 @@ static int resolve_call(wet_ilvm *vm, wet_rt *rt, uint32_t token, call_t *out) {
             char fulltype[WET_NET_NAME_MAX * 2];
             snprintf(fulltype, sizeof fulltype, "%s.%s", ty->ns, ty->name);
             int id = intrin_find(fulltype, m.name, (int)out->sig.nparams);
-            if (trace && !m.rva)
-                fprintf(stderr, "[resolve]   bodyless %s::%s/%d -> intrinsic %d\n", fulltype,
-                        m.name, (int)out->sig.nparams, id);
+            if (trace)
+                fprintf(stderr, "[resolve]   %s %s::%s/%d -> intrinsic %d (replace=%d)\n",
+                        m.rva ? "body" : "bodyless", fulltype, m.name,
+                        (int)out->sig.nparams, id, id >= 2 ? g_intrin[id - 2].replace_il : -1);
             if (id && (!m.rva || g_intrin[id - 2].replace_il) && !getenv("WET_PREFER_IL")) {
                 out->intrin = id;
                 out->row = 0;
@@ -4068,6 +4220,32 @@ static int dispatch_method(wet_ilvm *vm, wet_rt *rt, const call_t *c, uint32_t r
 }
 
 /* The element kind an array's type token implies. Anything not a primitive is a reference. */
+/* The CLR size of one element, in BYTES -- not this runtime's cell size. `sizeof(wet_ilv)` is 8
+ * or 16 and is uniform; the CLR's char is two bytes and its int is four, and Buffer.Memmove is
+ * handed a byte count. Only the primitives have a size that can be stated without a layout
+ * engine; a reference is a pointer (8) and everything else answers 0, which the caller must treat
+ * as "cannot copy exactly". */
+static uint8_t elem_size(wet_ilvm *vm, uint32_t token) {
+    char nm[WET_NET_NAME_MAX];
+    if (!wet_netmeta_token_name(vm->buf, vm->len, token, nm, sizeof nm)) return 0;
+    if (!strcmp(nm, "System.Boolean") || !strcmp(nm, "System.Byte") || !strcmp(nm, "System.SByte"))
+        return 1;
+    if (!strcmp(nm, "System.Char") || !strcmp(nm, "System.Int16") || !strcmp(nm, "System.UInt16"))
+        return 2;
+    if (!strcmp(nm, "System.Int32") || !strcmp(nm, "System.UInt32") || !strcmp(nm, "System.Single"))
+        return 4;
+    if (!strcmp(nm, "System.Int64") || !strcmp(nm, "System.UInt64") || !strcmp(nm, "System.Double"))
+        return 8;
+    if (!strcmp(nm, "System.IntPtr") || !strcmp(nm, "System.UIntPtr")) return 8;
+    /* Everything that is not a primitive is stored as a reference cell, so a byte count over it
+     * divides by the pointer size. A struct element is NOT covered by that -- it is not a
+     * reference -- and must answer 0 so the copy is refused rather than mis-scaled. */
+    {
+        uint8_t ek = elem_kind(vm, token);
+        return ek == ILV_REF ? 8 : 0;
+    }
+}
+
 static uint8_t elem_kind(wet_ilvm *vm, uint32_t token) {
     char nm[WET_NET_NAME_MAX];
     if (!wet_netmeta_token_name(vm->buf, vm->len, token, nm, sizeof nm)) return ILV_REF;
@@ -4834,6 +5012,48 @@ static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_i
                     case 0x5D: push_r8(&f, x - y * (double)(int64_t)(x / y)); break;
                     default: fail(vm, "unsupported floating-point operator"); ok = 0; break;
                     }
+                } else if ((op == 0x58 || op == 0x59) && (a.kind == ILV_ADDR || b.kind == ILV_ADDR)) {
+                    /* Pointer arithmetic is in BYTES, and this runtime's pointer is a cell
+                     * address: `ldelema char[]` then `conv.u` then `+ startIndex * 2` is how
+                     * StringBuilder addresses its chunks. The element size comes from the array
+                     * the pointer is inside -- recorded at newarr -- and a delta that is not a
+                     * whole number of elements is refused, because scaling it approximately would
+                     * copy the wrong characters and still print something. */
+                    wet_ilv addr = (a.kind == ILV_ADDR) ? a : b;
+                    int64_t delta = (a.kind == ILV_ADDR) ? as_i(&b) : as_i(&a);
+                    if (op == 0x59 && a.kind != ILV_ADDR) {
+                        char why4[192];
+                        snprintf(why4, sizeof why4,
+                                 "subtraction of a managed pointer from an integer (row %u il_%04X)",
+                                 (unsigned)row, (unsigned)pc);
+                        fail(vm, why4);
+                        ok = 0;
+                        break;
+                    }
+                    if (op == 0x59) delta = -delta;
+                    int64_t idx2 = 0;
+                    wobj *arr2 = array_holding(vm, rt, &addr, &idx2);
+                    int esz2 = arr2 ? (arr2->kind == WOBJ_STR ? 2 : arr2->esz) : 0;
+                    if (!esz2) {
+                        fail(vm, "arithmetic on a managed pointer that is not inside an array whose "
+                                 "element size this runtime knows");
+                        ok = 0;
+                        break;
+                    }
+                    if (delta % esz2) {
+                        char why3[192];
+                        snprintf(why3, sizeof why3,
+                                 "arithmetic on a managed pointer moved %lld bytes, which is not a "
+                                 "whole number of %d-byte elements",
+                                 (long long)delta, esz2);
+                        fail(vm, why3);
+                        ok = 0;
+                        break;
+                    }
+                    f.st[f.sp].kind = ILV_ADDR;
+                    f.st[f.sp].i = addr.i + (delta / esz2) * (int64_t)sizeof(wet_ilv);
+                    f.st[f.sp].d = 0;
+                    f.sp++;
                 } else {
                     int wide = (a.kind == ILV_I8 || b.kind == ILV_I8);
                     int64_t x = as_i(&a), y = as_i(&b);
@@ -4904,6 +5124,60 @@ static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_i
             case 0x6D: case 0x6E: case 0xD1: case 0xD2: case 0xD3: case 0xE0: {
                 NEED(1);
                 wet_ilv a = f.st[--f.sp];
+                /* conv.u / conv.i / conv.i8 on a REFERENCE to an array is what `fixed (char* p =
+                 * buf)` compiles to, and the pointer it makes is to the FIRST ELEMENT, not to the
+                 * object: StringBuilder.ToString takes exactly that pointer and then adds
+                 * `startIndex * 2`. Answering with the object's own address put every such
+                 * pointer outside the array's cells, so Buffer.Memmove could not find the
+                 * destination -- the copy was refused for a pointer that was one conversion away
+                 * from valid. A reference to something that is not an array keeps its integer
+                 * value (untruncated: push_i4 cut a 64-bit pointer in half). */
+                if (a.kind == ILV_REF &&
+                    (op == 0x69 || op == 0x6A || op == 0x6E || op == 0xD1 || op == 0xD3 ||
+                     op == 0xE0)) {
+                    wobj *r = obj_of(&a);
+                    if (r && r->kind == WOBJ_STR) {
+                        /* mscorlib does not point AT a string's characters: it converts the
+                         * string reference and then adds RuntimeHelpers.OffsetToStringData, which
+                         * is 12 in this mscorlib -- the byte distance from the object to its
+                         * first char. That is an object-LAYOUT offset, and this runtime's objects
+                         * are wet_ilv cells with no such header, so answering with the data
+                         * pointer would put every subsequent offset 6 characters out. Refused by
+                         * name instead: a StringBuilder.ToString that copies the wrong half of
+                         * the buffer prints something plausible. */
+                        fail(vm, "conv.u of a string reference: mscorlib reaches a string's "
+                                 "characters through RuntimeHelpers.OffsetToStringData (an "
+                                 "object-layout offset this runtime does not model)");
+                        ok = 0;
+                        break;
+                    }
+                    if (r && r->kind == WOBJ_ARR && r->n > 0) {
+                        f.st[f.sp].kind = ILV_ADDR;
+                        f.st[f.sp].i = (int64_t)(intptr_t)&r->v[0];
+                        f.st[f.sp].d = 0;
+                        f.sp++;
+                        break;
+                    }
+                    f.st[f.sp].kind = ILV_I8;
+                    f.st[f.sp].i = a.i;
+                    f.st[f.sp].d = 0;
+                    f.sp++;
+                    break;
+                }
+                /* A MANAGED POINTER SURVIVES conv.i / conv.u / conv.i8 / conv.u8. The CLI says
+                 * so, and it matters here: push_i4 truncated a 64-bit cell address to 32 bits, so
+                 * `conv.u` on `ldelema char[]` produced an integer that pointed nowhere, and the
+                 * byte arithmetic StringBuilder does on it (`+ startIndex * 2`) was built on a
+                 * value that had already lost its identity. */
+                if (a.kind == ILV_ADDR &&
+                    (op == 0x69 || op == 0x6A || op == 0x6E || op == 0xD1 || op == 0xD3 ||
+                     op == 0xE0)) {
+                    f.st[f.sp].kind = ILV_ADDR;
+                    f.st[f.sp].i = a.i;
+                    f.st[f.sp].d = 0;
+                    f.sp++;
+                    break;
+                }
                 if (is_real(&a)) {
                     switch (op) {
                     case 0x69: push_i4(&f, (int64_t)(int32_t)(int64_t)a.d); break;   /* conv.i4 */
@@ -5976,7 +6250,9 @@ static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_i
                 if (len < 0) { fail(vm, "newarr with a negative length"); ok = 0; break; }
                 if (len > 1000000) { fail(vm, "newarr with an implausible length"); ok = 0; break; }
                 uint8_t ek = elem_kind(vm, in.token);
+                uint8_t esz = elem_size(vm, in.token);
                 wobj *arr = obj_new(vm, rt, WOBJ_ARR, 0, (int32_t)len, ek);
+                if (arr) arr->esz = esz;
                 if (!arr) { fail(vm, "out of memory"); ok = 0; break; }
                 for (int64_t i = 0; i < len; i++) {
                     arr->v[i].kind = (ek == ILV_REF) ? ILV_REF : (wet_ilv_kind)ek;

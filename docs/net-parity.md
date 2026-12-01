@@ -1184,3 +1184,43 @@ reused. Forgetting the entry when the buffer is freed closes that too.
 
 Measured after the change: probes **98 agree / 0 differ / 0 known / 0 missing**; corpus
 **15 programs -> 13 same, 0 differ, 2 refused** -- the same two refusals, for the same reasons.
+
+### addendum: a pointer is a cell address, and mscorlib does arithmetic in bytes
+
+`sb.cs` refused at `System.Buffer.__Memmove` (row 2656, rva 0x0) for two sessions. Following the
+call in shows a chain worth recording: `StringBuilder.ToString` -> `wstrcpy` (1270) -> `Memcpy`
+(2653) -> `Memmove` (2654) -> `__Memmove`. Three things were wrong before the copy could even be
+described, and each is now fixed:
+
+**`conv.u` truncated a pointer to 32 bits.** A managed pointer here is the address of the cell that
+holds the value, and `push_i4` cut it in half on the way through `conv.u`. A managed pointer now
+survives `conv.i/conv.u/conv.i8/conv.u8/conv.i2`, as the CLI says it should.
+
+**`conv.u` of an ARRAY reference answered with the object, not its first element.** `fixed (char* p
+= buf)` compiles to exactly that conversion, and the pointer it yields is `&buf[0]`; answering with
+the object's address put every later offset outside the array's cells, so `Buffer.Memmove` could
+not find the destination at all. It yields `&v[0]` now.
+
+**Pointer arithmetic is in BYTES; this runtime's pointer is a CELL index.** So `add`/`sub` on a
+managed pointer now converts the byte delta through the element size recorded at `newarr`
+(`wobj.esz`) -- and refuses a delta that is not a whole number of elements. Before this, `+ 12`
+was added as twelve cells.
+
+With those three, the copy itself can be exact: `Buffer.Memmove`/`__Memmove` are intrinsics that
+resolve both addresses to (array, element index) in ANY of the VM's heaps -- the destination of
+`StringBuilder.ToString` is a string built by the PROGRAM's image and addressed by mscorlib's IL,
+so searching only the current heap found the source and missed the destination -- then `memmove`
+the cells.
+
+`sb.cs` still refuses, one level down and for a reason that is now precise: mscorlib does not
+point AT a string's characters. It converts the string reference and adds
+`RuntimeHelpers.OffsetToStringData`, which is **12** in this mscorlib (`#method 23952` is
+`ldc.i4.s 12 / ret`), the byte distance from the object to its first char. That is an
+object-LAYOUT offset; this runtime's objects are `wet_ilv` cells with no such header, and
+answering with the data pointer instead puts every offset six characters out -- a StringBuilder
+that copies the wrong half of its buffer still prints something plausible. So the conversion is
+refused by name. Modelling it needs either a byte-addressed object layout or a header-offset
+table per image; that is the next real piece of work, not a tweak.
+
+Measured: probes **98 agree / 0 differ**, unit tests **50 pass / 0 fail**, corpus **15 -> 13 same,
+0 differ, 2 refused** (`queue.cs` culture, `sb.cs` object-layout offsets).
