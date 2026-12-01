@@ -2480,6 +2480,21 @@ static int box_enum_row(wet_ilvm *vm, const wobj *o, uint32_t *trow) {
 /* Enum.CompareTo(object): the underlying values' order when the argument is the same enum type,
  * greater-than-null when it is null, and ArgumentException otherwise -- Enum's own IL forwards to
  * InternalCompareTo, a native call with no body to run. */
+/* Environment.CurrentManagedThreadId. mscorlib reaches it through
+ * Thread.CurrentThread -> GetCurrentThreadNative, an InternalCall with no IL. A managed thread id
+ * is a per-thread counter the runtime hands out on first use: measured on this machine the main
+ * thread is 1 and the next thread created is 3. This runtime runs ONE thread, so 1 is not a
+ * stand-in for "some id" -- it is the id that thread has, and the only use the value has in a
+ * single-threaded program is the equality test an iterator's state machine performs when an
+ * enumerator is reused (it must run on the thread that created it, which it always does here). */
+static int i_cur_thread_id(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)vm; (void)rt; (void)a; (void)n;
+    out->kind = ILV_I4;
+    out->i = 1;
+    out->d = 0;
+    return 1;
+}
+
 static int i_enum_compareto(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     if (n < 2) { fail(vm, "Enum.CompareTo without an argument"); return 0; }
     wobj *o = obj_of(&a[0]);
@@ -3016,6 +3031,7 @@ static const wet_intrin g_intrin[] = {
     {"System.Array", "GetLength", 1, 1, i_arr_getlength, 0},
     {"System.Array", "get_Length", 0, 1, i_arr_length, 0},
     {"System.String", "FastAllocateString", 1, 0, i_str_fastalloc, 0},
+    {"System.Environment", "get_CurrentManagedThreadId", 0, 0, i_cur_thread_id, 1},
     {"System.Enum", "ToString", 0, 1, i_enum_tostring, 1},
     {"System.Enum", "CompareTo", 1, 1, i_enum_compareto, 1},
     {"System.Enum", "ToString", 1, 1, i_enum_tostring_fmt, 1},
@@ -3856,6 +3872,7 @@ static void gen_pop(wet_ilvm *vm) {
 
 typedef struct {
     uint32_t row;                    /* MethodDef row, 0 when only a name is known */
+    uint32_t ctok;                   /* the CALL SITE's own metadata token (0x0A MemberRef etc.) */
     uint32_t owner;                  /* declaring TypeDef row, 0 when external */
     int      img;                    /* image the target row belongs to */
     int      intrin;                 /* 1 = a runtime-provided no-op (see below) */
@@ -3922,6 +3939,7 @@ static int sig_same(const wet_sig_method *a, const wet_sig_method *b) {
 static int resolve_call(wet_ilvm *vm, wet_rt *rt, uint32_t token, call_t *out) {
     uint32_t table = (token >> 24) & 0xFF, row = token & 0x00FFFFFFu;
     memset(out, 0, sizeof *out);
+    out->ctok = token;
     /* A token is only meaningful inside the image it came from, so the default target image is
      * the current one -- not 0. Without this a MethodDef call inside mscorlib ran its row
      * number against the caller's image and reported "method row not found". */
@@ -4411,6 +4429,39 @@ static int dispatch_once(wet_ilvm *vm, wet_rt *rt, const call_t *c, uint32_t rty
             *row = ms[k].row;
             return 1;
         }
+        /* An EXPLICIT interface implementation is private and its metadata name is MANGLED:
+         * `System.Collections.Generic.IEnumerable<System.Int32>.GetEnumerator`. The CLR reaches it
+         * through MethodImpl; Roslyn's iterator state machines carry no MethodImpl row at all,
+         * only that name. So a method whose name ends in `.` + the asked name, with the SAME
+         * signature, is the row the call means -- and the return type is what tells
+         * `IEnumerable<int>.GetEnumerator` from `IEnumerable.GetEnumerator`. */
+        for (int loose = 0; loose < 2; loose++)
+        for (int k = 0; k < nm; k++) {
+            size_t nl2 = strlen(ms[k].name), cl2 = strlen(c->name);
+            if (nl2 <= cl2 + 1 || ms[k].name[nl2 - cl2 - 1] != '.') continue;
+            if (strcmp(ms[k].name + nl2 - cl2, c->name)) continue;
+            const uint8_t *blob = NULL;
+            size_t blen = 0;
+            wet_sig_method sg;
+            if (!wet_netmeta_blob(vm->buf, vm->len, ms[k].sig_idx, &blob, &blen) ||
+                !wet_sig_parse_method(blob, blen, &sg)) continue;
+            /* Exact first; then the relaxation the primary pass already uses, because an
+             * implementation of `IEnumerator<int>.get_Current` spells its result `!0` where the
+             * call site spells it `int32`. */
+            if (!sig_same(&sg, &c->sig)) {
+                if (!loose || sg.nparams != c->sig.nparams) continue;
+                if (!sig_generic_ok(&sg, &c->sig)) continue;
+            }
+            if (!ms[k].rva) {
+                fail(vm, "dispatch found the explicit interface implementation but it has no IL "
+                         "body (abstract or native)");
+                return 0;
+            }
+            if (trace)
+                fprintf(stderr, "[dispatch]   explicit '%s' row=%u\n", ms[k].name, ms[k].row);
+            *row = ms[k].row;
+            return 1;
+        }
         last = t;
         t = rt->ext[t];
     }
@@ -4475,6 +4526,19 @@ static int dispatch_method(wet_ilvm *vm, wet_rt *rt, const call_t *c, uint32_t r
     if (getenv("WET_TRACE"))
         fprintf(stderr, "[dispatch] miss name=%s arity=%d row=%u rtype=%u\n",
                 c->name, (int)c->sig.nparams, c->row, rtype);
+    /* An EXPLICIT interface implementation (`IEnumerable<int>.GetEnumerator`) is private with a
+     * dotted name, so neither name lookup can see it. The MethodImpl table names the body
+     * outright -- and it is keyed on the CALL SITE's declaration token, which for `foreach` is the
+     * MemberRef in THIS image, not the MethodDef row the interface method resolved to in
+     * mscorlib. Trying only the resolved row asked the wrong image for the wrong row. */
+    if ((c->ctok >> 24) == 0x0Au) {
+        uint32_t body2 = 0;
+        if (wet_netmeta_methodimpl_body(vm->buf, vm->len, rtype, c->ctok, &body2) && body2) {
+            *row = body2 & 0x00FFFFFFu;
+            if (img) *img = vm->cur;
+            return 1;
+        }
+    }
     if (c->row) {
         uint32_t body = 0;
         wet_netmeta md;

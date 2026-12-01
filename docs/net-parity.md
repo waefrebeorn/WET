@@ -1289,3 +1289,28 @@ fail**, **wet_ilvm 50 pass / 0 fail**, and the program corpus **19 programs: 15 
 refused** (`formatting.cs` specifiers, `iterators.cs` thread InternalCall, `queue.cs` culture,
 `sb.cs` object-layout offsets) -- up from 13 same and 6 refused. `enums.cs` and `nullable.cs` now
 agree line for line.
+
+## Addendum: the mangled interface name and the one thread a single-threaded runtime has
+
+`iterators.cs` asked for two things.
+
+**`Environment.CurrentManagedThreadId` is a native call**, reached through
+`Thread.CurrentThread` -> `GetCurrentThreadNative` (InternalCall, no IL). A managed thread id is a
+counter the runtime hands out on first use: measured here the main thread is 1 and the next thread
+created is 3. This runtime runs one thread, so 1 is not a placeholder for "some id" -- it is the id
+that thread has, and the only thing a single-threaded program does with it is the equality test an
+iterator's state machine performs on `_initialThreadId`, which is always true here.
+
+**An explicit interface implementation has a MANGLED name and no MethodImpl row.** Roslyn's
+iterator type declares `System.Collections.Generic.IEnumerable<System.Int32>.GetEnumerator` and
+`System.Collections.Generic.IEnumerator<System.Int32>.get_Current`, private and dotted; a lookup by
+plain name and arity finds nothing, and the MethodImpl table -- the CLR's own mapping -- is empty in
+that image. So dispatch, after the exact-name pass, accepts a method whose name ENDS in
+`.` + the asked name with the same signature. The signature is what discriminates: the return type
+`IEnumerable<int>` vs `IEnumerable` separates the two `GetEnumerator`s, and the same relaxation the
+primary pass already uses (`!0` in the declaration against `int32` at the call site) separates
+`IEnumerator<int>.get_Current` from `IEnumerator.get_Current`.
+
+Measured: probes **98 agree / 0 differ**, unit tests unchanged (wet_ilvm 50, wet_netmeta 41), corpus
+**19 programs: 16 same, 0 differ, 3 refused** (`formatting.cs` specifiers, `queue.cs` culture,
+`sb.cs` object-layout offsets).
