@@ -85,6 +85,11 @@ build/test_wet_ilvm$(EXE): hosted/wet_ilvm_test.c wet_ilvm.c wet_cil.c wet_sig.c
 # Not a gate on its own -- test_wet_ilvm asserts its values -- but `make fixture` builds it.
 fixture: build/objmodel.dll
 build/objmodel.dll: hosted/fixtures/objmodel.cs | build
+	@if [ ! -f "$(CSC)" ]; then \
+	  echo "note: $(CSC) not found -- the object-model fixture cannot be built;"; \
+	  echo "      test_wet_ilvm will report it as a missing gate (docs/net-parity.md)."; \
+	  exit 1; \
+	fi
 	cd hosted/fixtures && "$(CSC)" -nologo -t:library -optimize+ -out:../../build/objmodel.dll objmodel.cs
 
 # Not a gate: the honest coverage measurement. Reports how many method bodies in a real
