@@ -1536,10 +1536,67 @@ perfect name through `type_name_of_token`. One decoder, one place to read the fo
 and `_emptyArray` are static and take no slot, which is why reading field-list order put `_items`
 at 1 and found a null. A type that is not a List<T> still refuses by name.
 
-Two gaps are now named rather than hidden: `decimal` (`.NET Framework` implements + - * / as
-internal calls, so `op_Addition` has no body to run) and culture-sensitive string comparison
-(`String.Compare` reaches CompareInfo through `Thread.CurrentThread`, which this runtime has no model
-of). Both are in the corpus as refusals, which is where work comes from.
+Two gaps were named rather than hidden at that point: `decimal` (`.NET Framework` implements + - * /
+as internal calls, so `op_Addition` has no body to run -- closed in the next addendum) and
+culture-sensitive string comparison (`String.Compare` reaches CompareInfo through
+`Thread.CurrentThread`, which this runtime has no model of -- still open).
 
 Measured: corpus **29 programs: 28 same, 0 differ, 1 refused** (`decimal.cs`), probes **98/98**, all
 nine unit suites 0 failed.
+
+## Decimal: arithmetic that was never IL, and the call a signature cannot name
+
+`decimal.cs` refused at `op_Addition`. The refusal was honest and the diagnosis behind it was wrong:
+`ildump "#method" 3448` shows `op_Addition` with a real body at `rva=0x2898D`, so the method existed
+and had IL. What it does is `ldarg.0 / ldarg.1 / ldc.i4.0 / call 0x06000D22` -- and row 3362 is
+`FCallAddSub`, which has `rva=0x0`. Fourteen of the type's methods are like that, and they are the
+whole of its arithmetic:
+
+- `FCallAddSub(ref decimal, ref decimal, int sign)` -- sign `0` adds, `0x80` (`DECIMAL_NEG`) subtracts
+- `FCallMultiply`, `FCallDivide`, `FCallRound`, `FCallTruncate`, `FCallFloor`, `FCallToInt32`
+- `FCallCompare`, and the `*Overflowed` variants, which are not reached by this corpus and still refuse
+
+So the type is modelled by its STATE, the same decision as `StringBuilder`: a 96-bit coefficient, a
+scale `0..28` and a sign in bit 31, with the coefficient kept exactly in `unsigned __int128`. What
+is worth writing down is where the exactness can be lost, because those are the places a wrong answer
+would hide:
+
+**A result that will not fit is scaled down by powers of ten, one digit at a time, rounding half to
+even.** Dropping digits in a single step and comparing the remainder to half is only correct if the
+dropped tail is compared exactly; dropping one digit per iteration and remembering whether any
+non-zero digit followed the first is the same decision with no wide intermediate. `1.0m / 3.0m`
+answering `0.3333333333333333333333333333` is 28 digits and a remainder that never reached half;
+`2.0m / 3.0m` answering `...67` is the same loop rounding up.
+
+**`newobj` had to learn to run an intrinsic constructor.** The five-argument
+`Decimal(int lo, int mid, int hi, bool isNegative, byte scale)` has no IL, and `Decimal`'s own cctor
+builds `MaxValue` and `MinValue` with it -- so without this, the type's static constructor could not
+even run. The newobj path now allocates the object exactly as it always did and hands the receiver
+plus the arguments to the intrinsic, which is what "this runtime implements the type" means.
+
+**A call site's signature cannot name a type in another image.** `op_Addition` refused with "has no
+body on the runtime type chain" while the trace showed the candidate at `row=3448 rva=166285` being
+found and then rejected: the site's parameter type is `valuetype ref#4` and the definition's is
+`valuetype System.Decimal`, because a `ref#N` is a row of *that image's* TypeRef table. Comparing
+that text is comparing two different numberings. The rule that closes it is narrow on purpose: when
+the whole type chain declares exactly ONE method of this name and arity, that method is the call --
+there is nothing else it could mean. Two same-arity overloads still refuse, which is where an
+overload choice belongs (`Round` is why the public wrappers below exist as intrinsics rather than as
+a looser comparison).
+
+**The public methods are answered by name, and copy the receiver first.** `Round(d, 2)` and `Round(d)`
+are both named `Round`, and their IL forwards to `FCallRound`; registering the name is the same
+decision one step earlier. The copy matters: `decimal.Round(x, 2)` passes `x` by value, and mutating
+the object the argument refers to would change the caller's variable -- an answer that looks right
+and quietly is not.
+
+`ToString` honours `G` (the digits as they stand), `F<k>` (exactly k decimals, half to even),
+`N<k>` (with the culture's group separator) and `C<k>` (the currency symbol from `wet_culture`),
+and `Parse` is digits, an optional sign, the culture's separator and an optional exponent, with a
+scale above 28 answered as an `OverflowException` rather than a guess.
+
+Measured: corpus **29 programs: 29 same, 0 differ, 0 refused**; probes **98/98**; all nine unit
+suites 0 failed. `decimal.cs` is 17 lines covering `+ - * /`, `Round` to 2 and 3 places, `F3`,
+`Parse`, `MaxValue`, `MinValue`, `== 0m`, `>`, `(int)` of a value with a fraction, `Negate`,
+`Truncate`, the 28-digit quotient, `GetBits(a)[3]` and `Remainder` -- identical to the desktop CLR
+byte for byte.

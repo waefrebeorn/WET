@@ -2490,6 +2490,867 @@ static int fmt_prim(wet_ilvm *vm, wet_rt *rt, int pri, wet_ilv v, wet_ilv *out) 
 
 
 
+
+static void wet_culture_from_host(wet_culture *c);
+static int dec_pub_copy(wet_ilvm *vm, wet_rt *rt, wet_ilv src, wet_ilv *out);
+static int write_object_tostring(wet_ilvm *vm, wet_rt *rt, wet_ilv v);
+
+/* "System.Decimal" -> the row and image of that TypeDef, trying each dot as the namespace
+ * boundary (nested types are found the same way). Used where a MemberRef's parent could not give
+ * the owner -- an intrinsic constructor reached through a TypeRef in another image. */
+static int type_row_by_fullname(wet_ilvm *vm, const char *full, uint32_t *row, int *img) {
+    for (const char *p2 = full; *p2; p2++) {
+        if (*p2 != '.') continue;
+        char ns[WET_NET_NAME_MAX], nm[WET_NET_NAME_MAX];
+        size_t nl = (size_t)(p2 - full);
+        if (nl == 0 || nl >= sizeof ns) continue;
+        memcpy(ns, full, nl);
+        ns[nl] = 0;
+        snprintf(nm, sizeof nm, "%s", p2 + 1);
+        if (type_row_of_name(vm, ns, nm, row, img, NULL, 0)) return 1;
+    }
+    return 0;
+}
+
+/* ---- System.Decimal ----------------------------------------------------------------
+ * A decimal is a 96-bit unsigned coefficient, a scale 0..28, and a sign in bit 31. .NET
+ * Framework implements its arithmetic in native code -- op_Addition is IL that calls
+ * FCallAddSub, which has no body -- so those calls are intrinsics here. The coefficient is held
+ * exactly in unsigned __int128, and a result that will not fit 96 bits at scale 28 is scaled down
+ * by powers of ten with ROUND HALF TO EVEN, the CLI's default rounding.
+ */
+typedef struct { unsigned __int128 mag; int neg, scale; } wetdec;
+
+#define WETDEC_MAX ((((unsigned __int128)1) << 96) - 1)
+#define WETDEC_SIGN 0x80000000u
+#define WETDEC_SCALE_MAX 28
+
+static unsigned __int128 wetdec_pow10(int k) {
+    unsigned __int128 v = 1;
+    while (k-- > 0) v *= 10;
+    return v;
+}
+
+/* The four slots of a Decimal object, in the declaration order of the type's own fields:
+ * flags, hi, lo, mid. A `ref decimal` arrives as a managed pointer to the cell holding it. */
+static int wetdec_read(wet_ilv v, wetdec *d, wobj **pobj) {
+    wobj *o = NULL;
+    if (v.kind == ILV_ADDR) {
+        wet_ilv *c = cell_of(&v);
+        if (c) o = obj_of(c);
+    } else {
+        o = obj_of(&v);
+    }
+    if (!o) return 0;
+    while (o->kind == WOBJ_BOX && o->n > 0 && o->v[0].kind == ILV_REF) o = obj_of(&o->v[0]);
+    if (!o || (o->kind != WOBJ_OBJ && o->kind != WOBJ_VAL) || o->n < 4) return 0;
+    uint32_t flags = (uint32_t)o->v[0].i;
+    uint32_t hi = (uint32_t)o->v[1].i, lo = (uint32_t)o->v[2].i, mid = (uint32_t)o->v[3].i;
+    d->mag = ((unsigned __int128)hi << 64) | ((unsigned __int128)mid << 32) | lo;
+    d->neg = (flags & WETDEC_SIGN) ? 1 : 0;
+    d->scale = (int)((flags >> 16) & 0xFF);
+    if (d->scale > WETDEC_SCALE_MAX) return 0;
+    if (d->mag == 0) d->neg = 0;                 /* there is no negative zero */
+    if (pobj) *pobj = o;
+    return 1;
+}
+
+static void wetdec_store(wobj *o, wetdec d) {
+    uint32_t flags = (uint32_t)((d.scale & 0xFF) << 16) | (d.neg ? WETDEC_SIGN : 0);
+    o->v[0].kind = ILV_I4; o->v[0].i = (int32_t)flags;  o->v[0].d = 0;
+    o->v[1].kind = ILV_I4; o->v[1].i = (int32_t)(uint32_t)(d.mag >> 64); o->v[1].d = 0;
+    o->v[2].kind = ILV_I4; o->v[2].i = (int32_t)(uint32_t)d.mag;          o->v[2].d = 0;
+    o->v[3].kind = ILV_I4; o->v[3].i = (int32_t)(uint32_t)(d.mag >> 32);  o->v[3].d = 0;
+}
+
+/* Drop `drop` digits from the coefficient, rounding half to even on the digits that leave.
+ * Returns 0 when the value cannot be brought into range (overflow). */
+static int wetdec_shrink(wetdec *d, int drop) {
+    if (drop <= 0) return 1;
+    unsigned __int128 m = d->mag, p = wetdec_pow10(drop);
+    unsigned __int128 q = m / p, r = m % p;
+    int up = 0;
+    if (r) {
+        unsigned __int128 half = p / 2;
+        if (r > half) up = 1;
+        else if (r == half) up = (int)(q & 1);          /* a tie goes to even */
+    }
+    if (up) q++;
+    if (q > WETDEC_MAX) return 0;
+    d->mag = q;
+    d->scale -= drop;
+    if (d->mag == 0) d->neg = 0;
+    return 1;
+}
+
+/* Bring a result back into range. */
+static int wetdec_fit(wetdec *d) {
+    while (d->scale > WETDEC_SCALE_MAX || d->mag > WETDEC_MAX) {
+        if (d->scale == 0) return 0;
+        int drop = d->scale - WETDEC_SCALE_MAX;
+        if (drop < 1) drop = 1;
+        /* big enough that dividing once is not enough: keep dropping until it fits */
+        unsigned __int128 p = wetdec_pow10(drop);
+        if (d->mag > WETDEC_MAX) {
+            while (drop < d->scale && d->mag / wetdec_pow10(drop) > WETDEC_MAX) drop++;
+        }
+        if (drop > d->scale) drop = d->scale;
+        if (!wetdec_shrink(d, drop)) return 0;
+    }
+    return 1;
+}
+
+/* |a| * 10^k, refusing an overflow rather than wrapping. */
+static int wetdec_scale_up(wetdec *d, int k) {
+    while (k-- > 0) {
+        if (d->mag > WETDEC_MAX / 10) return 0;
+        d->mag *= 10;
+        d->scale++;
+    }
+    return 1;
+}
+
+static int wetdec_add(wetdec a, wetdec b, wetdec *r) {
+    int scale = a.scale > b.scale ? a.scale : b.scale;
+    if (!wetdec_scale_up(&a, scale - a.scale)) return 0;
+    if (!wetdec_scale_up(&b, scale - b.scale)) return 0;
+    r->scale = scale;
+    if (a.neg == b.neg) {
+        r->mag = a.mag + b.mag;
+        r->neg = a.neg;
+        if (r->mag > WETDEC_MAX) {
+            /* the sum overflowed: drop a digit, which is what the CLR does before it gives up */
+            a.scale = b.scale = scale;
+            if (!wetdec_shrink(r, 1) && r->mag > WETDEC_MAX) return 0;
+            if (r->mag > WETDEC_MAX) return 0;
+        }
+    } else if (a.mag >= b.mag) {
+        r->mag = a.mag - b.mag;
+        r->neg = a.neg;
+    } else {
+        r->mag = b.mag - a.mag;
+        r->neg = b.neg;
+    }
+    if (r->mag == 0) r->neg = 0;
+    return wetdec_fit(r);
+}
+
+/* 96x96 -> 192 bits, in 32-bit limbs. */
+/* Divide `n` 32-bit limbs by ten in place, answering the digit that left. */
+static uint32_t wetdec_div10(uint32_t *L, int n) {
+    unsigned __int128 rem = 0;
+    for (int i = n - 1; i >= 0; i--) {
+        unsigned __int128 cur = (rem << 32) | L[i];
+        L[i] = (uint32_t)(cur / 10);
+        rem = cur % 10;
+    }
+    return (uint32_t)rem;
+}
+
+static void wetdec_mul96(unsigned __int128 a, unsigned __int128 b, uint32_t *r, int *top) {
+    uint32_t A[3], B[3];
+    for (int i = 0; i < 3; i++) { A[i] = (uint32_t)(a >> (32 * i)); B[i] = (uint32_t)(b >> (32 * i)); }
+    uint64_t acc[6] = { 0, 0, 0, 0, 0, 0 };
+    for (int i = 0; i < 3; i++) {
+        uint64_t carry = 0;
+        for (int j = 0; j < 3; j++) {
+            uint64_t t = (uint64_t)A[i] * B[j] + acc[i + j] + carry;
+            acc[i + j] = t & 0xFFFFFFFFu;
+            carry = t >> 32;
+        }
+        int k = i + 3;
+        while (carry && k < 6) {
+            uint64_t t = acc[k] + carry;
+            acc[k] = t & 0xFFFFFFFFu;
+            carry = t >> 32;
+            k++;
+        }
+    }
+    *top = 5;
+    for (int i = 0; i < 6; i++) r[i] = (uint32_t)acc[i];
+    while (*top > 0 && r[*top] == 0) (*top)--;
+}
+
+/* Bring a 6-limb value up to limb 2 and a scale down to 28, dropping digits one at a time so the
+ * FIRST dropped digit decides the rounding and a tie goes to even. */
+static int wetdec_reduce(uint32_t *L, int *top, int *scale, wetdec *out) {
+    int first = -1, sticky = 0;
+    while (*top > 2 || *scale > WETDEC_SCALE_MAX) {
+        if (*scale == 0) return 0;
+        int dg = (int)wetdec_div10(L, 6);
+        (*scale)--;
+        while (*top > 0 && L[*top] == 0) (*top)--;
+        if (first < 0) first = dg;
+        else if (dg) sticky = 1;
+    }
+    out->mag = ((unsigned __int128)L[2] << 64) | ((unsigned __int128)L[1] << 32) | L[0];
+    out->scale = *scale;
+    int up = 0;
+    if (first > 5 || (first == 5 && sticky)) up = 1;
+    else if (first == 5 && !sticky) up = (int)(out->mag & 1);
+    if (up) {
+        if (out->mag >= WETDEC_MAX) return 0;
+        out->mag++;
+    }
+    return 1;
+}
+
+static int wetdec_mul(wetdec a, wetdec b, wetdec *r) {
+    uint32_t L[6];
+    int top = 0;
+    wetdec_mul96(a.mag, b.mag, L, &top);
+    int scale = a.scale + b.scale;
+    wetdec acc;
+    if (!wetdec_reduce(L, &top, &scale, &acc)) return 0;
+    *r = acc;
+    r->neg = a.neg ^ b.neg;
+    if (r->mag == 0) r->neg = 0;
+    return wetdec_fit(r);
+}
+
+/* Long division: 28 digits, then round the last one on what is left over. */
+static int wetdec_div(wetdec a, wetdec b, wetdec *r) {
+    if (b.mag == 0) return 0;
+    unsigned __int128 q = a.mag / b.mag, rem = a.mag % b.mag;
+    int scale = a.scale - b.scale;
+    while (scale < 0) {
+        if (q > WETDEC_MAX / 10) break;
+        q *= 10;
+        rem *= 10;
+        q += rem / b.mag;
+        rem %= b.mag;
+        scale++;
+    }
+    while (rem && scale < WETDEC_SCALE_MAX) {
+        if (q > WETDEC_MAX / 10) break;
+        q *= 10;
+        rem *= 10;
+        q += rem / b.mag;
+        rem %= b.mag;
+        scale++;
+    }
+    if (rem) {
+        /* round the last digit on whether twice the remainder reaches the divisor */
+        if (rem * 2 >= b.mag) {
+            if (q < WETDEC_MAX) q++;
+            else return 0;
+        }
+    }
+    r->mag = q;
+    r->scale = scale;
+    r->neg = a.neg ^ b.neg;
+    if (r->mag == 0) r->neg = 0;
+    return 1;
+}
+
+static int wetdec_cmp(wetdec a, wetdec b) {
+    int scale = a.scale > b.scale ? a.scale : b.scale;
+    unsigned __int128 am = a.mag, bm = b.mag;
+    int ok = scale - a.scale < 39 && scale - b.scale < 39;
+    if (ok) {
+        am *= wetdec_pow10(scale - a.scale);
+        bm *= wetdec_pow10(scale - b.scale);
+    }
+    int an = a.mag ? a.neg : 0, bn = b.mag ? b.neg : 0;
+    if (an != bn) return an ? -1 : 1;
+    if (am == bm) return 0;
+    int mag = am > bm ? 1 : -1;
+    return an ? -mag : mag;
+}
+
+/* Core of + and -: `sign` is 0 for add and 0x80 (DECIMAL_NEG) for subtract, exactly as the
+ * BCL's own op_Subtraction passes it. */
+/* An intrinsic has no frame to raise from, so it sets the exception the way raise_bcl does and
+ * answers 2: the call site unwinds with it, and a caller's catch block sees an ordinary exception. */
+static int wetdec_raise(wet_ilvm *vm, wet_rt *rt, const char *name, const char *msg) {
+    wobj *e = obj_new(vm, rt, WOBJ_OBJ, 0, 0, 0);
+    if (!e) { fail(vm, "out of memory while raising an exception"); return 0; }
+    e->type_row = 0;
+    e->img = 255;
+    set_exc_name(vm, name);
+    vm->exc_value = ref_of(e);
+    snprintf(vm->exc_msg, sizeof vm->exc_msg, "%s", msg);
+    return 2;
+}
+
+static int i_dec_addsub(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)rt; (void)out;
+    wetdec x, y;
+    wobj *px = NULL;
+    if (n < 3 || !wetdec_read(a[0], &x, &px) || !wetdec_read(a[1], &y, NULL)) {
+        fail(vm, "Decimal.FCallAddSub on something that is not a decimal");
+        return 0;
+    }
+    if ((as_i(&a[2]) & 0x80) != 0) y.neg = !y.neg;
+    wetdec r;
+    if (!wetdec_add(x, y, &r)) {
+        return wetdec_raise(vm, rt, "System.OverflowException",
+                            "Value was either too large or too small for a Decimal.");
+    }
+    wetdec_store(px, r);
+    return 1;
+}
+
+static int i_dec_compare(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)rt;
+    wetdec x, y;
+    if (n < 2 || !wetdec_read(a[0], &x, NULL) || !wetdec_read(a[1], &y, NULL)) {
+        fail(vm, "Decimal.FCallCompare on something that is not a decimal");
+        return 0;
+    }
+    out->kind = ILV_I4;
+    out->i = wetdec_cmp(x, y);
+    out->d = 0;
+    return 1;
+}
+
+static int i_dec_mul(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)rt; (void)out;
+    wetdec x, y;
+    wobj *px = NULL;
+    if (n < 2 || !wetdec_read(a[0], &x, &px) || !wetdec_read(a[1], &y, NULL)) {
+        fail(vm, "Decimal.FCallMultiply on something that is not a decimal");
+        return 0;
+    }
+    wetdec r;
+    if (!wetdec_mul(x, y, &r)) {
+        return wetdec_raise(vm, rt, "System.OverflowException",
+                            "Value was either too large or too small for a Decimal.");
+    }
+    wetdec_store(px, r);
+    return 1;
+}
+
+static int i_dec_div(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)rt; (void)out;
+    wetdec x, y;
+    wobj *px = NULL;
+    if (n < 2 || !wetdec_read(a[0], &x, &px) || !wetdec_read(a[1], &y, NULL)) {
+        fail(vm, "Decimal.FCallDivide on something that is not a decimal");
+        return 0;
+    }
+    if (y.mag == 0) {
+        return wetdec_raise(vm, rt, "System.DivideByZeroException", "Attempted to divide by zero.");
+    }
+    wetdec r;
+    if (!wetdec_div(x, y, &r)) {
+        return wetdec_raise(vm, rt, "System.OverflowException",
+                            "Value was either too large or too small for a Decimal.");
+    }
+    wetdec_store(px, r);
+    return 1;
+}
+
+/* Round to `decimals` places. Mode 0 (ToEven) is what Round(d), Round(d, n) and the C format use;
+ * mode 1 (AwayFromZero) is the overload that names it. */
+static int i_dec_round(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)rt; (void)out;
+    wetdec x;
+    wobj *px = NULL;
+    if (n < 2 || !wetdec_read(a[0], &x, &px)) {
+        fail(vm, "Decimal.FCallRound on something that is not a decimal");
+        return 0;
+    }
+    int dec = (int)as_i(&a[1]);
+    int mode = n >= 3 ? (int)as_i(&a[2]) : 0;
+    if (dec < 0) dec = 0;
+    if (dec > WETDEC_SCALE_MAX) dec = WETDEC_SCALE_MAX;
+    if (x.scale > dec) {
+        int drop = x.scale - dec;
+        unsigned __int128 p = wetdec_pow10(drop);
+        unsigned __int128 q = x.mag / p, r2 = x.mag % p;
+        int up = 0;
+        if (r2) {
+            unsigned __int128 half = p / 2;
+            if (mode == 1) up = (r2 >= half);
+            else if (r2 > half) up = 1;
+            else if (r2 == half) up = (int)(q & 1);
+        }
+        if (up) q++;
+        x.mag = q;
+        x.scale -= drop;
+        if (x.mag == 0) x.neg = 0;
+    }
+    wetdec_store(px, x);
+    return 1;
+}
+
+static int i_dec_truncate(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)rt; (void)out;
+    wetdec x;
+    wobj *px = NULL;
+    if (n < 1 || !wetdec_read(a[0], &x, &px)) {
+        fail(vm, "Decimal.FCallTruncate on something that is not a decimal");
+        return 0;
+    }
+    if (x.scale > 0) {
+        x.mag /= wetdec_pow10(x.scale);
+        x.scale = 0;
+        if (x.mag == 0) x.neg = 0;
+    }
+    wetdec_store(px, x);
+    return 1;
+}
+
+static int i_dec_floor(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)rt; (void)out;
+    wetdec x;
+    wobj *px = NULL;
+    if (n < 1 || !wetdec_read(a[0], &x, &px)) {
+        fail(vm, "Decimal.FCallFloor on something that is not a decimal");
+        return 0;
+    }
+    if (x.scale > 0) {
+        unsigned __int128 p = wetdec_pow10(x.scale);
+        unsigned __int128 q = x.mag / p, r2 = x.mag % p;
+        if (r2 && x.neg && q < WETDEC_MAX) q++;          /* floor goes away from zero */
+        x.mag = q;
+        x.scale = 0;
+    }
+    wetdec_store(px, x);
+    return 1;
+}
+
+static int i_dec_toint32(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)rt;
+    wetdec x;
+    if (n < 1 || !wetdec_read(a[0], &x, NULL)) {
+        fail(vm, "Decimal.FCallToInt32 on something that is not a decimal");
+        return 0;
+    }
+    unsigned __int128 m = x.mag / wetdec_pow10(x.scale);
+    if (m > (unsigned __int128)0x7FFFFFFF) {
+        return wetdec_raise(vm, rt, "System.OverflowException",
+                            "Value was either too large or too small for an Int32.");
+    }
+    out->kind = ILV_I4;
+    out->i = x.neg ? -(int64_t)m : (int64_t)m;
+    out->d = 0;
+    return 1;
+}
+
+static int i_dec_todouble(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)rt;
+    wetdec x;
+    if (n < 1 || !wetdec_read(a[0], &x, NULL)) {
+        fail(vm, "Decimal.ToDouble on something that is not a decimal");
+        return 0;
+    }
+    double v = (double)x.mag;
+    for (int i = 0; i < x.scale; i++) v /= 10.0;
+    if (x.neg) v = -v;
+    out->kind = ILV_R8;
+    out->d = v;
+    out->i = 0;
+    return 1;
+}
+
+/* `new decimal(int lo, int mid, int hi, bool isNegative, byte scale)`. */
+static int i_dec_ctor(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)rt; (void)out;
+    if (n < 6) { fail(vm, "Decimal.ctor with an argument count this runtime does not model"); return 0; }
+    wobj *o = NULL;
+    if (a[0].kind == ILV_ADDR) {
+        wet_ilv *c = cell_of(&a[0]);
+        if (c) o = obj_of(c);
+    } else {
+        o = obj_of(&a[0]);
+    }
+    if (!o || (o->kind != WOBJ_OBJ && o->kind != WOBJ_VAL) || o->n < 4) {
+        fail(vm, "Decimal.ctor on something that is not a decimal");
+        return 0;
+    }
+    wetdec d;
+    d.mag = ((unsigned __int128)(uint32_t)as_i(&a[3]) << 64) |
+            ((unsigned __int128)(uint32_t)as_i(&a[2]) << 32) |
+            (uint32_t)as_i(&a[1]);
+    d.neg = as_i(&a[4]) ? 1 : 0;
+    d.scale = (int)(as_i(&a[5]) & 0x7F);
+    if (d.scale > WETDEC_SCALE_MAX || d.mag > WETDEC_MAX) {
+        return wetdec_raise(vm, rt, "System.ArgumentException",
+                            "Decimal constructor arguments out of range.");
+    }
+    if (d.mag == 0) d.neg = 0;
+    wetdec_store(o, d);
+    return 1;
+}
+
+/* Decimal.ToString(): the coefficient with the decimal point `scale` digits from the right and the
+ * culture's separator. A format string selects how many digits survive:
+ *   null/""/"G"  the value as it stands (the scale is part of the value)
+ *   "F<k>"       exactly k decimals, rounded half to even
+ *   "N<k>"       the same with the culture's group separator
+ *   "C<k>"       the culture's currency symbol, `curdigits` decimals
+ */
+static int i_dec_tostring(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    wetdec x;
+    if (n < 1 || !wetdec_read(a[0], &x, NULL)) {
+        fail(vm, "Decimal.ToString on something that is not a decimal");
+        return 0;
+    }
+    if (!vm->cul.got) wet_culture_from_host(&vm->cul);
+    const char *dsep = vm->cul.dec[0] ? vm->cul.dec : ".";
+    char spec = 0;
+    int prec = -1;
+    if (n >= 2 && is_str(&a[1])) {
+        wobj *fs = obj_of(&a[1]);
+        if (fs && fs->n > 0) {
+            spec = (char)fs->v[0].i;
+            if (spec >= 'a' && spec <= 'z') spec = (char)(spec - 'a' + 'A');
+            if (fs->n > 1) prec = (int)fs->v[1].i - '0';
+        }
+    }
+    if (spec == 'C') {
+        if (prec < 0) prec = vm->cul.curdigits >= 0 ? vm->cul.curdigits : 2;
+        spec = 'N';
+        if (prec > 2) spec = 'N';
+    } else if (spec == 'F' || spec == 'N') {
+        if (prec < 0) prec = vm->cul.curdigits >= 0 ? vm->cul.curdigits : 2;
+    } else {
+        spec = 0;
+    }
+    if (spec && x.scale > prec) {
+        int drop = x.scale - prec;
+        unsigned __int128 p = wetdec_pow10(drop);
+        unsigned __int128 q = x.mag / p, r2 = x.mag % p;
+        if (r2) {
+            unsigned __int128 half = p / 2;
+            if (r2 > half || (r2 == half && (q & 1))) q++;
+        }
+        x.mag = q;
+        x.scale = prec;
+        if (x.mag == 0) x.neg = 0;
+    } else if (spec == 'F' || spec == 'N') {
+        while (x.scale < prec) { x.mag *= 10; x.scale++; }
+    }
+    char digits[40];
+    int nd = 0;
+    unsigned __int128 m = x.mag;
+    if (m == 0) digits[nd++] = '0';
+    while (m) { digits[nd++] = (char)('0' + (int)(m % 10)); m /= 10; }
+    char body[160];
+    int o = 0;
+    if (x.neg) body[o++] = '-';
+    int intlen2 = nd - x.scale;
+    int grouped = (spec == 'N');
+    const char *grp = vm->cul.grp[0] ? vm->cul.grp : ",";
+    int gl = (int)strlen(grp);
+    int gsz = vm->cul.ngroups > 0 ? vm->cul.groups[0] : 3;
+    if (gsz <= 0) gsz = 3;
+    int dsl = (int)strlen(dsep);
+    if (intlen2 <= 0) {
+        body[o++] = '0';
+        if (x.scale > 0) {
+            memcpy(body + o, dsep, (size_t)dsl);
+            o += dsl;
+            for (int k = -intlen2; k > 0; k--) body[o++] = '0';
+            for (int k = nd - 1; k >= 0; k--) body[o++] = digits[k];
+        }
+    } else {
+        for (int k = 0; k < intlen2; k++) {
+            body[o++] = digits[nd - 1 - k];
+            int left = intlen2 - k - 1;
+            if (grouped && left > 0 && left % gsz == 0) {
+                memcpy(body + o, grp, (size_t)gl);
+                o += gl;
+            }
+        }
+        if (x.scale > 0) {
+            memcpy(body + o, dsep, (size_t)dsl);
+            o += dsl;
+            for (int k = nd - intlen2 - 1; k >= 0; k--) body[o++] = digits[k];
+        }
+    }
+    body[o] = 0;
+    if (spec == 'N' && n >= 2 && is_str(&a[1])) {
+        wobj *fs = obj_of(&a[1]);
+        char c0 = (fs && fs->n > 0) ? (char)fs->v[0].i : 0;
+        if (c0 == 'C' || c0 == 'c') {
+            char withcur[160];
+            snprintf(withcur, sizeof withcur, "%s%s", vm->cul.cur[0] ? vm->cul.cur : "$", body);
+            if (x.neg) snprintf(withcur, sizeof withcur, "%s%s", body + 1, vm->cul.cur[0] ? vm->cul.cur : "$");
+            body[0] = 0;
+            snprintf(body, sizeof body, "%s", withcur);
+            o = (int)strlen(body);
+        }
+    }
+    int64_t u[160];
+    for (int i = 0; i < o; i++) u[i] = (unsigned char)body[i];
+    *out = mk_str(vm, rt, u, o);
+    return 1;
+}
+
+/* A fresh decimal value whose type row is the real System.Decimal, so a later box, cast or
+ * ToString can name it. A value built with row 0 would print as "no type row". */
+static int dec_make(wet_ilvm *vm, wet_rt *rt, wetdec d, wet_ilv *out) {
+    uint32_t row = 0;
+    int img = vm->cur;
+    if (!type_row_by_fullname(vm, "System.Decimal", &row, &img)) {
+        fail(vm, "Decimal: this image has no System.Decimal to name");
+        return 0;
+    }
+    wet_rt *r2 = rt;
+    if (img != vm->cur) {
+        wet_rt *rr = rt_for(vm, img);
+        if (!rr) { fail(vm, "Decimal: no metadata runtime for mscorlib"); return 0; }
+        r2 = rr;
+    }
+    wobj *o = obj_new(vm, r2, WOBJ_VAL, row, 4, 0);
+    if (!o) { fail(vm, "out of memory"); return 0; }
+    o->img = (uint8_t)img;
+    wetdec_store(o, d);
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_REF;
+    out->i = (int64_t)(intptr_t)o;
+    return 1;
+}
+
+/* Decimal.Parse: digits, an optional sign, the culture's decimal separator and an optional
+ * exponent. A scale above 28 or a coefficient above 96 bits is a FormatException, not a guess. */
+static int i_dec_parse(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    if (n < 1 || !is_str(&a[0])) { fail(vm, "Decimal.Parse without a string"); return 0; }
+    wobj *s2 = obj_of(&a[0]);
+    if (!s2) { fail(vm, "Decimal.Parse of null"); return 0; }
+    const char *dsep = vm->cul.dec[0] ? vm->cul.dec : ".";
+    size_t dl = strlen(dsep);
+    unsigned __int128 mag = 0;
+    int neg = 0, scale = 0, seen = 0, expn = 0, esign = 1;
+    size_t i = 0;
+    while (i < (size_t)s2->n) {
+        int ch = (int)s2->v[i].i;
+        if (ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n') { i++; continue; }
+        break;
+    }
+    if (i < (size_t)s2->n && ((int)s2->v[i].i == '-' || (int)s2->v[i].i == '+')) {
+        neg = (int)s2->v[i].i == '-';
+        i++;
+    }
+    int afterpoint = 0;
+    for (; i < (size_t)s2->n; i++) {
+        int ch = (int)s2->v[i].i;
+        if (ch >= '0' && ch <= '9') {
+            if (mag > (WETDEC_MAX - (unsigned)(ch - '0')) / 10) {
+                return wetdec_raise(vm, rt, "System.OverflowException",
+                                    "Value was either too large or too small for a Decimal.");
+            }
+            mag = mag * 10 + (unsigned)(ch - '0');
+            if (afterpoint) scale++;
+            seen = 1;
+        } else if (dl > 0 && ch == (int)(unsigned char)dsep[0] && !afterpoint) {
+            int same = 1;
+            for (size_t k = 1; k < dl; k++)
+                if (i + k >= (size_t)s2->n || (int)s2->v[i + k].i != (int)(unsigned char)dsep[k]) same = 0;
+            if (!same) break;
+            i += dl - 1;
+            afterpoint = 1;
+        } else if (ch == 'e' || ch == 'E') {
+            i++;
+            if (i < (size_t)s2->n && (int)s2->v[i].i == '-') { esign = -1; i++; }
+            else if (i < (size_t)s2->n && (int)s2->v[i].i == '+') i++;
+            for (; i < (size_t)s2->n && (int)s2->v[i].i >= '0' && (int)s2->v[i].i <= '9'; i++)
+                expn = expn * 10 + ((int)s2->v[i].i - '0');
+            break;
+        } else if (ch == ' ') {
+            continue;
+        } else {
+            break;
+        }
+    }
+    (void)seen;
+    if (expn) {
+        int e2 = expn * esign;
+        while (e2 > 0) { mag *= 10; scale--; e2--; }
+        while (e2 < 0) { if (scale > 0) { scale--; } else if (mag % 10 == 0) mag /= 10; else { mag /= 10; } e2++; }
+    }
+    wetdec d;
+    d.mag = mag;
+    d.scale = scale;
+    d.neg = neg;
+    if (d.mag == 0) d.neg = 0;
+    if (!wetdec_fit(&d)) {
+        return wetdec_raise(vm, rt, "System.OverflowException",
+                            "Value was either too large or too small for a Decimal.");
+    }
+    return dec_make(vm, rt, d, out);
+}
+
+/* Decimal.GetBits: { lo, mid, hi, flags } as an int[4]. */
+static int i_dec_getbits(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)n;
+    wetdec x;
+    if (!wetdec_read(a[0], &x, NULL)) { fail(vm, "Decimal.GetBits on something that is not a decimal"); return 0; }
+    wobj *arr = obj_new(vm, rt, WOBJ_ARR, 0, 4, 0);
+    if (!arr) { fail(vm, "out of memory"); return 0; }
+    uint32_t lo = (uint32_t)x.mag, mid = (uint32_t)(x.mag >> 32), hi = (uint32_t)(x.mag >> 64);
+    uint32_t flags = (uint32_t)((x.scale & 0xFF) << 16) | (x.neg ? WETDEC_SIGN : 0);
+    uint32_t vals[4] = { lo, mid, hi, flags };
+    for (int i = 0; i < 4; i++) {
+        arr->v[i].kind = ILV_I4;
+        arr->v[i].i = (int32_t)vals[i];
+        arr->v[i].d = 0;
+    }
+    arr->n = 4;
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_REF;
+    out->i = (int64_t)(intptr_t)arr;
+    return 1;
+}
+
+static int i_dec_remainder(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)n;
+    wetdec x, y, r;
+    if (!wetdec_read(a[0], &x, NULL) || !wetdec_read(a[1], &y, NULL)) {
+        fail(vm, "Decimal.Remainder on something that is not a decimal");
+        return 0;
+    }
+    if (y.mag == 0) {
+        return wetdec_raise(vm, rt, "System.DivideByZeroException", "Attempted to divide by zero.");
+    }
+    int scale = x.scale > y.scale ? x.scale : y.scale;
+    if (!wetdec_scale_up(&x, scale - x.scale) || !wetdec_scale_up(&y, scale - y.scale)) {
+        return wetdec_raise(vm, rt, "System.OverflowException",
+                            "Value was either too large or too small for a Decimal.");
+    }
+    r.mag = x.mag % y.mag;
+    r.scale = scale;
+    r.neg = x.neg;
+    if (r.mag == 0) r.neg = 0;
+    if (!wetdec_fit(&r)) {
+        return wetdec_raise(vm, rt, "System.OverflowException",
+                            "Value was either too large or too small for a Decimal.");
+    }
+    wet_ilv cp;
+    if (!dec_pub_copy(vm, rt, a[0], &cp)) return 0;
+    wetdec_store(obj_of(&cp), r);
+    *out = cp;
+    return 1;
+}
+
+/* The public methods (Round, Truncate, Divide, ...) are IL in mscorlib that forwards to the
+ * FCall helpers, but their signatures are spelled with placeholders only the defining image can
+ * expand, so `Round(decimal,int)` cannot be told from a sibling overload by text. Answering them
+ * by name is the same decision as answering FCallRound, made one step earlier; the receiver is
+ * copied first so a by-value argument is never modified in the caller's frame. */
+static int dec_pub_copy(wet_ilvm *vm, wet_rt *rt, wet_ilv src, wet_ilv *out) {
+    wet_ilv cp = copy_val(vm, rt, src);
+    if (!obj_of(&cp)) { fail(vm, "Decimal: the receiver is not a value this runtime can copy"); return 0; }
+    *out = cp;
+    return 1;
+}
+
+static int i_dec_p_round(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    wet_ilv cp, argv[3], rv;
+    if (!dec_pub_copy(vm, rt, a[0], &cp)) return 0;
+    argv[0] = cp; argv[1] = a[1]; argv[2] = n > 2 ? a[2] : a[1];
+    memset(&rv, 0, sizeof rv);
+    int r = i_dec_round(vm, rt, argv, n > 2 ? 3 : 2, &rv);
+    *out = cp;
+    return r;
+}
+
+static int i_dec_p_trunc(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)n;
+    wet_ilv cp, argv[1], rv;
+    if (!dec_pub_copy(vm, rt, a[0], &cp)) return 0;
+    argv[0] = cp;
+    memset(&rv, 0, sizeof rv);
+    int r = i_dec_truncate(vm, rt, argv, 1, &rv);
+    *out = cp;
+    return r;
+}
+
+static int i_dec_p_floor(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)n;
+    wet_ilv cp, argv[1], rv;
+    if (!dec_pub_copy(vm, rt, a[0], &cp)) return 0;
+    argv[0] = cp;
+    memset(&rv, 0, sizeof rv);
+    int r = i_dec_floor(vm, rt, argv, 1, &rv);
+    *out = cp;
+    return r;
+}
+
+static int i_dec_p_toint32(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    return i_dec_toint32(vm, rt, a, n, out);
+}
+
+static int i_dec_p_todouble(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    return i_dec_todouble(vm, rt, a, n, out);
+}
+
+static int dec_pub_binop(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, wet_ilv *out,
+                         int (*fn)(wet_ilvm *, wet_rt *, wet_ilv *, int, wet_ilv *), int sign) {
+    wet_ilv cp, argv[3], rv;
+    if (!dec_pub_copy(vm, rt, a[0], &cp)) return 0;
+    argv[0] = cp;
+    argv[1] = a[1];
+    memset(&argv[2], 0, sizeof argv[2]);
+    argv[2].kind = ILV_I4;
+    argv[2].i = sign ? 0x80 : 0;
+    memset(&rv, 0, sizeof rv);
+    int r = fn(vm, rt, argv, 3, &rv);
+    *out = cp;
+    return r;
+}
+
+static int i_dec_p_add(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)n;
+    return dec_pub_binop(vm, rt, a, out, i_dec_addsub, 0);
+}
+
+static int i_dec_p_sub(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)n;
+    return dec_pub_binop(vm, rt, a, out, i_dec_addsub, 1);
+}
+
+static int i_dec_p_mul(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)n;
+    return dec_pub_binop(vm, rt, a, out, i_dec_mul, 0);
+}
+
+static int i_dec_p_div(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)n;
+    return dec_pub_binop(vm, rt, a, out, i_dec_div, 0);
+}
+
+static int i_dec_p_neg(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)n;
+    wet_ilv cp;
+    wetdec x;
+    if (!dec_pub_copy(vm, rt, a[0], &cp)) return 0;
+    if (!wetdec_read(cp, &x, NULL)) { fail(vm, "Decimal.Negate on something that is not a decimal"); return 0; }
+    if (x.mag) x.neg = !x.neg;
+    wetdec_store(obj_of(&cp), x);
+    *out = cp;
+    return 1;
+}
+
+static int i_dec_p_equals(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)rt; (void)n;
+    wetdec x, y;
+    if (!wetdec_read(a[0], &x, NULL) || !wetdec_read(a[1], &y, NULL)) {
+        fail(vm, "Decimal.Equals on something that is not a decimal");
+        return 0;
+    }
+    out->kind = ILV_I4;
+    out->i = wetdec_cmp(x, y) == 0;
+    out->d = 0;
+    return 1;
+}
+
+static int i_dec_gethashcode(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)rt; (void)n;
+    wetdec x;
+    if (!wetdec_read(a[0], &x, NULL)) { fail(vm, "Decimal.GetHashCode on something that is not a decimal"); return 0; }
+    wetdec y = x;
+    while (y.scale > 0 && y.mag % 10 == 0) { y.mag /= 10; y.scale--; }
+    out->kind = ILV_I4;
+    out->i = (int32_t)((uint64_t)(y.mag ^ (y.mag >> 32)) & 0x7FFFFFFF) ^ (y.neg ? 0x40000000 : 0);
+    if (x.mag == 0) out->i = 0;
+    out->d = 0;
+    return 1;
+}
+
 /* ---- the ambient culture -------------------------------------------------------------
  * N, P and C are not functions of the value: they insert the culture's group separator, its
  * percent or currency symbol, and the decimal digit count and SIGN PLACEMENT the culture names by
@@ -3678,9 +4539,7 @@ static int i_console_out(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *o
     } else if (!strcmp(pt, "char")) {
         put_unit((unsigned long)(uint16_t)as_i(&v));
     } else if (!strcmp(pt, "object") || !strcmp(pt, "class System.Object")) {
-        fail(vm, "Console.Write(object) needs the argument's ToString, which this intrinsic "
-                 "does not dispatch");
-        return 0;
+        if (!write_object_tostring(vm, rt, v)) return 0;
     } else if (is_str(&v)) put_units(obj_of(&v));
     else if (v.kind == ILV_I4) printf("%d", (int)(int32_t)v.i);
     else if (v.kind == ILV_I8) printf("%lld", (long long)v.i);
@@ -3690,9 +4549,7 @@ static int i_console_out(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *o
         put_units(obj_of(&s));
     } else if (v.kind == ILV_REF) {
         if (obj_of(&v)) {
-            fail(vm, "Console.Write of an object needs its ToString, which this intrinsic "
-                     "does not dispatch");
-            return 0;
+            if (!write_object_tostring(vm, rt, v)) return 0;
         }
         /* a null reference prints nothing and the newline is still emitted */
     } else {
@@ -4494,6 +5351,36 @@ static const wet_intrin g_intrin[] = {
     {"System.String", "get_Length", 0, 1, i_str_length, 0},
     {"System.String", "IsAscii", 0, 1, i_str_isascii, 0},
     {"System.String", "get_Chars", 1, 1, i_str_chars, 0},
+    {"System.Decimal", "FCallAddSub", 3, 0, i_dec_addsub, 1},
+    {"System.Decimal", "FCallCompare", 2, 0, i_dec_compare, 1},
+    {"System.Decimal", "FCallMultiply", 2, 0, i_dec_mul, 1},
+    {"System.Decimal", "FCallDivide", 2, 0, i_dec_div, 1},
+    {"System.Decimal", "FCallRound", 2, 0, i_dec_round, 1},
+    {"System.Decimal", "FCallRound", 3, 0, i_dec_round, 1},
+    {"System.Decimal", "FCallTruncate", 1, 0, i_dec_truncate, 1},
+    {"System.Decimal", "FCallFloor", 1, 0, i_dec_floor, 1},
+    {"System.Decimal", "FCallToInt32", 1, 0, i_dec_toint32, 1},
+    {"System.Decimal", "ToDouble", 1, 0, i_dec_todouble, 1},
+    {"System.Decimal", ".ctor", 5, 1, i_dec_ctor, 1},
+    {"System.Decimal", "GetHashCode", 0, 1, i_dec_gethashcode, 1},
+    {"System.Decimal", "Round", 2, 0, i_dec_p_round, 1},
+    {"System.Decimal", "Round", 3, 0, i_dec_p_round, 1},
+    {"System.Decimal", "Truncate", 1, 0, i_dec_p_trunc, 1},
+    {"System.Decimal", "Floor", 1, 0, i_dec_p_floor, 1},
+    {"System.Decimal", "ToInt32", 1, 0, i_dec_p_toint32, 1},
+    {"System.Decimal", "ToDouble", 1, 0, i_dec_p_todouble, 1},
+    {"System.Decimal", "Add", 2, 0, i_dec_p_add, 1},
+    {"System.Decimal", "Subtract", 2, 0, i_dec_p_sub, 1},
+    {"System.Decimal", "Multiply", 2, 0, i_dec_p_mul, 1},
+    {"System.Decimal", "Divide", 2, 0, i_dec_p_div, 1},
+    {"System.Decimal", "Negate", 1, 0, i_dec_p_neg, 1},
+    {"System.Decimal", "Compare", 2, 0, i_dec_compare, 1},
+    {"System.Decimal", "Equals", 2, 0, i_dec_p_equals, 1},
+    {"System.Decimal", "ToString", 0, 1, i_dec_tostring, 1},
+    {"System.Decimal", "ToString", 1, 1, i_dec_tostring, 1},
+    {"System.Decimal", "Parse", 1, 0, i_dec_parse, 1},
+    {"System.Decimal", "GetBits", 0, 1, i_dec_getbits, 1},
+    {"System.Decimal", "Remainder", 2, 0, i_dec_remainder, 1},
     {"System.Text.StringBuilder", ".ctor", 1, 1, i_sb_ctor, 1},
     {"System.Text.StringBuilder", ".ctor", 2, 1, i_sb_ctor, 1},
     {"System.Text.StringBuilder", "Append", 1, 1, i_sb_append, 1},
@@ -4643,6 +5530,60 @@ static int intrin_find(const char *type, const char *method, int nparams) {
     }
     return 0;
 }
+
+/* Console.Write(object): the argument's own ToString, which for a type this runtime implements is
+ * the intrinsic of that name. Anything else still refuses -- a virtual call would need the
+ * receiver's IL, which is exactly what "has its own implementation" means here. */
+static int write_object_tostring(wet_ilvm *vm, wet_rt *rt, wet_ilv v) {
+    wobj *o = obj_of(&v);
+    if (!o && v.kind == ILV_ADDR) {
+        wet_ilv *c = cell_of(&v);
+        if (c) o = obj_of(c);
+    }
+    if (!o) return 1;                                   /* null prints nothing */
+    uint32_t row = o->type_row;
+    int img = (int)o->img;
+    if (!row && o->kind == WOBJ_BOX && o->n > 0) {
+        row = o->v[0].kind == ILV_REF ? 0 : 0;
+    }
+    if (!row) {
+        /* a boxed primitive with no row prints its value */
+        if (o->kind == WOBJ_BOX && o->pri) {
+            wet_ilv s;
+            if (!fmt_prim(vm, rt, o->pri, o->v[0], &s)) return 0;
+            put_units(obj_of(&s));
+            return 1;
+        }
+        fail(vm, "Console.Write of an object with no type row and no known formatting");
+        return 0;
+    }
+    char fq[2 * WET_NET_NAME_MAX + 2];
+    int save = vm->cur;
+    if (img < vm->nimg && img != save) {
+        vm->img[save].rt = vm->rt;
+        if (!img_switch(vm, img)) return 0;
+    }
+    int named = wet_netmeta_token_name(vm->buf, vm->len, 0x02000000u | row, fq, sizeof fq);
+    int sid = named ? intrin_find(fq, "ToString", 0) : 0;
+    if (img < vm->nimg && img != save) {
+        vm->img[img].rt = vm->rt;
+        img_switch(vm, save);
+    }
+    if (!sid) {
+        fail(vm, "Console.Write of an object whose ToString this runtime does not implement");
+        return 0;
+    }
+    wet_ilv argv[2];
+    argv[0] = v;
+    wet_ilv rv;
+    memset(&rv, 0, sizeof rv);
+    int rs = g_intrin[sid - 2].fn(vm, rt, argv, 1, &rv);
+    if (rs != 1) return 0;
+    if (!is_str(&rv)) { fail(vm, "Console.Write: the object's ToString did not answer a string"); return 0; }
+    put_units(obj_of(&rv));
+    return 1;
+}
+
 
 /* ---- images ---------------------------------------------------------------------
  * The interpreter runs one image at a time. `vm->buf/len/rt` are the CURRENT image; a call into
@@ -6388,6 +7329,58 @@ static int dispatch_method(wet_ilvm *vm, wet_rt *rt, const call_t *c, uint32_t r
     /* An explicit interface implementation is not reachable by name: `int IFace.Do(int)` has
      * the metadata name `Ns.IFace.Do` and is private, so both name lookups above miss. The
      * MethodImpl table is the mapping the CLR uses, and it names the body outright. */
+    /* A signature comparison cannot decide between images: a MemberRef's parameter type spells
+     * `valuetype ref#4` here and `valuetype System.Decimal` in the defining image, because the
+     * TypeRef rows are per-image. So when the whole chain declares exactly ONE method of this
+     * name and arity, that method is the call -- there is nothing else it could mean. Two
+     * same-arity overloads still refuse, which is where an overload choice belongs. */
+    {
+        uint32_t only = 0, nfound = 0, t2 = rtype, last2 = 0;
+        int oimg = *img, guard2 = 0;
+        for (int k = 0; k < vm->nimg && nfound < 2; k++) {
+            int save = vm->cur;
+            if (k != save) {
+                vm->img[save].rt = vm->rt;
+                if (!img_switch(vm, k)) continue;
+            }
+            wet_rt *r2 = rt_get(vm);
+            t2 = rtype;
+            guard2 = 0;
+            while (r2 && t2 && t2 <= r2->ntypes && guard2++ < 64) {
+                wet_netmeta_method ms2[256];
+                int nm2 = wet_netmeta_methods(vm->buf, vm->len, &r2->types[t2 - 1], ms2, 256);
+                for (int i2 = 0; i2 < nm2 && nfound < 2; i2++) {
+                    if (strcmp(ms2[i2].name, c->name) || !ms2[i2].rva) continue;
+                    const uint8_t *bl2 = NULL;
+                    size_t bln2 = 0;
+                    wet_sig_method sg2;
+                    if (!wet_netmeta_blob(vm->buf, vm->len, ms2[i2].sig_idx, &bl2, &bln2) ||
+                        !wet_sig_parse_method(bl2, bln2, &sg2)) continue;
+                    if (sg2.nparams != c->sig.nparams) continue;
+                    only = ms2[i2].row;
+                    oimg = k;
+                    nfound++;
+                }
+                if (nfound > 1) break;
+                last2 = r2->ext[t2];
+                t2 = last2;
+            }
+            if (k != save) {
+                vm->img[k].rt = vm->rt;
+                img_switch(vm, save);
+            }
+        }
+        if (nfound == 1) {
+            *row = only;
+            *img = oimg;
+            return 1;
+        }
+    }
+    if (getenv("WET_TRACE")) {
+        fprintf(stderr, "[dispatch]   site sig ret='%s' p0='%s' p1='%s'\n", c->sig.ret,
+                c->sig.nparams > 0 ? c->sig.params[0] : "",
+                c->sig.nparams > 1 ? c->sig.params[1] : "");
+    }
     if (getenv("WET_TRACE"))
         fprintf(stderr, "[dispatch] miss name=%s arity=%d row=%u rtype=%u\n",
                 c->name, (int)c->sig.nparams, c->row, rtype);
@@ -8452,7 +9445,61 @@ static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_i
                     f.st[f.sp++] = ref_of(a);
                     break;
                 }
-                if (c.intrin) { fail(vm, "newobj of System.Object's own constructor"); ok = 0; break; }
+                if (c.intrin) {
+                    /* An intrinsic constructor is this runtime's implementation of the type, so
+                     * newobj allocates the object the way it always would and hands the receiver
+                     * plus the arguments to the intrinsic. Decimal's five-argument constructor
+                     * has no IL at all in mscorlib -- it is InternalCall -- so without this the
+                     * cctor that builds MaxValue and MinValue cannot run. */
+                    if (c.intrin == 1) { fail(vm, "newobj of System.Object's own constructor"); ok = 0; break; }
+                    int iown = (int)c.owner;
+                    int iownimg = c.img;
+                    if (!iown) {
+                        uint32_t irow = 0;
+                        int iimg2 = vm->cur;
+                        if (!type_row_by_fullname(vm, g_intrin[c.intrin - 2].type, &irow, &iimg2)) {
+                            fail(vm, "newobj of an intrinsic constructor whose type cannot be named");
+                            ok = 0;
+                            break;
+                        }
+                        iown = (int)irow;
+                        iownimg = iimg2;
+                    }
+                    int inp = (int)c.sig.nparams;
+                    if (inp + 1 > 16) { fail(vm, "newobj with more than 16 arguments"); ok = 0; break; }
+                    if (f.sp < inp) { fail(vm, "newobj with too few arguments on the stack"); ok = 0; break; }
+                    int idimg = iownimg;
+                    wet_rt *itrt = rt;
+                    if (idimg != vm->cur) {
+                        wet_rt *r3 = rt_for(vm, idimg);
+                        if (!r3) { fail(vm, "newobj: no metadata runtime for the image of this type"); ok = 0; break; }
+                        itrt = r3;
+                    }
+                    int iisval = itrt->isval[iown] != 0;
+                    int32_t inslots = base_slots(vm, itrt, idimg, (uint32_t)iown) + itrt->ninst[iown];
+                    wobj *ino = obj_new(vm, itrt, iisval ? WOBJ_VAL : WOBJ_OBJ, (uint32_t)iown, inslots, 0);
+                    if (!ino) { fail(vm, "out of memory"); ok = 0; break; }
+                    ino->img = (uint8_t)idimg;
+                    wet_ilv iargv[17];
+                    wet_ilv iself = ref_of(ino);
+                    iargv[0] = iisval ? addr_of(&iself) : ref_of(ino);
+                    for (int i = 0; i < inp; i++) iargv[i + 1] = f.st[f.sp - inp + i];
+                    f.sp -= inp;
+                    wet_ilv irv;
+                    memset(&irv, 0, sizeof irv);
+                    int iors = g_intrin[c.intrin - 2].fn(vm, rt, iargv, inp + 1, &irv);
+                    if (iors != 1 && iors != 2) { ok = 0; break; }
+                    if (iors == 2) {
+                        uint32_t npc = pc;
+                        int h = eh_throw(vm, rt, &f, pc, vm->exc_value, &npc);
+                        if (h < 0) { ok = 0; break; }
+                        if (h == 0) { esc = vm->exc_value; ok = 3; break; }
+                        pc = npc;
+                        continue;
+                    }
+                    f.st[f.sp++] = iisval ? copy_val(vm, rt, ref_of(ino)) : ref_of(ino);
+                    break;
+                }
                 /* `Func<int,int> f = Twice;` is ldnull/ldftn + newobj Func`2::.ctor(object,
                  * native int). The ctor is InternalCall in mscorlib, so the object it would
                  * build is exactly the pair on the stack. */
