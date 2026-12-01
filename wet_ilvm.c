@@ -468,6 +468,7 @@ static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_i
 static int intrin_raise(wet_ilvm *vm, wet_rt *rt, const char *name);
 /* Defined with the object intrinsics below; Format needs it for each argument. */
 static int i_obj_tostring(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out);
+static int full_name_of(wet_ilvm *vm, const wobj *o, char *out, size_t cap);
 
 static int is_str(const wet_ilv *v) {
     wobj *o = obj_of(v);
@@ -981,6 +982,83 @@ static int i_str_join(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out)
     return ok;
 }
 
+/* ---- System.Type, as far as a program can observe it without reflection ------------
+ * `GetType()` is InternalCall in mscorlib, so `e.GetType().Name` refused and a program that
+ * prints what it caught stopped there. What such a program uses is a NAME, so the value this
+ * returns is a type token: an object marked with the represented type's row and image, which
+ * get_Name, get_FullName, ToString and Equals answer. Every other member of System.Type is
+ * refused by name rather than answered with something that is not a Type.
+ */
+static wobj *type_token(wet_ilv v, uint8_t mark) {
+    wobj *o = obj_of(&v);
+    return (o && o->kind == WOBJ_BOX && o->ek == mark) ? o : NULL;
+}
+
+/* The full name of the type an object carries, read from the metadata of THAT object's image:
+ * a framework exception's row means nothing in this image's type table. */
+static int full_name_of(wet_ilvm *vm, const wobj *o, char *out, size_t cap) {
+    if (!o || !o->type_row) return 0;
+    if (o->img == vm->cur)
+        return wet_netmeta_token_name(vm->buf, vm->len, (0x02u << 24) | o->type_row, out, cap);
+    for (int k = 0; k < vm->nimg; k++)
+        if (k == o->img)
+            return wet_netmeta_token_name(vm->img[k].buf, vm->img[k].len,
+                                          (0x02u << 24) | o->type_row, out, cap);
+    return 0;
+}
+
+static int i_obj_gettype(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)n;
+    wobj *o = obj_of(&a[0]);
+    if (!o) { fail(vm, "NullReferenceException (GetType on null)"); return 0; }
+    if (!o->type_row) {
+        fail(vm, "GetType on an object with no type row: this interpreter cannot name its type");
+        return 0;
+    }
+    wobj *tt = obj_new(vm, rt, WOBJ_BOX, o->type_row, 0, 0xFF);   /* ek 0xFF marks a type token */
+    if (!tt) { fail(vm, "out of memory"); return 0; }
+    tt->img = o->img;
+    tt->pri = 0;
+    *out = ref_of(tt);
+    return 1;
+}
+
+static int i_type_name(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)n;
+    wobj *tt = type_token(a[0], 0xFF);
+    if (!tt) { fail(vm, "get_Name on a receiver that is not a type token from GetType"); return 0; }
+    char full[WET_NET_NAME_MAX * 2];
+    if (!full_name_of(vm, tt, full, sizeof full)) {
+        fail(vm, "get_Name: the type's name is not in any loaded image's metadata");
+        return 0;
+    }
+    const char *shortn = full;
+    for (const char *p = full; *p; p++)
+        if (*p == '.' || *p == '+') shortn = p + 1;
+    /* a generic instantiation's name carries the arity: List`1 */
+    int len = (int)strlen(shortn);
+    int64_t u[WET_NET_NAME_MAX * 2];
+    for (int i = 0; i < len; i++) u[i] = (unsigned char)shortn[i];
+    *out = mk_str(vm, rt, u, len);
+    return 1;
+}
+
+static int i_type_fullname(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)n;
+    wobj *tt = type_token(a[0], 0xFF);
+    if (!tt) { fail(vm, "get_FullName on a receiver that is not a type token from GetType"); return 0; }
+    char full[WET_NET_NAME_MAX * 2];
+    if (!full_name_of(vm, tt, full, sizeof full)) {
+        fail(vm, "get_FullName: the type's name is not in any loaded image's metadata");
+        return 0;
+    }
+    int len = (int)strlen(full);
+    int64_t u[WET_NET_NAME_MAX * 2];
+    for (int i = 0; i < len; i++) u[i] = (unsigned char)full[i];
+    *out = mk_str(vm, rt, u, len);
+    return 1;
+}
+
 /* System.Object::ToString on a type that does not override it is the type's own name. The name
  * comes from this image's metadata, so an object's own type row is what answers it. */
 /* Defined with the dispatch machinery, further down; ToString needs them here because a
@@ -1241,9 +1319,11 @@ static int i_obj_tostring(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *
         if (tr == 1) return 1;
     }
     char full[WET_NET_NAME_MAX * 2];
-    if (!o->type_row || !wet_netmeta_token_name(vm->buf, vm->len, (0x02u << 24) | o->type_row,
-                                                full, sizeof full)) {
-        fail(vm, "ToString on a runtime type outside this image");
+    /* The row belongs to the object's OWN image: an exception allocated from mscorlib has a
+     * row that means a different type in this image's table, and reading it here named the
+     * wrong type (or reported one that does not exist). */
+    if (!full_name_of(vm, o, full, sizeof full)) {
+        fail(vm, "ToString on an object whose type row is not in any loaded image's metadata");
         return 0;
     }
     int len = (int)strlen(full);
@@ -1336,6 +1416,15 @@ static const wet_intrin g_intrin[] = {
     {"System.String", "ToLowerInvariant", 0, 1, i_str_lower},
     {"System.String", "Trim", 0, 1, i_str_trim},
     {"System.Object", "ToString", 0, 1, i_obj_tostring},
+    {"System.Object", "GetType", 0, 1, i_obj_gettype},
+    /* `Name` and `FullName` are declared on MemberInfo, not on Type, so a callvirt to them
+     * names MemberInfo as its parent -- a table keyed only on System.Type missed every one. */
+    {"System.Reflection.MemberInfo", "get_Name", 0, 1, i_type_name},
+    {"System.Reflection.MemberInfo", "get_FullName", 0, 1, i_type_fullname},
+    {"System.Reflection.MemberInfo", "ToString", 0, 1, i_type_fullname},
+    {"System.Type", "get_Name", 0, 1, i_type_name},
+    {"System.Type", "get_FullName", 0, 1, i_type_fullname},
+    {"System.Type", "ToString", 0, 1, i_type_fullname},
     {"System.Int32", "ToString", 0, 1, i_i32_tostring},
     {"System.Int64", "ToString", 0, 1, i_i64_tostring},
     {"System.UInt32", "ToString", 0, 1, i_u32_tostring},
@@ -1405,6 +1494,21 @@ static int img_switch(wet_ilvm *vm, int idx) {
     vm->len = vm->img[idx].len;
     vm->rt = vm->img[idx].rt;
     return 1;
+}
+
+/* The metadata-derived runtime for ANY image: built on first use and cached in the same slot
+ * run_in_image caches its own, so an object allocated for image k and an object k's own IL
+ * touches agree on slot numbering. */
+static wet_rt *rt_for(wet_ilvm *vm, int img) {
+    if (img == vm->cur) return rt_get(vm);
+    if (img < 0 || img >= vm->nimg) return NULL;
+    if (vm->img[img].rt) return (wet_rt *)vm->img[img].rt;
+    int save = vm->cur;
+    if (!img_switch(vm, img)) return NULL;
+    wet_rt *r = rt_get(vm);
+    vm->img[img].rt = r;
+    img_switch(vm, save);
+    return r;
 }
 
 /* Resolve a type by namespace and name in another image, then a method on it by name and
@@ -1669,6 +1773,12 @@ static int resolve_call(wet_ilvm *vm, wet_rt *rt, uint32_t token, call_t *out) {
                 char fulltype[WET_NET_NAME_MAX * 2];
                 snprintf(fulltype, sizeof fulltype, "%s.%s", tns, tnm);
                 int id = intrin_find(fulltype, nm, (int)out->sig.nparams);
+                /* GetType has ONE implementation -- Object's -- and every MemberRef to it in
+                 * mscorlib names the *receiver's* type as the parent (`Exception::GetType` from
+                 * inside Exception.get_Message), so a table keyed by declaring type misses it
+                 * and dispatch lands on the InternalCall. Key it by name and arity instead. */
+                if (!id && !strcmp(nm, "GetType") && out->sig.nparams == 0)
+                    id = intrin_find("System.Object", "GetType", 0);
                 if (id && !getenv("WET_PREFER_IL")) {
                     out->intrin = id;
                     out->owner = 0;
@@ -1694,8 +1804,8 @@ static int resolve_call(wet_ilvm *vm, wet_rt *rt, uint32_t token, call_t *out) {
          * dispatch after type row 0, which is <Module>: the failure then read "no method with
          * this name and arity on the runtime type chain" and pointed at a type nobody named.
          * A refusal that names the actual obstacle is the only useful answer. */
-        if (trace) fprintf(stderr, "[resolve]   unresolved: parent kind 0x%02X owner=%u row=%u intrin=%d\n",
-                           (unsigned)((class_tok >> 24) & 0xFF), out->owner, out->row, out->intrin);
+        if (trace) fprintf(stderr, "[resolve]   unresolved: '%s' parent kind 0x%02X owner=%u row=%u intrin=%d\n",
+                           nm, (unsigned)((class_tok >> 24) & 0xFF), out->owner, out->row, out->intrin);
         if (bodyless_inst) {
             /* An interface member: the implementation is the receiver's, so let the call site
              * dispatch by name and signature on the runtime type. This is what `using` does --
@@ -2948,18 +3058,23 @@ static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_i
                  * builds for a framework class is not the layout that class's IL expects. That
                  * was measured, not guessed, and a hang is worse than a refusal: the honest
                  * answer until the layout is understood is to refuse and say so. */
-                if (c.img != vm->cur) {
-                    fail(vm, "newobj of a type in another image: this interpreter can CALL into "
-                             "mscorlib's IL but cannot yet lay out its objects (measured: "
-                             "StringBuilder's constructor runs, then its own IL loops)");
-                    ok = 0;
-                    break;
-                }
-                /* From here the object is this image's, because a cross-image one was refused
-                 * above; the code reads through `trt` so that the day the layout problem is
-                 * solved, only the refusal has to go. */
+                /* A type in ANOTHER image. The object's slot count has to come from THAT
+                 * image's field table, and its type row has to be that image's row, because
+                 * the constructor this is about to run indexes its own fields -- stfld in
+                 * mscorlib's IL means mscorlib's slot numbers. Allocating with this image's
+                 * row instead is what made StringBuilder's constructor run and then loop:
+                 * measured, and the reason this used to be refused outright. The refusal
+                 * went once the slot numbering was taken from the right image; what is still
+                 * missing is reading those fields back from THIS image's IL (ldfld with a
+                 * FieldRef token), which refuses by name. */
                 int dimg = vm->cur;
                 wet_rt *trt = rt;
+                if (c.img != vm->cur) {
+                    wet_rt *r2 = rt_for(vm, c.img);
+                    if (!r2) { fail(vm, "newobj: no metadata runtime for the image of this type"); ok = 0; break; }
+                    trt = r2;
+                    dimg = c.img;
+                }
                 int isval = trt->isval[c.owner] != 0;
                 int32_t nslots = base_slots(trt, c.owner) + trt->ninst[c.owner];
                 /* A struct's constructor writes through `this`, which in CIL is the address of

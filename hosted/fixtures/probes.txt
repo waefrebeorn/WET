@@ -95,3 +95,5 @@ own WideProbes NullCatchProbe
 own WideProbes DivZeroProbe
 own WideProbes NullArrayProbe
 own WideProbes FormatProbe
+own WideProbes ExternalObjectProbe
+own WideProbes TypeNameProbe

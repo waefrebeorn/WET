@@ -711,7 +711,7 @@ line (`make programs`, part of `make test`). Nine programs now, and the state is
   REFUSED  arrays.cs       newobj delegate: the method handle is not a MethodDef token from
                            this image (2-D array construction goes through a TypeSpec ctor)
   REFUSED  collections.cs  newobj on a type outside this assembly           (List<int>)
-  REFUSED  exceptions.cs   newobj of a type in another image                (Exception objects)
+  REFUSED  exceptions.cs   method 3683 GetResourceFromDefault has no body  (default messages)
   REFUSED  generics_own.cs newobj on a type outside this assembly           (Box<int>)
 ```
 
@@ -736,6 +736,32 @@ And it found two defects that no single-method probe had:
 The two refused programs are the honest frontier and the message says which one: creating an
 object of a **framework** type needs that image's layout, which is the next slice. Calling
 framework IL already works (see above) -- it is *allocating* it that does not.
+
+### Creating another image's objects, now that the slot numbering comes from that image
+
+The refusal ("this interpreter can CALL into mscorlib's IL but cannot yet lay out its objects")
+was right about the symptom and wrong about the cause. `newobj` of a framework type allocated the
+object with **this** image's type row and **this** image's slot count, then ran the framework
+constructor -- whose `stfld` indexes *its own* field numbering. Two different questions had been
+answered with one number, which is why `StringBuilder`'s constructor "ran" and then looped.
+
+`rt_for(vm, img)` builds and caches each image's field/type table in the same slot
+`run_in_image` uses, so an object allocated for image k and image k's own IL agree on slots.
+Measured, as a gate:
+
+- `new System.Exception("plain")` then `e.Message` -- `Exception.get_Message` is mscorlib IL
+  reading mscorlib field slots -- returns `plain`. `WideProbes.ExternalObjectProbe` agrees.
+- `e.GetType().Name`, `.FullName`, `.ToString()` -- `GetType` is `InternalCall`, and `Name` /
+  `FullName` are declared on `System.Reflection.MemberInfo`, not on `Type`, so a table keyed only
+  on `System.Type` missed every one of them. `GetType` returns a type token (the represented
+  type's row and image); every other member of `System.Type` is refused by name rather than
+  answered with something that is not a Type. `WideProbes.TypeNameProbe` agrees (91/91).
+
+What is still missing is named, not glossed: `new ArgumentOutOfRangeException("x")` refuses at
+`System.Environment.GetResourceFromDefault` (row 3683, `InternalCall`) -- the BCL builds default
+exception *messages* out of mscorlib's embedded resource stream, and this interpreter has no
+resource reader. Programs that pass an explicit message work; programs that rely on a default
+message stop with that method named.
 
 ### Calling into another image executes that image's IL. Creating its objects does not.
 

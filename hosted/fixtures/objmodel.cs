@@ -921,6 +921,30 @@ public static class WideProbes
 
     /* a direct call, no box: `(12345).ToString()` is `call instance string
      * System.Int32::ToString()`, a MemberRef on an external type */
+    /* An object of a FRAMEWORK type, allocated by this interpreter: the slot count has to come
+     * from mscorlib's own field table, because the constructor that runs indexes its fields by
+     * mscorlib's numbering. Before that, newobj of an external type was refused outright. */
+    public static int ExternalObjectProbe()
+    {
+        System.Exception e = new System.Exception("plain");
+        string m = e.Message;                       /* Exception.get_Message runs mscorlib IL */
+        return m.Length * 10 + (m == "plain" ? 1 : 0);
+    }
+
+    /* GetType() is InternalCall, and Name/FullName are declared on MemberInfo, not Type.
+     * Both are answered from the object's own type row in its own image. */
+    public static int TypeNameProbe()
+    {
+        System.Exception e = new System.InvalidOperationException("x");
+        string n = e.GetType().Name;                /* InvalidOperationException */
+        string f = e.GetType().FullName;
+        string s = e.GetType().ToString();
+        int ok = (n == "InvalidOperationException" ? 1 : 0)
+               + (f == "System.InvalidOperationException" ? 2 : 0)
+               + (s == "System.InvalidOperationException" ? 4 : 0);
+        return ok * 100 + n.Length;
+    }
+
     /* String.Format. The CLR runs this through mscorlib's FormatHelper into a
      * StringBuilder, and this interpreter used to LOOP there (it cannot lay out a
      * framework object). The grammar is implemented directly instead; this probe pins
