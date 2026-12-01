@@ -1595,14 +1595,14 @@ static int i_type_makegeneric(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_i
         fail(vm, "Type.MakeGenericType without an array of types");
         return 0;
     }
-    if (args->n > 4) {
+    if ((int)args->n > 4) {
         fail(vm, "Type.MakeGenericType with more than four arguments: this runtime carries at most "
                  "four instantiation arguments");
         return 0;
     }
     uint32_t ta[4];
     int8_t ti[4];
-    for (uint32_t i = 0; i < args->n; i++) {
+    for (int i = 0; i < (int)args->n; i++) {
         wobj *at = obj_of(&args->v[i]);
         if (!at || at->ek != 0xFF) {
             fail(vm, "Type.MakeGenericType with an element that is not a type handle");
