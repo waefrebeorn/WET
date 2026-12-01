@@ -2038,7 +2038,8 @@ static int prim_hash(int pri, const wet_ilv *v, int32_t *out) {
     int64_t i = as_i(v);
     switch (pri) {
         case PRI_BOOL: *out = i ? 1 : 0; return 1;
-        case PRI_CHAR: case PRI_I1: case PRI_U1: case PRI_I2: case PRI_U2:
+        case PRI_CHAR: *out = (int32_t)((uint32_t)i | ((uint32_t)i << 16)); return 1;   /* Char: v | v<<16 */
+        case PRI_I1: case PRI_U1: case PRI_I2: case PRI_U2:
         case PRI_I4: case PRI_U4: *out = (int32_t)i; return 1;
         case PRI_I8: case PRI_U8: {
             uint64_t u = (uint64_t)i;
@@ -2076,6 +2077,33 @@ static int prim_equal(int pri, const wet_ilv *a, const wet_ilv *b) {
         return x == y || (x != x && y != y);
     }
     return as_i(a) == as_i(b);
+}
+
+/* The same order the primitive's own CompareTo applies: the numeric one, with the unsigned kinds
+ * compared unsigned and NaN ordered below everything (and equal to itself), as Single/Double's
+ * CompareTo defines. */
+static int prim_cmp(int pri, const wet_ilv *a, const wet_ilv *b, int32_t *out) {
+    if (pri == PRI_R4 || pri == PRI_R8) {
+        double x = (pri == PRI_R4) ? (double)(float)as_d(a) : as_d(a);
+        double y = (pri == PRI_R4) ? (double)(float)as_d(b) : as_d(b);
+        if (x < y) { *out = -1; return 1; }
+        if (x > y) { *out = 1; return 1; }
+        if (x == y) { *out = 0; return 1; }
+        int xn = (x != x), yn = (y != y);
+        *out = xn ? (yn ? 0 : -1) : 1;
+        return 1;
+    }
+    if (pri == PRI_U1 || pri == PRI_U2 || pri == PRI_U4 || pri == PRI_U8) {
+        uint64_t x = (uint64_t)as_i(a), y = (uint64_t)as_i(b);
+        if (pri == PRI_U1) { x &= 0xFF; y &= 0xFF; }
+        else if (pri == PRI_U2) { x &= 0xFFFF; y &= 0xFFFF; }
+        else if (pri == PRI_U4) { x &= 0xFFFFFFFFu; y &= 0xFFFFFFFFu; }
+        *out = x < y ? -1 : (x > y ? 1 : 0);
+        return 1;
+    }
+    int64_t x = as_i(a), y = as_i(b);
+    *out = x < y ? -1 : (x > y ? 1 : 0);
+    return 1;
 }
 
 /* Decimal (or True/False, or one code unit) for a boxed primitive. 0 = refused, with the
@@ -2969,6 +2997,8 @@ static int find_loose_in_image(wet_ilvm *vm, int idx, const char *ns, const char
     vm->img[save].rt = vm->rt;
     if (!img_switch(vm, idx)) return 0;
     int found = 0, cands = 0;
+    uint32_t bowner = 0, brow = 0;          /* a bodyless INSTANCE candidate, see below */
+    int bodyless = 0;
     wet_netmeta m;
     if (wet_netmeta_parse(vm->buf, vm->len, &m)) {
         int cap = (int)m.nrows_typedef + 4;
@@ -3003,6 +3033,12 @@ static int find_loose_in_image(wet_ilvm *vm, int idx, const char *ns, const char
                         snprintf(why, whycap, "%s%s%s.%s is declared native (InternalCall/abstract) "
                                  "in image %d: there is no IL to run", ns, ns[0] ? "." : "", name,
                                  mname, idx);
+                    /* An INSTANCE method with no body is how an INTERFACE member is declared
+                     * (`IComparable<T>::CompareTo`), and its body is on the receiver's type -- so
+                     * this is not a dead end and must not be reported as one. Remember the row and
+                     * let the call site dispatch by name on the runtime type; a STATIC one with no
+                     * body is InternalCall and really has no IL anywhere, so it stays a refusal. */
+                    if (sg.cc & 0x20) { bowner = ts[i].row; brow = ms[k].row; bodyless = 1; }
                     continue;
                 }
                 cands++;
@@ -3013,6 +3049,14 @@ static int find_loose_in_image(wet_ilvm *vm, int idx, const char *ns, const char
         free(ts);
     }
     found = (cands == 1);
+    if (!found && !cands && bodyless) {
+        *owner = bowner;
+        *row = brow;
+        found = 1;
+        if (getenv("WET_TRACE"))
+            fprintf(stderr, "[loose] %s.%s: bodyless instance member row %u -> dispatch by name\n",
+                    name, mname, brow);
+    }
     if (cands > 1 && why && whycap)
         snprintf(why, whycap, "%s.%s.%s has %d overloads of %d parameter(s) and this call names "
                  "the type through a generic instantiation, so the overload cannot be chosen",
@@ -3344,6 +3388,9 @@ typedef struct {
     uint32_t ta[4];
     int8_t   taimg[4];
     int      nta;
+    /* The primitive the declaring type names, when it names one (`System.Single::GetHashCode`
+     * through `call`): its instance methods take `this` as a byref to the value. */
+    uint8_t  prim;
 } call_t;
 
 /* Is this rendered type name a generic parameter ("!0", "!!1")? Such a parameter is the ONLY
@@ -3485,6 +3532,13 @@ static int resolve_call(wet_ilvm *vm, wet_rt *rt, uint32_t token, call_t *out) {
                  * makes cross-image calls work at all. */
                 char fulltype[WET_NET_NAME_MAX * 2];
                 snprintf(fulltype, sizeof fulltype, "%s.%s", tns, tnm);
+                /* The declaring type may BE a primitive: `1.5f.GetHashCode()` names System.Single
+                 * and has the float itself on the stack. Its methods are the value's, and their
+                 * `this` is a byref to that value (see do_call). */
+                {
+                    int opri = prim_of_name(fulltype);
+                    if (opri) out->prim = (uint8_t)opri;
+                }
                 int id = intrin_find(fulltype, nm, (int)out->sig.nparams);
                 /* GetType has ONE implementation -- Object's -- and every MemberRef to it in
                  * mscorlib names the *receiver's* type as the parent (`Exception::GetType` from
@@ -3636,6 +3690,21 @@ static int resolve_call(wet_ilvm *vm, wet_rt *rt, uint32_t token, call_t *out) {
                                 if (trace)
                                     fprintf(stderr, "[resolve]   generic %s.%s in image %d: '%s' "
                                             "row %u\n", gns, gnm, k, nm, grow2);
+                                return 1;
+                            }
+                            /* An INTERFACE member (`IComparable<T>::CompareTo`) has no body of
+                             * its own: the implementation is the receiver's. Leaving that to the
+                             * `gwhy` refusal below made `where T : IComparable<T>` unrunnable, with
+                             * a message about a method this interpreter does not have to run. The
+                             * call site dispatches by name on the runtime type instead. */
+                            if (gbody) {
+                                out->intrin = 0;
+                                out->owner = 0;
+                                out->row = 0;
+                                out->img = vm->cur;
+                                if (trace)
+                                    fprintf(stderr, "[resolve]   %s.%s is a bodyless instance "
+                                            "member: dispatch by name at the call\n", gns, nm);
                                 return 1;
                             }
                             /* Same reasoning as below: `.ctor`/`Invoke` on a generic
@@ -4289,6 +4358,49 @@ static int do_call(wet_ilvm *vm, frame *f, uint32_t token, wet_ilv *out) {
     f->sp -= np;
     wet_ilv rv;
     memset(&rv, 0, sizeof rv);
+    /* A primitive's OWN method through `call` has the value on the stack, not an object:
+     * `1.5f.GetHashCode()` is `ldc.r4 1.5; call instance int32 Single::GetHashCode()`, and
+     * `'A'.GetHashCode()` the same with a char. mscorlib's bodies read `this` as a managed pointer
+     * (`ldind.r4` on ldarg.0), which this stack has no cell for; the value answers directly, with
+     * exactly the arithmetic its own IL performs -- Char's `v | v << 16`, Single's bit pattern. */
+    if (c.prim && (sg.cc & 0x20) && np >= 1 && !obj_of(&argv[0])) {
+        wet_ilv recv = argv[0];
+        wet_ilv *rc = cell_of(&recv);
+        if (rc) recv = *rc;
+        if (!strcmp(c.name, "GetHashCode") && sg.nparams == 0) {
+            int32_t h = 0;
+            if (!prim_hash(c.prim, &recv, &h)) { fail(vm, "hash of a primitive kind this runtime "
+                                                         "does not model"); return 0; }
+            out->kind = ILV_I4; out->i = h; out->d = 0;
+            return 1;
+        }
+        if (!strcmp(c.name, "ToString") && sg.nparams == 0)
+            return fmt_prim(vm, rt, c.prim, recv, out);
+        if (!strcmp(c.name, "Equals") && sg.nparams == 1) {
+            wet_ilv other = argv[1];
+            wet_ilv *oc = cell_of(&other);
+            if (oc) other = *oc;
+            wobj *bo = obj_of(&other);
+            if (bo && bo->kind == WOBJ_BOX && bo->pri == c.prim && !bo->type_row) other = bo->v[0];
+            out->kind = ILV_I4; out->i = prim_equal(c.prim, &recv, &other) ? 1 : 0; out->d = 0;
+            return 1;
+        }
+        if (!strcmp(c.name, "CompareTo") && sg.nparams == 1) {
+            wet_ilv other = argv[1];
+            wet_ilv *oc = cell_of(&other);
+            if (oc) other = *oc;
+            wobj *bo = obj_of(&other);
+            if (bo && bo->kind == WOBJ_BOX && bo->pri == c.prim && !bo->type_row) other = bo->v[0];
+            int32_t r = 0;
+            if (!prim_cmp(c.prim, &recv, &other, &r)) { fail(vm, "CompareTo between different "
+                                                                 "primitive kinds"); return 0; }
+            out->kind = ILV_I4; out->i = r; out->d = 0;
+            return 1;
+        }
+    }
+    if (getenv("WET_TRACE") && c.prim)
+        fprintf(stderr, "[call] prim=%d row=%u intrin=%d np=%d recvkind=%d obj=%p name=%s\n",
+                (int)c.prim, row, c.intrin, np, (int)argv[0].kind, (void *)obj_of(&argv[0]), c.name);
     if (c.intrin >= 2) {                       /* a native method the runtime owns */
         const wet_intrin *it = &g_intrin[c.intrin - 2];
         set_cparams(vm, &sg);
@@ -4494,7 +4606,17 @@ static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_i
             case 0x1F: push_i4(&f, in.imm); break;                             /* ldc.i4.s */
             case 0x20: push_i4(&f, in.imm); break;                             /* ldc.i4   */
             case 0x21: push_i8(&f, in.imm); break;                             /* ldc.i8   */
-            case 0x22: push_r8(&f, (double)(float)in.imm); break;              /* ldc.r4   */
+            case 0x22: {                                                       /* ldc.r4   */
+                /* The decoder hands back the 4-byte immediate as an INTEGER (WET_CIL_R4 and
+                 * WET_CIL_I4 share the read), so it is the float's BIT PATTERN, not its value:
+                 * casting the integer widened 1.5f into 1069547520.0, which printed as
+                 * "1069547520" and hashed as something else again. Reinterpret the four bytes. */
+                float fv = 0.0f;
+                int32_t bits = (int32_t)in.imm;
+                memcpy(&fv, &bits, sizeof fv);
+                push_r8(&f, (double)fv);
+                break;
+            }
             case 0x23: {
                 double d;
                 memcpy(&d, &in.imm, sizeof d);
@@ -5311,6 +5433,33 @@ static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_i
                         push_i4(&f, eq ? 1 : 0);
                         break;
                     }
+                    /* `static int CMP<T>(T a, T b) where T : IComparable<T>` is
+                     * `constrained. !!T callvirt IComparable<T>::CompareTo`: the interface method
+                     * has no IL, so the answer is the primitive's own CompareTo, exactly as the
+                     * boxed Equals above is the primitive's own Equals. */
+                    if (np == 1 && !strcmp(c.name, "CompareTo")) {
+                        wet_ilv other = f.st[f.sp - 1];
+                        wobj *bo = obj_of(&other);
+                        int32_t r = 0;
+                        /* `IComparable<T>.CompareTo(T other)` takes the VALUE, not an object: the
+                         * argument arrives as the scalar itself, and only a call through
+                         * `IComparable.CompareTo(object)` boxes it. */
+                        const wet_ilv *ov = NULL;
+                        if (bo && bo->kind == WOBJ_BOX && bo->pri == o->pri && !bo->type_row)
+                            ov = &bo->v[0];
+                        else if (!bo && (other.kind == ILV_I4 || other.kind == ILV_I8 ||
+                                         other.kind == ILV_R8))
+                            ov = &other;
+                        if (!ov || !prim_cmp(o->pri, &o->v[0], ov, &r)) {
+                            fail(vm, "CompareTo on a boxed primitive was given a value that is not "
+                                     "the same primitive");
+                            ok = 0;
+                            break;
+                        }
+                        f.sp -= np + 1;
+                        push_i4(&f, r);
+                        break;
+                    }
                 }
                 if (!o->type_row || o->kind == WOBJ_STR) {
                     /* A string's runtime type is String, so its overrides are what `callvirt` on a
@@ -5765,6 +5914,27 @@ static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_i
                 wet_ilv v = f.st[--f.sp];
                 uint32_t tbl = (in.token >> 24) & 0xFF, r = in.token & 0x00FFFFFFu;
                 if (tbl == 0x02 && !rt->isval[r]) { f.st[f.sp++] = v; break; }   /* boxing a ref is identity */
+                /* `box !!T` on a REFERENCE argument is identity too: the binding names the
+                 * instantiation, and a generic parameter bound to string/object must not grow a
+                 * box around the reference. Without this `E<string>("alpha","alpha")` compared a
+                 * boxed string with a string and answered False -- a wrong value, not a refusal,
+                 * and the same mistake made EqualityComparer<string>.Default.Equals disagree with
+                 * String.Equals on identical literals. */
+                if (tbl == 0x1B) {
+                    const uint8_t *tbx = NULL;
+                    size_t tbnx = 0, ox = 0;
+                    int8_t imx = (int8_t)vm->cur;
+                    if (wet_netmeta_typespec_blob(vm->buf, vm->len, r, &tbx, &tbnx) && tbnx > 0) {
+                        uint32_t tx = decode_type_arg(vm, tbx, tbnx, &ox, &imx);
+                        if ((tx >> 24) == 0xFFu) {
+                            uint8_t pe = (uint8_t)(tx & 0xFF);
+                            if (pe == 0x0E || pe == 0x1C || pe == 0x14 || pe == 0x1D) {
+                                f.st[f.sp++] = v;                     /* a reference: no box */
+                                break;
+                            }
+                        }
+                    }
+                }
                 wobj *b = obj_new(vm, rt, WOBJ_BOX, tbl == 0x02 ? r : 0, 1, (uint8_t)v.kind);
                 if (!b) { fail(vm, "out of memory"); ok = 0; break; }
                 if (tbl != 0x02) {                  /* a CLI primitive: remember which one */

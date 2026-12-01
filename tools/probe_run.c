@@ -72,8 +72,11 @@ int main(int argc, char **argv) {
         uint32_t row = 0;
         for (int i = 0; i < nt && !row; i++) {
             if (strcmp(ts[i].name, type)) continue;
-            wet_netmeta_method ms[128];
-            int nm = wet_netmeta_methods(abuf, alen, &ts[i], ms, 128);
+            wet_netmeta_method ms[1024];
+            int nm = wet_netmeta_methods(abuf, alen, &ts[i], ms, 1024);
+            if (getenv("WET_TRACE"))
+                fprintf(stderr, "[probe] %s span %u..%u nm=%d (%s)\n", type, ts[i].methods_first,
+                        ts[i].methods_last, nm, name);
             for (int k = 0; k < nm; k++)
                 if (!strcmp(ms[k].name, name)) { row = ms[k].row; break; }
         }

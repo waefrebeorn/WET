@@ -99,3 +99,8 @@ own WideProbes ExternalObjectProbe
 own WideProbes TypeNameProbe
 own WideProbes Array2DProbe
 own WideProbes GenericProbe
+own WideProbes BoxRefIdentityProbe
+own WideProbes FloatValueProbe
+own WideProbes FloatHashProbe
+own WideProbes CharHashShiftProbe
+own WideProbes ComparableProbe

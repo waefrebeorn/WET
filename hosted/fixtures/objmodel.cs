@@ -1061,6 +1061,40 @@ public static class WideProbes
         IFace f = new ExplicitImpl();
         return f.Do(4);
     }
+
+    /* A box around a REFERENCE is identity: `box !!T` with T=string must not wrap the string, or
+     * `Eq2("alpha","alpha")` compares a boxed string against a string and answers False. That is a
+     * wrong VALUE rather than a refusal, so only a probe that asks the question can see it. */
+    public static int BoxRefIdentityProbe()
+    {
+        return Eq2("alpha", "alpha") && !Eq2("alpha", "bravo") && Eq2<object>("a", "a") ? 1 : 0;
+    }
+    private static bool Eq2<T>(T a, T b) { return a.Equals(b); }
+
+    /* `ldc.r4`'s immediate is the float's BIT PATTERN, four bytes read back as an integer: widening
+     * it instead turned 1.5f into 1069547520.0, which printed and hashed as that integer. */
+    public static int FloatValueProbe()
+    {
+        object o = 1.5f;
+        return o.ToString() == "1.5" ? (int)(1.5f * 2.0f * 10.0f) : -1;
+    }
+
+    /* Single.GetHashCode is the bit pattern as an int (the CLR's own answer, unlike String's
+     * documented FNV substitute): 1.5f hashes to 1069547520. */
+    public static int FloatHashProbe() { return 1.5f.GetHashCode(); }
+
+    /* Char.GetHashCode is `v | (v << 16)`, not the code unit itself. */
+    public static int CharHashShiftProbe() { return 'A'.GetHashCode() ^ 'z'.GetHashCode(); }
+
+    /* `where T : IComparable<T>` is `constrained. !!T callvirt IComparable<T>::CompareTo`: the
+     * interface member has no body anywhere, the receiver's own CompareTo answers, and for the
+     * floating kinds NaN orders below everything while comparing equal to itself. */
+    public static int ComparableProbe()
+    {
+        return Cmp2(3, 9) * 100 + Cmp2(9, 3) * 10 + Cmp2(4, 4) +
+               Cmp2(0.0 / 0.0, 1.0) * 7 + Cmp2(2.5, 2.5) * 3 + Cmp2(4294967297L, 4294967297L);
+    }
+    private static int Cmp2<T>(T a, T b) where T : System.IComparable<T> { return a.CompareTo(b); }
 }
 
 public interface IFace { int Do(int x); }

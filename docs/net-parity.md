@@ -1100,3 +1100,54 @@ those names ordinally would agree on this input and lie on the general one. `sb.
 `System.Buffer.__Memmove` (row 2656), a byte-addressed memmove over pinned array elements: a
 pointer model this interpreter does not have, which makes it an architectural slice rather than the
 next intrinsic.
+
+### addendum: the float's immediate is bits, the interface has no body, and a box around a reference is not a box
+
+Four wrong answers, each invisible to the corpus until a program asked the question.
+
+**`ldc.r4` was reading its immediate as a number.** `wet_cil.c` decodes `WET_CIL_R4` with the same
+four-byte read as `WET_CIL_I4` and hands back an integer -- which is correct, it is the float's BIT
+PATTERN -- but the interpreter then widened it: `push_r8(&f, (double)(float)in.imm)`. So `1.5f`
+became `1069547520.0`, printed as `1069547520`, and hashed as something else again. Reinterpreting
+the four bytes as a float is the whole fix. Every float in every earlier probe was a value the
+compiler had already folded, which is why 93 probes agreed: only a *literal* reaches `ldc.r4`.
+
+**`Char.GetHashCode` is `v | (v << 16)`**, not the code unit: `'A'` hashes to 4259905. The boxed
+primitive branch answered the code unit (65) -- again a wrong value, not a refusal.
+
+**`where T : IComparable<T>` is `constrained. !!T callvirt IComparable<T>::CompareTo`,** and
+`IComparable<T>::CompareTo` is declared with no body. `resolve_call` refused the whole call with
+"is declared native (InternalCall/abstract): there is no IL to run" before the constrained prefix
+could turn `!!T` into `Int32`. Two changes: a bodyless INSTANCE member is not a dead end (the body
+is on the receiver's type, so the call site dispatches by name), and the boxed primitive answers
+`CompareTo` from `prim_cmp` -- the numeric order, unsigned kinds compared unsigned, NaN below
+everything and equal to itself. The argument arrives as the VALUE (`CompareTo(T other)`), not a box.
+
+**A box around a REFERENCE is identity.** `box !!T` with `T = string` built a real `WOBJ_BOX` around
+the string, so `E<string>("alpha","alpha")` compared a boxed string against a string and answered
+False -- and `EqualityComparer<string>.Default.Equals` disagreed with `String.Equals` on identical
+literals, which turned `Dictionary<string,int>` lookups into `KeyNotFoundException`. `box` now tests
+the binding: a `VAR`/`MVAR` naming a reference type pushes the reference unchanged.
+
+A primitive's OWN method through `call` needed one more rule. `1.5f.GetHashCode()` is
+`ldc.r4 1.5; call instance int32 Single::GetHashCode()`: the value is on the stack, no object to
+dispatch on, and mscorlib's body starts with `ldind.r4` on `this` -- which wants a managed pointer
+this stack does not have. The value carries the type (`call.prim`, from the declaring type's name),
+so `GetHashCode`/`ToString`/`Equals`/`CompareTo` answer from `prim_hash`/`fmt_prim`/`prim_equal`/
+`prim_cmp` directly. Passing a byref instead was tried first and made `Char.GetHashCode` answer
+31982056: the callee's argument binding unwraps the pointer, so the callee read a different cell.
+
+New gate coverage, because every one of these was a value the corpus never asked for:
+`BoxRefIdentityProbe`, `FloatValueProbe`, `FloatHashProbe`, `CharHashShiftProbe`, `ComparableProbe`
+in `objmodel.cs`, and `hosted/progs/boxing.cs` (boxed primitives, constrained generics over
+int/long/double/char/bool, `List<int>.Sort()`, `Dictionary<string,int>`).
+
+Measured after the slice: probes **98 agree / 0 differ / 0 known / 0 missing**; corpus
+**15 programs -> 13 same, 0 differ, 2 refused** (`boxing.cs` added and same). The two refusals are
+unchanged and both real: `queue.cs` needs an ambient culture, `sb.cs` needs
+`System.Buffer.__Memmove`.
+
+`tools/probe_run.exe` also stopped at 128 methods per type -- `WideProbes` has 51, so a probe added
+at the end reported "no such method in the fixture" for a method that was there. That is the same lie
+`ildump` carried (its 256-entry cap), and the reason a cap has to be larger than any type in the
+fixture rather than larger than the last one that happened to work.
