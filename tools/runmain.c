@@ -163,7 +163,24 @@ static int run_one(const char *asm_path, const char *ref_path, const char *want_
     return rc;
 }
 
+/* A crash report that names where it happened, in offsets from the module base, so `addr2line`
+ * can turn it into a function and a line. Set WET_CRASH_TRACE=1 to arm it. */
+static LONG WINAPI crash_filter(EXCEPTION_POINTERS *ep) {
+    uintptr_t base = (uintptr_t)GetModuleHandle(NULL);
+    uintptr_t rip = (uintptr_t)ep->ExceptionRecord->ExceptionAddress;
+    fprintf(stderr, "[crash] code=0x%08X rip=0x%llx\n", (unsigned)ep->ExceptionRecord->ExceptionCode,
+            (unsigned long long)(rip - base));
+    void *frames[40];
+    USHORT n = RtlCaptureStackBackTrace(0, 40, frames, NULL);
+    for (USHORT i = 0; i < n; i++)
+        fprintf(stderr, "[crash] #%u 0x%llx\n", (unsigned)i,
+                (unsigned long long)((uintptr_t)frames[i] - base));
+    fflush(stderr);
+    return EXCEPTION_EXECUTE_HANDLER;
+}
+
 int main(int argc, char **argv) {
+    if (getenv("WET_CRASH_TRACE")) SetUnhandledExceptionFilter(crash_filter);
     /* Batch mode: `runmain --batch <list>`, one line per assembly, with a `=== <path>` marker
      * before each. The gate uses it to run the whole corpus in ONE process: the mscorlib parse
      * is the interpreter's startup cost, and paying it fifteen times was the difference between

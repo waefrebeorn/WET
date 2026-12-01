@@ -1349,3 +1349,54 @@ through it, exactly as the instance method would.
 Measured: unit tests unchanged (wet_ilvm 50, wet_netmeta 41, wet 76 checks), probes 98/98, corpus
 **20 programs: 17 same, 0 differ, 3 refused** (`format_culture.cs` N/P/C, `queue.cs` culture
 comparer, `sb.cs` object layout) -- from 19/16/3.
+
+## Addendum: exceptions, structs, dictionaries and the layout that crosses images
+
+Four programs were added -- `exceptions.cs`, `structs.cs`, `generics.cs`, `linq.cs` -- and they
+named five more defects, one of them a CRASH.
+
+**A derived type's base can live in another image, and its fields are laid out first.** `class
+MyError : Exception` declares one field in the program image; the CLR still lays out _Exception's
+`_message`, `_innerException` and `_stackTrace` before it. Counting only this image's bases gave the
+object ONE slot, so mscorlib's own `Exception.Init` -- writing the base fields it owns -- ran off
+the end. `base_slots` now walks the base chain across images: a TypeDef base is a row, a TypeRef
+base is a name, and the row and image it resolves to decide where to read the field count. The
+`rt` a call allocates with belongs to the OWNER's image, so the metadata read must be that image's,
+not the caller's.
+
+**A crash is a defect too.** `is_a` walked `rt->ext[cur]` with no bound. A catch clause in the
+program image asking whether mscorlib's `ArgumentException` (row 1454 there) is a local type read
+`ext[1454]` of a 12-entry table and followed whatever was there -- a jump into the image header, 18
+of 20 runs. The exception object's type row only means something in ITS image, so the catch
+matching now checks the image as well as the row, and `is_a` stops at `ntypes`. A crash reporter
+(`WET_CRASH_TRACE=1`, rip + stack as offsets from the module base, resolved with `addr2line`) is
+what turned "sometimes segfaults" into a line of `wet_ilvm.c`.
+
+**A delegate can target a method group in another image, or an intrinsic.** `names.Sort(
+string.CompareOrdinal)` is `ldftn` of a MemberRef into mscorlib, and the intrinsic table replaces
+that method's IL, so there is no row to carry. A delegate now holds either a (row, image) pair or,
+marked in `ek`, an intrinsic table index -- `list.ForEach(Console.WriteLine)` works the same way.
+
+**`KeyValuePair<string,int>` written inside a signature has no token of its own.** It is a
+GENERICINST in a blob, so `List<KeyValuePair<K,V>>::Sort` pushed an EMPTY type argument and the
+generic call inside refused for want of a binding. Instantiation records are kept in a small table
+and named by `0xF0|index`, which is what the targ stack carries. Two encoding traps came with it:
+a GENERICINST's class is a FULL type (`0x11 VALUETYPE` or `0x12 CLASS`, THEN the compressed token --
+reading the token straight after `0x15` took 0x11 for it and 0x11 again as an argument count of 17),
+and a compressed TypeDefOrRef is a 2-bit tag in the LOW bits.
+
+**`Comparer<T>.Default` for a program type is that type's `CompareTo`.** mscorlib builds a
+GenericComparer through reflection; its contract is `IComparable<T>.CompareTo` on the first value,
+which is IL this interpreter can run. The comparer dispatches to the type's own method -- and the
+`this` it passes is a managed pointer to a cell HOLDING the reference (the shape `newobj` uses),
+while a by-value struct parameter is the reference itself. Passing the address of the field slots
+made `CompareTo` read the address as the number and print `2006539408c`.
+
+**`String.Join(string, int[])` formats each element with the type's own default formatting**, which
+`fmt_prim` already answers exactly; a join over an arbitrary object's `ToString` still refuses,
+because that would need a virtual dispatch.
+
+Measured: probes **98 agree / 0 differ**, unit tests unchanged (wet_ilvm 50, wet_netmeta 41, wet 76
+checks), corpus **22 programs: 19 same, 0 differ, 3 refused** -- `format_culture.cs` (N/P/C),
+`queue.cs` (culture collation) and `sb.cs` (object layout). `exceptions.cs`, `structs.cs`,
+`generics.cs` and `linq.cs` all agree line for line.
