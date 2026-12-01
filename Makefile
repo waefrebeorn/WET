@@ -38,6 +38,7 @@ TESTS := build/test_wet$(EXE) build/test_wet_lua$(EXE) build/test_wet_fb$(EXE) \
 # interpreter and the CLR execute the SAME IL (docs/net-parity.md).
 CSC ?= C:/Windows/Microsoft.NET/Framework64/v4.0.30319/csc.exe
 ILASM ?= C:/Windows/Microsoft.NET/Framework64/v4.0.30319/ilasm.exe
+MSLIB ?= C:/Windows/Microsoft.NET/Framework64/v4.0.30319/mscorlib.dll
 
 .PHONY: all test check clean fixture
 all: $(TESTS) fixture
@@ -99,6 +100,21 @@ build/throwfix.dll: hosted/fixtures/throw.il | build
 	@if [ ! -f "$(ILASM)" ]; then echo "note: $(ILASM) not found"; exit 1; fi
 	cd hosted/fixtures && "$(ILASM)" /nologo /dll /output=../../build/throwfix.dll throw.il
 
+# Type layout: sizes against the CLR's own answer for every value type in an assembly it can
+# answer for. `layoutdump` prints ours; the PowerShell script prints the CLR's; the compare
+# exits with the number of mismatches.
+build/test_wet_clilayout$(EXE): hosted/wet_clilayout_test.c wet_clilayout.c wet_netmeta.c wet_sig.c | build
+	$(CC) $(CFLAGS) -I. $^ $(LDLIBS) -o $@
+
+build/layoutdump$(EXE): tools/layoutdump.c wet_clilayout.c wet_netmeta.c wet_sig.c | build
+	$(CC) $(CFLAGS) -I. $^ $(LDLIBS) -o $@
+
+layout-check: build/layoutdump$(EXE) | build
+	./build/layoutdump$(EXE) "$(MSLIB)" > build/our_sizes.tsv
+	powershell -NoProfile -ExecutionPolicy Bypass -File tools/clr_marshal_sizes.ps1 \
+	  -Assembly "$(MSLIB)" > build/clr_sizes.tsv
+	python tools/compare_layout.py build/our_sizes.tsv build/clr_sizes.tsv
+
 # Not a gate: the honest coverage measurement. Reports how many method bodies in a real
 # assembly the interpreter can run, and which opcodes block the rest.
 dotnet-coverage: | build
@@ -115,6 +131,7 @@ test check: $(TESTS) fixture
 	./build/test_wet_sig$(EXE)
 	./build/test_wet_cil_stack$(EXE)
 	./build/test_wet_ilvm$(EXE)
+	./build/test_wet_clilayout$(EXE)
 
 clean:
 	rm -rf build

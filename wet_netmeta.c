@@ -750,6 +750,104 @@ uint32_t wet_netmeta_type_extends(const uint8_t *buf, size_t len, uint32_t typed
     return raw >> 2;
 }
 
+
+/* ---- layout tables (II.22.8 ClassLayout, II.22.16 FieldLayout) -------------------
+ * A sequential struct's offsets are declaration order, so no table is needed -- but an
+ * EXPLICIT struct's offsets exist nowhere else, and a union is meaningless without them.
+ * Six mscorlib structs (Variant, BINDPTR, ELEMDESC, ...) were laid out at the wrong size
+ * until these were read.
+ */
+static uint32_t rd_le32(const uint8_t *p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) |
+           ((uint32_t)p[3] << 24);
+}
+static uint32_t rd_le16(const uint8_t *p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8);
+}
+
+/* TypeDef layout kind: 0 = auto, 1 = sequential, 2 = explicit (II.23.1.15 LayoutMask). */
+int wet_netmeta_layout_kind(const uint8_t *buf, size_t len, uint32_t typedef_row) {
+    netimg img;
+    const char *why = "ok";
+    if (!net_load(buf, len, &img, &why)) return 0;
+    const deftables *d = &img.d;
+    if (!typedef_row || typedef_row > d->nrows[T_TYPEDEF] || !d->rowsize[T_TYPEDEF]) return 0;
+    size_t o = d->off[T_TYPEDEF] + (size_t)(typedef_row - 1) * d->rowsize[T_TYPEDEF];
+    uint32_t flags = rd_le32(img.tbl + o);
+    switch (flags & 0x18u) {
+    case 0x08u: return 1;
+    case 0x10u: return 2;
+    default: return 0;
+    }
+}
+
+/* FieldLayout.Offset for a FieldDef, or found=0 when the table has no row for it. */
+int wet_netmeta_field_layout_offset(const uint8_t *buf, size_t len, uint32_t field_row,
+                                   uint32_t *off, int *found) {
+    netimg img;
+    const char *why = "ok";
+    if (found) *found = 0;
+    if (!net_load(buf, len, &img, &why)) return 0;
+    const deftables *d = &img.d;
+    if (!d->rowsize[T_FIELDLAYOUT]) return 1;              /* no explicit offsets at all */
+    size_t rs = d->rowsize[T_FIELDLAYOUT];
+    size_t fw = idxsz(d, T_FIELD);
+    for (uint32_t r = 0; r < d->nrows[T_FIELDLAYOUT]; r++) {
+        const uint8_t *row = img.tbl + d->off[T_FIELDLAYOUT] + (size_t)r * rs;
+        uint32_t idx = (fw == 4) ? rd_le32(row + 4) : rd_le16(row + 4);
+        if (idx != field_row) continue;
+        if (off) *off = rd_le32(row);
+        if (found) *found = 1;
+        return 1;
+    }
+    return 1;
+}
+
+/* ClassLayout (PackingSize, ClassSize, Parent) for a TypeDef. */
+int wet_netmeta_class_layout(const uint8_t *buf, size_t len, uint32_t typedef_row,
+                            uint32_t *packing, uint32_t *class_size, int *found) {
+    netimg img;
+    const char *why = "ok";
+    if (found) *found = 0;
+    if (!net_load(buf, len, &img, &why)) return 0;
+    const deftables *d = &img.d;
+    if (!d->rowsize[T_CLASSLAYOUT]) return 1;
+    size_t rs = d->rowsize[T_CLASSLAYOUT];
+    size_t pw = idxsz(d, T_TYPEDEF);
+    for (uint32_t r = 0; r < d->nrows[T_CLASSLAYOUT]; r++) {
+        const uint8_t *row = img.tbl + d->off[T_CLASSLAYOUT] + (size_t)r * rs;
+        uint32_t parent = (pw == 4) ? rd_le32(row + 6) : rd_le16(row + 6);
+        if (parent != typedef_row) continue;
+        if (packing) *packing = rd_le16(row);
+        if (class_size) *class_size = rd_le32(row + 2);
+        if (found) *found = 1;
+        return 1;
+    }
+    return 1;
+}
+
+/* The Extends coded index as a full token, so a caller can tell a base defined in this image
+ * (0x02) from one that lives in another assembly (0x01) -- which is exactly how a value type
+ * is recognised: it extends System.ValueType or System.Enum from outside. */
+uint32_t wet_netmeta_type_extends_token(const uint8_t *buf, size_t len, uint32_t typedef_row) {
+    netimg img;
+    const char *why = "ok";
+    if (!net_load(buf, len, &img, &why)) return 0;
+    const deftables *d = &img.d;
+    if (!typedef_row || typedef_row > d->nrows[T_TYPEDEF] || !d->rowsize[T_TYPEDEF]) return 0;
+    size_t rs = d->rowsize[T_TYPEDEF];
+    size_t strwid = d->wide_str ? 4u : 2u;
+    size_t codewid = codedsz(d, &CODED_TYPEREF_OR_DEF);
+    size_t o = d->off[T_TYPEDEF] + (size_t)(typedef_row - 1) * rs + 4 + 2 * strwid;
+    int ok = 1;
+    uint32_t raw = rd_idx(img.tbl, img.tblsz, o, codewid == 4, &ok);
+    if (!ok) return 0;
+    static const uint8_t tab[4] = {0x02, 0x01, 0x1B, 0x00};   /* TypeDef, TypeRef, TypeSpec */
+    uint32_t t = tab[raw & 3u];
+    if (!t) return 0;
+    return (t << 24) | (raw >> 2);
+}
+
 int wet_netmeta_typeref_name(const uint8_t *buf, size_t len, uint32_t row, char *ns,
                              size_t nscap, char *name, size_t cap) {
     netimg img;

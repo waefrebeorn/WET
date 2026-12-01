@@ -270,3 +270,45 @@ public static class RefProbes
         return p.Y * 10 + p.X;
     }
 }
+
+/* ---- value-type layout -----------------------------------------------------------
+ * All-blittable structs, so Marshal.SizeOf and the managed size agree. bool/char are
+ * deliberately absent: they are 1 and 2 bytes managed but 4 marshalled, so a struct holding
+ * them has no single answer and the layout code refuses it instead of picking one.
+ */
+public struct Pair
+{
+    public int A;
+    public int B;
+}
+
+public struct Big
+{
+    public long A;
+    public int B;
+}
+
+public struct Nested
+{
+    public Pair P;
+    public int C;
+}
+
+public struct WithRef
+{
+    public object O;
+    public int N;
+}
+
+public struct Floats
+{
+    public double D;
+    public float F;
+}
+
+public enum Colour
+{
+    Red = 1,
+    Green = 2,
+    Blue = 4
+}
