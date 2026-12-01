@@ -230,3 +230,31 @@ those four was invisible in a spot check and obvious as "1,205 of 23,047 differ"
 Stack effects for `call`, `callvirt`, `calli` and `newobj` come from the callee's SIGNATURE,
 which is why this slice needed the previous one; `ret` pops this method's own return value.
 
+## Sense B, fifth slice: exception clauses, and every handler body now verifies
+
+`wet_cil_eh_parse()` reads the fat header's extra section (II.25.4.6): Kind, DataSize, then
+small (12-byte) or fat (24-byte) clauses. The verifier seeds every handler entry from the
+table — a catch or filter handler starts with the exception object on the stack (depth 1), a
+finally or fault starts empty — so handler bodies are verified instead of skipped.
+
+    bodies=23047 verified=23047 failed=0
+    eh_bodies=1456 clauses=1920 catch=610 filter=0 finally=1303 fault=7 bad_ranges=0
+    === wet_cil_stack: 9 pass, 0 fail ===
+
+Two honest notes about that line:
+
+* **filter=0**. mscorlib 4.8 contains no filter clauses, so the filter path is implemented
+  and never exercised by this gate. It is not claimed as tested.
+* the clause count is cross-checked against an INDEPENDENT signal: the fat header's own
+  "more sections" flag (bit 0x08) must agree, for every body, with whether a clause table
+  was found. They agree on all 23,047.
+
+The small/fat clause distinction is where a parser goes wrong quietly: reading 12-byte
+clauses with a 24-byte stride yields a plausible first clause and nonsense after it, and
+the counts still look like counts. `DataSize` settles it — 52 bytes is four small clauses,
+not two fat ones.
+
+The verification boundary is now stated rather than implied: every body in the assembly
+verifies from offset 0 along all control flow, including every catch, finally and fault
+handler. It does not verify filter clauses (none present) and it does not execute IL.
+

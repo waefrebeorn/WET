@@ -79,6 +79,8 @@ int main(int argc, char **argv) {
     first_bad[0] = 0;
     uint32_t first_bad_off = 0;
     uint32_t resolve_fail = 0;
+    uint32_t clauses = 0, eh_bodies = 0, eh_bad_range = 0, eh_flag_mismatch = 0;
+    uint32_t by_kind[4] = {0, 0, 0, 0};
 
     for (int i = 0; i < nt; i++) {
         if (!types[i].methods_last) continue;
@@ -99,8 +101,28 @@ int main(int argc, char **argv) {
                 if (wet_sig_parse_method(blob, blen, &sg)) returns_value = strcmp(sg.ret, "void") != 0;
             }
 
+            /* independent cross-check: the fat header's own "more sections" flag must
+             * agree with whether a clause table was found */
+            uint32_t hflags = 0;
+            if (body.fat && body.code_off >= 12) {
+                hflags = ((uint32_t)buf[body.code_off - 12] |
+                          ((uint32_t)buf[body.code_off - 11] << 8)) & 0x0FFF;
+            }
+            wet_cil_eh eh[32];
+            int neh = wet_cil_eh_parse(buf, len, &body, eh, 32);
+            if ((hflags & 0x08) && neh <= 0) eh_flag_mismatch++;
+            if (!(hflags & 0x08) && neh > 0) eh_flag_mismatch++;
+            if (neh > 0) eh_bodies++;
+            for (int e = 0; e < neh; e++) {
+                clauses++;
+                by_kind[eh[e].kind]++;
+                if (eh[e].try_off + eh[e].try_len > body.code_size) eh_bad_range++;
+                if (eh[e].handler_off + eh[e].handler_len > body.code_size) eh_bad_range++;
+            }
+
             uint32_t bad = 0;
-            if (wet_cil_verify_stack(buf, len, &body, returns_value, callee_effect, &c, &bad)) {
+            if (wet_cil_verify_stack_eh(buf, len, &body, returns_value, callee_effect, &c, eh, neh,
+                                        &bad)) {
                 verified++;
             } else {
                 failed++;
@@ -115,11 +137,18 @@ int main(int argc, char **argv) {
 
     printf("  bodies=%u verified=%u failed=%u (first failure: %s)\n", bodies, verified, failed,
            first_bad[0] ? first_bad : "none");
+    printf("  eh_bodies=%u clauses=%u catch=%u filter=%u finally=%u fault=%u bad_ranges=%u\n",
+           eh_bodies, clauses, by_kind[0], by_kind[1], by_kind[2], by_kind[3], eh_bad_range);
     (void)first_bad_off;
     (void)resolve_fail;
 
     ck(bodies > 20000, "more than 20,000 bodies were checked");
-    ck(failed == 0, "every body verifies: stack never negative, merges agree, ends at 0");
+    ck(failed == 0, "every body verifies, handler entries seeded: stack never negative, merges agree, ends at 0");
+    ck(clauses > 1500, "more than 1,500 exception clauses were parsed");
+    ck(by_kind[0] > 0 && by_kind[2] > 0, "both catch and finally clauses occur");
+    ck(eh_bad_range == 0, "every clause's try and handler range lies inside the body");
+    ck(eh_flag_mismatch == 0,
+       "the header's 'more sections' flag agrees with whether a clause table was found");
 
     /* a deliberately broken body must be REFUSED, or the verifier proves nothing */
     {

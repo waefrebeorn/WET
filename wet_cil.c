@@ -191,6 +191,72 @@ const char *wet_cil_opname(const wet_cil_ins *ins) {
     return CIL_OP_NAME[ins->op];
 }
 
+
+/* ---- exception handling clauses (II.25.4.6) ------------------------------------
+ *
+ * The fat header's flags bit 0x08 means "more sections" and one follows the code at a
+ * 4-byte boundary. A section is: Kind(1), DataSize(3, little endian, including the 4-byte
+ * header), then clauses. Kind 0x01 is an EH table with SMALL clauses (12 bytes each);
+ * Kind 0x45 (0x01|0x40|0x04) is the fat form with 24-byte clauses.
+ */
+int wet_cil_eh_parse(const uint8_t *buf, size_t len, const wet_cil_body *body, wet_cil_eh *out,
+                     int max) {
+    if (!buf || !body || !body->ok || !body->fat || !out || max <= 0) return 0;
+    /* re-read the header's flags: they are not kept in wet_cil_body */
+    uint32_t lfanew = 0;
+    (void)lfanew;
+    /* the header starts at code_off minus hdr dwords; walk back through the fat layout */
+    size_t hdr = body->code_off;
+    uint32_t flags = ((uint32_t)buf[hdr - 12] | ((uint32_t)buf[hdr - 11] << 8)) & 0x0FFF;
+    if (!(flags & 0x08)) return 0;
+    size_t sec = body->code_off + (((size_t)body->code_size + 3) & ~(size_t)3);
+    if (sec + 4 > len) return 0;
+    uint8_t kind = buf[sec];
+    uint32_t dsize = (uint32_t)buf[sec + 1] | ((uint32_t)buf[sec + 2] << 8) |
+                     ((uint32_t)buf[sec + 3] << 16);
+    if (!(kind & 0x01) || dsize < 4 || sec + dsize > len) return 0;
+    int fat = (kind & 0x40) != 0;
+    size_t csz = fat ? 24u : 12u;
+    uint32_t body_bytes = dsize - 4;
+    int n = 0;
+    for (uint32_t i = 0; i + csz <= body_bytes && n < max; i += csz, n++) {
+        const uint8_t *c = buf + sec + 4 + i;
+        wet_cil_eh *e = &out[n];
+        uint32_t cf;
+        if (fat) {
+            cf = (uint32_t)c[0] | ((uint32_t)c[1] << 8) | ((uint32_t)c[2] << 16) |
+                 ((uint32_t)c[3] << 24);
+            e->try_off = (uint32_t)c[4] | ((uint32_t)c[5] << 8) | ((uint32_t)c[6] << 16) |
+                         ((uint32_t)c[7] << 24);
+            e->try_len = (uint32_t)c[8] | ((uint32_t)c[9] << 8) | ((uint32_t)c[10] << 16) |
+                         ((uint32_t)c[11] << 24);
+            e->handler_off = (uint32_t)c[12] | ((uint32_t)c[13] << 8) | ((uint32_t)c[14] << 16) |
+                             ((uint32_t)c[15] << 24);
+            e->handler_len = (uint32_t)c[16] | ((uint32_t)c[17] << 8) | ((uint32_t)c[18] << 16) |
+                             ((uint32_t)c[19] << 24);
+            e->class_token = (uint32_t)c[20] | ((uint32_t)c[21] << 8) | ((uint32_t)c[22] << 16) |
+                             ((uint32_t)c[23] << 24);
+        } else {
+            cf = (uint32_t)c[0] | ((uint32_t)c[1] << 8);
+            e->try_off = (uint32_t)c[2] | ((uint32_t)c[3] << 8);
+            e->try_len = c[4];
+            e->handler_off = (uint32_t)c[5] | ((uint32_t)c[6] << 8);
+            e->handler_len = c[7];
+            e->class_token = (uint32_t)c[8] | ((uint32_t)c[9] << 8) | ((uint32_t)c[10] << 16) |
+                             ((uint32_t)c[11] << 24);
+        }
+        switch (cf & 0x7) {
+        case 0: e->kind = 0; break;              /* catch          */
+        case 1: e->kind = 1; e->filter_off = e->class_token; break;  /* filter */
+        case 2: e->kind = 2; break;              /* finally        */
+        case 4: e->kind = 3; break;              /* fault          */
+        default: e->kind = 0; break;
+        }
+        if (e->kind == 0) e->filter_off = 0;
+    }
+    return n;
+}
+
 /* ---- abstract stack verification ------------------------------------------------
  *
  * The stack effect of most opcodes is a constant (CIL_POP / CIL_PUSH). Five are not:
@@ -228,8 +294,9 @@ static int is_cond_branch(uint8_t op) {
     return (op >= 0x2C && op <= 0x37) || (op >= 0x39 && op <= 0x44);
 }
 
-int wet_cil_verify_stack(const uint8_t *buf, size_t len, const wet_cil_body *body,
-                         int returns_value, wet_cil_callee callee, void *ud, uint32_t *bad_off) {
+int wet_cil_verify_stack_eh(const uint8_t *buf, size_t len, const wet_cil_body *body,
+                            int returns_value, wet_cil_callee callee, void *ud,
+                            const wet_cil_eh *eh, int n_eh, uint32_t *bad_off) {
     if (!body || !body->ok) return 0;
     uint32_t n = body->code_size;
     if (!n) return 0;
@@ -245,6 +312,22 @@ int wet_cil_verify_stack(const uint8_t *buf, size_t len, const wet_cil_body *bod
     depth[0] = 0;
     seen[0] = 1;
     queue[qt++] = 0;
+
+    /* Seed every handler entry: a catch or filter handler is entered with the exception
+     * object on the stack (depth 1), a finally or fault with an empty stack. Without this a
+     * handler body is simply never visited, which makes the verification boundary a lie. */
+    for (int i = 0; i < n_eh; i++) {
+        const wet_cil_eh *e = &eh[i];
+        uint32_t starts[2];
+        int d[2], ns = 0;
+        if ((e->kind == 1) && e->filter_off < n) { starts[ns] = e->filter_off; d[ns++] = 1; }
+        if (e->handler_off < n) { starts[ns] = e->handler_off; d[ns++] = (e->kind <= 1) ? 1 : 0; }
+        for (int k = 0; k < ns; k++) {
+            uint32_t t = starts[k];
+            if (!seen[t]) { seen[t] = 1; depth[t] = d[k]; queue[qt++] = t; }
+            else if (depth[t] != d[k]) { if (bad_off) *bad_off = t; }
+        }
+    }
     int ok = 1;
 
     while (qh < qt && ok) {
@@ -337,4 +420,9 @@ int wet_cil_verify_stack(const uint8_t *buf, size_t len, const wet_cil_body *bod
 
     free(depth); free(seen); free(queue);
     return ok;
+}
+
+int wet_cil_verify_stack(const uint8_t *buf, size_t len, const wet_cil_body *body,
+                         int returns_value, wet_cil_callee callee, void *ud, uint32_t *bad_off) {
+    return wet_cil_verify_stack_eh(buf, len, body, returns_value, callee, ud, NULL, 0, bad_off);
 }

@@ -69,6 +69,21 @@ int wet_cil_walk(const uint8_t *buf, size_t len, const wet_cil_body *body, wet_c
 
 const char *wet_cil_opname(const wet_cil_ins *ins);
 
+/* An exception handling clause (ECMA-335 II.25.4.6). Priority of `kind`:
+ * 0 = catch, 1 = filter, 2 = finally, 3 = fault. */
+typedef struct {
+    uint8_t  kind;
+    uint32_t try_off, try_len;
+    uint32_t handler_off, handler_len;
+    uint32_t filter_off;      /* filters  */
+    uint32_t class_token;     /* catches  */
+} wet_cil_eh;
+
+/* Parse the fat header's extra section. Returns the clause count written (<= max), or 0
+ * when the body has no exception table. */
+int wet_cil_eh_parse(const uint8_t *buf, size_t len, const wet_cil_body *body, wet_cil_eh *out,
+                     int max);
+
 /* Stack-effect of a callee token. Returns 0 when the token cannot be resolved. */
 typedef int (*wet_cil_callee)(uint32_t token, uint32_t *pop, uint32_t *push, void *ud);
 
@@ -79,5 +94,12 @@ typedef int (*wet_cil_callee)(uint32_t token, uint32_t *pop, uint32_t *push, voi
 int wet_cil_verify_stack(const uint8_t *buf, size_t len, const wet_cil_body *body,
                          int returns_value, wet_cil_callee callee, void *ud,
                          uint32_t *bad_off);
+
+/* The full form: seeds every handler entry from the exception table (a catch or filter
+ * handler starts with the exception object on the stack, a finally or fault starts empty),
+ * so handler bodies are verified too instead of being skipped. */
+int wet_cil_verify_stack_eh(const uint8_t *buf, size_t len, const wet_cil_body *body,
+                            int returns_value, wet_cil_callee callee, void *ud,
+                            const wet_cil_eh *eh, int n_eh, uint32_t *bad_off);
 
 #endif /* WET_CIL_H */
