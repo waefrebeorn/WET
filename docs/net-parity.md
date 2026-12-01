@@ -704,7 +704,7 @@ stated here with what it did:
 delegates and closures, switch/loop shapes, strings, arrays, interfaces, a generic type of its
 own, and a `List<int>` -- each compiled by the framework `csc`, run by the CLR and by this
 interpreter, with the two stdouts compared line for line (`make programs`, part of
-`make test`). The state is **11 programs: 9 same, 2 refused, 0 differ**, and both refusals name
+`make test`). The state is **12 programs: 9 same, 3 refused, 0 differ**, and each refusal names
 the thing this runtime does not have:
 
 ```
@@ -717,6 +717,11 @@ the thing this runtime does not have:
                      as far as EqualityComparer<TKey>.get_Default, having already answered
                      Type.IsAssignableFrom, IsGenericType, GetGenericTypeDefinition and
                      MakeGenericType from metadata)
+  REFUSED  queue.cs  newobj on a type outside this assembly -- `new Queue<int>()` resolves its
+                     TypeRef ('Queue`1' in System.Collections.Generic) but the method lookup by
+                     name finds no such TypeDef among the 3356 parsed rows, so the ctor has no
+                     owner. `List<int>` resolves through the TypeDef row in its TypeSpec instead.
+                     (Stack<T> is in the same program and never reached.)
   REFUSED  sb.cs     method row 2656 (__Memmove) has no body: it is abstract or native
                      (InternalCall)   (StringBuilder::ToString copies chars through
                      Buffer.Memmove, a raw BYTE-range copy, and this runtime's storage is one
