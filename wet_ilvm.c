@@ -578,6 +578,8 @@ static int resolve_obj(wet_ilvm *vm, wet_rt *rt, wet_ilv *v, uint32_t owner, wob
 
 
 static int sig_same(const wet_sig_method *a, const wet_sig_method *b);
+static int ret_ok(const char *a, const char *b);
+static int img_switch(wet_ilvm *vm, int idx);
 /* WET_TRACE read ONCE. getenv scans the environment on every call, and a method entry is the
  * hottest place a trace check can sit: measured at 60% of a call-heavy program's runtime when it
  * was called per entry. */
@@ -637,7 +639,13 @@ static wet_ilv mk_str(wet_ilvm *vm, wet_rt *rt, const int64_t *u, int n) {
 
 static int i_str_length(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     (void)rt; (void)n;
-    if (!is_str(&a[0])) { fail(vm, "NullReferenceException (String.Length on a null string)"); return 0; }
+    if (!is_str(&a[0])) {
+        if (getenv("WET_TRACE"))
+            fprintf(stderr, "[str.length] null: kind=%d n=%d obj=%p\n", (int)a[0].kind, n,
+                    (void *)obj_of(&a[0]));
+        fail(vm, "NullReferenceException (String.Length on a null string)");
+        return 0;
+    }
     out->kind = ILV_I4;
     out->i = str_len(&a[0]);
     return 1;
@@ -1346,6 +1354,59 @@ static int full_name_of(wet_ilvm *vm, const wobj *o, char *out, size_t cap) {
     return 0;
 }
 
+/* A type token: the object `GetType()` answers and `ldtoken` pushes. Its row and image name the
+ * type; `Name`/`FullName`/`ToString` read them (see i_type_name). */
+static wobj *mk_type_token(wet_ilvm *vm, wet_rt *rt, uint32_t row, int img) {
+    wobj *tt = obj_new(vm, rt, WOBJ_BOX, row, 0, 0xFF);   /* ek 0xFF marks a type token */
+    if (!tt) return NULL;
+    tt->img = (uint8_t)img;
+    tt->pri = 0;
+    return tt;
+}
+
+/* The (row, image) a TypeRef names. A name that matches more than one type in an image is
+ * refused rather than guessed at -- nested types share their own name with their cousins. */
+static int type_row_of_name(wet_ilvm *vm, const char *tns, const char *tnm, uint32_t *row_out,
+                           int *img_out, char *why, size_t whycap) {
+    int hits = 0;
+    for (int k = 0; k < vm->nimg; k++) {
+        int save = vm->cur;
+        if (k != save) {
+            vm->img[save].rt = vm->rt;
+            if (!img_switch(vm, k)) continue;
+        }
+        wet_netmeta m;
+        if (wet_netmeta_parse(vm->buf, vm->len, &m)) {
+            int cap = (int)m.nrows_typedef + 4;
+            wet_netmeta_type *ts = (wet_netmeta_type *)calloc((size_t)cap, sizeof *ts);
+            int nt = ts ? wet_netmeta_types(vm->buf, vm->len, ts, cap) : 0;
+            for (int i = 0; i < nt; i++) {
+                if (strcmp(ts[i].name, tnm) || strcmp(ts[i].ns, tns)) continue;
+                hits++;
+                *row_out = ts[i].row;
+                *img_out = k;
+            }
+            free(ts);
+        }
+        if (k != save) {
+            vm->img[k].rt = vm->rt;
+            img_switch(vm, save);
+        }
+    }
+    if (hits == 1) return 1;
+    if (why && whycap)
+        snprintf(why, whycap, hits ? "%s.%s names %d types: the type handle is ambiguous"
+                                   : "%s.%s is not defined in any loaded image", tns, tnm, hits);
+    return 0;
+}
+
+static int type_row_of_typeref(wet_ilvm *vm, uint32_t tr, uint32_t *row_out, int *img_out,
+                               char *why, size_t whycap) {
+    char tns[WET_NET_NAME_MAX], tnm[WET_NET_NAME_MAX];
+    if (!wet_netmeta_typeref_name(vm->buf, vm->len, tr, tns, sizeof tns, tnm, sizeof tnm)) return 0;
+    return type_row_of_name(vm, tns, tnm, row_out, img_out, why, whycap);
+}
+
 static int i_obj_gettype(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     (void)n;
     wobj *o = obj_of(&a[0]);
@@ -1354,10 +1415,8 @@ static int i_obj_gettype(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *o
         fail(vm, "GetType on an object with no type row: this interpreter cannot name its type");
         return 0;
     }
-    wobj *tt = obj_new(vm, rt, WOBJ_BOX, o->type_row, 0, 0xFF);   /* ek 0xFF marks a type token */
+    wobj *tt = mk_type_token(vm, rt, o->type_row, o->img);
     if (!tt) { fail(vm, "out of memory"); return 0; }
-    tt->img = o->img;
-    tt->pri = 0;
     *out = ref_of(tt);
     return 1;
 }
@@ -1386,6 +1445,14 @@ static int i_type_fullname(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv 
     (void)n;
     wobj *tt = type_token(a[0], 0xFF);
     if (!tt) { fail(vm, "get_FullName on a receiver that is not a type token from GetType"); return 0; }
+    if (tt->pri == 1) {
+        /* The CLR spells an instantiation's full name as
+         * "System.Collections.Generic.List`1[[System.Int32, ...]]". This runtime stores one row
+         * per OPEN type, so printing that row's name would be a plausible lie. */
+        fail(vm, "get_FullName of a generic instantiation: this runtime stores the open type, so "
+                 "the assembly-qualified form of the arguments is not available");
+        return 0;
+    }
     char full[WET_NET_NAME_MAX * 2];
     if (!full_name_of(vm, tt, full, sizeof full)) {
         fail(vm, "get_FullName: the type's name is not in any loaded image's metadata");
@@ -1881,6 +1948,50 @@ static wet_rt *rt_for(wet_ilvm *vm, int img) {
 
 /* Resolve a type by namespace and name in another image, then a method on it by name and
  * signature. Returns 1 and fills owner/row when both are found there. */
+/* Does image `idx`'s type ROW `tyrow` itself declare a method of this name and arity with a
+ * body? Used to decide whether an object-wide intrinsic like `Object::ToString` is really the
+ * answer or only the fallback: a type with its own override must get it, a type without one must
+ * not be sent down Object's IL, whose GetType()-based answer is not what a value type can give. */
+static int own_method_in_image(wet_ilvm *vm, int idx, uint32_t tyrow, const char *mname,
+                               int nparams, uint32_t *row_out) {
+    int save = vm->cur;
+    if (idx != save) {
+        vm->img[save].rt = vm->rt;
+        if (!img_switch(vm, idx)) return 0;
+    }
+    int found = 0;
+    wet_netmeta m;
+    if (wet_netmeta_parse(vm->buf, vm->len, &m)) {
+        int cap = (int)m.nrows_typedef + 4;
+        wet_netmeta_type *ts = (wet_netmeta_type *)calloc((size_t)cap, sizeof *ts);
+        int nt = ts ? wet_netmeta_types(vm->buf, vm->len, ts, cap) : 0;
+        for (int i = 0; i < nt && !found; i++) {
+            if (ts[i].row != tyrow) continue;
+            wet_netmeta_method ms[256];
+            int nm = wet_netmeta_methods(vm->buf, vm->len, &ts[i], ms, 256);
+            for (int k = 0; k < nm; k++) {
+                if (strcmp(ms[k].name, mname)) continue;
+                const uint8_t *blob = NULL;
+                size_t blen = 0;
+                wet_sig_method sg;
+                if (!wet_netmeta_blob(vm->buf, vm->len, ms[k].sig_idx, &blob, &blen) ||
+                    !wet_sig_parse_method(blob, blen, &sg))
+                    continue;
+                if ((int)sg.nparams != nparams || !ms[k].rva) continue;
+                *row_out = ms[k].row;
+                found = 1;
+                break;
+            }
+        }
+        free(ts);
+    }
+    if (idx != save) {
+        vm->img[idx].rt = vm->rt;
+        img_switch(vm, save);
+    }
+    return found;
+}
+
 /* How many types in image `idx` carry this metadata name. A NESTED type's name is just its own
  * ("Enumerator"), so ~30 types in mscorlib answer to that one name; a lookup that takes the
  * first is a lookup of the wrong type. */
@@ -2308,9 +2419,38 @@ typedef struct {
     uint8_t  arr_ek;
 } call_t;
 
+/* Is this rendered type name a generic parameter ("!0", "!!1")? Such a parameter is the ONLY
+ * thing the arity-only fallback in dispatch is allowed to treat as a wildcard. */
+static int is_generic_param(const char *n) { return n[0] == '!' ; }
+
+/* sig_same with generic parameters as wildcards: `Box<T>::Add(!0)` matches a call site that
+ * spells the type argument (`int32`). Everything else must still match exactly -- the fallback
+ * used to accept ANY same-arity overload, and that is how `sb.Append('!')` (Append(char)) landed
+ * in Append(string), which then called String.get_Length on a char and raised
+ * NullReferenceException on a program with no nulls in it. */
+static int sig_generic_ok(const wet_sig_method *a, const wet_sig_method *b) {
+    if (a->nparams != b->nparams) return 0;
+    if (!ret_ok(a->ret, b->ret) && !is_generic_param(a->ret) && !is_generic_param(b->ret)) return 0;
+    uint32_t n = a->nparams < 8 ? a->nparams : 8;
+    for (uint32_t i = 0; i < n; i++) {
+        if (is_generic_param(a->params[i]) || is_generic_param(b->params[i])) continue;
+        if (strcmp(a->params[i], b->params[i])) return 0;
+    }
+    return 1;
+}
+
+/* Return types are compared, but a TYPE REFERENCE renders as "class ref#4" -- the ROW NUMBER is
+ * per-image, so `Append` returning StringBuilder is "class ref#4" at the call site and
+ * "class ref#57" inside mscorlib. Comparing that text refused every fluent StringBuilder method.
+ * A name carrying '#' is compared by KIND only; primitives must still agree exactly. */
+static int ret_ok(const char *a, const char *b) {
+    if (!strcmp(a, b)) return 1;
+    return strchr(a, '#') != NULL || strchr(b, '#') != NULL;
+}
+
 static int sig_same(const wet_sig_method *a, const wet_sig_method *b) {
     if (a->nparams != b->nparams) return 0;
-    if (strcmp(a->ret, b->ret)) return 0;
+    if (!ret_ok(a->ret, b->ret)) return 0;
     uint32_t n = a->nparams < 8 ? a->nparams : 8;
     for (uint32_t i = 0; i < n; i++)
         if (strcmp(a->params[i], b->params[i])) return 0;
@@ -2692,6 +2832,7 @@ static int dispatch_once(wet_ilvm *vm, wet_rt *rt, const call_t *c, uint32_t rty
              * pass -- recorded here because it is a real relaxation, not a formality. */
             if (!sig_same(&sg, &c->sig)) {
                 if (!fallback || sg.nparams != c->sig.nparams) continue;
+                if (!sig_generic_ok(&sg, &c->sig)) continue;
             }
             if (!ms[k].rva) {
                 fail(vm, "dispatch found the method but it has no IL body (abstract or native)");
@@ -3150,6 +3291,28 @@ static int do_call(wet_ilvm *vm, frame *f, uint32_t token, wet_ilv *out) {
     return 1;
 }
 
+/* Statics the RUNTIME supplies rather than any IL. mscorlib's static constructors never run
+ * here, so `String.Empty` would read as null and the first `new StringBuilder()` -- whose ctor
+ * substitutes `String.Empty` for a null value and then calls `get_Length` on it -- died with a
+ * NullReferenceException where the CLR has an empty string. Named one at a time, deliberately:
+ * every other static keeps reading as its type's zero, and a wrong value is worse than a zero. */
+static int wellknown_static(wet_ilvm *vm, wet_rt *rt, uint32_t frow, wet_ilv *out) {
+    uint32_t decl = rt->fdecl[frow];
+    if (!decl || decl > rt->ntypes) return 0;
+    const wet_netmeta_type *t = &rt->types[decl - 1];
+    if (strcmp(t->name, "String")) return 0;
+    wet_netmeta_field fs[64];
+    int nf = wet_netmeta_fields(vm->buf, vm->len, t, fs, 64);
+    for (int i = 0; i < nf; i++) {
+        if (fs[i].row != frow) continue;
+        if (strcmp(fs[i].name, "Empty")) return 0;
+        int64_t none = 0;
+        *out = mk_str(vm, rt, &none, 0);
+        return 1;
+    }
+    return 0;
+}
+
 static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_ilv *result) {
     if (vm->depth >= CALLMAX) { fail(vm, "call depth exceeded"); return 0; }
     vm->depth++;
@@ -3172,6 +3335,12 @@ static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_i
     }
     if (trace_on()) fprintf(stderr, "[enter] img=%d row=%u %s depth=%d\n", vm->cur, row, m.name,
                             vm->depth);
+    if (trace_on() && getenv("WET_ARGS_TRACE")) {
+        fprintf(stderr, "[args] row=%u nargs=%d:", row, nargs);
+        for (int i = 0; i < nargs && i < 8; i++)
+            fprintf(stderr, " %d/%lld", (int)args[i].kind, (long long)args[i].i);
+        fprintf(stderr, "\n");
+    }
 
     frame f;
     memset(&f, 0, sizeof f);
@@ -3813,6 +3982,9 @@ static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_i
                 wet_ilv self = f.st[f.sp - np - 1];
                 wobj *o = obj_of(&self);
                 if (!o) {
+                    if (getenv("WET_TRACE"))
+                        fprintf(stderr, "[callvirt] null receiver for '%s' np=%d kind=%d i=%lld\n",
+                                c.name, np, (int)self.kind, (long long)self.i);
                     /* a null receiver is a MANAGED exception, not a refusal: C# catches it */
                     int rz = raise_bcl(vm, rt, &f, "System.NullReferenceException", "",
                                        &pc, &esc);
@@ -3845,6 +4017,23 @@ static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_i
                     if (!rr) { ok = 0; break; }
                     if (strcmp(c.sig.ret, "void")) f.st[f.sp++] = drv;
                     break;
+                }
+                /* An intrinsic keyed `System.Object` is the object-wide family -- ToString,
+                 * GetHashCode, Equals -- and those are VIRTUAL: the CLR reaches the override on
+                 * the receiver's own type. Taking the intrinsic first printed
+                 * "System.Text.StringBuilder" where StringBuilder's own ToString was meant. The
+                 * The intrinsic still answers for everything else, and the test is "does this type
+                 * DECLARE its own method with a body": a BOX (a boxed int's ToString really is
+                 * native -- Number.FormatInt32) and a type with no override both keep it. */
+                uint32_t ownrow = 0;
+                if (c.intrin >= 2 && !strcmp(g_intrin[c.intrin - 2].type, "System.Object") &&
+                    o && o->type_row &&
+                    own_method_in_image(vm, o->img, o->type_row, c.name, (int)c.sig.nparams,
+                                        &ownrow)) {
+                    if (getenv("WET_TRACE"))
+                        fprintf(stderr, "[callvirt] %s is virtual: dispatch to the runtime type\n",
+                                c.name);
+                    c.intrin = 0;
                 }
                 if (c.intrin >= 2) {                        /* a native method on any receiver */
                     wet_ilv argv[17];
@@ -4116,6 +4305,12 @@ static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_i
                      * refuses by name rather than share state silently. */
                     if (skey && !claim_static_inst(vm, rt, srow, skey)) { ok = 0; break; }
                     in.token = 0x04000000u | srow;
+                }
+                wet_ilv wsv;
+                memset(&wsv, 0, sizeof wsv);
+                if (wellknown_static(vm, rt, in.token & 0x00FFFFFFu, &wsv)) {
+                    f.st[f.sp++] = wsv;
+                    break;
                 }
                 wet_ilv *cell = static_slot(vm, rt, in.token & 0x00FFFFFFu);
                 if (!cell) { ok = 0; break; }
@@ -4412,10 +4607,139 @@ static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_i
                 /* A Field token's handle is the token itself: the only consumer modelled is
                  * RuntimeHelpers.InitializeArray, which reads the FieldRVA through it. A type or
                  * method handle would need a handle object the VM does not have. */
-                if (((in.token >> 24) & 0xFF) == 0x04) { push_i4(&f, (int64_t)in.token); break; }
-                fail(vm, "ldtoken of a type or method token is not modelled (only Field handles)");
-                ok = 0;
-                break;
+                {
+                    uint32_t tk = (in.token >> 24) & 0xFF, tr = in.token & 0x00FFFFFFu;
+                    if (tk == 0x04) { push_i4(&f, (int64_t)in.token); break; }
+                    uint32_t trow = 0;
+                    int timg = vm->cur;
+                    char why2[200];
+                    why2[0] = 0;
+                    if (tk == 0x02) {                                  /* TypeDef: this image */
+                        trow = tr;
+                    } else if (tk == 0x01) {                           /* TypeRef: its own image */
+                        if (!type_row_of_typeref(vm, tr, &trow, &timg, why2, sizeof why2)) {
+                            if (!why2[0])
+                                snprintf(why2, sizeof why2, "ldtoken of a TypeRef that names no "
+                                         "type in any loaded image");
+                            fail(vm, why2);
+                            ok = 0;
+                            break;
+                        }
+                    } else if (tk == 0x1B) {
+                        /* A TypeSpec handle. `GENERICINST` (0x15) names its open type plus
+                         * arguments: the open type's row is what this runtime stores, and the
+                         * token is MARKED so get_FullName refuses instead of printing the open
+                         * name where the CLR prints an assembly-qualified argument list. */
+                        const uint8_t *sb2 = NULL;
+                        size_t sn2 = 0;
+                        wet_netmeta_typespec_blob(vm->buf, vm->len, tr, &sb2, &sn2);
+                        if (sn2 >= 2 && sb2[0] == 0x13) {          /* ELEMENT_TYPE_VAR: ldtoken !T */
+                            /* `typeof(T)` inside a generic method. The instantiation in flight
+                             * already bound the argument (the same binding `constrained.` uses):
+                             * 0x02xxxxxx is a TypeDef row of THIS image, 0xFFxxxxee a primitive. */
+                            uint32_t idx2 = sb2[1];
+                            uint32_t tk2 = 0;
+                            int okbind = 0;
+                            if (vm->ngbind > 0 && (int)idx2 < vm->gbind[vm->ngbind - 1].n) {
+                                tk2 = vm->gbind[vm->ngbind - 1].t[idx2];
+                                okbind = 1;
+                            }
+                            if (!okbind) {
+                                /* The real obstacle, named: a MethodSpec call binds its !!T's, but
+                                 * a method reached through a generic TYPE's instantiation
+                                 * (`Dictionary`2::Add`) does not carry `!0` into the call, so
+                                 * `typeof(TKey)` has no argument to name here. */
+                                fail(vm, "ldtoken of a type parameter with no binding in flight: "
+                                         "this runtime resolves a generic type's methods by name but "
+                                         "does not carry that type's ARGUMENTS into the call, so "
+                                         "!T has no type to name");
+                                ok = 0;
+                                break;
+                            }
+                            uint32_t brow = 0;
+                            int bimg = vm->cur;
+                            int bplain = 1;
+                            if ((tk2 >> 24) == 0x02) {
+                                brow = tk2 & 0xFFFFFFu;
+                            } else if ((tk2 >> 24) == 0xFF) {
+                                static const struct { uint8_t e; const char *ns, *nm; } prim[] = {
+                                    {0x02, "System", "Boolean"}, {0x03, "System", "Char"},
+                                    {0x04, "System", "SByte"},   {0x05, "System", "Byte"},
+                                    {0x06, "System", "Int16"},   {0x07, "System", "UInt16"},
+                                    {0x08, "System", "Int32"},   {0x09, "System", "UInt32"},
+                                    {0x0A, "System", "Int64"},   {0x0B, "System", "UInt64"},
+                                    {0x0C, "System", "Single"},  {0x0D, "System", "Double"},
+                                    {0x0E, "System", "String"},  {0x1C, "System", "Object"},
+                                };
+                                uint8_t pe = (uint8_t)(tk2 & 0xFF);
+                                const char *pns = NULL, *pnm = NULL;
+                                for (size_t pi = 0; pi < sizeof prim / sizeof prim[0]; pi++)
+                                    if (prim[pi].e == pe) { pns = prim[pi].ns; pnm = prim[pi].nm; }
+                                if (!pns || !type_row_of_name(vm, pns, pnm, &brow, &bimg, why2,
+                                                              sizeof why2)) {
+                                    if (!why2[0])
+                                        snprintf(why2, sizeof why2, "ldtoken !T for primitive "
+                                                 "element 0x%02X, which has no TypeDef here", pe);
+                                    fail(vm, why2);
+                                    ok = 0;
+                                    break;
+                                }
+                            } else {
+                                snprintf(why2, sizeof why2, "ldtoken !T: the bound argument is not a "
+                                         "type this runtime can name (encoding 0x%02X)",
+                                         (unsigned)(tk2 >> 24));
+                                fail(vm, why2);
+                                ok = 0;
+                                break;
+                            }
+                            wobj *tt4 = mk_type_token(vm, rt, brow, bimg);
+                            if (!tt4) { fail(vm, "out of memory"); ok = 0; break; }
+                            if (!bplain) tt4->pri = 1;
+                            f.st[f.sp++] = ref_of(tt4);
+                            break;
+                        }
+                        if (sn2 < 2 || sb2[0] != 0x15) {
+                            if (getenv("WET_TRACE")) {
+                                fprintf(stderr, "[ldtoken] typespec %u bytes=", tr);
+                                for (size_t i = 0; i < sn2 && i < 8; i++)
+                                    fprintf(stderr, "%02X ", sb2[i]);
+                                fprintf(stderr, "\n");
+                            }
+                            snprintf(why2, sizeof why2, "ldtoken of a TypeSpec that is not a generic "
+                                     "instantiation: array and byref type handles are not modelled");
+                            fail(vm, why2);
+                            ok = 0;
+                            break;
+                        }
+                        size_t so2 = 2;
+                        uint32_t c2 = 0;
+                        if (!rd_cu(sb2, sn2, &so2, &c2) || (c2 & 3) != 1 ||
+                            !type_row_of_typeref(vm, c2 >> 2, &trow, &timg, why2, sizeof why2)) {
+                            if (!why2[0])
+                                snprintf(why2, sizeof why2, "ldtoken of a generic instantiation whose "
+                                         "open type is not a TypeRef this runtime can resolve");
+                            fail(vm, why2);
+                            ok = 0;
+                            break;
+                        }
+                        wobj *tt3 = mk_type_token(vm, rt, trow, timg);
+                        if (!tt3) { fail(vm, "out of memory"); ok = 0; break; }
+                        tt3->pri = 1;                     /* "instantiation", not a plain type */
+                        f.st[f.sp++] = ref_of(tt3);
+                        break;
+                    } else {
+                        snprintf(why2, sizeof why2,
+                                 "ldtoken of a token kind 0x%02X: only Field, TypeDef, TypeRef and "
+                                 "generic-instantiation TypeSpec handles are modelled", tk);
+                        fail(vm, why2);
+                        ok = 0;
+                        break;
+                    }
+                    wobj *tt2 = mk_type_token(vm, rt, trow, timg);
+                    if (!tt2) { fail(vm, "out of memory"); ok = 0; break; }
+                    f.st[f.sp++] = ref_of(tt2);
+                    break;
+                }
             }
             case 0xC6:                                                        /* mkrefany */
                 fail(vm, "typed references (mkrefany) are not modelled");

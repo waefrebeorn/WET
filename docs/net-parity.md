@@ -704,14 +704,26 @@ stated here with what it did:
 delegates and closures, switch/loop shapes, strings, arrays, interfaces, a generic type of its
 own, and a `List<int>` -- each compiled by the framework `csc`, run by the CLR and by this
 interpreter, with the two stdouts compared line for line (`make programs`, part of
-`make test`). The state is **9 same, 0 refused, 0 differ**:
+`make test`). The state is **11 programs: 9 same, 2 refused, 0 differ**, and both refusals name
+the thing this runtime does not have:
 
 ```
   same     arrays.cs        1-D, 2-D and jagged arrays, foreach, Array.Rank/GetLength
   same     collections.cs   List<int>: Add, indexer, Count, foreach -- all mscorlib IL
   same     delegates.cs  exceptions.cs  generics_own.cs  interfaces.cs
   same     strings.cs  structs.cs  switch_loops.cs
+  REFUSED  dict.cs   ldtoken of a type parameter with no binding in flight: this runtime
+                     resolves a generic type's methods by name but does not carry that type's
+                     ARGUMENTS into the call, so !T has no type to name   (typeof(TKey))
+  REFUSED  sb.cs     method row 2656 (__Memmove) has no body: it is abstract or native
+                     (InternalCall)   (StringBuilder::ToString copies chars through
+                     Buffer.Memmove, a raw BYTE-range copy, and this runtime's storage is one
+                     wet_ilv slot per element)
 ```
+
+The two refusals are the next slice, and they are different problems: one is *type identity*
+(a generic type's arguments are not part of the call frame), the other is *memory* (there is no
+byte-addressable storage to memmove through). Neither is a parser gap.
 
 `collections.cs` was the last refusal and it took four separate obstacles to clear; each one is
 recorded here because each was a *wrong answer waiting to happen*, not just a missing feature:
