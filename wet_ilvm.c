@@ -527,6 +527,145 @@ static int i_str_concat_n(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *
     return 1;
 }
 
+static int str_eq(const wet_ilv *x, const wet_ilv *y);
+
+/* ---- ordinal string operations ----------------------------------------------------------
+ * IndexOf/StartsWith/EndsWith/Contains/CompareTo are all comparisons of UTF-16 code units, so
+ * they are implemented directly rather than by running mscorlib's IL, which needs culture data.
+ * Trim strips the units the CLR treats as whitespace: anything <= U+0020 or DEL.
+ *
+ * Case mapping is implemented for ASCII only and REFUSES anything else: `ToUpper` is
+ * culture-dependent ('i' uppercases to 'I' in en-US but to 'İ' in tr-TR), so a general
+ * implementation would need a locale this interpreter does not have. ASCII-only is the part
+ * every locale agrees on.
+ */
+static int i_str_index_of(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)rt;
+    if (n < 2 || !is_str(&a[0])) { fail(vm, "String.IndexOf without a string receiver"); return 0; }
+    const wobj *s = obj_of(&a[0]);
+    int32_t found = -1;
+    if (is_str(&a[1])) {                       /* IndexOf(string) */
+        const wobj *t = obj_of(&a[1]);
+        if (t->n == 0) found = 0;
+        for (int32_t i = 0; found < 0 && i + t->n <= s->n; i++) {
+            int32_t k = 0;
+            while (k < t->n && s->v[i + k].i == t->v[k].i) k++;
+            if (k == t->n) found = i;
+        }
+    } else {                                   /* IndexOf(char) */
+        int64_t ch = as_i(&a[1]);
+        for (int32_t i = 0; i < s->n; i++) if (s->v[i].i == ch) { found = i; break; }
+    }
+    out->kind = ILV_I4;
+    out->i = found;
+    out->d = 0;
+    return 1;
+}
+
+static int i_str_starts(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)rt;
+    if (n < 2 || !is_str(&a[0]) || !is_str(&a[1])) { fail(vm, "String.StartsWith needs two strings"); return 0; }
+    const wobj *s = obj_of(&a[0]), *t = obj_of(&a[1]);
+    int yes = t->n <= s->n;
+    for (int32_t i = 0; yes && i < t->n; i++) if (s->v[i].i != t->v[i].i) yes = 0;
+    out->kind = ILV_I4; out->i = yes; out->d = 0;
+    return 1;
+}
+
+static int i_str_ends(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)rt;
+    if (n < 2 || !is_str(&a[0]) || !is_str(&a[1])) { fail(vm, "String.EndsWith needs two strings"); return 0; }
+    const wobj *s = obj_of(&a[0]), *t = obj_of(&a[1]);
+    int32_t off = s->n - t->n;
+    int yes = off >= 0;
+    for (int32_t i = 0; yes && i < t->n; i++) if (s->v[off + i].i != t->v[i].i) yes = 0;
+    out->kind = ILV_I4; out->i = yes; out->d = 0;
+    return 1;
+}
+
+/* String.CompareTo(string) -- ORDINAL. The CLR's is culture-aware; for the strings a program
+ * compares in practice (same script, same case) the two agree, and the difference is documented
+ * rather than hidden. */
+static int i_str_compare(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)rt;
+    if (n < 2 || !is_str(&a[0]) || !is_str(&a[1])) { fail(vm, "String.CompareTo needs two strings"); return 0; }
+    const wobj *s = obj_of(&a[0]), *t = obj_of(&a[1]);
+    int32_t m = s->n < t->n ? s->n : t->n;
+    int r = 0;
+    for (int32_t i = 0; i < m && !r; i++) {
+        if (s->v[i].i < t->v[i].i) r = -1;
+        else if (s->v[i].i > t->v[i].i) r = 1;
+    }
+    if (!r && s->n != t->n) r = s->n < t->n ? -1 : 1;
+    out->kind = ILV_I4; out->i = r; out->d = 0;
+    return 1;
+}
+
+static int i_str_case(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out, int upper) {
+    if (n < 1 || !is_str(&a[0])) { fail(vm, "a case-mapping call without a string receiver"); return 0; }
+    const wobj *s = obj_of(&a[0]);
+    int64_t *u = (int64_t *)malloc((size_t)(s->n + 1) * sizeof *u);
+    if (!u) { fail(vm, "out of memory"); return 0; }
+    for (int32_t i = 0; i < s->n; i++) {
+        long c = (long)s->v[i].i;
+        if (c > 0x7F) {
+            free(u);
+            fail(vm, "ToUpper/ToLower on a non-ASCII code unit: case mapping is culture-dependent "
+                     "and this interpreter will not guess");
+            return 0;
+        }
+        if (upper && c >= 'a' && c <= 'z') c -= 32;
+        else if (!upper && c >= 'A' && c <= 'Z') c += 32;
+        u[i] = c;
+    }
+    *out = mk_str(vm, rt, u, s->n);
+    free(u);
+    return 1;
+}
+static int i_str_upper(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    return i_str_case(vm, rt, a, n, out, 1);
+}
+static int i_str_lower(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    return i_str_case(vm, rt, a, n, out, 0);
+}
+
+static int i_str_trim(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    if (n < 1 || !is_str(&a[0])) { fail(vm, "String.Trim without a string receiver"); return 0; }
+    const wobj *s = obj_of(&a[0]);
+    int32_t b = 0, e = s->n;
+    while (b < e && (s->v[b].i <= 0x20 || s->v[b].i == 0x7F)) b++;
+    while (e > b && (s->v[e - 1].i <= 0x20 || s->v[e - 1].i == 0x7F)) e--;
+    int32_t len = e - b;
+    int64_t *u = (int64_t *)malloc((size_t)(len + 1) * sizeof *u);
+    if (!u) { fail(vm, "out of memory"); return 0; }
+    for (int32_t i = 0; i < len; i++) u[i] = s->v[b + i].i;
+    *out = mk_str(vm, rt, u, len);
+    free(u);
+    return 1;
+}
+
+/* String.Equals(object) -- the INSTANCE overload, one parameter. The static Equals(a, b) with two
+ * parameters is a different MemberRef, which is why the callvirt site could not find this one. */
+static int i_str_equals1(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)rt;
+    if (n < 2 || !is_str(&a[0])) { fail(vm, "String.Equals without a string receiver"); return 0; }
+    out->kind = ILV_I4;
+    out->i = is_str(&a[1]) ? str_eq(&a[0], &a[1]) : 0;
+    out->d = 0;
+    return 1;
+}
+
+/* Contains(string) is IndexOf >= 0, with a bool answer rather than an index. */
+static int i_str_contains(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    wet_ilv idx;
+    memset(&idx, 0, sizeof idx);
+    if (!i_str_index_of(vm, rt, a, n, &idx)) return 0;
+    out->kind = ILV_I4;
+    out->i = (idx.i >= 0);
+    out->d = 0;
+    return 1;
+}
+
 static int str_eq(const wet_ilv *x, const wet_ilv *y) {
     int nx = is_str(x) ? str_len(x) : 0, ny = is_str(y) ? str_len(y) : 0;
     if (!is_str(x) || !is_str(y)) return !is_str(x) && !is_str(y);
@@ -580,8 +719,9 @@ static int i_str_substring(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv 
     int64_t start = as_i(&a[1]);
     int64_t len = (n > 2) ? as_i(&a[2]) : (int64_t)s->n - start;
     if (start < 0 || len < 0 || start + len > s->n) {
-        fail(v, "ArgumentOutOfRangeException (String.Substring)");
-        return 0;
+        /* the CLR raises this, and a C# catch clause sees it: refusing here would stop a
+         * program that handles the case */
+        return intrin_raise(v, rt, "System.ArgumentOutOfRangeException");
     }
     int64_t u[STR_MAX];
     for (int64_t i = 0; i < len && i < STR_MAX; i++) u[i] = s->v[start + i].i;
@@ -915,7 +1055,6 @@ static int i_init_array(wet_ilvm *vm, wet_rt *rt, wet_ilv *argv, int nargs, wet_
 static const wet_intrin g_intrin[] = {
     {"System.String", "get_Length", 0, 1, i_str_length},
     {"System.String", "get_Chars", 1, 1, i_str_chars},
-    {"System.String", "get_Chars", 1, 1, i_str_chars},
     {"System.String", "Concat", 1, 0, i_str_concat_n},
     {"System.String", "Concat", 2, 0, i_str_concat_n},
     {"System.String", "Concat", 3, 0, i_str_concat_n},
@@ -923,10 +1062,21 @@ static const wet_intrin g_intrin[] = {
     {"System.String", "op_Equality", 2, 0, i_str_equals2},
     {"System.String", "op_Inequality", 2, 0, i_str_nequals2},
     {"System.String", "Equals", 2, 0, i_str_equals2},
+    {"System.String", "Equals", 1, 1, i_str_equals1},
     {"System.String", "GetHashCode", 0, 1, i_str_get_hash},
     {"System.String", "Substring", 1, 1, i_str_substring},
     {"System.String", "Substring", 2, 1, i_str_substring},
     {"System.String", "ToString", 0, 1, i_str_self},
+    {"System.String", "IndexOf", 1, 1, i_str_index_of},
+    {"System.String", "StartsWith", 1, 1, i_str_starts},
+    {"System.String", "EndsWith", 1, 1, i_str_ends},
+    {"System.String", "Contains", 1, 1, i_str_contains},
+    {"System.String", "CompareTo", 1, 1, i_str_compare},
+    {"System.String", "ToUpper", 0, 1, i_str_upper},
+    {"System.String", "ToUpperInvariant", 0, 1, i_str_upper},
+    {"System.String", "ToLower", 0, 1, i_str_lower},
+    {"System.String", "ToLowerInvariant", 0, 1, i_str_lower},
+    {"System.String", "Trim", 0, 1, i_str_trim},
     {"System.Object", "ToString", 0, 1, i_obj_tostring},
     {"System.Int32", "ToString", 0, 1, i_i32_tostring},
     {"System.Int64", "ToString", 0, 1, i_i64_tostring},
@@ -1738,8 +1888,11 @@ static int do_call(wet_ilvm *vm, frame *f, uint32_t token, wet_ilv *out) {
         const wet_intrin *it = &g_intrin[c.intrin - 2];
         set_cparams(vm, &sg);
         int ir = it->fn(vm, rt, argv, np, &rv);
-        if (ir < 0) return 0;                  /* refused, with vm->error naming the reason */
-        if (ir == 2) return 2;                 /* the intrinsic raised: caller's frame handles it */
+        /* 1 = answered, 2 = raised (catchable), anything else = REFUSED with vm->error set.
+         * Treating 0 as "carry on" pushed a garbage value and kept executing -- the shape of a
+         * bug that hangs instead of stopping. */
+        if (ir == 2) return 2;
+        if (ir != 1) return 0;
         if (!strcmp(sg.ret, "void")) { memset(out, 0, sizeof *out); return 1; }
         *out = rv;
         return 1;
@@ -2357,7 +2510,7 @@ static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_i
                     memset(&rv, 0, sizeof rv);
                     set_cparams(vm, &c.sig);
                     int ir = g_intrin[c.intrin - 2].fn(vm, rt, argv, np + 1, &rv);
-                    if (ir < 0) { ok = 0; break; }
+                    if (ir != 1 && ir != 2) { ok = 0; break; }   /* 0 = refused */
                     if (ir == 2) {                       /* the intrinsic raised */
                         uint32_t npc = pc;
                         int h = eh_throw(vm, rt, &f, pc, vm->exc_value, &npc);
@@ -2386,7 +2539,7 @@ static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_i
                     memset(&srv, 0, sizeof srv);
                     set_cparams(vm, &c.sig);
                     int irs = g_intrin[sid - 2].fn(vm, rt, sargv, np + 1, &srv);
-                    if (irs < 0) { ok = 0; break; }
+                    if (irs != 1 && irs != 2) { ok = 0; break; }   /* 0 = refused */
                     if (irs == 2) {                      /* the intrinsic raised */
                         uint32_t npc = pc;
                         int h = eh_throw(vm, rt, &f, pc, vm->exc_value, &npc);

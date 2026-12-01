@@ -90,6 +90,12 @@ static class Program
         catch (DivideByZeroException) { return -1; }
     }
 
+    static int SafeSub(string s, int at)
+    {
+        try { return s.Substring(at).Length; }
+        catch (ArgumentOutOfRangeException) { return -1; }
+    }
+
     static int Index(string s, int at)
     {
         try { return s[at]; }
@@ -142,6 +148,20 @@ static class Program
         Console.WriteLine("seeded=" + Counter2.Seeded().ToString());
         Console.WriteLine("unset=" + Counter2.Unset().ToString());
         Console.WriteLine("seeded again=" + Counter2.Seeded().ToString());
+
+        // ordinal string operations: every one of these is a code-unit comparison, so the
+        // answer cannot depend on a culture the interpreter does not have
+        string phrase = "  Hello, World  ";
+        string t = phrase.Trim();
+        Console.WriteLine("trim=" + t.Length.ToString() + " idx=" + t.IndexOf('o').ToString()
+                          + " upper=" + t.ToUpper()
+                          + " has=" + t.Contains("World").ToString()
+                          + " starts=" + t.StartsWith("Hello").ToString()
+                          + " ends=" + t.EndsWith("World").ToString()
+                          + " cmp=" + t.CompareTo("Hello, World").ToString());
+        // and an out-of-range argument must be CATCHABLE, not fatal
+        Console.WriteLine("sub=" + SafeSub("abcdef", 10).ToString()
+                          + "," + SafeSub("abcdef", 2).ToString());
 
         double d = 1.0 / 3.0;
         Console.WriteLine("third=" + d.ToString());

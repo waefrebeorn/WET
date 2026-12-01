@@ -621,11 +621,33 @@ rather than guessed at:
   agree   checked { int.MaxValue + 1 } caught as OverflowException
   agree   foreach over int[]                      agree   params int[]
   agree   a class with a static initialiser       agree   an unassigned static (reads 0)
-  refuse  s.Substring / s.IndexOf / s.ToUpper     "no intrinsic covers this String method"
+  agree   s.Substring / s.IndexOf / s.ToUpper     (implemented; see below)
   refuse  string.Format("{0}-{1}", 7, "x")        "no method with this name and arity"
   refuse  int? (Nullable<int>)                    same
   refuse  int[,] (a 2-D array)                    "newobj delegate: ... ldvirtftn ... not modelled"
   refuse  List<int>, StringBuilder                "newobj on a type outside this assembly"
+
+### Ordinal string operations, and why culture decides what is implemented
+
+`Substring`, `IndexOf(char|string)`, `StartsWith`, `EndsWith`, `Contains`, `CompareTo`, `Trim`
+and `Equals(object)` are comparisons of UTF-16 code units, so they are implemented directly and
+their answers cannot depend on a culture.
+
+Case mapping is the exception, and it is implemented only for ASCII: `ToUpper` is
+culture-dependent -- 'i' maps to 'I' in en-US but to U+0130 in tr-TR -- so a general version
+would need a locale this interpreter does not have. A non-ASCII code unit is REFUSED by name
+rather than mapped to a guess. `CompareTo` is ordinal, which agrees with the CLR for the
+same-script, same-case strings a program actually compares; that difference is written here
+rather than left for a reader to discover.
+
+Two defects came out of testing them:
+
+- An intrinsic that returned 0 was treated as "carried on": the callvirt site pushed a garbage
+  value and kept executing, which HANGS instead of stopping. The contract is now explicit --
+  1 = answered, 2 = raised (catchable), anything else = refused with `vm->error` set.
+- `String.Substring(10)` on a six-character string was fatal. The CLR raises
+  ArgumentOutOfRangeException and a C# `catch` sees it, so it now raises through `intrin_raise`.
+  The program gate prints `sub=-1,4`: the failure was caught, the valid call still answered.
 
 The last two are the real frontier: an OBJECT whose type lives in another assembly needs that
 assembly's image loaded and its IL run (`wet_ilvm_add_image` exists, and the coverage tool runs
