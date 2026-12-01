@@ -700,20 +700,41 @@ stated here with what it did:
 
 ### A corpus, because one program is a smoke test
 
-`hosted/progs/*.cs` is six whole programs -- exceptions with `finally`, structs by ref,
-delegates and closures, switch/loop shapes, strings, and a `List<int>` -- each compiled by the
-framework `csc`, run by the CLR and by this interpreter, with the two stdouts compared line for
-line (`make programs`, part of `make test`). Nine programs now, and the state is **6 same,
-3 refused**, every refusal naming its own obstacle:
+`hosted/progs/*.cs` is nine whole programs -- exceptions with `finally`, structs by ref,
+delegates and closures, switch/loop shapes, strings, arrays, interfaces, a generic type of its
+own, and a `List<int>` -- each compiled by the framework `csc`, run by the CLR and by this
+interpreter, with the two stdouts compared line for line (`make programs`, part of
+`make test`). The state is **8 same, 1 refused**, and the one refusal names its own obstacle:
 
 ```
-  same     delegates.cs  exceptions.cs  interfaces.cs  strings.cs  structs.cs  switch_loops.cs
-  REFUSED  arrays.cs       newobj delegate: the method handle is not a MethodDef token from
-                           this image (2-D array construction goes through a TypeSpec ctor)
-  REFUSED  collections.cs  newobj on a type outside this assembly           (List<int>)
-  same     exceptions.cs   (try/catch/finally over a framework exception)
-  REFUSED  generics_own.cs newobj on a type outside this assembly           (Box<int>)
+  same     arrays.cs        1-D, 2-D and jagged arrays, foreach, Array.Rank/GetLength
+  same     delegates.cs  exceptions.cs  generics_own.cs  interfaces.cs
+  same     strings.cs  structs.cs  switch_loops.cs
+  REFUSED  collections.cs  newobj on a type outside this assembly   (List<int>: a FRAMEWORK
+                           generic, whose IL is mscorlib's and not this image's)
 ```
+
+Two of those moved in one slice, and each moved for a reason worth keeping:
+
+- **A multi-dimensional array is a TypeSpec, not a type.** `new int[2,3]` calls
+  `int32[0...,0...]::.ctor(int32,int32)`, and the array form PREFIXES the element type
+  (`ARRAY := 0x14 Type rank ...`); reading the element first turned `int[,]` into "element
+  ARRAY, then I4" and the refusal that came out was about *delegates*. The array's shape lives
+  on the object (`rank`, `dims`), `Rank`/`GetLength`/`Length` answer from it, and `m[1,2] = 7`
+  compiles to `::Address` + `stind.i4` -- which works because an array element already IS a
+  `wet_ilv` slot and `ILV_ADDR` points at one. No new value kind, no raw bytes.
+- **A generic instantiation of a type in this image is still that type.** `Box<int>::.ctor`
+  names a TypeSpec (`GENERICINST := 0x15 Type argc arg*`, and `Type` is a FULL type encoding:
+  `0x12 CLASS` + a coded token, not the token alone), but the members are ordinary MethodDefs
+  on the open `Box`1`. Fields of type `!0` are one slot each, which is already this
+  interpreter's field model. What that bought: `constrained. !0` on a *reference* field is a
+  no-op -- decided from what the field cell actually holds, because the type instantiation is
+  not tracked -- while the same prefix over a *value* refuses by name rather than boxing into a
+  layout it cannot name. A static field reached through a generic instantiation refuses too:
+  the CLI gives each instantiation its own cell and this model has one per FieldDef.
+
+The one program left is a framework generic (`List<int>`), whose body is mscorlib IL -- a
+different problem from a generic declared here, and the next one to name precisely.
 
 `interfaces.cs` -- a vtable-shaped call through `IShape[]` on two implementation classes --
 produced identical output on its first run, which is what the "bodyless instance member

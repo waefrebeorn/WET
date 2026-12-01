@@ -743,6 +743,20 @@ public static class ConstrainedProbes
 /* Shapes the VM claims and no probe had exercised. Every value is verified against the CLR at
  * run time by tools/probe_matrix.py, so a wrong answer here is a disagreement with the CLR,
  * not a guess about it. */
+public class IntBox
+{
+    private int v;
+    public IntBox(int x) { v = x; }
+    public int Get() { return v; }
+}
+
+public class StrBox
+{
+    private string v;
+    public StrBox(string x) { v = x; }
+    public string Show() { return "s:" + v; }
+}
+
 public static class WideProbes
 {
     /* jagged allocation: an array whose elements are arrays -- two ldelem/stelem levels */
@@ -753,6 +767,28 @@ public static class WideProbes
         int s = 0;
         for (int i = 0; i < 3; i++) s = s + a[i][0] * 100 + a[i][1];
         return s;
+    }
+
+    /* a multi-dimensional array: the shape comes from newobj on a TypeSpec, the element access
+     * from ::Get/::Set, and the address from ::Address + stind (which is what `m[1,2] = 7`
+     * compiles to). Rank/GetLength answer what the allocation was given. */
+    public static int Array2DProbe()
+    {
+        int[,] m = new int[2, 3];
+        m[0, 1] = 5;
+        m[1, 2] = 7;
+        int r = m.Rank * 1000 + m.GetLength(0) * 100 + m.GetLength(1) * 10;
+        return r + m[0, 1] + m[1, 2];
+    }
+
+    /* a generic type declared in THIS assembly: the ctor, the field and the method all name
+     * the open type Box`1 through a TypeSpec, and `constrained. !0` on a reference field is a
+     * no-op that must not be mistaken for a value-type box. */
+    public static int GenericProbe()
+    {
+        IntBox b = new IntBox(41);
+        StrBox s = new StrBox("abc");
+        return b.Get() + s.Show().Length;
     }
 
     /* an out-of-range read must raise IndexOutOfRangeException and the catch must run */

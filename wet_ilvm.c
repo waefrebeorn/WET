@@ -149,8 +149,10 @@ typedef struct {
     uint8_t  kind;
     uint8_t  ek;        /* array element kind / boxed value kind */
     uint8_t  pri;       /* for a boxed CLI primitive: which one (0 = not a primitive) */
+    uint8_t  rank;      /* array rank; 0 and 1 both mean one dimension */
     uint32_t type_row;  /* runtime TypeDef row (0 for a string) */
-    int32_t  n;         /* field slots / array length / character count */
+    int32_t  n;         /* field slots / array length (TOTAL elements) / character count */
+    int32_t *dims;      /* rank > 1: the element count per dimension, malloc'd */
     uint8_t  img;       /* which loaded image type_row belongs to */
     wet_ilv  v[1];
 } wobj;
@@ -346,6 +348,121 @@ static wobj *obj_new(wet_ilvm *vm, wet_rt *rt, int kind, uint32_t type_row, int3
     }
     rt->heap[rt->nheap++] = o;
     return o;
+}
+
+static uint8_t elem_kind(wet_ilvm *vm, uint32_t token);
+
+/* A compressed unsigned integer (ECMA-335 II.23.2). */
+static int rd_cu(const uint8_t *b, size_t n, size_t *o, uint32_t *out) {
+    if (*o >= n) return 0;
+    uint8_t b0 = b[(*o)++];
+    if (b0 & 0x80) {
+        if (*o >= n) return 0;
+        uint8_t b1 = b[(*o)++];
+        if (b0 & 0x40) {
+            if (*o >= n) return 0;
+            uint8_t b2 = b[(*o)++];
+            if (*o >= n) return 0;
+            uint8_t b3 = b[(*o)++];
+            *out = (uint32_t)(b0 & 0x1F) << 24 | (uint32_t)b1 << 16 | (uint32_t)b2 << 8 | b3;
+        } else {
+            *out = (uint32_t)(b0 & 0x3F) << 8 | b1;
+        }
+    } else {
+        *out = b0;
+    }
+    return 1;
+}
+
+/* The element kind of the type at *o in a signature blob, advancing past it. */
+static uint8_t sig_elem_kind(wet_ilvm *vm, const uint8_t *b, size_t n, size_t *o) {
+    if (*o >= n) return ILV_REF;
+    uint8_t c = b[(*o)++];
+    switch (c) {
+    case 0x02: case 0x03: case 0x04: case 0x05: case 0x06: case 0x07: case 0x08: case 0x09:
+        return ILV_I4;
+    case 0x0A: case 0x0B: return ILV_I8;
+    case 0x0C: case 0x0D: return ILV_R8;
+    case 0x0E: return ILV_REF;                  /* STRING is a reference */
+    case 0x11: case 0x12: {                     /* VALUETYPE / CLASS + compressed token */
+        uint32_t r = 0;
+        if (!rd_cu(b, n, o, &r)) return ILV_REF;
+        return elem_kind(vm, (uint32_t)c << 24 | r);
+    }
+    default: return ILV_REF;
+    }
+}
+
+/* If this TypeSpec names an array, its element kind and rank. Returns 0 otherwise, because a
+ * TypeSpec can also name a generic instantiation, a pointer, or a byref. */
+static int typespec_array_kind(wet_ilvm *vm, uint32_t row, uint8_t *ek, int *rank) {
+    const uint8_t *b = NULL;
+    size_t n = 0;
+    if (!wet_netmeta_typespec_blob(vm->buf, vm->len, row, &b, &n) || n < 2) return 0;
+    /* The array form PREFIXES the element type (ECMA-335 II.23.2.12):
+     *   SZARRAY := 0x1D Type                          rank 1
+     *   ARRAY   := 0x14 Type rank numsizes [size*] numlobounds [lobound*]
+     * Reading the element first -- the shape the rest of this code is written in -- turned
+     * `int[,]` into "element ARRAY, then I4", which is why the first attempt fell through to
+     * the delegate refusal for a program with no delegates in it. */
+    if (b[0] == 0x1D) {
+        size_t o = 1;
+        *ek = sig_elem_kind(vm, b, n, &o);
+        *rank = 1;
+        return 1;
+    }
+    if (b[0] == 0x14) {
+        size_t o = 1;
+        *ek = sig_elem_kind(vm, b, n, &o);
+        uint32_t r = 0;
+        if (!rd_cu(b, n, &o, &r) || r < 1 || r > 8) return 0;
+        *rank = (int)r;
+        return 1;
+    }
+    return 0;
+}
+
+/* A multi-dimensional array: Rank and GetLength(int) have to answer the shape that newobj was
+ * given, so the dimension lengths are kept with the object. `n` stays the TOTAL element count,
+ * which is what ldlen and a flattened walk read. `dims` is NULL for a one-dimensional array --
+ * there is one representation for both, and the rank-1 case is the existing one unchanged.
+ */
+static wobj *obj_new_mdarr(wet_ilvm *vm, wet_rt *rt, uint8_t ek, int rank, const int32_t *dims,
+                          int64_t total) {
+    wobj *o = obj_new(vm, rt, WOBJ_ARR, 0, (int32_t)total, ek);
+    if (!o) return NULL;
+    if (rank > 1) {
+        int32_t *d = (int32_t *)malloc((size_t)rank * sizeof *d);
+        if (!d) { fail(vm, "out of memory"); return NULL; }
+        for (int i = 0; i < rank; i++) d[i] = dims[i];
+        o->dims = d;
+    }
+    o->rank = (uint8_t)rank;
+    for (int64_t i = 0; i < total; i++) {
+        o->v[i].kind = (ek == ILV_REF) ? ILV_REF : (wet_ilv_kind)ek;
+        o->v[i].i = 0;
+        o->v[i].d = 0;
+    }
+    return o;
+}
+
+/* The flattened slot of element (i0, i1, ...) in row-major order, or -1 when any index is out
+ * of range. ECMA-335 I.8.9.1: the last dimension varies fastest, and every dimension of an
+ * array created by `new T[a,b]` has lower bound 0. */
+static int64_t mdarr_index(wet_ilvm *vm, const wobj *a, const wet_ilv *idx, int rank) {
+    int32_t dims[8];
+    if (rank < 1 || rank > 8) { fail(vm, "array access with a rank this interpreter does not model"); return -1; }
+    for (int i = 0; i < rank; i++) {
+        dims[i] = (a->rank > 1 && a->dims) ? a->dims[i] : a->n;
+    }
+    int64_t flat = 0;
+    for (int i = 0; i < rank; i++) {
+        int64_t k = as_i(&idx[i]);
+        if (k < 0 || dims[i] < 0 || k >= dims[i]) return -1;
+        flat = flat * dims[i] + k;
+    }
+    if (flat < 0 || flat >= a->n) return -1;
+    return flat;
 }
 
 static wet_ilv ref_of(const wobj *o) {
@@ -982,6 +1099,76 @@ static int i_str_join(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out)
     return ok;
 }
 
+/* ---- the runtime's own array members -------------------------------------------------
+ * `int32[0...,0...]::Get/Set/.ctor` are InternalCalls on a type with no metadata row, so they
+ * are keyed under "<array>". argv[0] is the array (hasthis), then the indices.
+ */
+static int i_arr_get(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int nargs, wet_ilv *out) {
+    wobj *arr = obj_of(&a[0]);
+    if (!arr || arr->kind != WOBJ_ARR) return intrin_raise(vm, rt, "System.NullReferenceException");
+    int rank = nargs - 1;              /* argv[0] is the array; the rest are indices */
+    int64_t k = mdarr_index(vm, arr, &a[1], rank);
+    if (k < 0) return intrin_raise(vm, rt, "System.IndexOutOfRangeException");
+    *out = arr->v[k];
+    return 1;
+}
+
+static int i_arr_set(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int nargs, wet_ilv *out) {
+    (void)out;
+    wobj *arr = obj_of(&a[0]);
+    if (!arr || arr->kind != WOBJ_ARR) return intrin_raise(vm, rt, "System.NullReferenceException");
+    int rank = nargs - 2;              /* argv[0] the array, argv[nargs-1] the value */
+    if (rank < 1) { fail(vm, "array Set with no index"); return 0; }
+    int64_t k = mdarr_index(vm, arr, &a[1], rank);
+    if (k < 0) return intrin_raise(vm, rt, "System.IndexOutOfRangeException");
+    arr->v[k] = a[nargs - 1];
+    return 1;
+}
+
+static int i_arr_rank(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int nargs, wet_ilv *out) {
+    (void)rt; (void)nargs;
+    wobj *arr = obj_of(&a[0]);
+    if (!arr || arr->kind != WOBJ_ARR) { fail(vm, "Rank on a non-array"); return 0; }
+    out->kind = ILV_I4;
+    out->i = (arr->rank > 1) ? arr->rank : 1;
+    return 1;
+}
+
+static int i_arr_getlength(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int nargs, wet_ilv *out) {
+    (void)nargs;
+    wobj *arr = obj_of(&a[0]);
+    if (!arr || arr->kind != WOBJ_ARR) { fail(vm, "GetLength on a non-array"); return 0; }
+    int64_t d = as_i(&a[1]);
+    int rank = (arr->rank > 1) ? arr->rank : 1;
+    if (d < 0 || d >= rank) return intrin_raise(vm, rt, "System.IndexOutOfRangeException");
+    out->kind = ILV_I4;
+    out->i = (arr->dims && rank > 1) ? arr->dims[d] : arr->n;
+    return 1;
+}
+
+static int i_arr_length(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int nargs, wet_ilv *out) {
+    (void)rt; (void)nargs;
+    wobj *arr = obj_of(&a[0]);
+    if (!arr || arr->kind != WOBJ_ARR) { fail(vm, "Length on a non-array"); return 0; }
+    out->kind = ILV_I4;
+    out->i = arr->n;              /* the TOTAL element count, as System.Array.Length is */
+    return 1;
+}
+
+static int i_arr_address(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int nargs, wet_ilv *out) {
+    /* `m[1,2] = 7` on a multi-dimensional array compiles to `::Address(i,j)` followed by
+     * stind.i4, so the address has to exist. It does: an array element IS a wet_ilv slot, which
+     * is exactly what ILV_ADDR points at (see addr_of), so a byref into an array is the same
+     * representation as a byref to a field or a local -- no new value kind and no raw bytes. */
+    wobj *arr = obj_of(&a[0]);
+    if (!arr || arr->kind != WOBJ_ARR) return intrin_raise(vm, rt, "System.NullReferenceException");
+    int rank = nargs - 1;
+    int64_t k = mdarr_index(vm, arr, &a[1], rank);
+    if (k < 0) return intrin_raise(vm, rt, "System.IndexOutOfRangeException");
+    *out = addr_of(&arr->v[k]);
+    return 1;
+}
+
 /* String.FastAllocateString(int): the BCL's own string allocation, `internal static`, called
  * by mscorlib's IL wherever a string is built (FormatHelper's StringBuilder, Exception's
  * message assembly). It is an InternalCall because only the runtime can make a String object,
@@ -1460,6 +1647,15 @@ static int i_init_array(wet_ilvm *vm, wet_rt *rt, wet_ilv *argv, int nargs, wet_
 }
 
 static const wet_intrin g_intrin[] = {
+    {"<array>", "Get", 2, 1, i_arr_get, 0},
+    {"<array>", "Get", 3, 1, i_arr_get, 0},
+    {"<array>", "Set", 3, 1, i_arr_set, 0},
+    {"<array>", "Set", 4, 1, i_arr_set, 0},
+    {"<array>", "Address", 2, 1, i_arr_address, 0},
+    {"<array>", "Address", 3, 1, i_arr_address, 0},
+    {"System.Array", "get_Rank", 0, 1, i_arr_rank, 0},
+    {"System.Array", "GetLength", 1, 1, i_arr_getlength, 0},
+    {"System.Array", "get_Length", 0, 1, i_arr_length, 0},
     {"System.String", "FastAllocateString", 1, 0, i_str_fastalloc, 0},
     {"System.String", "get_Length", 0, 1, i_str_length, 0},
     {"System.String", "get_Chars", 1, 1, i_str_chars, 0},
@@ -1597,6 +1793,80 @@ static wet_rt *rt_for(wet_ilvm *vm, int img) {
 
 /* Resolve a type by namespace and name in another image, then a method on it by name and
  * signature. Returns 1 and fills owner/row when both are found there. */
+/* The FieldDef row a field token names. A field of a generic type is reached through a
+ * MemberRef whose parent is the TypeSpec `Box`1<!0>` -- the field is `Box`1::v`, an ordinary
+ * FieldDef on the open type, because a generic instantiation introduces no new fields. Returns 0
+ * with vm->error set when the token names a field this interpreter cannot find. */
+static uint32_t field_row_of_token(wet_ilvm *vm, wet_rt *rt, uint32_t token, int *ok) {
+    *ok = 1;
+    uint32_t table = (token >> 24) & 0xFF, row = token & 0x00FFFFFFu;
+    if (table == 0x04) return row;
+    if (table != 0x0A) {
+        char why[160];
+        snprintf(why, sizeof why, "field token kind 0x%02X is not a FieldDef or a MemberRef", table);
+        fail(vm, why);
+        *ok = 0;
+        return 0;
+    }
+    uint32_t class_tok = 0, sig_idx = 0;
+    char nm[WET_NET_NAME_MAX];
+    if (!wet_netmeta_memberref(vm->buf, vm->len, row, &class_tok, nm, sizeof nm, &sig_idx)) {
+        fail(vm, "field MemberRef row not readable");
+        *ok = 0;
+        return 0;
+    }
+    if (((class_tok >> 24) & 0xFF) == 0x1B) {
+        const uint8_t *tb = NULL;
+        size_t tn = 0;
+        if (wet_netmeta_typespec_blob(vm->buf, vm->len, class_tok & 0x00FFFFFFu, &tb, &tn) &&
+            tn >= 3 && tb[0] == 0x15) {
+            size_t to = 1;
+            uint8_t form = tb[to++];
+            uint32_t coded = 0;
+            if ((form == 0x12 || form == 0x11) && rd_cu(tb, tn, &to, &coded) && (coded & 3) == 0) {
+                uint32_t tyrow = coded >> 2;
+                if (tyrow && tyrow <= rt->ntypes) {
+                    wet_netmeta_field fs[128];
+                    int nf = wet_netmeta_fields(vm->buf, vm->len, &rt->types[tyrow - 1], fs, 128);
+                    for (int i = 0; i < nf; i++)
+                        if (!strcmp(fs[i].name, nm)) return fs[i].row;
+                }
+            }
+        }
+    }
+    char why[WET_NET_NAME_MAX * 2];
+    snprintf(why, sizeof why, "field '%s' is not a FieldDef of a type in this image, and its "
+             "parent token (kind 0x%02X) is not a generic instantiation of one", nm,
+             (unsigned)((class_tok >> 24) & 0xFF));
+    fail(vm, why);
+    *ok = 0;
+    return 0;
+}
+
+/* A method declared on a TypeDef in THIS image, by name and signature. This is what a generic
+ * instantiation needs: `Box`1<int32>::.ctor` names the method on the OPEN type `Box`1`, whose
+ * members are ordinary MethodDefs. The instantiation changes what `!0` means, not which methods
+ * exist, and this interpreter already stores one slot per field regardless of its type. */
+static int method_on_typedef(wet_ilvm *vm, wet_rt *rt, uint32_t tyrow, const char *mname,
+                             const wet_sig_method *sig, uint32_t *row_out) {
+    if (!tyrow || tyrow > rt->ntypes) return 0;
+    wet_netmeta_method ms[256];
+    int nm = wet_netmeta_methods(vm->buf, vm->len, &rt->types[tyrow - 1], ms, 256);
+    for (int k = 0; k < nm; k++) {
+        if (strcmp(ms[k].name, mname)) continue;
+        const uint8_t *blob = NULL;
+        size_t blen = 0;
+        wet_sig_method sg;
+        if (!wet_netmeta_blob(vm->buf, vm->len, ms[k].sig_idx, &blob, &blen) ||
+            !wet_sig_parse_method(blob, blen, &sg))
+            continue;
+        if (!sig_same(&sg, sig)) continue;
+        *row_out = ms[k].row;
+        return 1;
+    }
+    return 0;
+}
+
 static int find_in_image(wet_ilvm *vm, int idx, const char *ns, const char *name,
                          const char *mname, const wet_sig_method *sig, uint32_t *owner,
                          uint32_t *row, char *why, size_t whycap, int *bodyless_inst) {
@@ -1764,6 +2034,12 @@ typedef struct {
      * (0x02 TypeDef / 0x01 TypeRef), not type names -- `constrained. !!T` needs the handle. */
     uint32_t mv[4];
     int      nmv;
+    /* An ARRAY type named through a TypeSpec: `new int[2,3]` calls
+     * `int32[0...,0...]::.ctor(int32,int32)`, and `m[i,j]` calls `::Get`/`::Set` on the same
+     * kind of token. arr = 1 when the parent type is an array, arr_rank/arr_ek its shape. */
+    uint8_t  arr;
+    uint8_t  arr_rank;
+    uint8_t  arr_ek;
 } call_t;
 
 static int sig_same(const wet_sig_method *a, const wet_sig_method *b) {
@@ -1898,6 +2174,78 @@ static int resolve_call(wet_ilvm *vm, wet_rt *rt, uint32_t token, call_t *out) {
                                 owner, row);
                     return 1;
                 }
+            }
+        }
+        /* An ARRAY type reached through a TypeSpec: `int32[0...,0...]::.ctor(int32,int32)`,
+         * `::Get(int32,int32)`, `::Set(int32,int32,int32)`. The type has no metadata row of its
+         * own -- that is what a TypeSpec is -- so its members are the runtime's, and they are
+         * keyed in the intrinsic table under "<array>", a name no TypeDef can have. Without
+         * this the .ctor fell through to the delegate branch and refused with a message about
+         * delegates for a program that contains none: a refusal has to name its real obstacle. */
+        if (((class_tok >> 24) & 0xFF) == 0x1B) {
+            uint8_t aek = 0;
+            int arank = 0;
+            /* GENERICINST: 0x15 <TypeDefOrRefOrSpec coded> <argc> <arg>*. When the generic type
+             * is a TypeDef in this image its members are ordinary methods, so the call resolves
+             * to a real MethodDef and the ctor's own IL runs. `Box<int>` is this case; a
+             * framework generic (List<int>) names a TypeRef, which is not this case. */
+            const uint8_t *tb = NULL;
+            size_t tn = 0;
+            if (wet_netmeta_typespec_blob(vm->buf, vm->len, class_tok & 0x00FFFFFFu, &tb, &tn) &&
+                tn >= 3 && tb[0] == 0x15) {
+                /* GENERICINST := 0x15 Type argc arg* -- and `Type` is a FULL type encoding, so
+                 * the generic type comes as 0x11 VALUETYPE / 0x12 CLASS followed by a compressed
+                 * TypeDefOrRefOrSpec token. Reading the token straight after 0x15 gave 0x12 as
+                 * if it were the low bits of the token, which is why this looked like a TypeRef
+                 * and fell through to "a type outside this assembly" for `Box<int>`. */
+                size_t to = 1;
+                uint8_t form = tb[to++];
+                uint32_t coded = 0;
+                if ((form == 0x12 || form == 0x11) && rd_cu(tb, tn, &to, &coded) &&
+                    (coded & 3) == 0) {
+                    uint32_t tyrow = coded >> 2;
+                    uint32_t mrow = 0;
+                    if (method_on_typedef(vm, rt, tyrow, nm, &out->sig, &mrow)) {
+                        out->owner = tyrow;
+                        out->row = mrow;
+                        out->img = vm->cur;
+                        if (trace)
+                            fprintf(stderr, "[resolve]   generic instantiation: '%s' on TypeDef %u "
+                                    "row %u\n", nm, tyrow, mrow);
+                        return 1;
+                    }
+                    if (trace)
+                        fprintf(stderr, "[resolve]   generic TypeDef %u has no '%s' with this "
+                                "signature\n", tyrow, nm);
+                }
+            }
+            if (typespec_array_kind(vm, class_tok & 0x00FFFFFFu, &aek, &arank)) {
+                int id = intrin_find("<array>", nm, (int)out->sig.nparams);
+                if (id && !getenv("WET_PREFER_IL")) {
+                    out->intrin = id;
+                    out->owner = 0;
+                    out->row = 0;
+                    out->arr = 1;
+                    out->arr_rank = (uint8_t)arank;
+                    out->arr_ek = aek;
+                    if (trace) fprintf(stderr, "[resolve]   intrinsic <array>::%s rank=%d\n", nm, arank);
+                    return 1;
+                }
+                if (!strcmp(nm, ".ctor")) {
+                    out->intrin = 0;
+                    out->owner = 0;
+                    out->row = 0;
+                    out->arr = 1;
+                    out->arr_rank = (uint8_t)arank;
+                    out->arr_ek = aek;
+                    if (trace) fprintf(stderr, "[resolve]   array .ctor rank=%d\n", arank);
+                    return 1;
+                }
+                char why2[WET_NET_NAME_MAX * 2];
+                snprintf(why2, sizeof why2, "call to '%s' on an array type: only the runtime's own "
+                         "array members (Get/Set/Address/.ctor) are modelled", nm);
+                fail(vm, why2);
+                return 0;
             }
         }
         /* Nothing resolved. A MemberRef whose parent is a TypeSpec -- `newobj List<int>` names
@@ -2884,11 +3232,37 @@ static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_i
                         const uint8_t *tb = NULL;
                         size_t tbn = 0;
                         if (!wet_netmeta_typespec_blob(vm->buf, vm->len, ctype & 0xFFFFFFu, &tb, &tbn) ||
-                            tbn < 1 || tb[0] != 0x1E) {          /* ELEMENT_TYPE_MVAR */
+                            tbn < 1 || (tb[0] != 0x1E && tb[0] != 0x13)) {   /* MVAR / VAR */
                             fail(vm, "constrained. names a TypeSpec that is not a generic parameter");
                             ok = 0;
                             break;
                         }
+                        if (tb[0] == 0x13) {
+                            /* A TYPE parameter (`!0`) inside a generic TYPE. The instantiation
+                             * of the enclosing type is not tracked here -- Box<int> and
+                             * Box<string> objects carry the same TypeDef row -- so the only
+                             * honest evidence is what the field cell holds. A reference there
+                             * makes the prefix a no-op (deref and dispatch normally); a value
+                             * makes it "the address is this", which needs a box this model
+                             * cannot name, so it refuses instead of guessing. */
+                            wet_ilv *cell = (f.sp >= 1) ? cell_of(&f.st[f.sp - 1]) : NULL;
+                            if (!cell) {
+                                fail(vm, "constrained. !0 without a managed pointer on the stack");
+                                ok = 0;
+                                break;
+                            }
+                            if (cell->kind != ILV_REF && cell->kind != ILV_VOID) {
+                                fail(vm, "constrained. !0 holds a value type at runtime: a box for "
+                                         "a type parameter has no layout this interpreter can name");
+                                ok = 0;
+                                break;
+                            }
+                            f.st[f.sp - 1] = *cell;           /* reference type: prefix is a no-op */
+                            if (getenv("WET_TRACE"))
+                                fprintf(stderr, "[constrained] !%d is a reference here\n",
+                                        (tbn >= 2) ? tb[1] : 0);
+                            crow = 0;
+                        } else {
                         uint32_t midx = (tbn >= 2) ? tb[1] : 0;   /* compressed; < 128 in practice */
                         if (vm->ngbind <= 0 || (int)midx >= vm->gbind[vm->ngbind - 1].n) {
                             fail(vm, "constrained. !!T where no generic instantiation is in flight");
@@ -2912,6 +3286,7 @@ static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_i
                         if (getenv("WET_TRACE"))
                             fprintf(stderr, "[constrained] !!%u -> token 0x%08X row=%u\n",
                                     midx, btok, crow);
+                        }
                     }
                     /* Does the constrained type itself provide the called method? The IL token
                      * names the method on Object/the interface (`object::ToString`), so ask the
@@ -3131,6 +3506,28 @@ static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_i
             case 0x73: {                                                       /* newobj */
                 call_t c;
                 if (!resolve_call(vm, rt, in.token, &c)) { ok = 0; break; }
+                if (c.arr) {
+                    /* `new int[2,3]` -- one argument per dimension, allocates a zeroed array
+                     * whose shape Rank/GetLength answer. A negative or absurd dimension is the
+                     * CLR's OverflowException/OutOfMemoryException territory; refusing with the
+                     * dimension named is better than a silent wrong shape. */
+                    int rank = c.arr_rank ? c.arr_rank : 1;
+                    if (f.sp < rank) { fail(vm, "new array with fewer arguments than dimensions"); ok = 0; break; }
+                    int32_t dims[8];
+                    int64_t total = 1;
+                    for (int i = 0; i < rank; i++) {
+                        dims[i] = (int32_t)as_i(&f.st[f.sp - rank + i]);
+                        if (dims[i] < 0) { fail(vm, "new array with a negative dimension"); ok = 0; break; }
+                        total *= dims[i];
+                        if (total > 1000000) { fail(vm, "new array larger than 1000000 elements"); ok = 0; break; }
+                    }
+                    if (ok == 0) break;
+                    wobj *a = obj_new_mdarr(vm, rt, c.arr_ek, rank, dims, total);
+                    if (!a) { fail(vm, "out of memory"); ok = 0; break; }
+                    f.sp -= rank;
+                    f.st[f.sp++] = ref_of(a);
+                    break;
+                }
                 if (c.intrin) { fail(vm, "newobj of System.Object's own constructor"); ok = 0; break; }
                 /* `Func<int,int> f = Twice;` is ldnull/ldftn + newobj Func`2::.ctor(object,
                  * native int). The ctor is InternalCall in mscorlib, so the object it would
@@ -3235,19 +3632,21 @@ static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_i
                 break;
             }
             case 0x7B: {                                                       /* ldfld */
-                if (((in.token >> 24) & 0xFF) != 0x04) { fail(vm, "ldfld with a non-FieldDef token"); ok = 0; break; }
                 NEED(1);
-                int slot = field_slot(vm, rt, in.token & 0x00FFFFFFu);
+                int fok = 1;
+                uint32_t frow = field_row_of_token(vm, rt, in.token, &fok);
+                if (!fok) { ok = 0; break; }
+                int slot = field_slot(vm, rt, frow);
                 if (slot < 0) { ok = 0; break; }
                 wobj *o = NULL;
                 wet_ilv *direct = NULL;
-                if (!resolve_obj(vm, rt, &f.st[f.sp - 1], rt->fdecl[in.token & 0x00FFFFFFu], &o, &direct)) {
+                if (!resolve_obj(vm, rt, &f.st[f.sp - 1], rt->fdecl[frow], &o, &direct)) {
                     fail(vm, "NullReferenceException (ldfld on a null reference)");
                     ok = 0; break;
                 }
                 if (direct) {
                     wet_ilv dv = copy_val(vm, rt, *direct);
-                    if (dv.kind == ILV_VOID) dv.kind = (uint8_t)rt->fkind[in.token & 0x00FFFFFFu];
+                    if (dv.kind == ILV_VOID) dv.kind = (uint8_t)rt->fkind[frow];
                     f.st[f.sp - 1] = dv;
                     break;
                 }
@@ -3256,14 +3655,16 @@ static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_i
                 break;
             }
             case 0x7D: {                                                       /* stfld */
-                if (((in.token >> 24) & 0xFF) != 0x04) { fail(vm, "stfld with a non-FieldDef token"); ok = 0; break; }
                 NEED(2);
-                int slot = field_slot(vm, rt, in.token & 0x00FFFFFFu);
+                int fok = 1;
+                uint32_t frow = field_row_of_token(vm, rt, in.token, &fok);
+                if (!fok) { ok = 0; break; }
+                int slot = field_slot(vm, rt, frow);
                 if (slot < 0) { ok = 0; break; }
                 wet_ilv val = f.st[f.sp - 1];          /* value on top, object beneath it */
                 wobj *o = NULL;
                 wet_ilv *direct = NULL;
-                if (!resolve_obj(vm, rt, &f.st[f.sp - 2], rt->fdecl[in.token & 0x00FFFFFFu], &o, &direct)) {
+                if (!resolve_obj(vm, rt, &f.st[f.sp - 2], rt->fdecl[frow], &o, &direct)) {
                     if (getenv("WET_TRACE"))
                     {
                         wet_netmeta_method mm;
@@ -3271,7 +3672,7 @@ static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_i
                         fprintf(stderr, "[stfld] in %s pc=%u sp=%d obj kind=%d i=%lld fdecl=%u\n",
                                 mm.name, pc, f.sp, (int)f.st[f.sp - 2].kind,
                                 (long long)f.st[f.sp - 2].i,
-                                rt->fdecl[in.token & 0x00FFFFFFu]);
+                                rt->fdecl[frow]);
                     }
                     fail(vm, "NullReferenceException (stfld on a null reference)");
                     ok = 0; break;
@@ -3283,7 +3684,16 @@ static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_i
                 break;
             }
             case 0x7E: {                                                       /* ldsfld */
-                if (((in.token >> 24) & 0xFF) != 0x04) { fail(vm, "ldsfld with a non-FieldDef token"); ok = 0; break; }
+                if (((in.token >> 24) & 0xFF) != 0x04) {
+                    /* A static field of a generic type is per-INSTANTIATION in the CLI: one
+                     * cell for Box<int>, another for Box<string>. This interpreter has one cell
+                     * per FieldDef, so sharing it across instantiations would be a silently
+                     * wrong answer -- refused by name instead. */
+                    fail(vm, "ldsfld: a static field reached through a generic instantiation is "
+                             "per-instantiation in the CLI and one cell here, so this refuses "
+                             "rather than share state between instantiations");
+                    ok = 0; break;
+                }
                 wet_ilv *cell = static_slot(vm, rt, in.token & 0x00FFFFFFu);
                 if (!cell) { ok = 0; break; }
                 wet_ilv sv = copy_val(vm, rt, *cell);
@@ -3293,7 +3703,16 @@ static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_i
                 break;
             }
             case 0x80: {                                                       /* stsfld */
-                if (((in.token >> 24) & 0xFF) != 0x04) { fail(vm, "stsfld with a non-FieldDef token"); ok = 0; break; }
+                if (((in.token >> 24) & 0xFF) != 0x04) {
+                    /* A static field of a generic type is per-INSTANTIATION in the CLI: one
+                     * cell for Box<int>, another for Box<string>. This interpreter has one cell
+                     * per FieldDef, so sharing it across instantiations would be a silently
+                     * wrong answer -- refused by name instead. */
+                    fail(vm, "stsfld: a static field reached through a generic instantiation is "
+                             "per-instantiation in the CLI and one cell here, so this refuses "
+                             "rather than share state between instantiations");
+                    ok = 0; break;
+                }
                 NEED(1);
                 wet_ilv *cell = static_slot(vm, rt, in.token & 0x00FFFFFFu);
                 if (!cell) { ok = 0; break; }
@@ -3301,7 +3720,9 @@ static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_i
                 break;
             }
             case 0x7C: {                                                       /* ldflda */
-                if (((in.token >> 24) & 0xFF) != 0x04) { fail(vm, "ldflda with a non-FieldDef token"); ok = 0; break; }
+                { int fok1 = 1; uint32_t frow1 = field_row_of_token(vm, rt, in.token, &fok1);
+                  if (!fok1) { ok = 0; break; }
+                  if (frow1 != (in.token & 0x00FFFFFFu)) in.token = 0x04000000u | frow1; }
                 NEED(1);
                 int slot = field_slot(vm, rt, in.token & 0x00FFFFFFu);
                 if (slot < 0) { ok = 0; break; }
@@ -3317,7 +3738,16 @@ static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_i
                 break;
             }
             case 0x7F: {                                                       /* ldsflda */
-                if (((in.token >> 24) & 0xFF) != 0x04) { fail(vm, "ldsflda with a non-FieldDef token"); ok = 0; break; }
+                if (((in.token >> 24) & 0xFF) != 0x04) {
+                    /* A static field of a generic type is per-INSTANTIATION in the CLI: one
+                     * cell for Box<int>, another for Box<string>. This interpreter has one cell
+                     * per FieldDef, so sharing it across instantiations would be a silently
+                     * wrong answer -- refused by name instead. */
+                    fail(vm, "ldsflda: a static field reached through a generic instantiation is "
+                             "per-instantiation in the CLI and one cell here, so this refuses "
+                             "rather than share state between instantiations");
+                    ok = 0; break;
+                }
                 wet_ilv *cell = static_slot(vm, rt, in.token & 0x00FFFFFFu);
                 if (!cell) { ok = 0; break; }
                 f.st[f.sp++] = addr_of(cell);
@@ -3708,7 +4138,10 @@ static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_i
 void wet_ilvm_free(wet_ilvm *vm) {
     if (!vm || !vm->rt) return;
     wet_rt *rt = (wet_rt *)vm->rt;
-    for (int i = 0; i < rt->nheap; i++) free(rt->heap[i]);
+    for (int i = 0; i < rt->nheap; i++) {
+        free(rt->heap[i]->dims);
+        free(rt->heap[i]);
+    }
     free(rt->heap);
     if (rt->statics) {
         for (uint32_t t = 0; t <= rt->ntypes; t++) free(rt->statics[t]);

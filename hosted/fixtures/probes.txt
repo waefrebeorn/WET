@@ -97,3 +97,5 @@ own WideProbes NullArrayProbe
 own WideProbes FormatProbe
 own WideProbes ExternalObjectProbe
 own WideProbes TypeNameProbe
+own WideProbes Array2DProbe
+own WideProbes GenericProbe
