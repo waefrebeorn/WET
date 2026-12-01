@@ -1736,6 +1736,17 @@ static int i_array_tryszsort(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_il
     return 1;
 }
 
+/* Array.TrySZReverse: the same contract as TrySZSort -- "return true only if the runtime actually
+ * reversed". This runtime does not, so false sends `Array.Reverse` down its own managed loop,
+ * which is IL this interpreter runs. */
+static int i_array_tryszreverse(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)vm; (void)rt; (void)a; (void)n;
+    out->kind = ILV_I4;
+    out->i = 0;
+    out->d = 0;
+    return 1;
+}
+
 /* BinaryCompatibility.get_TargetsAtLeast_Desktop_V4_5: the answer a desktop .NET Framework 4.8
  * runtime gives, and the one this machine's CLR gives -- true. mscorlib stores it in a static that
  * its own initializer fills by asking AppDomain compat switches (Thread.GetFastDomainInternal, an
@@ -3961,6 +3972,7 @@ static const wet_intrin g_intrin[] = {
     {"System.Type", "IsAssignableFrom", 1, 1, i_type_isassignable, 1},
     {"System.String", "InternalUseRandomizedHashing", 0, 0, i_string_randhash, 1},
     {"System.Array", "TrySZSort", 4, 0, i_array_tryszsort, 0},
+    {"System.Array", "TrySZReverse", 3, 0, i_array_tryszreverse, 0},
     {"System.Array", "GetLowerBound", 1, 1, i_array_lowerbound, 1},
     {"System.Array", "GetUpperBound", 1, 1, i_array_upperbound, 1},
     {"System.Array", "get_Length", 0, 1, i_array_length, 1},
@@ -8199,16 +8211,71 @@ static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_i
                                                        0x02000000u | bo->type_row, own3,
                                                        sizeof own3);
                             snprintf(dw3, sizeof dw3,
-                                     "castclass/isinst: object kind=%d type='%s' img=%u row=%u -> "
-                                     "'%s' (token 0x%08X)", (int)bo->kind, own3, (unsigned)bo->img,
+                                     "castclass/isinst: object kind=%d ek=0x%02X type='%s' img=%u "
+                                     "row=%u -> '%s' (token 0x%08X)",
+                                     (int)bo->kind, (unsigned)bo->ek, own3, (unsigned)bo->img,
                                      (unsigned)bo->type_row, fq2, (unsigned)in.token);
                             fail(vm, dw3);
                             ok = 0;
                             break;
                         }
+                    } else if (bo && bo->kind == WOBJ_ARR) {
+                        /* An ARRAY cast to an array type: `Array.Reverse` asks `array as
+                         * object[]` to pick its fast path, and a string[] IS an object[] by
+                         * covariance while an int[] is not. The element kind is the only thing
+                         * an array here records, so that is what answers. */
+                        uint32_t tbl4 = (in.token >> 24) & 0xFF, r4 = in.token & 0x00FFFFFFu;
+                        const uint8_t *sb4 = NULL;
+                        size_t sl4 = 0;
+                        int aok = 0;
+                        if (tbl4 == 0x1B && bo->rank <= 1 &&
+                            wet_netmeta_typespec_blob(vm->buf, vm->len, r4, &sb4, &sl4) &&
+                            sl4 >= 2 && sb4[0] == 0x1D) {
+                            size_t o4 = 1;
+                            int8_t ei4 = 0;
+                            uint32_t et4 = decode_type_arg(vm, sb4, sl4, &o4, &ei4);
+                            char en4[2 * WET_NET_NAME_MAX + 2];
+                            if (et4 && (et4 >> 24) == 0xFFu) {
+                                /* an element type nobody named: OBJECT and STRING are
+                                 * references, the rest are the primitives whose layout an
+                                 * array slot already records */
+                                uint8_t pe4 = (uint8_t)(et4 & 0xFF);
+                                if (pe4 == 0x0E || pe4 == 0x1C) aok = (bo->ek == ILV_REF);
+                                else if (pe4 == 0x08 || pe4 == 0x04 || pe4 == 0x02 ||
+                                         pe4 == 0x05 || pe4 == 0x06 || pe4 == 0x07)
+                                    aok = (bo->ek == ILV_I4);
+                                else if (pe4 == 0x0A || pe4 == 0x0B) aok = (bo->ek == ILV_R8);
+                                else if (pe4 == 0x09 || pe4 == 0x0C) aok = (bo->ek == ILV_I8);
+                            } else if (et4 && type_name_of_token(vm, et4, en4, sizeof en4)) {
+                                if (!strcmp(en4, "System.Object")) aok = (bo->ek == ILV_REF);
+                                else if (!strcmp(en4, "System.String"))
+                                    aok = (bo->ek == ILV_REF);
+                                else if (!strcmp(en4, "System.Int32")) aok = (bo->ek == ILV_I4);
+                                else if (!strcmp(en4, "System.Int64")) aok = (bo->ek == ILV_I8);
+                                else if (!strcmp(en4, "System.Double")) aok = (bo->ek == ILV_R8);
+                                else if (!strcmp(en4, "System.Boolean"))
+                                    aok = (bo->ek == ILV_I4);
+                                else if (!strcmp(en4, "System.Char")) aok = (bo->ek == ILV_I4);
+                            }
+                        }
+                        if (aok) {
+                            bfit = 1;
+                            break;
+                        }
+                        fail(vm, "castclass/isinst of an array to an array type this runtime "
+                                 "cannot compare (the element type of an array is its element "
+                                 "kind, so only reference arrays and the primitives above have "
+                                 "an answer)");
+                        ok = 0;
+                        break;
                     } else if (bo) {
-                        fail(vm, "castclass/isinst on a type outside this assembly (the value is "
-                                 "not a boxed primitive, so its type cannot be compared)");
+                        char dw5[300];
+                        snprintf(dw5, sizeof dw5,
+                                 "castclass/isinst: kind=%d ek=0x%02X rank=%u n=%d row=%u img=%u "
+                                 "token=0x%08X", (int)bo->kind, (unsigned)bo->ek, (unsigned)bo->rank,
+                                 (int)bo->n, (unsigned)bo->type_row, (unsigned)bo->img,
+                                 (unsigned)in.token);
+                        fail(vm, dw5);
                         ok = 0;
                         break;
                     }
