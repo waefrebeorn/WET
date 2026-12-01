@@ -772,8 +772,8 @@ static int resolve_call(wet_ilvm *vm, wet_rt *rt, uint32_t token, call_t *out) {
  * the most-derived body; a method with no IL body (abstract, or an internal call) makes the
  * dispatch fail honestly instead of running an empty body. */
 static int dispatch_once(wet_ilvm *vm, wet_rt *rt, const call_t *c, uint32_t rtype,
-                         uint32_t *row, int fallback) {
-    uint32_t t = rtype;
+                         uint32_t *row, int *img, int fallback) {
+    uint32_t t = rtype, last = 0;
     int guard = 0;
     int trace = getenv("WET_TRACE") != NULL;
     if (trace)
@@ -808,37 +808,63 @@ static int dispatch_once(wet_ilvm *vm, wet_rt *rt, const call_t *c, uint32_t rty
             *row = ms[k].row;
             return 1;
         }
+        last = t;
         t = rt->ext[t];
+    }
+
+    /* The chain ended at a type whose base is a TypeRef into another assembly: `Point` inherits
+     * object::ToString, and Point's ext is 0 because its base lives in mscorlib. Linear search of
+     * this image cannot see that method, so the search continues in the image the base names. */
+    if (last) {
+        uint32_t ext = wet_netmeta_type_extends_token(vm->buf, vm->len, last);
+        if ((ext >> 24) == 0x01) {
+            char tns[WET_NET_NAME_MAX], tnm[WET_NET_NAME_MAX];
+            if (wet_netmeta_typeref_name(vm->buf, vm->len, ext & 0x00FFFFFFu, tns, sizeof tns,
+                                         tnm, sizeof tnm)) {
+                for (int k = 0; k < vm->nimg; k++) {
+                    if (k == vm->cur) continue;
+                    uint32_t owner = 0, r = 0;
+                    if (!find_in_image(vm, k, tns, tnm, c->name, &c->sig, &owner, &r)) continue;
+                    if (trace)
+                        fprintf(stderr, "[dispatch]   inherited from image %d '%s.%s'\n", k, tns,
+                                tnm);
+                    *row = r;
+                    if (img) *img = k;
+                    return 1;
+                }
+            }
+        }
     }
     return 0;
 }
 
 static int dispatch_method(wet_ilvm *vm, wet_rt *rt, const call_t *c, uint32_t rtype,
-                           uint32_t *row);
+                           uint32_t *row, int *img);
 
 /* Dispatch in the image the runtime type belongs to: an object made by mscorlib's IL has a
  * type row that only means something in mscorlib's metadata. */
 static int dispatch_in_image(wet_ilvm *vm, const call_t *c, uint32_t rtype, int img,
-                             uint32_t *row) {
+                             uint32_t *row, int *target_img) {
+    *target_img = img;
     if (img < 0 || img >= vm->nimg || img == vm->cur) {
         wet_rt *rt = rt_get(vm);
-        return rt ? dispatch_method(vm, rt, c, rtype, row) : 0;
+        return rt ? dispatch_method(vm, rt, c, rtype, row, target_img) : 0;
     }
     int save = vm->cur;
     vm->img[save].rt = vm->rt;
     if (!img_switch(vm, img)) return 0;
     wet_rt *rt = rt_get(vm);
-    int ok = rt ? dispatch_method(vm, rt, c, rtype, row) : 0;
+    int ok = rt ? dispatch_method(vm, rt, c, rtype, row, target_img) : 0;
     vm->img[img].rt = vm->rt;
     img_switch(vm, save);
     return ok;
 }
 
 static int dispatch_method(wet_ilvm *vm, wet_rt *rt, const call_t *c, uint32_t rtype,
-                           uint32_t *row) {
-    if (dispatch_once(vm, rt, c, rtype, row, 0)) return 1;
+                           uint32_t *row, int *img) {
+    if (dispatch_once(vm, rt, c, rtype, row, img, 0)) return 1;
     vm->error = NULL;
-    if (dispatch_once(vm, rt, c, rtype, row, 1)) return 1;
+    if (dispatch_once(vm, rt, c, rtype, row, img, 1)) return 1;
     fail(vm, "dispatch: no method with this name and arity on the runtime type chain");
     return 0;
 }
@@ -1001,7 +1027,8 @@ static int do_call(wet_ilvm *vm, frame *f, uint32_t token, wet_ilv *out) {
      * and a method, so the row is looked up on that exact type. */
     if (c.intrin == 1) { out->kind = ILV_VOID; out->i = 0; out->d = 0; return 1; }  /* Object::.ctor */
     uint32_t row = c.row;
-    if (!row && c.intrin < 2 && !dispatch_method(vm, rt, &c, c.owner, &row)) return 0;
+    int dimg = vm->cur;
+    if (!row && c.intrin < 2 && !dispatch_method(vm, rt, &c, c.owner, &row, &dimg)) return 0;
     wet_sig_method sg = c.sig;
     /* An instance method pops its `this` as well: the HASTHIS bit (II.23.2.1) in the
      * calling convention is what says so. Counting only the declared parameters left the
@@ -1390,13 +1417,14 @@ static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_i
                     break;
                 }
                 uint32_t target = 0;
-                if (!dispatch_in_image(vm, &c, o->type_row, o->img, &target)) { ok = 0; break; }
+                int timg = o->img;
+                if (!dispatch_in_image(vm, &c, o->type_row, o->img, &target, &timg)) { ok = 0; break; }
                 wet_ilv argv[17];
                 for (int i = 0; i < np + 1; i++) argv[i] = f.st[f.sp - np - 1 + i];
                 f.sp -= np + 1;
                 wet_ilv rv;
                 memset(&rv, 0, sizeof rv);
-                int rr = run_in_image(vm, o->img, target, argv, np + 1, &rv);
+                int rr = run_in_image(vm, timg, target, argv, np + 1, &rv);
                 if (rr == 2) {
                     uint32_t npc = pc;
                     int h = eh_throw(vm, rt, &f, pc, vm->exc_value, &npc);
@@ -1433,7 +1461,8 @@ static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_i
                 wobj *o = obj_new(vm, rt, isval ? WOBJ_VAL : WOBJ_OBJ, c.owner, nslots, 0);
                 if (!o) { fail(vm, "out of memory"); ok = 0; break; }
                 uint32_t ctor = c.row;
-                if (!ctor && !dispatch_method(vm, rt, &c, c.owner, &ctor)) { ok = 0; break; }
+                int cimg = vm->cur;
+                if (!ctor && !dispatch_method(vm, rt, &c, c.owner, &ctor, &cimg)) { ok = 0; break; }
                 wet_ilv argv[17];
                 wet_ilv self = ref_of(o);          /* lives until the ctor returns */
                 argv[0] = isval ? addr_of(&self) : ref_of(o);
