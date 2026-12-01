@@ -717,10 +717,15 @@ the thing this runtime does not have:
                      as far as EqualityComparer<TKey>.get_Default, having already answered
                      Type.IsAssignableFrom, IsGenericType, GetGenericTypeDefinition and
                      MakeGenericType from metadata)
-  REFUSED  queue.cs  method row 15754 (GetFastDomainInternal) has no body -- the program now
-                     gets past `Queue<int>`, `Stack<string>` and `Array.Sort<string>` (its first
-                     six lines match CLR byte for byte) and stops inside mscorlib code that
-                     System.dll's managed sort path reaches. Loading System.dll is what moved it:
+  REFUSED  queue.cs  method row 15708 (GetCurrentThreadNative) has no body -- the program gets
+                     past `Queue<int>`, `Stack<string>` and into `Array.Sort<string>`'s real work
+                     (its first six lines match CLR byte for byte) and stops where the comparer
+                     asks for `Thread.CurrentThread`, i.e. culture. That is the next subsystem,
+                     not a single intrinsic: this runtime has no thread object and no culture.
+                     (Before that it stopped at `GetFastDomainInternal`, mscorlib's compat-switch
+                     probe; `BinaryCompatibility.get_TargetsAtLeast_Desktop_V4_5` now answers what
+                     a desktop 4.8 CLR answers -- true -- so the sort takes the V4_5 path the CLR
+                     takes instead of silently falling into the 4.0 legacy sorter.)
                      in .NET Framework `Queue<T>`/`Stack<T>` live there, not in mscorlib, so the
                      loader now opens every assembly the program's AssemblyRef table NAMES (and
                      skips a reference to mscorlib itself, which is already image 1 -- loading it

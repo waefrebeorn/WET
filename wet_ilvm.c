@@ -1520,6 +1520,19 @@ static int i_array_tryszsort(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_il
     return 1;
 }
 
+/* BinaryCompatibility.get_TargetsAtLeast_Desktop_V4_5: the answer a desktop .NET Framework 4.8
+ * runtime gives, and the one this machine's CLR gives -- true. mscorlib stores it in a static that
+ * its own initializer fills by asking AppDomain compat switches (Thread.GetFastDomainInternal, an
+ * InternalCall with no IL); with the field at its zero default the sort silently took the 4.0
+ * legacy path instead. Answering the getter keeps the branch the CLR takes. */
+static int i_true(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)vm; (void)rt; (void)a; (void)n;
+    out->kind = ILV_I4;
+    out->i = 1;
+    out->d = 0;
+    return 1;
+}
+
 /* The full name a type token names, in ITS image, or 0 when this runtime cannot spell it. */
 static int token_full_name(wet_ilvm *vm, wobj *tt, char *out, size_t cap) {
     if (!tt || tt->ek != 0xFF) return 0;
@@ -2301,6 +2314,7 @@ static const wet_intrin g_intrin[] = {
     {"System.Type", "IsAssignableFrom", 1, 1, i_type_isassignable, 1},
     {"System.String", "InternalUseRandomizedHashing", 0, 0, i_string_randhash, 1},
     {"System.Array", "TrySZSort", 4, 0, i_array_tryszsort, 0},
+    {"System.Runtime.Versioning.BinaryCompatibility", "get_TargetsAtLeast_Desktop_V4_5", 0, 0, i_true, 1},
     {"System.Type", "get_IsEnum", 0, 1, i_type_isenum, 1},
     {"System.RuntimeType", "get_IsEnum", 0, 1, i_type_isenum, 1},
     {"System.Type", "GetTypeCode", 0, 1, i_type_gettypecode, 1},
