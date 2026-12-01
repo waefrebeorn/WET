@@ -62,6 +62,11 @@ typedef struct {
      * pushed immediately before the call and popped immediately after it returns. */
     struct { uint32_t t[4]; int n; } gbind[WET_ILVM_GENSTACK];
     int ngbind;
+    /* A call on a generic TYPE's instantiation (`Dictionary<int,string>::Add`): the type's
+     * ARGUMENTS, which is what `!0` means inside a method that declares none of its own. Kept
+     * apart from gbind because `!0` and `!!0` are different parameters and must not alias. */
+    struct { uint32_t t[4]; int8_t img[4]; int n; } targ[WET_ILVM_GENSTACK];
+    int ntarg;
     /* The DECLARED parameter types of the intrinsic call in flight, from the call site's own
      * signature. The intrinsic table matches on (type, name, parameter count), so without this a
      * `bool` and an `int` argument are indistinguishable -- WriteLine(true) would print 1. The

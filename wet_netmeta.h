@@ -113,6 +113,16 @@ int wet_netmeta_methodspec(const uint8_t *buf, size_t len, uint32_t row,
 int wet_netmeta_methodimpl_body(const uint8_t *buf, size_t len, uint32_t class_row,
                                 uint32_t decl_tok, uint32_t *body_tok);
 
+/* How many generic parameters a TypeDef row (0x2A GenericParam, Owner tag 0) declares: 0 for a
+ * non-generic type, N for `List`1`-style arity. This is what `Type.IsGenericType` turns on. */
+int wet_netmeta_type_generic_params(const uint8_t *buf, size_t len, uint32_t typedef_row);
+
+/* The interfaces a TypeDef row (0x09 InterfaceImpl) declares, as raw metadata tokens
+ * (0x02 TypeDef / 0x01 TypeRef / 0x1B TypeSpec -- an interface instantiation). Returns the count
+ * and fills up to `cap` tokens; a count larger than `cap` means only `cap` were stored. */
+int wet_netmeta_interfaces(const uint8_t *buf, size_t len, uint32_t class_row,
+                           uint32_t *toks, int cap);
+
 /* The signature blob of a TypeSpec row (0x1B). `constrained. !!T` names its type through one:
  * the blob begins with ELEMENT_TYPE_MVAR, not with a TypeDef handle. */
 int wet_netmeta_typespec_blob(const uint8_t *buf, size_t len, uint32_t row,

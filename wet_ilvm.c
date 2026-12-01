@@ -1356,11 +1356,39 @@ static int full_name_of(wet_ilvm *vm, const wobj *o, char *out, size_t cap) {
 
 /* A type token: the object `GetType()` answers and `ldtoken` pushes. Its row and image name the
  * type; `Name`/`FullName`/`ToString` read them (see i_type_name). */
+static uint32_t decode_type_arg(wet_ilvm *vm, const uint8_t *tb, size_t tn, size_t *o, int8_t *img);
+
 static wobj *mk_type_token(wet_ilvm *vm, wet_rt *rt, uint32_t row, int img) {
     wobj *tt = obj_new(vm, rt, WOBJ_BOX, row, 0, 0xFF);   /* ek 0xFF marks a type token */
     if (!tt) return NULL;
     tt->img = (uint8_t)img;
     tt->pri = 0;
+    return tt;
+}
+
+/* The same token, but for a generic INSTANTIATION: `pri` marks it and each argument takes two
+ * slots -- the encoded type (`targ` encoding) and its image -- so `IsAssignableFrom` can compare
+ * `IEquatable<TKey>` against `Int32`'s own `IEquatable<int32>` instead of only the open names. */
+static wobj *mk_type_token_inst(wet_ilvm *vm, wet_rt *rt, uint32_t row, int img,
+                                const uint32_t *args, const int8_t *aimgs, int nargs) {
+    wobj *tt = obj_new(vm, rt, WOBJ_BOX, row, (uint8_t)(nargs > 0 ? 2 * nargs : 0), 0xFF);
+    if (!tt) return NULL;
+    tt->img = (uint8_t)img;
+    tt->pri = 1;
+    for (int i = 0; i < nargs; i++) {
+        wet_ilv tk;
+        memset(&tk, 0, sizeof tk);
+        tk.kind = ILV_I4;
+        tk.i = (int64_t)args[i];
+        tk.d = 0;
+        tt->v[2 * i] = tk;
+        wet_ilv ti;
+        memset(&ti, 0, sizeof ti);
+        ti.kind = ILV_I4;
+        ti.i = (int64_t)aimgs[i];
+        ti.d = 0;
+        tt->v[2 * i + 1] = ti;
+    }
     return tt;
 }
 
@@ -1418,6 +1446,415 @@ static int i_obj_gettype(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *o
     wobj *tt = mk_type_token(vm, rt, o->type_row, o->img);
     if (!tt) { fail(vm, "out of memory"); return 0; }
     *out = ref_of(tt);
+    return 1;
+}
+
+/* Type.GetTypeFromHandle(handle): the handle `ldtoken` pushed IS the type token this runtime
+ * uses (its ek is 0xFF), so the answer is that token. A handle arrives either as the token itself
+ * or wrapped in a one-slot RuntimeTypeHandle struct, depending on how the IL carried it; anything
+ * else is refused rather than read as a type. */
+static int i_type_fromhandle(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)rt;
+    if (n < 1) { fail(vm, "Type.GetTypeFromHandle with no handle"); return 0; }
+    wet_ilv v = a[0];
+    wet_ilv *cell = cell_of(&v);
+    if (cell) v = *cell;
+    wobj *o = obj_of(&v);
+    if (o && o->kind == WOBJ_VAL && o->n >= 1) {
+        wobj *inner = obj_of(&o->v[0]);
+        if (inner) o = inner;
+    }
+    if (!o || o->ek != 0xFF) {
+        fail(vm, "Type.GetTypeFromHandle on a value that is not a type handle this runtime made "
+                 "from ldtoken");
+        return 0;
+    }
+    *out = ref_of(o);
+    return 1;
+}
+
+/* A type token's own TypeDef, in ITS image: (row, image) plus whether the type declares generic
+ * parameters. Used by the System.Type members, which must answer about the token's type and not
+ * about whatever image happens to be current. */
+static int token_type_info(wet_ilvm *vm, wobj *tt, uint32_t *row, int *img, int *nparams) {
+    if (!tt || tt->ek != 0xFF) return 0;
+    *row = tt->type_row;
+    *img = (int)tt->img;
+    int save = vm->cur;
+    if (*img != save) {
+        vm->img[save].rt = vm->rt;
+        if (!img_switch(vm, *img)) return 0;
+    }
+    *nparams = wet_netmeta_type_generic_params(vm->buf, vm->len, *row);
+    if (*img != save) {
+        vm->img[*img].rt = vm->rt;
+        img_switch(vm, save);
+    }
+    return 1;
+}
+
+/* String.InternalUseRandomizedHashing: a RUNTIME POLICY, not a value in any image. This runtime
+ * does not randomize string hashing, so the answer is false and `String.GetHashCode` follows its
+ * deterministic IL path. No parity claim rests on hash VALUES -- they are implementation-defined
+ * by definition -- only on a program not being able to observe a different one between runs. */
+static int i_string_randhash(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)vm; (void)rt; (void)a; (void)n;
+    out->kind = ILV_I4;
+    out->i = 0;
+    out->d = 0;
+    return 1;
+}
+
+/* The full name a type token names, in ITS image, or 0 when this runtime cannot spell it. */
+static int token_full_name(wet_ilvm *vm, wobj *tt, char *out, size_t cap) {
+    if (!tt || tt->ek != 0xFF) return 0;
+    int save = vm->cur;
+    if ((int)tt->img != save) {
+        vm->img[save].rt = vm->rt;
+        if (!img_switch(vm, (int)tt->img)) return 0;
+    }
+    int ok = wet_netmeta_token_name(vm->buf, vm->len, (0x02u << 24) | tt->type_row, out, cap);
+    if ((int)tt->img != save) {
+        vm->img[tt->img].rt = vm->rt;
+        img_switch(vm, save);
+    }
+    return ok;
+}
+
+/* Type.get_IsEnum: true exactly when the type derives from System.Enum, which is what the CLR
+ * means by it (an enum IS a ValueType whose base is Enum). */
+static int i_type_isenum(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)rt;
+    if (n < 1) { fail(vm, "Type.get_IsEnum with no receiver"); return 0; }
+    wobj *tt = obj_of(&a[0]);
+    if (!tt || tt->ek != 0xFF) {
+        fail(vm, "Type.get_IsEnum on something that is not a type handle");
+        return 0;
+    }
+    int save = vm->cur;
+    if ((int)tt->img != save) {
+        vm->img[save].rt = vm->rt;
+        if (!img_switch(vm, (int)tt->img)) return 0;
+    }
+    uint32_t etok = wet_netmeta_type_extends_token(vm->buf, vm->len, tt->type_row);
+    char nm[WET_NET_NAME_MAX * 2];
+    int isenum = etok && wet_netmeta_token_name(vm->buf, vm->len, etok, nm, sizeof nm) &&
+                 !strcmp(nm, "System.Enum");
+    if ((int)tt->img != save) {
+        vm->img[tt->img].rt = vm->rt;
+        img_switch(vm, save);
+    }
+    out->kind = ILV_I4;
+    out->i = isenum;
+    out->d = 0;
+    return 1;
+}
+
+/* Type.GetTypeCode: the System.TypeCode constant for the type, as ECMA/`System.TypeCode` numbers
+ * them. A type this runtime cannot classify refuses instead of answering Object. */
+static int i_type_gettypecode(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)rt;
+    if (n < 1) { fail(vm, "Type.GetTypeCode with no receiver"); return 0; }
+    wobj *tt = obj_of(&a[0]);
+    char nm[WET_NET_NAME_MAX * 2];
+    if (!token_full_name(vm, tt, nm, sizeof nm)) {
+        fail(vm, "Type.GetTypeCode on something that is not a type handle this runtime can name");
+        return 0;
+    }
+    static const struct { const char *n; int code; } map[] = {
+        {"System.Object", 1},    {"System.DBNull", 2},    {"System.Boolean", 3},
+        {"System.Char", 4},      {"System.SByte", 5},     {"System.Byte", 6},
+        {"System.Int16", 7},     {"System.UInt16", 8},    {"System.Int32", 9},
+        {"System.UInt32", 10},   {"System.Int64", 11},    {"System.UInt64", 12},
+        {"System.Single", 13},   {"System.Double", 14},   {"System.Decimal", 15},
+        {"System.DateTime", 16}, {"System.String", 18},
+    };
+    int code = -1;
+    for (size_t i = 0; i < sizeof map / sizeof map[0]; i++) {
+        if (!strcmp(map[i].n, nm)) { code = map[i].code; break; }
+    }
+    if (code < 0) code = 1;                 /* TypeCode.Object: everything else really is Object */
+    out->kind = ILV_I4;
+    out->i = code;
+    out->d = 0;
+    return 1;
+}
+
+/* Type.MakeGenericType(Type[]): the closed instantiation as a type token, built from the very
+ * arguments given. Only an OPEN generic definition can be closed, and an argument this runtime
+ * cannot name refuses rather than being dropped. */
+static int i_type_makegeneric(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    if (n < 2) { fail(vm, "Type.MakeGenericType without a type argument array"); return 0; }
+    wobj *tt = obj_of(&a[0]);
+    if (!tt || tt->ek != 0xFF) {
+        fail(vm, "Type.MakeGenericType on something that is not a type handle");
+        return 0;
+    }
+    wobj *args = obj_of(&a[1]);
+    if (!args || args->kind != WOBJ_ARR) {
+        fail(vm, "Type.MakeGenericType without an array of types");
+        return 0;
+    }
+    if (args->n > 4) {
+        fail(vm, "Type.MakeGenericType with more than four arguments: this runtime carries at most "
+                 "four instantiation arguments");
+        return 0;
+    }
+    uint32_t ta[4];
+    int8_t ti[4];
+    for (uint32_t i = 0; i < args->n; i++) {
+        wobj *at = obj_of(&args->v[i]);
+        if (!at || at->ek != 0xFF) {
+            fail(vm, "Type.MakeGenericType with an element that is not a type handle");
+            return 0;
+        }
+        ta[i] = 0x02000000u | at->type_row;
+        ti[i] = (int8_t)at->img;
+    }
+    wobj *closed = mk_type_token_inst(vm, rt, tt->type_row, (int)tt->img, ta, ti, (int)args->n);
+    if (!closed) { fail(vm, "out of memory"); return 0; }
+    *out = ref_of(closed);
+    return 1;
+}
+
+/* Type.get_IsGenericType: true for an OPEN generic definition and for a CLOSED instantiation of
+ * one, which is exactly what `pri` marks. */
+static int i_type_isgeneric(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)rt;
+    if (n < 1) { fail(vm, "Type.get_IsGenericType with no receiver"); return 0; }
+    wobj *tt = obj_of(&a[0]);
+    uint32_t row = 0;
+    int img = 0, np = 0;
+    if (!token_type_info(vm, tt, &row, &img, &np)) {
+        fail(vm, "Type.get_IsGenericType on something that is not a type handle");
+        return 0;
+    }
+    out->kind = ILV_I4;
+    out->i = (tt->pri || np > 0);
+    out->d = 0;
+    return 1;
+}
+
+/* Type.GetGenericTypeDefinition: the OPEN type a closed instantiation came from. On a type that is
+ * not an instantiation this refuses instead of returning the type itself, which the CLR does not. */
+static int i_type_getgenericdef(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    if (n < 1) { fail(vm, "Type.GetGenericTypeDefinition with no receiver"); return 0; }
+    wobj *tt = obj_of(&a[0]);
+    if (!tt || tt->ek != 0xFF) {
+        fail(vm, "Type.GetGenericTypeDefinition on something that is not a type handle");
+        return 0;
+    }
+    if (!tt->pri) {
+        fail(vm, "Type.GetGenericTypeDefinition on a type that is not an instantiation");
+        return 0;
+    }
+    wobj *open = mk_type_token(vm, rt, tt->type_row, (int)tt->img);
+    if (!open) { fail(vm, "out of memory"); return 0; }
+    *out = ref_of(open);
+    return 1;
+}
+
+/* Type.GetGenericArguments: the instantiation's arguments as Type[] -- the very arguments the call
+ * site bound. An open definition has none here, and refuses rather than inventing a Type[] of
+ * parameters this runtime cannot name. */
+static int i_type_getgenericargs(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    if (n < 1) { fail(vm, "Type.GetGenericArguments with no receiver"); return 0; }
+    wobj *tt = obj_of(&a[0]);
+    if (!tt || tt->ek != 0xFF) {
+        fail(vm, "Type.GetGenericArguments on something that is not a type handle");
+        return 0;
+    }
+    if (!tt->pri) {
+        fail(vm, "Type.GetGenericArguments on an open generic definition: this runtime stores one "
+                 "row per open type and has no Type objects for its parameters");
+        return 0;
+    }
+    int na = (int)tt->n / 2;
+    wobj *arr = obj_new(vm, rt, WOBJ_ARR, 0, (uint8_t)(na ? na : 1), ILV_REF);
+    if (!arr) { fail(vm, "out of memory"); return 0; }
+    arr->n = (uint32_t)na;
+    for (int i = 0; i < na; i++) {
+        uint32_t at = (uint32_t)tt->v[2 * i].i;
+        int8_t ai = (int8_t)tt->v[2 * i + 1].i;
+        wobj *arg = NULL;
+        if ((at >> 24) == 0x02) arg = mk_type_token(vm, rt, at & 0x00FFFFFFu, ai);
+        else if ((at >> 24) == 0xFF) arg = mk_type_token(vm, rt, 0, ai);
+        if (!arg) { fail(vm, "Type.GetGenericArguments: an argument this runtime cannot name"); return 0; }
+        arr->v[i] = ref_of(arg);
+    }
+    *out = ref_of(arr);
+    return 1;
+}
+
+/* What a raw metadata type token names, as (open row, image) plus its instantiation arguments:
+ * a TypeDef (0x02) or TypeRef (0x01) has none; a TypeSpec (0x1B) must be a GENERICINST, whose
+ * arguments are decoded the same way a call site's are. Returns 0 when the token names something
+ * this runtime cannot name -- a nested instantiation, an array -- so the caller refuses rather
+ * than answers. */
+static int iface_target(wet_ilvm *vm, uint32_t tok, uint32_t *row, int *img, uint32_t *args,
+                        int8_t *aimgs, int *nargs) {
+    *nargs = 0;
+    uint32_t kind = tok >> 24, idx = tok & 0x00FFFFFFu;
+    char why[512];
+    why[0] = 0;
+    if (kind == 0x02) {
+        *row = idx;
+        *img = vm->cur;
+        return 1;
+    }
+    if (kind == 0x01) return type_row_of_typeref(vm, idx, row, img, why, sizeof why);
+    if (kind != 0x1B) return 0;
+    const uint8_t *tb = NULL;
+    size_t tn = 0;
+    if (!wet_netmeta_typespec_blob(vm->buf, vm->len, idx, &tb, &tn) || tn < 2) return 0;
+    if (tb[0] != 0x15) return 0;                      /* not an instantiation */
+    size_t o = 1;
+    uint32_t coded = 0;
+    if (!rd_cu(tb, tn, &o, &coded)) return 0;
+    int ck = (int)(coded & 3);
+    uint32_t crow = coded >> 2;
+    if (ck == 0) {
+        *row = crow;
+        *img = vm->cur;
+    } else if (ck == 1) {
+        if (!type_row_of_typeref(vm, crow, row, img, why, sizeof why)) return 0;
+    } else {
+        return 0;
+    }
+    uint32_t argc = 0;
+    if (!rd_cu(tb, tn, &o, &argc)) return 0;
+    if (argc > 4) return 0;
+    for (uint32_t i = 0; i < argc; i++) {
+        int8_t ai = 0;
+        args[i] = decode_type_arg(vm, tb, tn, &o, &ai);
+        aimgs[i] = ai;
+        if (!args[i]) return 0;
+    }
+    *nargs = (int)argc;
+    return 1;
+}
+
+/* Does the type token `tt` name exactly (row, img) with these arguments? A token that carries no
+ * arguments cannot be compared against a closed instantiation, and says so with -1 instead of
+ * quietly answering "no match". */
+static int tok_is(wet_ilvm *vm, wobj *tt, uint32_t row, int img, const uint32_t *args,
+                  const int8_t *aimgs, int nargs) {
+    if (!tt || tt->ek != 0xFF) return 0;
+    if (tt->type_row != row || (int)tt->img != img) return 0;
+    if (nargs <= 0) return 1;
+    if (!tt->pri) return -1;
+    if ((int)tt->n != 2 * nargs) return -1;
+    for (int i = 0; i < nargs; i++) {
+        uint32_t at = (uint32_t)tt->v[2 * i].i;
+        int8_t ai = (int8_t)tt->v[2 * i + 1].i;
+        if (at != args[i]) return 0;
+        if ((at >> 24) == 0x02 && ai != aimgs[i]) return 0;
+    }
+    (void)vm;
+    return 1;
+}
+
+/* Walk `from`'s type graph asking whether it is `to`: the type itself, one of its interfaces, or
+ * one of its base types' interfaces. Returns 1 yes, 0 no, -1 "cannot tell" (a graph edge this
+ * runtime cannot name), so an undecidable answer is never reported as false. */
+static int assignable_walk(wet_ilvm *vm, wobj *to, uint32_t row, int img, int depth) {
+    if (depth > 8) return -1;
+    int save = vm->cur;
+    if (img != save) {
+        vm->img[save].rt = vm->rt;
+        if (!img_switch(vm, img)) return -1;
+    }
+    int rc = 0;
+    uint32_t toks[64];
+    int nt = wet_netmeta_interfaces(vm->buf, vm->len, row, toks, 64);
+    for (int i = 0; i < nt && rc == 0; i++) {
+        uint32_t irow = 0, iargs[4];
+        int8_t iaimgs[4];
+        int iimg = vm->cur, ina = 0;
+        if (!iface_target(vm, toks[i], &irow, &iimg, iargs, iaimgs, &ina)) { rc = -1; break; }
+        rc = tok_is(vm, to, irow, iimg, iargs, iaimgs, ina);
+    }
+    if (rc == 0) {
+        uint32_t etok = wet_netmeta_type_extends_token(vm->buf, vm->len, row);
+        if (etok) {
+            uint32_t erow = 0, eargs[4];
+            int8_t eaimgs[4];
+            int eimg = vm->cur, ena = 0;
+            if (!iface_target(vm, etok, &erow, &eimg, eargs, eaimgs, &ena)) rc = -1;
+            else if (!ena) {
+                rc = tok_is(vm, to, erow, eimg, NULL, NULL, 0);
+                if (rc == 0 && (int)eimg == vm->cur) rc = assignable_walk(vm, to, erow, eimg, depth + 1);
+            } else {
+                rc = tok_is(vm, to, erow, eimg, eargs, eaimgs, ena);
+            }
+        }
+    }
+    if (img != save) {
+        vm->img[img].rt = vm->rt;
+        img_switch(vm, save);
+    }
+    return rc;
+}
+
+/* Type.IsAssignableFrom(Type): `to.IsAssignableFrom(from)`. This is what mscorlib's
+ * EqualityComparer.CreateComparer asks -- `typeof(IEquatable<TKey>).IsAssignableFrom(typeof(TKey))`
+ * -- and answering it wrongly would pick the wrong comparer, so an edge this runtime cannot name
+ * refuses instead of answering false. */
+static int i_type_isassignable(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)rt;
+    if (n < 2) { fail(vm, "Type.IsAssignableFrom with fewer than two arguments"); return 0; }
+    wobj *to = obj_of(&a[0]), *from = obj_of(&a[1]);
+    if (!to || !from) { fail(vm, "Type.IsAssignableFrom with a null type"); return 0; }
+    if (to->ek != 0xFF || from->ek != 0xFF) {
+        fail(vm, "Type.IsAssignableFrom on something that is not a type handle");
+        return 0;
+    }
+    int rc;
+    if (to->type_row == from->type_row && to->img == from->img && !to->pri && !from->pri) {
+        rc = 1;
+    } else {
+        rc = assignable_walk(vm, to, from->type_row, (int)from->img, 0);
+    }
+    if (rc < 0) {
+        fail(vm, "Type.IsAssignableFrom: this type's graph names a type this runtime cannot "
+                 "compare (an instantiation argument it cannot name), so the answer is unknown "
+                 "rather than false");
+        return 0;
+    }
+    out->kind = ILV_I4;
+    out->i = rc;
+    out->d = 0;
+    return 1;
+}
+
+/* Type.op_Equality(Type, Type): two tokens name the same type when they name the same row of the
+ * same image. `null == null` is true, null against a token is false. This is the identity test
+ * EqualityComparer.CreateComparer runs against `typeof(IByteEquatable)` and friends, so it has to
+ * be exact rather than approximate. */
+static int i_type_op_eq(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)rt;
+    if (n < 2) { fail(vm, "Type.op_Equality with fewer than two arguments"); return 0; }
+    wobj *x = obj_of(&a[0]), *y = obj_of(&a[1]);
+    int eq;
+    if (!x || !y) {
+        eq = (!x && !y);
+    } else {
+        if (x->ek != 0xFF || y->ek != 0xFF) {
+            fail(vm, "Type.op_Equality on something that is not a type handle");
+            return 0;
+        }
+        eq = (x->type_row == y->type_row && x->img == y->img);
+    }
+    out->kind = ILV_I4;
+    out->i = eq;
+    out->d = 0;
+    return 1;
+}
+
+static int i_type_op_ne(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    int r = i_type_op_eq(vm, rt, a, n, out);
+    if (r != 1) return r;
+    out->i = !out->i;
     return 1;
 }
 
@@ -1843,6 +2280,24 @@ static const wet_intrin g_intrin[] = {
     {"System.String", "ToLowerInvariant", 0, 1, i_str_lower, 0},
     {"System.String", "Trim", 0, 1, i_str_trim, 0},
     {"System.Object", "ToString", 0, 1, i_obj_tostring, 0},
+    {"System.Type", "GetTypeFromHandle", 1, 0, i_type_fromhandle, 0},
+    {"System.Type", "op_Equality", 2, 0, i_type_op_eq, 0},
+    {"System.Type", "op_Inequality", 2, 0, i_type_op_ne, 0},
+    {"System.Type", "IsAssignableFrom", 1, 1, i_type_isassignable, 1},
+    {"System.String", "InternalUseRandomizedHashing", 0, 0, i_string_randhash, 1},
+    {"System.Type", "get_IsEnum", 0, 1, i_type_isenum, 1},
+    {"System.RuntimeType", "get_IsEnum", 0, 1, i_type_isenum, 1},
+    {"System.Type", "GetTypeCode", 0, 1, i_type_gettypecode, 1},
+    {"System.RuntimeType", "GetTypeCode", 0, 1, i_type_gettypecode, 1},
+    {"System.Type", "MakeGenericType", 1, 1, i_type_makegeneric, 1},
+    {"System.RuntimeType", "MakeGenericType", 1, 1, i_type_makegeneric, 1},
+    {"System.Type", "get_IsGenericType", 0, 1, i_type_isgeneric, 1},
+    {"System.RuntimeType", "get_IsGenericType", 0, 1, i_type_isgeneric, 1},
+    {"System.Type", "GetGenericTypeDefinition", 0, 1, i_type_getgenericdef, 1},
+    {"System.RuntimeType", "GetGenericTypeDefinition", 0, 1, i_type_getgenericdef, 1},
+    {"System.Type", "GetGenericArguments", 0, 1, i_type_getgenericargs, 1},
+    {"System.RuntimeType", "GetGenericArguments", 0, 1, i_type_getgenericargs, 1},
+    {"System.RuntimeType", "IsAssignableFrom", 1, 1, i_type_isassignable, 1},
     {"System.Object", "GetType", 0, 1, i_obj_gettype, 0},
     /* `Name` and `FullName` are declared on MemberInfo, not on Type, so a callvirt to them
      * names MemberInfo as its parent -- a table keyed only on System.Type missed every one. */
@@ -1948,6 +2403,60 @@ static wet_rt *rt_for(wet_ilvm *vm, int img) {
 
 /* Resolve a type by namespace and name in another image, then a method on it by name and
  * signature. Returns 1 and fills owner/row when both are found there. */
+/* One argument of a generic instantiation, in the encoding `targ` uses: 0xFF0000ee a primitive
+ * element type, 0x02000000|row a TypeDef row whose image lands in `*img`. An argument this
+ * runtime cannot name -- a nested instantiation, an array, a byref -- comes back 0, and `!T` for
+ * it refuses by name rather than inventing a type. */
+static uint32_t decode_type_arg(wet_ilvm *vm, const uint8_t *tb, size_t tn, size_t *o, int8_t *img) {
+    *img = (int8_t)vm->cur;
+    if (*o >= tn) return 0;
+    uint8_t e = tb[(*o)++];
+    switch (e) {
+    case 0x02: case 0x03: case 0x04: case 0x05: case 0x06: case 0x07: case 0x08: case 0x09:
+    case 0x0A: case 0x0B: case 0x0C: case 0x0D: case 0x0E: case 0x18: case 0x19: case 0x1C:
+        return 0xFF000000u | e;
+    case 0x11: case 0x12: {
+        uint32_t coded = 0;
+        if (!rd_cu(tb, tn, o, &coded)) return 0;
+        uint32_t kind = coded & 3, row = coded >> 2;
+        if (kind == 0) return 0x02000000u | row;              /* a TypeDef of this image */
+        if (kind == 1) {                                       /* a TypeRef: find its own image */
+            char tns2[WET_NET_NAME_MAX], tnm2[WET_NET_NAME_MAX];
+            uint32_t trow2 = 0;
+            int timg2 = vm->cur;
+            if (wet_netmeta_typeref_name(vm->buf, vm->len, row, tns2, sizeof tns2, tnm2,
+                                         sizeof tnm2) &&
+                type_row_of_name(vm, tns2, tnm2, &trow2, &timg2, NULL, 0)) {
+                *img = (int8_t)timg2;
+                return 0x02000000u | trow2;
+            }
+        }
+        return 0;
+    }
+    case 0x0F: case 0x1D: {                                    /* PTR / SZARRAY: skip the element */
+        int8_t dummy2 = 0;
+        (void)decode_type_arg(vm, tb, tn, o, &dummy2);
+        return 0;
+    }
+    case 0x13: case 0x1E: {                                    /* VAR / MVAR: a parameter of one */
+        uint32_t idx2 = 0;
+        if (!rd_cu(tb, tn, o, &idx2)) return 0;
+        /* `EqualityComparer<TKey>.get_Default` is reached with the argument `!0`, so this
+         * instantiation's argument IS the one already in flight. Substituting it is what lets
+         * `typeof(TKey)` inside Dictionary<int,string> answer Int32. */
+        if (e == 0x13 && vm->ntarg > 0 && (int)idx2 < vm->targ[vm->ntarg - 1].n) {
+            *img = vm->targ[vm->ntarg - 1].img[idx2];
+            return vm->targ[vm->ntarg - 1].t[idx2];
+        }
+        if (e == 0x1E && vm->ngbind > 0 && (int)idx2 < vm->gbind[vm->ngbind - 1].n)
+            return vm->gbind[vm->ngbind - 1].t[idx2];
+        return 0;
+    }
+    default:
+        return 0;
+    }
+}
+
 /* Does image `idx`'s type ROW `tyrow` itself declare a method of this name and arity with a
  * body? Used to decide whether an object-wide intrinsic like `Object::ToString` is really the
  * answer or only the fallback: a type with its own override must get it, a type without one must
@@ -2383,6 +2892,21 @@ static int parse_geninst(const uint8_t *b, size_t n, uint32_t *out, int *nout) {
 
 /* Returns 1 when a binding was pushed, so the caller pops exactly what it pushed: a call
  * with no instantiation must not decrement someone else's binding. */
+static int targ_push(wet_ilvm *vm, const uint32_t *t, const int8_t *img, int n) {
+    if (!vm || n <= 0 || vm->ntarg >= WET_ILVM_GENSTACK) return 0;
+    vm->targ[vm->ntarg].n = n;
+    for (int i = 0; i < n && i < 4; i++) {
+        vm->targ[vm->ntarg].t[i] = t[i];
+        vm->targ[vm->ntarg].img[i] = img[i];
+    }
+    vm->ntarg++;
+    return 1;
+}
+
+static void targ_pop(wet_ilvm *vm) {
+    if (vm && vm->ntarg > 0) vm->ntarg--;
+}
+
 static int gen_push(wet_ilvm *vm, const uint32_t *t, int n) {
     if (!vm || n <= 0 || vm->ngbind >= WET_ILVM_GENSTACK) return 0;
     vm->gbind[vm->ngbind].n = n;
@@ -2417,6 +2941,10 @@ typedef struct {
     uint8_t  arr;
     uint8_t  arr_rank;
     uint8_t  arr_ek;
+    /* A call on a generic TYPE's instantiation: the type's arguments (see wet_ilvm.targ). */
+    uint32_t ta[4];
+    int8_t   taimg[4];
+    int      nta;
 } call_t;
 
 /* Is this rendered type name a generic parameter ("!0", "!!1")? Such a parameter is the ONLY
@@ -2616,6 +3144,21 @@ static int resolve_call(wet_ilvm *vm, wet_rt *rt, uint32_t token, call_t *out) {
                 uint32_t coded = 0;
                 if ((form == 0x12 || form == 0x11) && rd_cu(tb, tn, &to, &coded)) {
                     uint32_t kind = coded & 3, grow = coded >> 2;
+                    /* The instantiation's ARGUMENTS, carried with the resolution: `!0` inside
+                     * `Dictionary`2::.ctor` is `int` because THIS call site said so. */
+                    out->nta = 0;
+                    {
+                        size_t ao = to;
+                        uint32_t argc = 0;
+                        if (rd_cu(tb, tn, &ao, &argc)) {
+                            for (uint32_t ai = 0; ai < argc && ai < 4; ai++) {
+                                int8_t aimg = 0;
+                                out->ta[ai] = decode_type_arg(vm, tb, tn, &ao, &aimg);
+                                out->taimg[ai] = aimg;
+                            }
+                            out->nta = (int)(argc < 4 ? argc : 4);
+                        }
+                    }
                     if (kind == 0) {                      /* TypeDef: a generic declared here */
                         uint32_t mrow = 0;
                         if (method_on_typedef(vm, rt, grow, nm, &out->sig, &mrow)) {
@@ -3280,10 +3823,26 @@ static int do_call(wet_ilvm *vm, frame *f, uint32_t token, wet_ilv *out) {
             fail(vm, "call: the method could not be resolved and the receiver names no type");
             return 0;
         }
-        if (!dispatch_in_image(vm, &c, ro->type_row, (int)ro->img, &row, &dimg)) return 0;
+        /* A type token is a System.Type OBJECT -- RuntimeType here -- so the methods it answers are
+         * Type's, whatever type it describes. Dispatching on the described type's row searched
+         * Int32 for get_IsGenericType and found nothing, which is how `typeof(TKey).IsGenericType`
+         * inside EqualityComparer.CreateComparer became a refusal. */
+        uint32_t drtype = ro->type_row;
+        int drimg = (int)ro->img;
+        if (ro->ek == 0xFF) {
+            uint32_t rtr = 0;
+            int rti = drimg;
+            if (type_row_of_name(vm, "System", "RuntimeType", &rtr, &rti, NULL, 0)) {
+                drtype = rtr;
+                drimg = rti;
+            }
+        }
+        if (!dispatch_in_image(vm, &c, drtype, drimg, &row, &dimg)) return 0;
     }
     int pushed = gen_push(vm, c.mv, c.nmv); /* a MethodSpec call binds the callee's !!T's */
+    int tpushed = targ_push(vm, c.ta, c.taimg, c.nta);   /* and its instantiation binds the !T's */
     int rr = run_in_image(vm, dimg, row, argv, np, &rv);
+    if (tpushed) targ_pop(vm);
     if (pushed) gen_pop(vm);
     if (rr == 2) return 2;                  /* an exception left the callee */
     if (!rr) return 0;
@@ -4099,7 +4658,9 @@ static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_i
                 wet_ilv rv;
                 memset(&rv, 0, sizeof rv);
                 int pushed = gen_push(vm, c.mv, c.nmv);
+                int tpushed = targ_push(vm, c.ta, c.taimg, c.nta);
                 int rr = run_in_image(vm, timg, target, argv, np + 1, &rv);
+                if (tpushed) targ_pop(vm);
                 if (pushed) gen_pop(vm);
                 if (rr == 2) {
                     uint32_t npc = pc;
@@ -4205,7 +4766,13 @@ static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_i
                 f.sp -= np;
                 wet_ilv rv;
                 memset(&rv, 0, sizeof rv);
+                /* The constructor runs under the SAME bindings a call would carry: the arguments
+                 * of `new Dictionary<int,string>()` are what `!0` means inside its own IL. */
+                int npushed = gen_push(vm, c.mv, c.nmv);
+                int tps = targ_push(vm, c.ta, c.taimg, c.nta);
                 int rr = run_in_image(vm, cimg, ctor, argv, np + 1, &rv);
+                if (tps) targ_pop(vm);
+                if (npushed) gen_pop(vm);
                 if (rr == 2) {
                     uint32_t npc = pc;
                     int h = eh_throw(vm, rt, &f, pc, vm->exc_value, &npc);
@@ -4467,6 +5034,16 @@ static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_i
                 wet_ilv v = f.st[f.sp - 1];
                 wobj *o = obj_of(&v);
                 int fits = o && is_a(rt, o->type_row, r);
+                /* A type token is a System.Type at runtime -- RuntimeType in .NET Framework --
+                 * whatever type it DESCRIBES. Without this, mscorlib's own
+                 * `(RuntimeType)typeof(TKey)` inside EqualityComparer.CreateComparer raised an
+                 * InvalidCastException on a token that was exactly the right object. */
+                if (o && o->ek == 0xFF && !fits && r && r <= rt->ntypes) {
+                    const char *cn = rt->types[r - 1].name;
+                    if (!strcmp(cn, "RuntimeType") || !strcmp(cn, "Type") ||
+                        !strcmp(cn, "Object") || !strcmp(cn, "MemberInfo"))
+                        fits = 1;
+                }
                 if (op == 0x74) {
                     if (!o && v.kind != ILV_REF) { fail(vm, "castclass of a non-reference value"); ok = 0; break; }
                     if (o && !fits) { fail(vm, "InvalidCastException (castclass to an unrelated type)"); ok = 0; break; }
@@ -4640,7 +5217,12 @@ static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_i
                             uint32_t idx2 = sb2[1];
                             uint32_t tk2 = 0;
                             int okbind = 0;
-                            if (vm->ngbind > 0 && (int)idx2 < vm->gbind[vm->ngbind - 1].n) {
+                            int bimg2 = vm->cur;
+                            if (vm->ntarg > 0 && (int)idx2 < vm->targ[vm->ntarg - 1].n) {
+                                tk2 = vm->targ[vm->ntarg - 1].t[idx2];
+                                bimg2 = vm->targ[vm->ntarg - 1].img[idx2];
+                                okbind = 1;
+                            } else if (vm->ngbind > 0 && (int)idx2 < vm->gbind[vm->ngbind - 1].n) {
                                 tk2 = vm->gbind[vm->ngbind - 1].t[idx2];
                                 okbind = 1;
                             }
@@ -4657,7 +5239,7 @@ static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_i
                                 break;
                             }
                             uint32_t brow = 0;
-                            int bimg = vm->cur;
+                            int bimg = bimg2;
                             int bplain = 1;
                             if ((tk2 >> 24) == 0x02) {
                                 brow = tk2 & 0xFFFFFFu;
@@ -4713,8 +5295,22 @@ static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_i
                         }
                         size_t so2 = 2;
                         uint32_t c2 = 0;
-                        if (!rd_cu(sb2, sn2, &so2, &c2) || (c2 & 3) != 1 ||
-                            !type_row_of_typeref(vm, c2 >> 2, &trow, &timg, why2, sizeof why2)) {
+                        int gok2 = 0;
+                        if (rd_cu(sb2, sn2, &so2, &c2)) {
+                            if ((c2 & 3) == 0) {              /* the open type is a TypeDef here */
+                                trow = c2 >> 2;
+                                timg = vm->cur;
+                                gok2 = 1;
+                            } else if ((c2 & 3) == 1) {
+                                gok2 = type_row_of_typeref(vm, c2 >> 2, &trow, &timg, why2,
+                                                           sizeof why2);
+                            } else {
+                                snprintf(why2, sizeof why2, "ldtoken of a generic instantiation "
+                                         "whose open type is itself a TypeSpec (nested): this "
+                                         "runtime stores one row per open type and cannot name it");
+                            }
+                        }
+                        if (!gok2) {
                             if (!why2[0])
                                 snprintf(why2, sizeof why2, "ldtoken of a generic instantiation whose "
                                          "open type is not a TypeRef this runtime can resolve");
@@ -4722,9 +5318,25 @@ static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_i
                             ok = 0;
                             break;
                         }
-                        wobj *tt3 = mk_type_token(vm, rt, trow, timg);
+                        /* ...and its ARGUMENTS, which `IsAssignableFrom` compares: a token that
+                         * only knew the open type could not tell `IEquatable<int32>` from
+                         * `IEquatable<string>`. */
+                        uint32_t gargs[4];
+                        int8_t gimgs[4];
+                        int gn = 0;
+                        {
+                            uint32_t argc2 = 0;
+                            if (rd_cu(sb2, sn2, &so2, &argc2)) {
+                                for (uint32_t ai = 0; ai < argc2 && ai < 4; ai++) {
+                                    int8_t aimg2 = 0;
+                                    gargs[ai] = decode_type_arg(vm, sb2, sn2, &so2, &aimg2);
+                                    gimgs[ai] = aimg2;
+                                }
+                                gn = (int)(argc2 < 4 ? argc2 : 4);
+                            }
+                        }
+                        wobj *tt3 = mk_type_token_inst(vm, rt, trow, timg, gargs, gimgs, gn);
                         if (!tt3) { fail(vm, "out of memory"); ok = 0; break; }
-                        tt3->pri = 1;                     /* "instantiation", not a plain type */
                         f.st[f.sp++] = ref_of(tt3);
                         break;
                     } else {

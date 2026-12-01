@@ -567,6 +567,54 @@ int wet_netmeta_methodimpl_body(const uint8_t *buf, size_t len, uint32_t class_r
     return 0;
 }
 
+int wet_netmeta_type_generic_params(const uint8_t *buf, size_t len, uint32_t typedef_row) {
+    const netimg *img = NULL;
+    const char *why = "ok";
+    if (!typedef_row || !(img = net_load(buf, len, &why))) return 0;
+    const deftables *d = &img->d;
+    if (!d->nrows[T_GENERICPARAM] || !d->rowsize[T_GENERICPARAM]) return 0;
+    size_t rowsz = d->rowsize[T_GENERICPARAM];
+    int wown = codedsz(d, &CODED_TYPEORMETHODDEF) == 4;
+    int n = 0;
+    for (uint32_t r = 1; r <= d->nrows[T_GENERICPARAM]; r++) {
+        size_t o = d->off[T_GENERICPARAM] + (size_t)(r - 1) * rowsz;
+        int ok = 1;
+        uint32_t own = rd_idx(img->tbl, img->tblsz, o + 4, wown, &ok);
+        if (!ok) return n;
+        /* Owner is TypeOrMethodDef: tag 0 is a TypeDef, tag 1 a MethodDef. */
+        if ((own & 1u) == 0 && (own >> 2) == typedef_row) n++;
+    }
+    return n;
+}
+
+int wet_netmeta_interfaces(const uint8_t *buf, size_t len, uint32_t class_row,
+                           uint32_t *toks, int cap) {
+    const netimg *img = NULL;
+    const char *why = "ok";
+    if (!class_row || !(img = net_load(buf, len, &why))) return 0;
+    const deftables *d = &img->d;
+    if (!d->nrows[T_INTERFACEIMPL] || !d->rowsize[T_INTERFACEIMPL]) return 0;
+    size_t rowsz = d->rowsize[T_INTERFACEIMPL];
+    int wclass = codedsz(d, &CODED_TYPEREF_OR_DEF) == 4;
+    int wiface = codedsz(d, &CODED_TYPEREF_OR_DEF) == 4;
+    int n = 0;
+    for (uint32_t r = 1; r <= d->nrows[T_INTERFACEIMPL]; r++) {
+        size_t o = d->off[T_INTERFACEIMPL] + (size_t)(r - 1) * rowsz;
+        int ok = 1;
+        uint32_t cls = rd_idx(img->tbl, img->tblsz, o, wclass, &ok);
+        if (!ok) return n;
+        if ((cls & 3u) != 0 || (cls >> 2) != class_row) continue;
+        uint32_t iface = rd_idx(img->tbl, img->tblsz, o + (wclass ? 4 : 2), wiface, &ok);
+        if (!ok) return n;
+        /* TypeDefOrRefOrSpec: tag 0 a TypeDef here, 1 a TypeRef, 2 a TypeSpec. */
+        uint32_t tag = iface & 3u, idx = iface >> 2;
+        uint32_t kind = (tag == 0) ? 0x02u : (tag == 1) ? 0x01u : 0x1Bu;
+        if (toks && n < cap) toks[n] = (kind << 24) | (idx & 0x00FFFFFFu);
+        n++;
+    }
+    return n;
+}
+
 int wet_netmeta_typespec_blob(const uint8_t *buf, size_t len, uint32_t row,
                               const uint8_t **out, size_t *outlen) {
     const netimg *img = NULL;
