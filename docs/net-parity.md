@@ -1055,3 +1055,48 @@ across images -- the arity tie needs the parameter type resolved, not its row nu
 
 Measured: probes **93 agree / 0 differ / 0 known / 0 missing**; corpus
 **14 programs -> 10 same, 0 differ, 4 refused** (`dict.cs`, `queue.cs`, `sb.cs`, `sortcmp.cs`).
+
+### Addendum: the comparer's identity, and a box that is its value
+
+Three of those four refusals were the runtime refusing something the CLR hands out as a
+*singleton* or a *value*, where the refusal named a subsystem that was never on the path.
+
+1. **`Comparer<T>.Default` refused at the getter** for anything but int32/int64/native int, and
+   mscorlib asks for it **by reference**: `Array.Sort<T>(T[], int, int, IComparer<T>)` is
+   `if (comparer == null || comparer == Comparer<T>.Default) { if (Array.TrySZSort(...)) return; }`
+   and only then sorts with the comparer it was handed. So `List<string>.Sort(StringComparer.Ordinal)`
+   -- an exact, culture-free comparer -- died inside the identity test, on a getter whose whole
+   contract is "the same object every time". The getter now always answers, with ONE cached object
+   per type argument; only `Compare` refuses, naming the type and the culture the CLR's
+   GenericComparer would have needed. `Array.Sort(int[])` still gets a real comparer (identity is
+   answered, order is exact for primitives).
+2. **`List<T>`'s two one-argument `Sort` overloads** (`IComparer<T>` vs `Comparison<T>`) are named
+   at the call site through a per-image row -- `class#1233<!0>` vs `class#82<!0>` -- so no string
+   comparison can tell them apart. `gen_param_type_name` resolves the row through the image's own
+   TypeRef, then TypeDef, table, and dispatch honours the row the resolver chose (`c->row`) instead
+   of re-deriving by name and arity. `sortcmp.cs` matches the CLR line for line.
+3. **`constrained. !0` refused whenever the value on the stack was a value type.** The instantiation
+   IS in flight -- `targ_push` at the call that entered the generic type's method -- and
+   `typeof(TKey)` already read it that way. Resolving the argument there says exactly which
+   primitive is inside, so the prefix boxes with a layout it knows; a TypeDef row still goes to the
+   value type's own method, and a reference argument is still a no-op. The receiver of a constrained
+   call is `sp - nparams - 1`, not `sp - 1`: `x.Equals(y)` was reading the ARGUMENT as the receiver
+   and reporting a missing managed pointer.
+
+Then a boxed primitive had to answer as its value. `object o = 5; o.GetHashCode()` is
+`callvirt object::GetHashCode`, which the CLR resolves virtually to `Int32::GetHashCode ->
+return m_value`. A box carries no TypeDef row, so it fell into callvirt's **String** branch and
+printed String's FNV hash over the box's own slots -- a wrong number, not a refusal, and no program
+in the corpus asked that question, so the gate could not see it. A box now answers `GetHashCode` and
+`Equals` from its primitive (Int64/UInt64 low^high; Single/Double the bit pattern, zero folded for
+the hash and not for equality, which is the BCL's own asymmetry), and `box !!T` carries the
+primitive the binding names, so `3.Equals(3)` is True.
+
+Measured after the slice: probes **93 agree / 0 differ / 0 known / 0 missing**; corpus
+**14 programs -> 12 same, 0 differ, 2 refused** (`dict.cs` and `sortcmp.cs` now match).
+`queue.cs` stops at the one obstacle that is real: `List<string>.Sort()` with no comparer compares
+with `String.CompareTo`, i.e. the ambient culture, which this runtime does not have -- ordering
+those names ordinally would agree on this input and lie on the general one. `sb.cs` needs
+`System.Buffer.__Memmove` (row 2656), a byte-addressed memmove over pinned array elements: a
+pointer model this interpreter does not have, which makes it an architectural slice rather than the
+next intrinsic.

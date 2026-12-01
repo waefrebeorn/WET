@@ -2456,12 +2456,12 @@ static void type_token_name(wet_rt *rt, uint32_t tok, char *out, size_t cap) {
  * Thread.CurrentThread.CurrentCulture for a string, and `IComparable<T>.CompareTo` through
  * reflection-built machinery for anything else.
  */
-static struct { uint32_t tok; wobj *o; } g_defcmp[16];
+static struct { wet_rt *rt; uint32_t tok; wobj *o; } g_defcmp[16];
 static int g_ndefcmp;
 
 static wobj *default_comparer(wet_ilvm *vm, wet_rt *rt, uint32_t tok, int pri) {
     for (int k = 0; k < g_ndefcmp; k++)
-        if (g_defcmp[k].tok == tok) return g_defcmp[k].o;
+        if (g_defcmp[k].tok == tok && g_defcmp[k].rt == rt) return g_defcmp[k].o;
     /* ek = 1 marks the deferred singleton: Compare refuses, identity does not. */
     wobj *c = obj_new(vm, rt, WOBJ_CMP, 0, 1, pri ? 0 : 1);
     if (!c) { fail(vm, "out of memory"); return NULL; }
@@ -2470,7 +2470,12 @@ static wobj *default_comparer(wet_ilvm *vm, wet_rt *rt, uint32_t tok, int pri) {
     c->v[0].kind = ILV_I4;
     c->v[0].i = (int64_t)tok;
     if (pri == 0) c->ek = 1;
-    if (g_ndefcmp < 16) { g_defcmp[g_ndefcmp].tok = tok; g_defcmp[g_ndefcmp].o = c; g_ndefcmp++; }
+    if (g_ndefcmp < 16) {
+        g_defcmp[g_ndefcmp].rt = rt;
+        g_defcmp[g_ndefcmp].tok = tok;
+        g_defcmp[g_ndefcmp].o = c;
+        g_ndefcmp++;
+    }
     return c;
 }
 
@@ -6207,6 +6212,10 @@ static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_i
 void wet_ilvm_free(wet_ilvm *vm) {
     if (!vm || !vm->rt) return;
     wet_rt *rt = (wet_rt *)vm->rt;
+    /* The comparer singletons are process-wide (the CLR's are too, per instantiation) but their
+     * objects live on THIS runtime's heap, so the cache cannot outlive it. */
+    g_ndefcmp = 0;
+    g_ordinal_cmp = NULL;
     for (int i = 0; i < rt->nheap; i++) {
         free(rt->heap[i]->dims);
         free(rt->heap[i]);
