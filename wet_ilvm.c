@@ -323,14 +323,19 @@ static int32_t base_slots(wet_rt *rt, uint32_t t) {
 
 static wobj *obj_new(wet_ilvm *vm, wet_rt *rt, int kind, uint32_t type_row, int32_t n,
                      uint8_t ek) {
-    if (n < 1) n = 1;
-    size_t bytes = sizeof(wobj) + ((size_t)n - 1) * sizeof(wet_ilv);
+    /* The object's LAST member is a flexible array, so the allocation needs at least one slot --
+     * but the LOGICAL length may be zero, and `n` is what Length and ldlen answer. Writing `n`
+     * back as 1 made every empty string and every zero-length array report a length of one:
+     * `"" .Length` was 1, `new int[0].Length` was 1, and `"" + "0"` was two characters with a
+     * NUL in front. Allocation size and length are different questions. */
+    int32_t alloc_n = n < 1 ? 1 : n;
+    size_t bytes = sizeof(wobj) + ((size_t)alloc_n - 1) * sizeof(wet_ilv);
     wobj *o = (wobj *)calloc(1, bytes);
     if (!o) return NULL;
     o->kind = (uint8_t)kind;
     o->ek = ek;
     o->type_row = type_row;
-    o->n = n;
+    o->n = n < 0 ? 0 : n;
     o->img = (uint8_t)(vm ? vm->cur : 0);
     if (rt->nheap == rt->capheap) {
         int cap = rt->capheap ? rt->capheap * 2 : 64;
@@ -850,6 +855,132 @@ static int i_str_substring(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv 
     return 1;
 }
 
+/* String.Replace(string, string). Ordinal by definition in the BCL -- Replace does not consult
+ * a culture -- so this is exact rather than approximate. A null or empty `old` is an exception
+ * in the CLR (ArgumentException) and is raised here so a C# catch sees it. */
+static int i_str_replace(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    if (n < 3 || !is_str(&a[0])) { fail(vm, "NullReferenceException (String.Replace on a null string)"); return 0; }
+    if (!is_str(&a[1]) || !is_str(&a[2])) {
+        fail(vm, "String.Replace with a non-string argument: this intrinsic does not dispatch ToString");
+        return 0;
+    }
+    const wobj *s = obj_of(&a[0]), *o = obj_of(&a[1]), *w = obj_of(&a[2]);
+    if (o->n == 0) return intrin_raise(vm, rt, "System.ArgumentException");
+    size_t cap = (size_t)s->n + 16, len = 0;
+    int64_t *u = (int64_t *)malloc(cap * sizeof *u);
+    if (!u) { fail(vm, "out of memory"); return 0; }
+    for (int32_t i = 0; i < s->n;) {
+        int hit = (o->n <= s->n - i);
+        for (int32_t k = 0; hit && k < o->n; k++)
+            if (s->v[i + k].i != o->v[k].i) hit = 0;
+        if (hit) {
+            if (len + (size_t)w->n + 1 > cap) {
+                size_t nc = cap * 2 + (size_t)w->n;
+                int64_t *nu = (int64_t *)realloc(u, nc * sizeof *nu);
+                if (!nu) { free(u); fail(vm, "out of memory"); return 0; }
+                u = nu; cap = nc;
+            }
+            for (int32_t k = 0; k < w->n; k++) u[len++] = w->v[k].i;
+            i += o->n;
+            continue;
+        }
+        if (len + 2 > cap) {
+            size_t nc = cap * 2;
+            int64_t *nu = (int64_t *)realloc(u, nc * sizeof *nu);
+            if (!nu) { free(u); fail(vm, "out of memory"); return 0; }
+            u = nu; cap = nc;
+        }
+        u[len++] = s->v[i].i;
+        i++;
+    }
+    int ok = len <= STR_MAX;
+    if (ok) *out = mk_str(vm, rt, u, (int)len);
+    else fail(vm, "String.Replace result longer than the intrinsic buffer");
+    free(u);
+    return ok;
+}
+
+/* String.Split(char[]): the CLR's default keeps empty entries, which is what a program that
+ * writes "a,b,," and counts the parts expects. Returns a new string[] -- the array part of the
+ * object model, not a framework type, so it needs no layout from another image. */
+static int i_str_split(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    if (n < 2 || !is_str(&a[0])) { fail(vm, "NullReferenceException (String.Split on a null string)"); return 0; }
+    const wobj *s = obj_of(&a[0]);
+    const wobj *seps = obj_of(&a[1]);
+    if (!seps || seps->kind != WOBJ_ARR) {
+        fail(vm, "String.Split without a separator array: this intrinsic implements Split(char[]) only");
+        return 0;
+    }
+    /* count the pieces first so the array is sized exactly */
+    int32_t parts = 1;
+    for (int32_t i = 0; i < s->n; i++)
+        for (int32_t k = 0; k < seps->n; k++)
+            if (s->v[i].i == seps->v[k].i) { parts++; break; }
+    wobj *arr = obj_new(vm, rt, WOBJ_ARR, 0, parts, ILV_REF);
+    if (!arr) { fail(vm, "out of memory"); return 0; }
+    int32_t start = 0, p = 0;
+    for (int32_t i = 0; i <= s->n; i++) {
+        int hit = (i == s->n);
+        for (int32_t k = 0; !hit && k < seps->n; k++)
+            if (s->v[i].i == seps->v[k].i) hit = 1;
+        if (!hit) continue;
+        int64_t u[STR_MAX];
+        int32_t len = i - start;
+        if (len > STR_MAX) { fail(vm, "String.Split part longer than the intrinsic buffer"); return 0; }
+        for (int32_t k = 0; k < len; k++) u[k] = s->v[start + k].i;
+        arr->v[p++] = mk_str(vm, rt, u, len);
+        start = i + 1;
+    }
+    *out = ref_of(arr);
+    return 1;
+}
+
+/* String.Join(string, string[]): the separator overload a program actually calls. Join(sep,
+ * params object[]) would need each element's ToString, so it is refused by name. */
+static int i_str_join(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    if (n < 2 || !is_str(&a[0])) { fail(vm, "NullReferenceException (String.Join on a null separator)"); return 0; }
+    const wobj *sep = obj_of(&a[0]);
+    const wobj *arr = obj_of(&a[1]);
+    if (!arr || arr->kind != WOBJ_ARR) {
+        fail(vm, "String.Join without an array: this intrinsic implements Join(string, string[]) only");
+        return 0;
+    }
+    size_t cap = (size_t)sep->n + 16, len = 0;
+    int64_t *u = (int64_t *)malloc(cap * sizeof *u);
+    if (!u) { fail(vm, "out of memory"); return 0; }
+    int ok = 1;
+    for (int32_t i = 0; i < arr->n && ok; i++) {
+        if (i > 0) {
+            if (len + (size_t)sep->n + 1 > cap) {
+                size_t nc = cap * 2 + (size_t)sep->n;
+                int64_t *nu = (int64_t *)realloc(u, nc * sizeof *nu);
+                if (!nu) { free(u); fail(vm, "out of memory"); return 0; }
+                u = nu; cap = nc;
+            }
+            for (int32_t k = 0; k < sep->n; k++) u[len++] = sep->v[k].i;
+        }
+        if (arr->v[i].kind == ILV_REF && !obj_of(&arr->v[i])) continue;   /* a null element joins as "" */
+        if (!is_str(&arr->v[i])) {
+            free(u);
+            fail(vm, "String.Join over an array that is not a string[]: Join(string, object[]) needs "
+                     "each element's ToString, which this intrinsic does not dispatch");
+            return 0;
+        }
+        const wobj *e = obj_of(&arr->v[i]);
+        if (len + (size_t)e->n + 1 > cap) {
+            size_t nc = cap * 2 + (size_t)e->n;
+            int64_t *nu = (int64_t *)realloc(u, nc * sizeof *nu);
+            if (!nu) { free(u); fail(vm, "out of memory"); return 0; }
+            u = nu; cap = nc;
+        }
+        for (int32_t k = 0; k < e->n; k++) u[len++] = e->v[k].i;
+    }
+    if (len > STR_MAX) { free(u); fail(vm, "String.Join result longer than the intrinsic buffer"); return 0; }
+    if (ok) *out = mk_str(vm, rt, u, (int)len);
+    free(u);
+    return ok;
+}
+
 /* System.Object::ToString on a type that does not override it is the type's own name. The name
  * comes from this image's metadata, so an object's own type row is what answers it. */
 /* Defined with the dispatch machinery, further down; ToString needs them here because a
@@ -1190,6 +1321,9 @@ static const wet_intrin g_intrin[] = {
     {"System.String", "GetHashCode", 0, 1, i_str_get_hash},
     {"System.String", "Substring", 1, 1, i_str_substring},
     {"System.String", "Substring", 2, 1, i_str_substring},
+    {"System.String", "Replace", 2, 1, i_str_replace},
+    {"System.String", "Split", 1, 1, i_str_split},
+    {"System.String", "Join", 2, 0, i_str_join},
     {"System.String", "ToString", 0, 1, i_str_self},
     {"System.String", "IndexOf", 1, 1, i_str_index_of},
     {"System.String", "StartsWith", 1, 1, i_str_starts},

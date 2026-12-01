@@ -144,6 +144,13 @@ program-check: build/runmain$(EXE) | build
 		diff -u build/app_clr.out build/app_wet.out && \
 		  echo "program-check: stdout identical, $$(wc -l < build/app_clr.out) lines"
 
+# Every .cs under hosted/progs: compiled by csc, run by the CLR and by this interpreter, stdouts
+# compared line for line. The single program above is a smoke test; this is the corpus, and it
+# found three defects in its first three runs (an escaping raise re-running its own call, an
+# empty string with length one, and a Split/Replace/Join surface that did not exist).
+programs: build/runmain$(EXE) | build
+	python3 tools/programs_check.py
+
 layout-check: build/layoutdump$(EXE) | build
 	./build/layoutdump$(EXE) "$(MSLIB)" > build/our_sizes.tsv
 	powershell -NoProfile -ExecutionPolicy Bypass -File tools/clr_marshal_sizes.ps1 \
@@ -176,6 +183,7 @@ test check: $(TESTS) fixture $(CHECK_EXTRA)
 	./build/test_wet_cil_stack$(EXE)
 	./build/test_wet_ilvm$(EXE)
 	./build/test_wet_clilayout$(EXE)
+	$(MAKE) --no-print-directory programs
 
 clean:
 	rm -rf build

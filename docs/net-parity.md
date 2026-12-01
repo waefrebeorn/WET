@@ -698,6 +698,37 @@ stated here with what it did:
   while both sides errored, which is what a "88/88 agree" number can conceal and why the CLR
   side is run rather than trusted.
 
+### A corpus, because one program is a smoke test
+
+`hosted/progs/*.cs` is six whole programs -- exceptions with `finally`, structs by ref,
+delegates and closures, switch/loop shapes, strings, and a `List<int>` -- each compiled by the
+framework `csc`, run by the CLR and by this interpreter, with the two stdouts compared line for
+line (`make programs`, part of `make test`). Its first state was **4 same, 2 refused**:
+
+```
+  same     delegates.cs   structs.cs   switch_loops.cs   strings.cs
+  REFUSED  collections.cs  newobj on a type outside this assembly
+  REFUSED  exceptions.cs   newobj of a type in another image
+```
+
+And it found two defects that no single-method probe had:
+
+- **An empty string had length one.** `String wobj`'s last member is a flexible array, so `obj_new`
+  needed at least one slot to allocate -- and it wrote that allocation size back into `n`, which
+  is what `Length` and `ldlen` answer. So `"".Length` was 1, `new int[0].Length` was 1, `"" + "0"`
+  printed as a NUL followed by `0`, and a string built by `t += i.ToString()` in a loop carried a
+  NUL in front and one character too many. Allocation size and length are different questions
+  and are two variables now.
+- **The `Split`/`Replace`/`Join` surface did not exist**, so a program that did any of them
+  stopped at a refusal that named the method but not the gap. `Replace` and `Join` are ordinal by
+  definition in the BCL, so they are exact; `Split(char[])` keeps empty entries as the CLR's
+  default does; `Join(sep, params object[])` still refuses, because each element would need its
+  own `ToString`.
+
+The two refused programs are the honest frontier and the message says which one: creating an
+object of a **framework** type needs that image's layout, which is the next slice. Calling
+framework IL already works (see above) -- it is *allocating* it that does not.
+
 ### Calling into another image executes that image's IL. Creating its objects does not.
 
 `runmain` loads mscorlib as image 1, so a `call` to a framework method with a real body runs
