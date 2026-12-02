@@ -711,7 +711,8 @@ static int i_i32_tostring(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *
 static int i_i64_tostring(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out);
 static int i_dbl_tostring(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out);
 static int fmt_prim(wet_ilvm *vm, wet_rt *rt, int pri, wet_ilv v, wet_ilv *out);
-static int num_format(wet_ilvm *vm, wet_rt *rt, const wet_ilv *vin, const char *spec, wet_ilv *out);
+static int num_format(wet_ilvm *vm, wet_rt *rt, const wet_ilv *vin, const char *spec, int flt,
+                      wet_ilv *out);
 static int i_num_tostring_fmt(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out);
 static int full_name_of(wet_ilvm *vm, const wobj *o, char *out, size_t cap);
 
@@ -881,7 +882,7 @@ static int i_str_format(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *ou
                 if (j >= f->n || f->v[j].i != '}') { rc = intrin_raise(vm, rt, "System.FormatException"); break; }
                 if (idx >= nargs) { rc = intrin_raise(vm, rt, "System.FormatException"); break; }
                 wet_ilv one2 = args[idx], text2;
-                int tr2 = num_format(vm, rt, &one2, fspec, &text2);
+                int tr2 = num_format(vm, rt, &one2, fspec, 0, &text2);
                 if (tr2 != 1) { rc = tr2 ? tr2 : 0; break; }
                 const wobj *s2 = obj_of(&text2);
                 if (!s2 || s2->kind != WOBJ_STR) { rc = 0; break; }
@@ -2684,14 +2685,15 @@ static int fmt_prim(wet_ilvm *vm, wet_rt *rt, int pri, wet_ilv v, wet_ilv *out) 
         double d = (pri == PRI_R4) ? (double)(float)as_d(&v) : as_d(&v);
         if (d != d) { const char *s = "NaN"; int64_t u[3] = { 'N', 'a', 'N' };
                       (void)s; *out = mk_str(vm, rt, u, 3); return 1; }
+        /* MEASURED: .NET's infinity symbol is the single character U+221E, not the word. */
         if (d > 1.7976931348623157e308) {
-            int64_t u[8] = { 'I', 'n', 'f', 'i', 'n', 'i', 't', 'y' };
-            *out = mk_str(vm, rt, u, 8);
+            int64_t u[1] = { 0x221E };
+            *out = mk_str(vm, rt, u, 1);
             return 1;
         }
         if (d < -1.7976931348623157e308) {
-            int64_t u[9] = { '-', 'I', 'n', 'f', 'i', 'n', 'i', 't', 'y' };
-            *out = mk_str(vm, rt, u, 9);
+            int64_t u[2] = { '-', 0x221E };
+            *out = mk_str(vm, rt, u, 2);
             return 1;
         }
         if (d == 0.0) { int64_t u = '0'; *out = mk_str(vm, rt, &u, 1); return 1; }
@@ -5106,7 +5108,8 @@ static void round_sig(char *dig, int *nd, int *e10, int sig) {
 }
 
 /* Format `v` (an integer or a double) with a standard numeric format specifier. */
-static int num_format(wet_ilvm *vm, wet_rt *rt, const wet_ilv *vin, const char *spec, wet_ilv *out) {
+static int num_format(wet_ilvm *vm, wet_rt *rt, const wet_ilv *vin, const char *spec, int flt,
+                      wet_ilv *out) {
     wet_ilv v = *vin;
     /* `(42).ToString("X2")` compiles to ldloca + callvirt, so the receiver is a MANAGED POINTER to
      * the value, not a copy of it. Reading through it is what the instance method would do. */
@@ -5119,6 +5122,18 @@ static int num_format(wet_ilvm *vm, wet_rt *rt, const wet_ilv *vin, const char *
     if (bx && bx->kind == WOBJ_BOX) v = bx->v[0];
     int isint = (v.kind == ILV_I4 || v.kind == ILV_I8);
     int isdbl = (v.kind == ILV_R8);
+    if (isdbl) {
+        double dx = (flt ? (double)(float)v.d : v.d);
+        if (dx != dx || dx == 1.0 / 0.0 || dx == -1.0 / 0.0) {
+            int64_t u[2];
+            int nu = 0;
+            if (dx == -1.0 / 0.0) u[nu++] = '-';
+            u[nu++] = (dx != dx) ? 0 : 0x221E;
+            if (dx != dx) { u[0] = 'N'; u[1] = 'a'; u[2] = 'N'; nu = 3; }
+            *out = mk_str(vm, rt, u, nu);
+            return 1;
+        }
+    }
     if (!isint && !isdbl && bx && bx->kind == WOBJ_BOX && bx->pri) {
         /* a box remembers its primitive even when its value cell was never materialised */
         switch (bx->pri) {
@@ -5301,27 +5316,41 @@ static int num_format(wet_ilvm *vm, wet_rt *rt, const wet_ilv *vin, const char *
         goto sign;
     }
     if (L == 'R') {
-        /* "R" is the shortest spelling that reads back as the same value: 0.1 prints as "0.1",
-         * not as the 17 digits that would also be correct. 15 digits is tried first because
-         * that is the double's G format, then 16 and 17 for the values that need them. */
-        double x = isdbl ? as_d(&v) : (double)as_i(&v);
-        char cand[64];
-        cand[0] = 0;
-        for (int p2 = 15; p2 <= 17; p2++) {
+        /* "R" is TWO candidates, not a search: the type's G format (15 digits for a double, 7 for
+         * a Single), and if that spelling does not read back as the same value, the full form (17
+         * and 9). Measured, not assumed: `(1.0/3).ToString("R")` is "0.33333333333333331" -- 17
+         * digits -- even though a 16-digit spelling also round-trips here, because the CLR never
+         * tries 16; and `1.5f` is "1.5" while `3.14159265f` is "3.14159274". */
+        if (flt) {
+            float x = (float)(isdbl ? as_d(&v) : (double)as_i(&v));
             char one[64];
-            snprintf(one, sizeof one, "%.*G", p2, x);
-            snprintf(cand, sizeof cand, "%s", one);
+            snprintf(one, sizeof one, "%.7G", (double)x);
+            float back = strtof(one, NULL);
+            if (!(back == x || (x != x && back != back)))
+                snprintf(one, sizeof one, "%.9G", (double)x);
+            if (x == 0) snprintf(one, sizeof one, "0");
+            snprintf(buf, sizeof buf, "%s", one);
+        } else {
+            double x = isdbl ? as_d(&v) : (double)as_i(&v);
+            char one[64];
+            snprintf(one, sizeof one, "%.15G", x);
             double back = strtod(one, NULL);
-            if (back == x || (x != x && back != back)) break;
+            if (!(back == x || (x != x && back != back)))
+                snprintf(one, sizeof one, "%.17G", x);
+            /* .NET prints NEGATIVE ZERO as "0" (measured for both widths), even though the value
+             * keeps its sign bit for arithmetic. */
+            if (x == 0) snprintf(one, sizeof one, "0");
+            snprintf(buf, sizeof buf, "%s", one);
         }
-        snprintf(buf, sizeof buf, "%s", cand);
         bl = (int)strlen(buf);
         goto sign;
     }
     fail(vm, "a numeric format specifier this interpreter does not implement");
     return 0;
 sign:
-    if (neg && !(bl > 0 && buf[0] == '0' && strspn(buf, "0.") == (size_t)bl)) {
+    /* A branch that formats a SIGNED value itself ("R" hands the number to %G, which writes its
+     * own minus) must not get a second one: "-2.25" printed as "--2.25" for exactly that reason. */
+    if (neg && buf[0] != '-' && !(bl > 0 && buf[0] == '0' && strspn(buf, "0.") == (size_t)bl)) {
         memmove(buf + 1, buf, (size_t)bl + 1);
         buf[0] = '-';
         bl++;
@@ -5388,14 +5417,24 @@ static int parse_dbl(const char *s, int len, double *out) {
     if (n <= 0 || n > (int)sizeof tmp - 1) return 0;
     memcpy(tmp, s + b, (size_t)n);
     tmp[n] = 0;
-    /* .NET spells the specials NaN, Infinity and -Infinity; strtod accepts inf/nan, so the
-     * spellings are matched here and the rest is handed to strtod, which rounds correctly. */
-    if (!strcmp(tmp, "NaN")) { *out = 0.0 / 0.0; return 1; }
-    if (!strcmp(tmp, "Infinity")) { *out = 1.0 / 0.0; return 1; }
-    if (!strcmp(tmp, "-Infinity")) { *out = -1.0 / 0.0; return 1; }
+    /* MEASURED, not assumed: `double.Parse("Infinity")` throws FormatException in .NET Framework
+     * -- only "NaN" is a symbolic token, and it is matched case-insensitively, which is why
+     * strtod's own inf/nan spellings are NOT accepted here. A literal that overflows the type is
+     * an OverflowException, not an infinity, so an infinite strtod result is reported as code 2. */
+    if (!strcasecmp(tmp, "NaN")) { *out = 0.0 / 0.0; return 1; }
+    /* strtod also accepts "inf", "infinity" and C99 hex floats, none of which .NET's parser
+     * accepts -- so the grammar is checked before it is asked: a float literal has digits, at
+     * most one point, an optional exponent and at most one sign. */
+    for (int i = 0; i < n; i++) {
+        char c = tmp[i];
+        if ((c >= '0' && c <= '9') || c == '.' || c == '+' || c == '-') continue;
+        if ((c == 'e' || c == 'E') && i > 0 && i + 1 < n) continue;
+        return 0;
+    }
     char *end = NULL;
     double d = strtod(tmp, &end);
     if (!end || end != tmp + n) return 0;
+    if (d == 1.0 / 0.0 || d == -1.0 / 0.0) return 2;      /* a finite literal that overflowed */
     *out = d;
     return 1;
 }
@@ -5683,12 +5722,43 @@ static int i_dbl_parse(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out
     switch (parse_dbl(tmp, len, &d)) {
     case 3: fail(vm, "Double.Parse of a string with a group separator: which character is the "
                      "separator is the culture's, and this runtime has none"); return 0;
+    case 2: return intrin_raise(vm, rt, "System.OverflowException");
     case 0: return intrin_raise(vm, rt, "System.FormatException");
     default: break;
     }
     out->kind = ILV_R8;
     out->i = 0;
     out->d = d;
+    return 1;
+}
+
+/* Single.Parse is the same text and the same rules, narrowed: a literal between float.MaxValue and
+ * double.MaxValue is an OverflowException for Single and a perfectly good Double, which is why the
+ * width has to be the DECLARED type's and not whatever fits. */
+static int i_flt_parse(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    char tmp[512];
+    int len = 0;
+    if (n < 1) { fail(vm, "Single.Parse without a string"); return 0; }
+    if (!parse_arg_str(vm, &a[0], tmp, sizeof tmp, &len)) {
+        if (!obj_of(&a[0]) && as_i(&a[0]) == 0) return intrin_raise(vm, rt, "System.ArgumentNullException");
+        fail(vm, "Single.Parse of a value that is not a string");
+        return 0;
+    }
+    double d = 0;
+    switch (parse_dbl(tmp, len, &d)) {
+    case 3: fail(vm, "Single.Parse of a string with a group separator: which character is the "
+                     "separator is the culture's, and this runtime has none"); return 0;
+    case 2: return intrin_raise(vm, rt, "System.OverflowException");
+    case 0: return intrin_raise(vm, rt, "System.FormatException");
+    default: break;
+    }
+    if (d == d && d != 1.0 / 0.0 && d != -1.0 / 0.0 &&
+        (d > 3.40282346638528859e38 || d < -3.40282346638528859e38))
+        return intrin_raise(vm, rt, "System.OverflowException");
+    float f = (float)d;
+    out->kind = ILV_R8;
+    out->i = 0;
+    out->d = (double)f;
     return 1;
 }
 
@@ -6190,7 +6260,8 @@ static int i_del_remove(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *ou
 
 /* `(42).ToString("X2")`: Int32's own IL goes through Number.FormatInt32 and a NumberFormatInfo,
  * a culture object this runtime does not have. The specifier itself is answered here instead. */
-static int i_num_tostring_fmt(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+static int num_tostring_fmt_impl(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out,
+                                 int flt) {
     if (n < 2) { fail(vm, "ToString(format) without a format"); return 0; }
     char fspec[24] = {0};
     int sl = str_len(&a[1]);
@@ -6208,7 +6279,19 @@ static int i_num_tostring_fmt(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_i
         wobj *bx = obj_of(&a[0]);
         if (bx && bx->kind == WOBJ_BOX && bx->pri) return fmt_prim(vm, rt, bx->pri, bx->v[0], out);
     }
-    return num_format(vm, rt, &a[0], fspec, out);
+    return num_format(vm, rt, &a[0], fspec, flt, out);
+}
+
+static int i_num_tostring_fmt(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    return num_tostring_fmt_impl(vm, rt, a, n, out, 0);
+}
+
+/* Single.ToString: the same formatter, told which primitive is asking. A Single's default format is
+ * G with SEVEN significant digits in .NET Framework -- "3.141593", not the Double's 15 -- and its
+ * "R" needs the float round-trip, so both facts have to travel with the call. */
+static int i_flt_tostring_fmt(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    if (n < 2) return num_format(vm, rt, &a[0], "G7", 1, out);
+    return num_tostring_fmt_impl(vm, rt, a, n, out, 1);
 }
 
 
@@ -6248,7 +6331,21 @@ PRIM_TS(dbl, PRI_R8)     PRIM_TS(flt, PRI_R4)
  * WriteLine(true) cannot be told apart here; the program gate is what catches a fixture that
  * leans on that ambiguity, because the CLR's own output is the oracle.
  */
+/* A console is not a file of UTF-8: the CLR encodes what it writes through the CONSOLE'S
+ * CODEPAGE, so `"é ö ß € ∞ →"` leaves this machine as 82 94 E1 3F EC 1A under code page 437, with
+ * a best-fit mapping for the arrows and a '?' for anything the page cannot hold. Writing UTF-8
+ * instead made every non-ASCII fixture differ for a reason that had nothing to do with the number
+ * or the string, so the same conversion is done here. */
 static void put_unit(unsigned long u) {
+#ifdef _WIN32
+    static UINT cp;
+    char ob[16];
+    BOOL used = 0;
+    wchar_t w = (wchar_t)u;
+    if (!cp) { cp = GetConsoleOutputCP(); if (!cp) cp = 437; }
+    int k = WideCharToMultiByte(cp, 0, &w, 1, ob, (int)sizeof ob, "?", &used);
+    for (int i = 0; i < k; i++) putchar((unsigned char)ob[i]);
+#else
     if (u < 0x80) putchar((int)u);
     else if (u < 0x800) { putchar((int)(0xC0 | (u >> 6))); putchar((int)(0x80 | (u & 0x3F))); }
     else if (u < 0x10000) {
@@ -6256,6 +6353,7 @@ static void put_unit(unsigned long u) {
         putchar((int)(0x80 | ((u >> 6) & 0x3F)));
         putchar((int)(0x80 | (u & 0x3F)));
     } else putchar('?');
+#endif
 }
 
 static void put_units(const wobj *o) {
@@ -6734,6 +6832,19 @@ static int i_init_array(wet_ilvm *vm, wet_rt *rt, wet_ilv *argv, int nargs, wet_
         memset(&arr->v[i], 0, sizeof arr->v[i]);
         if (esz == 1) arr->v[i].i = (int64_t)src[0];
         else if (esz == 2) arr->v[i].i = (int64_t)((uint32_t)src[0] | ((uint32_t)src[1] << 8));
+        else if (esz == 8) {
+            /* An R8 element's payload is the double, so the eight bytes go there and the cell's
+             * kind says so: a `double[] { 0.1, ... }` initialised from an RVA blob printed zeros
+             * because the bytes were written to the integer half of every cell. */
+            memcpy(&arr->v[i].i, src, sizeof(int64_t));
+            if (arr->ek == ILV_R8) {
+                double dv = 0;
+                memcpy(&dv, src, sizeof dv);
+                arr->v[i].kind = ILV_R8;
+                arr->v[i].d = dv;
+                arr->v[i].i = 0;
+            } else arr->v[i].kind = ILV_I8;
+        }
         else memcpy(&arr->v[i].i, src, (size_t)esz);
         arr->v[i].kind = arr->ek;
     }
@@ -7376,8 +7487,12 @@ static const wet_intrin g_intrin[] = {
     {"System.Int64", "Parse", 3, 0, i_i64_parse_style, 1},
     {"System.Int64", "Parse", 1, 0, i_i64_parse, 1},
     {"System.Double", "Parse", 1, 0, i_dbl_parse, 1},
+    {"System.Single", "Parse", 1, 0, i_flt_parse, 1},
+    {"System.Single", "Parse", 2, 0, i_flt_parse, 1},
     {"System.Int64", "ToString", 1, 1, i_num_tostring_fmt, 1},
     {"System.Double", "ToString", 1, 1, i_num_tostring_fmt, 1},
+    {"System.Single", "ToString", 0, 1, i_flt_tostring_fmt, 1},
+    {"System.Single", "ToString", 1, 1, i_flt_tostring_fmt, 1},
     {"System.Int64", "ToString", 0, 1, i_i64_tostring, 0},
     {"System.UInt32", "ToString", 0, 1, i_u32_tostring, 0},
     {"System.UInt64", "ToString", 0, 1, i_u64_tostring, 0},
@@ -12314,6 +12429,16 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                 wet_ilv *cell = cell_of(&f.st[f.sp - 1]);
                 if (!cell) { fail(vm, "ldind on a value that is not a managed pointer"); ok = 0; break; }
                 int boff = (int)f.st[f.sp - 1].d;
+                /* A cell whose kind is R8 keeps its PAYLOAD in the double, so the byte view of an
+                 * 8-byte load is the double's bits, not the integer half of the cell. mscorlib's
+                 * Double.IsNaN is exactly this: `ldarga.s 0; conv.u; ldind.i8; and; cgt.un`, and
+                 * reading the cell's .i field made every NaN report as not-a-NaN. */
+                if (cell->kind == ILV_R8 && (op == 0x4C || op == 0x4D)) {
+                    int64_t bits = 0;
+                    memcpy(&bits, &cell->d, sizeof bits);
+                    f.st[f.sp - 1] = (wet_ilv){ILV_I8, bits, 0};
+                    break;
+                }
                 wet_ilv v = *cell;
                 if (boff) {
                     /* a byte view: read from the payload at that offset, in the opcode's width */

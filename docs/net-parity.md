@@ -2046,3 +2046,38 @@ against the CLR rather than eyeballed.
 
 Measured: corpus **39 programs: 38 same, 0 differ, 0 refused, 1 excluded**; probes **98/98**; all
 nine unit suites 0 failed.
+
+## A double is eight bytes wherever it is read, and "R" is two candidates, not a search
+
+Four bugs, none of which announced itself -- every one printed a plausible string:
+
+- **A `double[]` built from a constant table read as zeros.** `new double[]{0.1, 0.25, 1.0/3.0}`
+  comes from an RVA blob through `RuntimeHelpers.InitializeArray`, and the copy wrote the eight
+  bytes into the INTEGER half of each slot while the reader looked at the double half.
+- **`double.IsNaN(n)` was false for a NaN.** mscorlib's own IL is
+  `ldarga.s 0; conv.u; ldind.i8; ldc.i8 0x7FFFFFFFFFFFFFFF; and; ldc.i8 0x7FF0000000000000;
+  cgt.un` -- a byte view of the double, and the byte view was reading the cell's `.i` field. With
+  the payload read from the double, NaN, infinity and `BitConverter.DoubleToInt64Bits` all agree.
+- **`(-0.0).ToString("R")` printed `-0`.** The CLR prints `0`, for both widths, even though the
+  value keeps its sign bit for arithmetic (`1.0 / -0.0 < 0` is true on both sides).
+- **`"R"` is TWO candidates, not a search.** The type's G format is tried, and only if that
+  spelling does not read back as the same value does the full form get used -- 17 digits for a
+  double, 9 for a Single, never 16 or 8. `(1.0/3).ToString("R")` is `0.33333333333333331` even
+  though `0.3333333333333333` round-trips here; `3.14159265f` is `3.14159274` while `1.5f` is
+  `1.5`. Searching for the shortest round-tripping spelling -- the documented .NET Core rule --
+  produced a plausible 16-digit answer that the desktop CLR never writes.
+
+Two more measured facts about the parse, both refused-by-design before and answered now: only
+`NaN` is a symbolic token (`double.Parse("Infinity")` throws `FormatException` on .NET Framework),
+and a literal that overflows the type is an `OverflowException`, not an infinity -- which is why
+`float.Parse("1e39")` throws while `double.Parse("1e39")` is a perfectly good number.
+
+**The console is not a file of UTF-8.** The CLR encodes what it writes through the CONSOLE'S
+CODEPAGE, so `é ö ß € ∞ →` leaves this machine as `82 94 E1 3F EC 1A` under code page 437, with a
+best-fit mapping where the page has a glyph and `?` where it has none. Writing UTF-8 made every
+non-ASCII fixture differ for a reason that had nothing to do with the value. `put_unit` now runs
+`WideCharToMultiByte` against `GetConsoleOutputCP()`, and a fixture that prints `∞` (which is also
+how the CLR spells PositiveInfinity: one character U+221E, not the word) compares byte for byte.
+
+Measured: corpus **40 programs: 39 same, 0 differ, 0 refused, 1 excluded**; probes **98/98**; all
+nine unit suites 0 failed.
