@@ -2977,3 +2977,32 @@ references; the fix belongs in the box and in `initobj`, not in the store.
 Fixing the binding question moved four programs into agreement (`gtest-021`, `gtest-257`,
 `gtest-636`, `gtest-anontype-05`) and pushed one into a loop (`gtest-590`), which is the same
 trade as before: a program that can now reach its own code reaches code that does not terminate.
+
+## A name carries its arguments, and a token is not a row
+
+`typeof(G<int>).ToString()` answered "G`1". Three separate mistakes, each found by measurement:
+
+- `enc_type_name` passed the whole 32-bit TOKEN to `type_full_in`, whose third parameter is a ROW:
+  it asked for row 0x02000004, out of range in every image. Every generic ARGUMENT written as a
+  TypeDef therefore failed to name itself while the open type resolved fine — the one case that
+  "worked" was the one that skipped this function.
+- `type_name_of_token` for a generic instantiation stopped at the OPEN name. `Type.ToString()` must
+  answer "System.Collections.Generic.List`1[System.Int32]"; two instantiations with one name is a
+  wrong value, not a missing feature.
+- `ldtoken` of a type parameter accepted only ELEMENT_TYPE_VAR (0x13, `!T`). `typeof(T)` inside a
+  generic METHOD is ELEMENT_TYPE_MVAR (0x1E, `!!T`), which was refused as "not a generic
+  instantiation" — and the frame it read was the wrong one for each: 0x13 wants the type's
+  arguments, 0x1E the method's.
+
+`GetType()` on an object of an instantiation now answers the CLOSED type, using the arguments the
+object recorded when it was constructed (`objgen_of`, bounded to the four this runtime stores).
+
+Still open, measured, and NOT asserted anywhere: `typeof(List<string>).Name` (a generic
+instantiation whose open type is a TypeRef into another image) refuses; a NESTED instantiation
+`typeof(G<G<string>>)` refuses because the inner argument is itself a TypeSpec and the token built
+for it does not resolve back to a row; `typeof(int[])` prints an integer instead of "System.Int32[]";
+and an object constructed by mscorlib's own code does not record its instantiation, so two
+`List<T>` instances of different arguments still compare equal where the CLR says False.
+
+`hosted/progs/typenames2.cs` holds what is true now: MVAR `typeof`, `G`1[System.Int32]` for both
+ToString and Name, and GetType equality on one instantiation.

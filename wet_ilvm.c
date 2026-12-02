@@ -2176,7 +2176,20 @@ static int i_obj_gettype(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *o
         fail(vm, "GetType on an object with no type row: this interpreter cannot name its type");
         return 0;
     }
-    wobj *tt = mk_type_token(vm, rt, o->type_row, o->img);
+    /* An object of a GENERIC INSTANTIATION knows its arguments (they are recorded when it was
+     * constructed), and `GetType()` must answer the CLOSED type: `typeof` and the CLR both say
+     * `List`1[D]`, and a token that carried only the open row printed `List`1` -- two different
+     * types with one name. */
+    uint32_t gtk9[4];
+    int8_t gimg9[4];
+    int gn9 = 0;
+    if (o->gin > 0 && o->gin <= g_nobjgen) {           /* bounded: the table holds up to 8 */
+        const objgen *g9 = &g_objgen[o->gin - 1];
+        gn9 = g9->n > 4 ? 4 : g9->n;
+        for (int j9 = 0; j9 < gn9; j9++) { gtk9[j9] = g9->t[j9]; gimg9[j9] = g9->img[j9]; }
+    }
+    wobj *tt = gn9 > 0 ? mk_type_token_inst(vm, rt, o->type_row, o->img, gtk9, gimg9, gn9)
+                       : mk_type_token(vm, rt, o->type_row, o->img);
     if (!tt) { fail(vm, "out of memory"); return 0; }
     *out = ref_of(tt);
     return 1;
@@ -10118,7 +10131,17 @@ static int enc_type_name(wet_ilvm *vm, uint32_t tk, int im, char *out, size_t ca
         snprintf(out, cap, "%s", nm);
         return 1;
     }
-    return type_full_in(vm, im, tk, out, cap);
+    /* NOT type_full_in(vm, im, tk, ...): that function's third parameter is a ROW, and handing it
+     * the whole token asked for row 0x02000004 -- out of range in every image, so every generic
+     * ARGUMENT written as a TypeDef failed to name itself while the open type (which the caller
+     * resolved from tt->type_row) succeeded. */
+    if ((tk >> 24) == 0x02u) return type_full_in(vm, im, tk & 0x00FFFFFFu, out, cap);
+    int save9 = vm->cur;
+    int sw9 = (im != save9);
+    if (sw9 && (im < 0 || im >= vm->nimg || !img_switch(vm, im))) sw9 = 0;
+    int r9 = type_name_of_token(vm, tk, out, cap);
+    if (sw9) img_switch(vm, save9);
+    return r9;
 }
 
 static int type_token_tostring(wet_ilvm *vm, wet_rt *rt, wobj *tt, wet_ilv *out) {
@@ -11970,7 +11993,35 @@ static int type_name_of_token(wet_ilvm *vm, uint32_t tok, char *out, size_t cap)
                     ((uint32_t)sb[o + 2] << 8) | sb[o + 3];
         else return 0;
         uint32_t ck = coded & 3u, cr = coded >> 2;
-        return type_name_of_token(vm, (ck == 1 ? 0x01000000u : 0x02000000u) | cr, out, cap);
+        /* The coded token's width, so the argument list can be read behind it. */
+        o += (b0 & 0x80) == 0 ? 1 : (((b0 & 0xC0) == 0x80) ? 2 : 4);
+        char base9[WET_NET_NAME_MAX * 2];
+        if (!type_name_of_token(vm, (ck == 1 ? 0x01000000u : 0x02000000u) | cr, base9, sizeof base9))
+            return 0;
+        /* A generic instantiation's NAME carries its arguments: `Type.ToString()` answers
+         * "System.Collections.Generic.List`1[D]", not "List`1". Spelling only the open name made
+         * every instantiation print the same string, which is a wrong value, not a missing
+         * feature -- two different types must not have one name. */
+        uint32_t cnt9 = 0;
+        if (!rd_cu(sb, sl, &o, &cnt9) || !cnt9 || cnt9 > 8) {
+            snprintf(out, cap, "%s", base9);
+            return 1;
+        }
+        char arg9[WET_NET_NAME_MAX * 6];
+        arg9[0] = 0;
+        for (uint32_t i9 = 0; i9 < cnt9; i9++) {
+            int8_t im9 = (int8_t)vm->cur;
+            uint32_t at9 = decode_type_arg(vm, sb, sl, &o, &im9);
+            char one9[WET_NET_NAME_MAX * 2];
+            if (!at9 || !enc_type_name(vm, at9, im9, one9, sizeof one9)) {
+                snprintf(out, cap, "%s", base9);
+                return 1;
+            }
+            size_t used9 = strlen(arg9);
+            snprintf(arg9 + used9, sizeof arg9 - used9, "%s%s", i9 ? "," : "", one9);
+        }
+        snprintf(out, cap, "%s[%s]", base9, arg9);
+        return 1;
     }
     return 0;
 }
@@ -17701,7 +17752,11 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                         const uint8_t *sb2 = NULL;
                         size_t sn2 = 0;
                         wet_netmeta_typespec_blob(vm->buf, vm->len, tr, &sb2, &sn2);
-                        if (sn2 >= 2 && sb2[0] == 0x13) {          /* ELEMENT_TYPE_VAR: ldtoken !T */
+                        /* ELEMENT_TYPE_VAR (0x13) is `!T`, the enclosing TYPE's parameter, and
+                         * ELEMENT_TYPE_MVAR (0x1E) is `!!T`, the enclosing METHOD's. `typeof(T)`
+                         * in a generic method is an MVAR, and taking only VAR refused it with
+                         * "not a generic instantiation". */
+                        if (sn2 >= 2 && (sb2[0] == 0x13 || sb2[0] == 0x1E)) {
                             /* `typeof(T)` inside a generic method. The instantiation in flight
                              * already bound the argument (the same binding `constrained.` uses):
                              * 0x02xxxxxx is a TypeDef row of THIS image, 0xFFxxxxee a primitive. */
@@ -17709,7 +17764,17 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                             uint32_t tk2 = 0;
                             int okbind = 0;
                             int bimg2 = vm->cur;
-                            if (vm->ntarg > 0 && (int)idx2 < vm->targ[vm->ntarg - 1].n) {
+                            int mvar2 = (sb2[0] == 0x1E);
+                            int used_method2 = 0;
+                            if (mvar2 && vm->ntarg > 0 && (int)idx2 < vm->targ[vm->ntarg - 1].n) {
+                                tk2 = vm->targ[vm->ntarg - 1].t[idx2];
+                                bimg2 = vm->targ[vm->ntarg - 1].img[idx2];
+                                okbind = 1; used_method2 = 1;
+                            } else if (!mvar2 && vm->ngbind > 0 &&
+                                       (int)idx2 < vm->gbind[vm->ngbind - 1].n) {
+                                tk2 = vm->gbind[vm->ngbind - 1].t[idx2];
+                                okbind = 1;
+                            } else if (vm->ntarg > 0 && (int)idx2 < vm->targ[vm->ntarg - 1].n) {
                                 tk2 = vm->targ[vm->ntarg - 1].t[idx2];
                                 bimg2 = vm->targ[vm->ntarg - 1].img[idx2];
                                 okbind = 1;
@@ -17717,6 +17782,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                                 tk2 = vm->gbind[vm->ngbind - 1].t[idx2];
                                 okbind = 1;
                             }
+                            (void)used_method2;
                             if (!okbind) {
                                 /* The real obstacle, named: a MethodSpec call binds its !!T's, but
                                  * a method reached through a generic TYPE's instantiation
