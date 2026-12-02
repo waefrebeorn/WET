@@ -5457,44 +5457,126 @@ static int i_i32_parse(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out
 #define NS_CUR 0x100
 #define NS_HEX 0x200
 
+/* The integer parse under a NumberStyles mask, with the rules MEASURED against the CLR rather
+ * than assumed. What the CLR actually does, and what this does:
+ *   - group separators are NOT position-checked: "12,34" is 1234 and "1234," is 1234. One
+ *     BEFORE the first digit is a format error (",123").
+ *   - a decimal point is allowed, but every fractional digit must be ZERO: "12.00" is 12 while
+ *     "12.5" and ".5" are OVERFLOW errors, not format errors.
+ *   - an exponent is applied by scaling and overflows like any other value: "1e+2" is 100,
+ *     "1e10" overflows an Int32, "1e-3" overflows too (a negative exponent cannot stay whole).
+ * Flags that are not allowed make their character a format error, which is why "1,234.00" under
+ * NumberStyles.Float (no AllowThousands) is a format error and under Number is not.
+ * Returns 1 with *mag/*neg set, or 0 with *why = 0 format, 2 overflow, 3 culture-shaped. */
 static int parse_style_num(const char *t, int len, int style, int radix, uint64_t *mag,
                            int *neg, int *why) {
     *why = 0;
     *neg = 0;
-    if (style & (NS_POINT | NS_THOUS | NS_EXP | NS_CUR)) { *why = 3; return 0; }
+    /* AllowCurrencySymbol names the currency symbol OF THE AMBIENT CULTURE, and this was measured:
+     * `int.Parse("¤1,234", NumberStyles.Currency)` throws FormatException on this machine because
+     * the machine's culture wants "$", while the invariant symbol is only what InvariantInfo says.
+     * This runtime has one culture and no ambient symbol to look for, so a currency-shaped parse is
+     * answered only for the parts that need no symbol -- white, sign and PARENTHESES, which is what
+     * `(1,234)` under NumberStyles.Currency asks for. A symbol in the text is a format error here
+     * (and would be accepted by a CLR whose culture is not invariant): a named divergence, not a
+     * silent guess. */
+    int cur_ok = (style & NS_CUR) != 0;
     int i = 0, j = len;
+#define PS_WHITE(c) ((c) == ' ' || (c) == '\t' || (c) == '\r' || (c) == '\n')
     if (style & NS_WHITE_L)
-        while (i < j && (t[i] == ' ' || t[i] == '\t' || t[i] == '\r' || t[i] == '\n')) i++;
-    if (style & NS_PAREN && i < j && t[i] == '(') {
+        while (i < j && PS_WHITE(t[i])) i++;
+    if (style & NS_WHITE_L)
+        while (i < j && PS_WHITE(t[i])) i++;
+    if ((style & NS_PAREN || cur_ok) && i < j && t[i] == '(') {
         int close = j;
-        while (close > i && (t[close - 1] == ' ' || t[close - 1] == '\t')) close--;
+        while (close > i && PS_WHITE(t[close - 1])) close--;
         if (close > i + 1 && t[close - 1] == ')') { *neg = 1; i++; j = close - 1; }
     }
-    if (style & NS_SIGN_L && i < j && (t[i] == '-' || t[i] == '+')) { if (t[i] == '-') *neg = 1; i++; }
-    if (style & NS_SIGN_T && j > i && (t[j - 1] == '-' || t[j - 1] == '+')) {
-        if (t[j - 1] == '-') *neg = 1;
-        j--;
-    }
-    if (style & NS_WHITE_T)
-        while (j > i && (t[j - 1] == ' ' || t[j - 1] == '\t' || t[j - 1] == '\r' || t[j - 1] == '\n')) j--;
-    if (i >= j) { *why = 0; return 0; }
+    if (style & NS_SIGN_L && i < j && (t[i] == '-' || t[i] == '+')) { *neg = t[i] == '-'; i++; }
     uint64_t acc = 0;
-    int any = 0;
+    long exp10 = 0;
+    int neg_exp = 0;
+    int seen_digit = 0, seen_point = 0, seen_exp = 0, exp_digits = 0;
     for (; i < j; i++) {
-        int c = (unsigned char)t[i], d;
-        if (c >= '0' && c <= '9') d = c - '0';
-        else if (c >= 'a' && c <= 'f') d = c - 'a' + 10;
-        else if (c >= 'A' && c <= 'F') d = c - 'A' + 10;
-        else { *why = 0; return 0; }
-        if (d >= radix) { *why = 0; return 0; }
-        uint64_t before = acc;
-        acc = acc * (unsigned)radix + (unsigned)d;
-        if (acc < before) { *why = 2; return 0; }
-        any = 1;
+        int c = (unsigned char)t[i];
+        if (c >= '0' && c <= '9') {
+            int d = c - '0';
+            if (d >= radix) { *why = 0; return 0; }
+            if (seen_point && !seen_exp) {
+                /* The fraction is not part of the integer: "12.00" is 12, and any NONZERO
+                 * fractional digit makes the value non-integral, which the CLR reports as an
+                 * overflow rather than a format error. */
+                if (d != 0) { *why = 2; return 0; }
+                seen_digit = 1;
+                continue;
+            }
+            if (seen_exp) {
+                exp10 = exp10 * 10 + d;
+                exp_digits++;
+                if (exp10 > 40) { *why = 2; return 0; }
+            } else {
+                uint64_t before = acc;
+                acc = acc * (unsigned)radix + (unsigned)d;
+                if (acc < before) { *why = 2; return 0; }
+            }
+            seen_digit = 1;
+            continue;
+        }
+        if (c >= 'a' && c <= 'f' && radix == 16) {
+            int d = c - 'a' + 10;
+            if (d >= radix) { *why = 0; return 0; }
+            acc = acc * 16u + (unsigned)d;
+            seen_digit = 1;
+            continue;
+        }
+        if (c >= 'A' && c <= 'F' && radix == 16) {
+            int d = c - 'A' + 10;
+            if (d >= radix) { *why = 0; return 0; }
+            acc = acc * 16u + (unsigned)d;
+            seen_digit = 1;
+            continue;
+        }
+        if (c == ',' && (style & NS_THOUS)) {
+            if (!seen_digit) { *why = 0; return 0; }        /* ",123" is a format error */
+            continue;                                       /* position is not checked */
+        }
+        if (c == '.' && (style & NS_POINT) && !seen_point && !seen_exp) {
+            /* A LEADING point is allowed -- ".5" parses as 0.5 and only then turns out not to be
+             * whole, which the CLR reports as an overflow. A point with no digits anywhere is a
+             * format error, and that is caught by the seen_digit check at the end. */
+            seen_point = 1;
+            continue;
+        }
+        if ((c == 'e' || c == 'E') && (style & NS_EXP) && !seen_exp && seen_digit) {
+            seen_exp = 1;
+            if (i + 1 < j && (t[i + 1] == '+' || t[i + 1] == '-')) {
+                neg_exp = t[i + 1] == '-';
+                i++;
+            }
+            continue;
+        }
+        if (PS_WHITE(c) && (style & NS_WHITE_T)) {
+            /* trailing white is only trailing: everything after it must be white too, or an
+             * optional currency symbol and then white ("12 x" is a format error, not 12) */
+            for (int k = i; k < j; k++) {
+                if (!PS_WHITE((unsigned char)t[k])) { *why = 0; return 0; }
+            }
+            break;
+        }
+        *why = 0;
+        return 0;
     }
-    if (!any) { *why = 0; return 0; }
+    if (!seen_digit) { *why = 0; return 0; }
+    if (seen_exp && !exp_digits) { *why = 0; return 0; }      /* "1e" is a format error */
+    if (seen_exp && neg_exp && exp10 != 0) { *why = 2; return 0; }   /* cannot stay whole */
+    if (seen_exp && !neg_exp)
+        for (long e = 0; e < exp10; e++) {
+            if (acc > UINT64_MAX / 10) { *why = 2; return 0; }
+            acc *= 10;
+        }
     *mag = acc;
     return 1;
+#undef PS_WHITE
 }
 
 static int i_i32_parse_style(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {

@@ -40,6 +40,29 @@ class Program
         TryL("l_hex", () => long.Parse("ffffffffffffffff", NumberStyles.HexNumber));
         TryL("l_max", () => long.Parse("9223372036854775807"));
 
+        // The style flags are not decoration: each one decides whether a character is a digit, a
+        // separator or an error, and every rule below was measured against the CLR rather than
+        // assumed. Group separators are NOT position-checked; a fractional digit must be zero or
+        // the value is an overflow, not a format error; an exponent scales and can overflow.
+        Try("st_trailSep", () => int.Parse("1234,", NumberStyles.Number));
+        Try("st_badGroup", () => int.Parse("12,34", NumberStyles.Number));
+        Try("st_leadSep", () => int.Parse(",123", NumberStyles.Number));
+        Try("st_fracNonzero", () => int.Parse("12.5", NumberStyles.Number));
+        Try("st_fracZero", () => int.Parse("12.00", NumberStyles.Number));
+        Try("st_pointOnly", () => int.Parse(".5", NumberStyles.Number));
+        Try("st_expEmpty", () => int.Parse("1e", NumberStyles.Float));
+        Try("st_expPlus", () => int.Parse("1e+2", NumberStyles.Float));
+        Try("st_expVal", () => int.Parse("12e2", NumberStyles.Float));
+        Try("st_expOver", () => int.Parse("1e10", NumberStyles.Float));
+        Try("st_expNeg", () => int.Parse("1e-3", NumberStyles.Float));
+        Try("st_floatZeroFrac", () => int.Parse("12.00", NumberStyles.Float));
+        Try("st_floatGroup", () => int.Parse("1,234.00", NumberStyles.Float));
+        Try("st_numGroupFrac", () => int.Parse("1,234.00", NumberStyles.Number));
+        Try("st_trailingJunk", () => int.Parse("12 x", NumberStyles.Number));
+        Try("st_manyGroups", () => int.Parse("1,234,567", NumberStyles.Number));
+        Try("st_parenCurrency", () => int.Parse("(1,234)", NumberStyles.Currency));
+        Try("st_hexUnsigned", () => int.Parse("ffffffff", NumberStyles.HexNumber));
+
         Console.WriteLine(int.Parse("  -0017  ") + " " + int.Parse("+0"));
         Console.WriteLine(long.Parse("1", NumberStyles.AllowLeadingWhite | NumberStyles.AllowLeadingSign));
     }

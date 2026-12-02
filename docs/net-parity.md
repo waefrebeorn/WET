@@ -1988,3 +1988,37 @@ type is a fact about the object and not something to discover later.
 
 Measured: corpus **39 programs: 38 same, 0 differ, 0 refused, 1 excluded**; probes **98/98**; all
 nine unit suites 0 failed.
+
+## A style flag decides what a character IS, and the rules are measured
+
+The four culture-shaped `NumberStyles` flags turned out not to need a culture after all -- they
+needed a MEASUREMENT, because what the BCL actually does with them is not what the names suggest:
+
+- **Group separators are not position-checked.** `"12,34"` is 1234, `"1234,"` is 1234 and
+  `"1,234,567"` is 1234567. Only a separator BEFORE the first digit is a format error (`",123"`).
+  There is no "groups of three" rule in the integer parser, and inventing one would have been a
+  wrong answer for every input the CLR accepts.
+- **A fractional digit must be zero or the value is an OVERFLOW, not a format error.** `"12.00"` is
+  12, while `"12.5"` and `".5"` are `OverflowException`. A leading point is allowed (`".5"` parses
+  as 0.5 and only then fails to be whole), which is the difference between an overflow and a
+  format error and was the last diff in the slice.
+- **An exponent scales**, and overflows like any other value: `"1e+2"` is 100, `"12e2"` is 1200,
+  `"1e10"` overflows an Int32, `"1e-3"` too (a negative exponent cannot stay whole). `"1e"` is a
+  format error.
+- A flag that is NOT set makes its character a format error, which is why `"1,234.00"` is a format
+  error under `NumberStyles.Float` (no `AllowThousands`) and 1234 under `NumberStyles.Number`.
+
+`AllowCurrencySymbol` is the one that genuinely needs the ambient culture, and that was measured
+too: `int.Parse("¤1,234", NumberStyles.Currency)` throws `FormatException` on this machine, because
+the machine's culture wants `"$"` while the invariant symbol is only what `InvariantInfo` reports.
+This runtime has one culture and no ambient symbol to look for, so a currency-shaped parse is
+answered for the parts that need no symbol -- white, sign and parentheses, which is what
+`"(1,234)"` under `NumberStyles.Currency` asks for -- and a symbol in the text is a format error
+here. That is a NAMED divergence from a CLR whose culture is not invariant, not a silent guess.
+
+Measured: corpus **39 programs: 38 same, 0 differ, 0 refused, 1 excluded**; probes **98/98**; all
+nine unit suites 0 failed.
+
+One divergence the work exposed and did not fix yet: `"" + NumberStyles.Number` prints
+`System.Globalization.NumberStyles` here where the CLR prints `Number` -- a boxed enum whose box
+carries no type row, so its ToString has no member list to search.
