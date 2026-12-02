@@ -3047,3 +3047,21 @@ byte-identical to the CLR when run alone. The totals moved with the machine's lo
 interpreter. The gate now re-runs such a program alone and uses that answer; it fired seven times
 in one 545-program run and changed the totals by four programs. Measured after the fix:
 **same=312, differ=39, refused=194** of 545.
+
+## A box of a nullable is typed by its INNER value
+
+`byte? foo = 0; var res = foo - e;` (e an enum) promotes to `E?`, boxes, and the CLR prints the
+member name "V". This runtime printed nothing and refused: "Console.Write of an object with no type
+row". The box the nullable path builds was created with row 0 — the PRIMITIVE was recorded (`o is
+int` worked) but not the TYPE, so `GetType()` and any dispatch through the box had nothing to name.
+A box of a nullable is a box of the inner value, and now carries the inner type's row and image.
+
+That refusal is gone: gtest-590 is byte-identical. `hosted/progs/boxnullable.cs` holds the lifted
+enum arithmetic, `object o = (int?)5` (prints 5, `o is int` True, GetType "Int32"), the null case,
+and a struct's own ToString through a nullable.
+
+Measured open gap, NOT asserted: the text of a null reference inside `String.Concat` depends on the
+call site's DECLARED parameter type, and that is not recorded for every Concat call — `"" + <null>`
+printed "0" in one such call while two others in the same fixture answered correctly. Printing a
+null as "0" is a wrong value, so the line is out of the fixture until the parameter types are
+recorded reliably.

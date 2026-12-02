@@ -12811,17 +12811,10 @@ static int targ_push_owned(wet_ilvm *vm, const uint32_t *t, const int8_t *img, i
     for (int i = 0; i < n && i < 4; i++) {
         res[i] = t[i];
         rimg[i] = img[i];
-        if ((t[i] >> 24) == 0xF0u) {                 /* ELEMENT_TYPE_VAR, decoded as 0xF0|<idx> */
-            uint32_t vi = t[i] & 0xFFFFFFu;
-            for (int f = vm->ntarg - 1; f >= 0; f--) {
-                if (!owner || vm->targ[f].owner != owner) continue;
-                if ((int)vi < vm->targ[f].n) {
-                    res[i] = vm->targ[f].t[vi];
-                    rimg[i] = vm->targ[f].img[vi];
-                }
-                break;
-            }
-        }
+        /* NOTHING IS REWRITTEN HERE. 0xF0 is decode_type_arg's GENERIC-RECORD encoding
+         * (`0xF0000000 | index into g_grec`), not a variable's index -- treating it as `!<idx>`
+         * would replace a real instantiation with an unrelated argument. A VAR that cannot be
+         * resolved comes back as 0, so there is nothing to substitute. */
     }
     vm->targ[vm->ntarg].n = n;
     for (int i = 0; i < n && i < 4; i++) {
@@ -17438,10 +17431,6 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                                 }
                             }
                         }
-                        if (getenv("WET_TRACE"))
-                            fprintf(stderr, "[box] spec row=%u blob0=0x%02X tx=0x%08X ntarg=%d n0=%d\n",
-                                    r, ox ? tbx[0] : 0xFF, (unsigned)tx, vm->ntarg,
-                                    vm->targ[0].n);
                         if ((tx >> 24) == 0xFFu) {
                             uint8_t pe = (uint8_t)(tx & 0xFF);
                             if (pe == 0x0E || pe == 0x1C || pe == 0x14 || pe == 0x1D) {
@@ -17514,6 +17503,17 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                                 ib->pri = (uint8_t)prim_of_name(inm);
                             }
                             if (sw) { vm->img[inner_img].rt = vm->rt; img_switch(vm, save9); }
+                        }
+                        /* A box of a nullable is a box OF ITS INNER VALUE, so its TYPE is the
+                         * inner type. Left at row 0 the box printed as nothing: `byte? foo = 0;
+                         * var res = foo - e;` where res is `E?` refused with "no type row and no
+                         * known formatting" where the CLR prints the member name "V". */
+                        if (inner_tok && (inner_tok >> 24) != 0xFFu) {
+                            uint32_t irow9 = 0;
+                            int iimg9 = inner_img;
+                            if (inner_tok >> 24 == 0x02u) irow9 = inner_tok & 0x00FFFFFFu;
+                            else type_row_any(vm, inner_tok, &irow9, &iimg9);
+                            if (irow9) { ib->type_row = irow9; ib->img = (uint8_t)iimg9; }
                         }
                         ib->v[0] = inner;
                         f.st[f.sp++] = ref_of(ib);
