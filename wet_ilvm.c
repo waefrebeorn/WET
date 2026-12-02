@@ -9702,6 +9702,20 @@ static int i_console_out(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *o
         memset(out, 0, sizeof *out);
         return 1;
     }
+    /* `WriteLine(string format, object a, object b)` is COMPOSITE FORMATTING first and writing
+     * second: there is no Console state involved and no reason to run mscorlib's own body, which
+     * is what pulled `Console..cctor` in and refused `GetStdHandle` for 57 programs. Format the
+     * arguments with the same intrinsic `String.Format` uses, then write the string. */
+    if (n >= 2) {
+        wet_ilv s9;
+        memset(&s9, 0, sizeof s9);
+        if (!i_str_format(vm, rt, a, n, &s9)) return 0;
+        if (is_str(&s9) && obj_of(&s9)) put_units(obj_of(&s9));
+        if (nl) { putchar('\r'); putchar('\n'); }
+        fflush(stdout);
+        memset(out, 0, sizeof *out);
+        return 1;
+    }
     wet_ilv v = a[0];
     /* The DECLARED parameter type, not the value's kind: `WriteLine(true)` and `WriteLine(1)`
      * both arrive as ILV_I4, and printing "1" for a bool is a wrong answer the compiler cannot
@@ -11098,6 +11112,13 @@ static const wet_intrin g_intrin[] = {
     {"System.Char", "ToString", 0, 1, i_ch_tostring, 0},
     {"System.Console", "WriteLine", 0, 0, i_console_writeline, 0},
     {"System.Console", "WriteLine", 1, 0, i_console_writeline, 0},
+    /* composite formatting: (format, arg0), (format, arg0, arg1), (format, arg0, arg1, arg2) */
+    {"System.Console", "WriteLine", 2, 0, i_console_writeline, 0},
+    {"System.Console", "WriteLine", 3, 0, i_console_writeline, 0},
+    {"System.Console", "WriteLine", 4, 0, i_console_writeline, 0},
+    {"System.Console", "Write", 2, 0, i_console_write, 0},
+    {"System.Console", "Write", 3, 0, i_console_write, 0},
+    {"System.Console", "Write", 4, 0, i_console_write, 0},
     {"System.Console", "Write", 0, 0, i_console_write, 0},
     {"System.Console", "Write", 1, 0, i_console_write, 0},
     {"System.Double", "ToString", 0, 1, i_dbl_tostring, 0},

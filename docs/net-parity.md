@@ -2909,3 +2909,19 @@ element kind is not enough (ILV_I4 is `int`, `bool`, `char` and every 4-byte enu
 now carries the element's TOKEN, and `new T[n]` inside a generic type tries to substitute the
 in-flight binding for it. Where that substitution does not resolve, the refusal stands: an array of
 an unknown element type has no name to print.
+
+## `Console.WriteLine(format, …)` is composite formatting, not console state
+
+Fifty-seven programs refused `GetStdHandle`. None of them asked for a console handle: they called
+`Console.WriteLine("OBJECT: {0} {1}", o, o.GetType())`, which in this runtime had no intrinsic at
+arity 2, so mscorlib's own body ran — and that body initialises `Console` by opening the Win32
+standard stream. The console was already emulated; the *formatting* was the missing piece.
+
+`String.Format` was already an intrinsic. `WriteLine`/`Write` now take 2, 3 and 4 arguments, format
+through it, and write the result. Measured on `gtest-021`: the refusal is gone and six of its seven
+lines are byte-identical to the CLR. The seventh is a real difference now visible for the first
+time — `X.Print(t[0])` on a `Foo<X>` whose element was never assigned prints an `X` instance where
+the CLR prints NULL — so the next slice is the element type of `new T[n]` when `T` is bound to a
+class, not the console.
+
+Refusing earlier was hiding that: the program died before the line was reached.
