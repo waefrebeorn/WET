@@ -713,6 +713,13 @@ static int i_dbl_tostring(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *
 static int fmt_prim(wet_ilvm *vm, wet_rt *rt, int pri, wet_ilv v, wet_ilv *out);
 static int num_format(wet_ilvm *vm, wet_rt *rt, const wet_ilv *vin, const char *spec, int flt,
                       wet_ilv *out);
+static int i_datetime_tostring(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out);
+static int i_dec_tostring(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out);
+static int format_any(wet_ilvm *vm, wet_rt *rt, wet_ilv v, const char *spec, wet_ilv *out);
+static int num_tostring_fmt_impl(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out,
+                                 int flt);
+static int i_str_format(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out);
+static int i_sb_append(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out);
 static int i_num_tostring_fmt(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out);
 static int full_name_of(wet_ilvm *vm, const wobj *o, char *out, size_t cap);
 
@@ -837,6 +844,57 @@ static int i_str_chars(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out
  * culture-dependent case mapping follows: an answer the CLR would disagree with is worse
  * than a refusal that says what is missing.
  */
+/* A `{n:spec}` field asks the VALUE to format itself, and which formatter runs is a fact about
+ * the value, not about the specifier: the same "F2" means something different to a double, a
+ * decimal and a DateTime. This is the dispatch String.Format and StringBuilder.AppendFormat need,
+ * and it is the same set of formatters the values' own ToString(spec) intrinsics use. */
+static int format_any(wet_ilvm *vm, wet_rt *rt, wet_ilv v, const char *spec, wet_ilv *out) {
+    wobj *o = obj_of(&v);
+    int pri = (o && o->kind == WOBJ_BOX) ? (int)o->pri : 0;
+    if (!pri) {
+        if (v.kind == ILV_I4) pri = PRI_I4;
+        else if (v.kind == ILV_I8) pri = PRI_I8;
+        else if (v.kind == ILV_R8) pri = PRI_R8;
+    }
+    if (pri == PRI_I4 || pri == PRI_I8 || pri == PRI_R8 || pri == PRI_R4)
+        return num_format(vm, rt, &v, spec, pri == PRI_R4, out);
+    char fn[256];
+    fn[0] = 0;
+    if (o && o->kind == WOBJ_BOX && o->type_row) full_name_of(vm, o, fn, sizeof fn);
+    if (!strcmp(fn, "System.DateTime") || !strcmp(fn, "System.TimeSpan") ||
+        !strcmp(fn, "System.Decimal")) {
+        int64_t u[24];
+        int sl = (int)strlen(spec);
+        if (sl > 23) sl = 23;
+        for (int i = 0; i < sl; i++) u[i] = (unsigned char)spec[i];
+        wet_ilv args[2];
+        args[0] = v;
+        args[1] = mk_str(vm, rt, u, sl);
+        if (!strcmp(fn, "System.DateTime")) return i_datetime_tostring(vm, rt, args, 2, out);
+        if (!strcmp(fn, "System.Decimal")) return i_dec_tostring(vm, rt, args, 2, out);
+        fail(vm, "String.Format: a format specifier on a TimeSpan, whose formatter this runtime "
+                 "does not have");
+        return 0;
+    }
+    fail(vm, "String.Format: a format specifier on a value whose type has no formatter here");
+    return 0;
+}
+
+/* StringBuilder.AppendFormat is String.Format followed by Append: the same fields, the same
+ * alignment, the same formatter choice. Implementing it as anything else would let the two drift.
+ */
+static int i_sb_appendformat(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    if (n < 2) { fail(vm, "StringBuilder.AppendFormat without a format"); return 0; }
+    wet_ilv text;
+    memset(&text, 0, sizeof text);
+    int rc = i_str_format(vm, rt, a + 1, n - 1, &text);
+    if (rc != 1) return rc;
+    wet_ilv two[2];
+    two[0] = a[0];
+    two[1] = text;
+    return i_sb_append(vm, rt, two, 2, out);
+}
+
 static int i_str_format(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     if (n < 1 || !is_str(&a[0])) return intrin_raise(vm, rt, "System.ArgumentNullException");
     const wobj *f = obj_of(&a[0]);
@@ -866,50 +924,56 @@ static int i_str_format(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *ou
             /* The CLR raises FormatException for a malformed pattern, so a C# catch clause
              * sees it: refusing here would stop a program that handles its own bad input. */
             if (!digits) { rc = intrin_raise(vm, rt, "System.FormatException"); break; }
+            /* Alignment: a signed width that pads with spaces AFTER the value has been
+             * formatted. Positive is right-aligned, negative is left-aligned, and the width
+             * counts the CHARACTERS of the result -- `string.Format("{0,10}|", 42)` is eight
+             * spaces then "42", and `"{0,-10}|"` is "42" then eight. */
+            int align = 0;
             if (j < f->n && f->v[j].i == ',') {
-                fail(vm, "String.Format: an alignment field ('{n,width}') is not implemented: the "
-                         "CLR pads by a formatter's width, and this interpreter refuses rather "
-                         "than guess the padding");
-                rc = 0; break;
+                j++;
+                int negw = 0;
+                if (j < f->n && (f->v[j].i == '-' || f->v[j].i == '+')) {
+                    negw = (f->v[j].i == '-');
+                    j++;
+                }
+                int wd = 0, wdig = 0;
+                while (j < f->n && f->v[j].i >= '0' && f->v[j].i <= '9') {
+                    wd = wd * 10 + (int)(f->v[j].i - '0');
+                    if (++wdig > 6 || wd > 100000) break;
+                    j++;
+                }
+                if (!wdig) { rc = intrin_raise(vm, rt, "System.FormatException"); break; }
+                align = negw ? -wd : wd;
             }
             char fspec[24] = {0};
+            int have_spec = 0;
             if (j < f->n && f->v[j].i == ':') {
                 j++;
                 int sl2 = 0;
                 while (j < f->n && f->v[j].i != '}' && sl2 < (int)sizeof fspec - 1)
                     fspec[sl2++] = (char)(f->v[j++].i & 0x7F);
                 fspec[sl2] = 0;
-                if (j >= f->n || f->v[j].i != '}') { rc = intrin_raise(vm, rt, "System.FormatException"); break; }
-                if (idx >= nargs) { rc = intrin_raise(vm, rt, "System.FormatException"); break; }
-                wet_ilv one2 = args[idx], text2;
-                int tr2 = num_format(vm, rt, &one2, fspec, 0, &text2);
-                if (tr2 != 1) { rc = tr2 ? tr2 : 0; break; }
-                const wobj *s2 = obj_of(&text2);
-                if (!s2 || s2->kind != WOBJ_STR) { rc = 0; break; }
-                if (len + (size_t)s2->n + 1 > cap) {
-                    size_t nc = cap * 2 + (size_t)s2->n;
-                    int64_t *nu = (int64_t *)realloc(u, nc * sizeof *nu);
-                    if (!nu) { free(u); fail(vm, "out of memory"); return 0; }
-                    u = nu; cap = nc;
-                }
-                for (int32_t k = 0; k < s2->n; k++) u[len++] = s2->v[k].i & 0xFFFF;
-                i = j;
-                continue;
+                have_spec = 1;
             }
             if (j >= f->n || f->v[j].i != '}') { rc = intrin_raise(vm, rt, "System.FormatException"); break; }
             if (idx >= nargs) { rc = intrin_raise(vm, rt, "System.FormatException"); break; }
             wet_ilv one = args[idx], text;
-            int tr = i_obj_tostring(vm, rt, &one, 1, &text);
+            int tr = have_spec ? format_any(vm, rt, one, fspec, &text)
+                               : i_obj_tostring(vm, rt, &one, 1, &text);
             if (tr != 1) { rc = tr ? tr : 0; break; }
-            const wobj *s = obj_of(&text);
-            if (!s || s->kind != WOBJ_STR) { rc = tr; break; }
-            if (len + (size_t)s->n + 1 > cap) {
-                size_t nc = cap * 2 + (size_t)s->n;
+            const wobj *s2 = obj_of(&text);
+            if (!s2 || s2->kind != WOBJ_STR) { rc = 0; break; }
+            int pad = (align < 0 ? -align : align) - s2->n;
+            if (pad < 0) pad = 0;
+            if (len + (size_t)s2->n + (size_t)pad + 1 > cap) {
+                size_t nc = cap * 2 + (size_t)s2->n + (size_t)pad;
                 int64_t *nu = (int64_t *)realloc(u, nc * sizeof *nu);
                 if (!nu) { free(u); fail(vm, "out of memory"); return 0; }
                 u = nu; cap = nc;
             }
-            for (int32_t k = 0; k < s->n; k++) u[len++] = s->v[k].i & 0xFFFF;
+            if (align > 0) for (int k = 0; k < pad; k++) u[len++] = ' ';
+            for (int32_t k = 0; k < s2->n; k++) u[len++] = s2->v[k].i & 0xFFFF;
+            if (align < 0) for (int k = 0; k < pad; k++) u[len++] = ' ';
             i = j;
             continue;
         }
@@ -5143,6 +5207,117 @@ static void round_sig(char *dig, int *nd, int *e10, int sig) {
     *nd = sig;
 }
 
+/* A CUSTOM numeric format string -- "0.00", "#,##0.0", "00.0", "0" -- is a picture of the number:
+ * `0` is a place a digit must appear, `#` a place it may, `.` marks the fraction, a ',' between
+ * integer places turns grouping on, and everything outside those is literal. It is not a
+ * precision and it is not a standard specifier, which is why "F2" and "0.00" are different code
+ * paths that must still round the same way: the 15-digit spelling, half away from zero. */
+static int fmt_custom(wet_ilvm *vm, wet_rt *rt, wet_ilv v, const char *spec, int flt, wet_ilv *out) {
+    if (!vm->cul.got) wet_culture_from_host(&vm->cul);
+    const char *p = spec;
+    char pre[64], suf[64];
+    int npre = 0, nsuf = 0;
+    while (*p && *p != '0' && *p != '#') { if (npre < 63) pre[npre++] = *p; p++; }
+    int intzeros = 0, inthash = 0, fraczeros = 0, frachash = 0;
+    int grouping = 0, gsize = 0, after_comma = 0, seen_point = 0, pct = 0;
+    while (*p == '0' || *p == '#' || *p == ',' || *p == '.' || *p == '%') {
+        char c = *p++;
+        if (c == '%') { pct++; continue; }
+        if (c == ',') {
+            if (!seen_point) { grouping = 1; gsize = 0; after_comma = 1; }
+            continue;
+        }
+        if (c == '.') { seen_point = 1; continue; }
+        if (!seen_point) {
+            if (c == '0') intzeros++; else inthash++;
+            if (after_comma) gsize++;
+        } else {
+            if (c == '0') fraczeros++; else frachash++;
+        }
+    }
+    while (*p) { if (nsuf < 63) suf[nsuf++] = *p; p++; }
+    if (!grouping) gsize = 0;
+    if (grouping && gsize == 0) gsize = 3;
+    int p_dec = fraczeros + frachash;
+
+    /* The digits, from the value: an integer supplies its own exactly, a double the 15 (or 7)
+     * that .NET's conversion keeps. */
+    char dig[64];
+    int nd = 0, e10 = 0, neg = 0;
+    if (v.kind == ILV_I4 || v.kind == ILV_I8) {
+        int64_t x = as_i(&v);
+        neg = x < 0;
+        uint64_t m = neg ? (uint64_t)(-(x + 1)) + 1 : (uint64_t)x;
+        char t[24];
+        int k = 0;
+        if (!m) t[k++] = '0';
+        while (m) { t[k++] = (char)('0' + (int)(m % 10)); m /= 10; }
+        for (int i = 0; i < k; i++) dig[i] = t[k - 1 - i];
+        nd = k;
+        e10 = k - 1;
+    } else {
+        double d = as_d(&v);
+        neg = (d < 0);
+        char t[64];
+        double ad = neg ? -d : d;
+        if (ad == 0) ad = 0;
+        snprintf(t, sizeof t, "%.*e", (flt ? 7 : 15) - 1, ad);
+        int k = 0;
+        dig[k++] = t[0];
+        for (int i = 2; t[i] && t[i] != 'e' && k < 48; i++) dig[k++] = t[i];
+        nd = k;
+        const char *e = strchr(t, 'e');
+        e10 = e ? atoi(e + 1) : 0;
+    }
+    if (pct) e10 += 2;
+    if (e10 + p_dec + 1 < nd) round_sig(dig, &nd, &e10, e10 + p_dec + 1);
+    int whole = e10 + 1;                     /* digits before the point */
+    if (whole < 0) whole = 0;
+    char buf[512];
+    int bl = 0;
+    if (neg) buf[bl++] = '-';
+    for (int i = 0; i < npre; i++) buf[bl++] = pre[i];
+    int minint = intzeros;
+    int digits_int = whole < nd ? whole : nd;
+    if (digits_int < minint) digits_int = minint;
+    int rr = digits_int - 1;                 /* position of the leading written digit */
+    for (int pos = rr; pos >= 0; pos--) {
+        int idx = e10 - pos;
+        char c = (idx >= 0 && idx < nd) ? dig[idx] : '0';
+        if (whole == 0 && pos == 0) c = '0';  /* "0.5" with "0.0" still writes its leading zero */
+        buf[bl++] = c;
+        int left = pos;
+        if (gsize > 0 && left > 0 && left % gsize == 0) {
+            const char *g = vm->cul.grp[0] ? vm->cul.grp : ",";
+            for (int k = 0; g[k]; k++) buf[bl++] = g[k];
+        }
+    }
+    if (p_dec > 0) {
+        const char *dp = vm->cul.dec[0] ? vm->cul.dec : ".";
+        for (int k = 0; dp[k]; k++) buf[bl++] = dp[k];
+        int frac_start = bl;
+        for (int pos = -1; pos >= -p_dec; pos--) {
+            int idx = e10 - pos;
+            buf[bl++] = (idx >= 0 && idx < nd) ? dig[idx] : '0';
+        }
+        /* a '#' in the fraction is optional: trailing zeros it covers are not written */
+        int keep = bl;
+        int opt_from = frac_start + fraczeros;
+        while (keep > opt_from && buf[keep - 1] == '0') keep--;
+        if (keep == frac_start && fraczeros == 0) {
+            bl = frac_start;
+            if (vm->cul.dec[0]) bl -= (int)strlen(vm->cul.dec);
+        } else bl = keep;
+    }
+    for (int i = 0; i < nsuf; i++) buf[bl++] = suf[i];
+    for (int i = 0; i < pct; i++) buf[bl++] = '%';
+    buf[bl] = 0;
+    int64_t u[512];
+    for (int i = 0; i < bl; i++) u[i] = (unsigned char)buf[i];
+    *out = mk_str(vm, rt, u, bl);
+    return 1;
+}
+
 /* Format `v` (an integer or a double) with a standard numeric format specifier. */
 static int num_format(wet_ilvm *vm, wet_rt *rt, const wet_ilv *vin, const char *spec, int flt,
                       wet_ilv *out) {
@@ -5185,6 +5360,11 @@ static int num_format(wet_ilvm *vm, wet_rt *rt, const wet_ilv *vin, const char *
         fail(vm, "a numeric format specifier on a value that is not a number");
         return 0;
     }
+    /* A picture of the number is not a standard specifier: a standard one STARTS with a letter
+     * ("F2", "N0") and a picture does not ("0.00", "#,##0.0", "$#,##0"). Scanning anywhere in the
+     * specifier for a placeholder read the 0 in "F0" as a picture. */
+    if (spec[0] && !((spec[0] >= 'A' && spec[0] <= 'Z') || (spec[0] >= 'a' && spec[0] <= 'z')))
+        return fmt_custom(vm, rt, v, spec, flt, out);
     char letter = spec[0];
     int prec = -1;
     if (spec[0] && spec[1]) {
@@ -6319,6 +6499,67 @@ static int i_del_remove(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *ou
 
 /* `(42).ToString("X2")`: Int32's own IL goes through Number.FormatInt32 and a NumberFormatInfo,
  * a culture object this runtime does not have. The specifier itself is answered here instead. */
+/* A provider is not a decoration: `x.ToString("F2", CultureInfo.InvariantCulture)` on a machine
+ * whose culture is not invariant means the INVARIANT separators, and this runtime can answer that
+ * exactly because InvariantCulture is the one CultureInfo it models (an empty name in slot 0).
+ * Anything else -- a culture object with a name, a provider that is not a CultureInfo -- is not a
+ * culture this runtime has, so it keeps the host's: a named divergence, not a silent guess. */
+static int provider_is_invariant(wet_ilvm *vm, const wet_ilv *p) {
+    (void)vm;
+    wobj *o = obj_of(p);
+    if (!o || o->kind != WOBJ_OBJ || !o->type_row) return 0;
+    char fn[256];
+    fn[0] = 0;
+    if (!full_name_of(vm, o, fn, sizeof fn)) return 0;
+    if (strcmp(fn, "System.Globalization.CultureInfo")) return 0;
+    const wobj *nm = o->n > 0 ? obj_of(&o->v[0]) : NULL;
+    return nm && nm->kind == WOBJ_STR && nm->n == 0;
+}
+
+static void culture_invariant(wet_culture *c) {
+    memset(c, 0, sizeof *c);
+    c->got = 1;
+    snprintf(c->dec, sizeof c->dec, ".");
+    snprintf(c->grp, sizeof c->grp, ",");
+    snprintf(c->negsign, sizeof c->negsign, "-");
+    snprintf(c->posign, sizeof c->posign, "+");
+    snprintf(c->pct, sizeof c->pct, "%%");
+    snprintf(c->cur, sizeof c->cur, "\xA4");
+    snprintf(c->curdec, sizeof c->curdec, ".");
+    snprintf(c->curgrp, sizeof c->curgrp, ",");
+    c->groups[0] = 3;
+    c->ngroups = 1;
+    c->curgroups[0] = 3;
+    c->ncurgroups = 1;
+    c->negpat = 1;          /* -n */
+    c->ppospat = 0;         /* n % */
+    c->pnegpat = 0;         /* -n % */
+    c->cpospat = 0;         /* $n */
+    c->cnegpat = 0;         /* ($n) */
+    c->curdigits = 2;
+}
+
+/* ToString(format, provider): the provider picks the culture, the formatter is the same one. */
+static int i_num_tostring_fmt2(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out,
+                               int flt) {
+    if (n < 3 || !is_str(&a[1])) return i_num_tostring_fmt(vm, rt, a, n, out);
+    wet_culture saved = vm->cul;
+    int inv = provider_is_invariant(vm, &a[2]);
+    if (inv) culture_invariant(&vm->cul);
+    if (!vm->cul.got) wet_culture_from_host(&vm->cul);
+    int rc = num_tostring_fmt_impl(vm, rt, a, n, out, flt);
+    vm->cul = saved;
+    return rc;
+}
+
+static int i_num_tostring_fmt2_d(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    return i_num_tostring_fmt2(vm, rt, a, n, out, 0);
+}
+
+static int i_num_tostring_fmt2_f(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    return i_num_tostring_fmt2(vm, rt, a, n, out, 1);
+}
+
 static int num_tostring_fmt_impl(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out,
                                  int flt) {
     if (n < 2) { fail(vm, "ToString(format) without a format"); return 0; }
@@ -7391,6 +7632,7 @@ static const wet_intrin g_intrin[] = {
     {"System.Text.StringBuilder", "Append", 1, 1, i_sb_append, 1},
     {"System.Text.StringBuilder", "Append", 2, 1, i_sb_append, 1},
     {"System.Text.StringBuilder", "Append", 3, 1, i_sb_append, 1},
+    {"System.Text.StringBuilder", "AppendFormat", 2, 1, i_sb_appendformat, 1},
     {"System.Text.StringBuilder", "ToString", 0, 1, i_sb_tostring, 1},
     {"System.Text.StringBuilder", "get_Length", 0, 1, i_sb_length, 1},
     {"System.Text.StringBuilder", "set_Length", 1, 1, i_sb_length, 1},
@@ -7550,6 +7792,10 @@ static const wet_intrin g_intrin[] = {
     {"System.Single", "Parse", 2, 0, i_flt_parse, 1},
     {"System.Int64", "ToString", 1, 1, i_num_tostring_fmt, 1},
     {"System.Double", "ToString", 1, 1, i_num_tostring_fmt, 1},
+    {"System.Double", "ToString", 2, 1, i_num_tostring_fmt2_d, 1},
+    {"System.Single", "ToString", 2, 1, i_num_tostring_fmt2_f, 1},
+    {"System.Int32", "ToString", 2, 1, i_num_tostring_fmt2_d, 1},
+    {"System.Int64", "ToString", 2, 1, i_num_tostring_fmt2_d, 1},
     {"System.Single", "ToString", 0, 1, i_flt_tostring_fmt, 1},
     {"System.Single", "ToString", 1, 1, i_flt_tostring_fmt, 1},
     {"System.Int64", "ToString", 0, 1, i_i64_tostring, 0},

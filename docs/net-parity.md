@@ -2117,3 +2117,35 @@ printed `-..0`), and the grouped-number buffers were 256 bytes.
 
 Measured: corpus **41 programs: 40 same, 0 differ, 0 refused, 1 excluded**; probes **98/98**; all
 nine unit suites 0 failed.
+
+## A field is three decisions, and a picture is not a precision
+
+`string.Format` refused every alignment field by name, so nothing past the first `{0,10}` in any
+program could run. A field is three separate decisions and each one is now made in the same place:
+
+- **The width pads AFTER the value is formatted**, with spaces, positive to the right and negative
+  to the left, counting the CHARACTERS of the result (`"{0,10}|"` with 42 is eight spaces then
+  "42"). A width narrower than the value pads nothing.
+- **The specifier belongs to the VALUE, not to the field.** The same `F2` means one thing to a
+  double, another to a decimal and another to a DateTime, so `{n:spec}` dispatches on the value's
+  own type and lands in exactly the formatter that value's `ToString(spec)` uses. Before this, a
+  DateTime inside a format string went to the numeric formatter.
+- **A provider picks the culture.** `x.ToString("F2", CultureInfo.InvariantCulture)` used to run
+  mscorlib's own IL and stop at a field read on a `CultureInfo` this runtime models as one marker
+  object; the two-argument overloads now answer it. InvariantCulture is the ONE culture can be
+  answered exactly (empty name in slot 0), so its separators are used and any other provider keeps
+  the host's -- a named divergence, not a silent guess.
+
+**A custom picture is not a standard specifier.** `"0.00"`, `"#,##0.0"`, `"00.0"` and `"0"` are
+pictures: `0` is a place a digit must appear, `#` a place it may, `.` marks the fraction, a `,`
+between integer places turns grouping on, and everything else is literal. They round the same
+fifteen-digit spelling the standard specifiers do (`{0:0.00}` of 1.005 is `1.01`), which is why
+they belong next to `F` rather than in a separate rounding of their own. The one thing a picture
+must not do is be recognised by SCANNING for a placeholder: looking anywhere in the specifier for a
+`0` read the `0` in `"F0"` as a picture, and `(0.5).ToString("F0")` came out as `F1`.
+
+`StringBuilder.AppendFormat` is `String.Format` followed by `Append`, implemented that way so the
+two cannot drift.
+
+Measured: corpus **42 programs: 41 same, 0 differ, 0 refused, 1 excluded**; probes **98/98**; all
+nine unit suites 0 failed.
