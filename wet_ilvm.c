@@ -4050,6 +4050,130 @@ static int i_conv_frombase64(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_il
     return 1;
 }
 
+/* ---- Convert.ToString(value, toBase) / Convert.ToInt32(text, fromBase) -----------
+ * Two-argument Convert members share an arity with the format-provider overloads
+ * (`ToString(object, IFormatProvider)` and `ToInt32(string, NumberStyles)`), so the choice cannot
+ * be made by name and count. It is made by the DECLARED SECOND PARAMETER (`vm->cparam[1]`): an
+ * integral type means a radix and is answered; anything else is refused by the type it actually
+ * asked for, never answered as if it had asked for a radix. */
+static int is_int_name(const char *tn) {
+    if (!tn) return 0;
+    return !strcmp(tn, "int32") || !strcmp(tn, "uint32") || !strcmp(tn, "int64") ||
+           !strcmp(tn, "uint64") || !strcmp(tn, "int16") || !strcmp(tn, "uint16") ||
+           !strcmp(tn, "int8") || !strcmp(tn, "uint8") || !strcmp(tn, "System.Int32") ||
+           !strcmp(tn, "System.Int64");
+}
+
+static int i_conv_tostring_radix(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    if (n < 2) { fail(vm, "Convert.ToString with too few arguments"); return 0; }
+    const char *p1 = vm->ncparam > 1 ? vm->cparam[1] : NULL;
+    if (!is_int_name(p1)) {
+        char why[200];
+        snprintf(why, sizeof why,
+                 "Convert.ToString(%s, %s): only the radix overload is modelled here, and the "
+                 "second argument is not an integral type",
+                 vm->ncparam > 0 ? vm->cparam[0] : "?", p1 ? p1 : "?");
+        fail(vm, why);
+        return 0;
+    }
+    int64_t v = as_i(&a[0]);
+    int radix = (int)as_i(&a[1]);
+    if (radix != 2 && radix != 8 && radix != 10 && radix != 16) {
+        char why[96];
+        snprintf(why, sizeof why, "Convert.ToString with radix %d (2, 8, 10, 16)", radix);
+        fail(vm, why);
+        return 0;
+    }
+    const char *digits = "0123456789abcdefghijklmnopqrstuvwxyz";
+    /* Outside base 10 the value is read as UNSIGNED, which is the BCL's own rule: -1 in base 16 is
+     * "ffffffff" for an Int32 and "ffffffffffffffff" for an Int64, not "-1". The declared type of
+     * the first argument says which width the complement is taken in. */
+    const char *p0 = vm->ncparam > 0 ? vm->cparam[0] : NULL;
+    int wide = p0 && (!strcmp(p0, "int64") || !strcmp(p0, "uint64") || !strcmp(p0, "System.Int64") ||
+                      !strcmp(p0, "System.UInt64"));
+    int neg = 0;
+    uint64_t mag;
+    if (radix == 10 || v >= 0) {
+        neg = v < 0 && radix == 10;
+        mag = neg ? (uint64_t)(-(v + 1)) + 1 : (uint64_t)v;
+    } else {
+        mag = wide ? (uint64_t)v : (uint64_t)(uint32_t)(int32_t)v;
+    }
+    char tmp[80];
+    int tl = 0;
+    do {
+        tmp[tl++] = digits[mag % (unsigned)radix];
+        mag /= (unsigned)radix;
+    } while (mag && tl < (int)sizeof tmp - 1);
+    if (neg) tmp[tl++] = '-';
+    int64_t u[96];
+    for (int i = 0; i < tl; i++) u[i] = (unsigned char)tmp[tl - 1 - i];
+    *out = mk_str(vm, rt, u, tl);
+    return out->kind != ILV_VOID;
+}
+
+static int i_conv_parse_radix(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)rt;
+    if (n < 1) { fail(vm, "Convert.ToInt with too few arguments"); return 0; }
+    const char *p1 = vm->ncparam > 1 ? vm->cparam[1] : NULL;
+    if (n >= 2 && !is_int_name(p1)) {
+        char why[200];
+        snprintf(why, sizeof why,
+                 "Convert.ToInt32(%s, %s): only the radix overload is modelled here, and the "
+                 "second argument is not an integral type",
+                 vm->ncparam > 0 ? vm->cparam[0] : "?", p1 ? p1 : "?");
+        fail(vm, why);
+        return 0;
+    }
+    wobj *str = obj_of(&a[0]);
+    if (!str || str->kind != WOBJ_STR) {
+        fail(vm, "Convert.ToInt32 of something that is not a string");
+        return 0;
+    }
+    int radix = n >= 2 ? (int)as_i(&a[1]) : 10;
+    if (radix != 2 && radix != 8 && radix != 10 && radix != 16) {
+        char why[96];
+        snprintf(why, sizeof why, "Convert.ToInt32 with radix %d (2, 8, 10, 16)", radix);
+        fail(vm, why);
+        return 0;
+    }
+    int len = (int)str->n, i = 0, neg = 0;
+    while (i < len) {
+        int c = (int)(as_i(&str->v[i]) & 0xFF);
+        if (c == ' ' || c == '\t' || c == '\r' || c == '\n') { i++; continue; }
+        break;
+    }
+    if (i < len) {
+        int c = (int)(as_i(&str->v[i]) & 0xFF);
+        if (c == '-') { neg = 1; i++; }
+        else if (c == '+') i++;
+    }
+    if (radix == 16 && i + 1 < len && (as_i(&str->v[i]) & 0xFF) == '0' &&
+        ((as_i(&str->v[i + 1]) & 0xFF) == 'x' || (as_i(&str->v[i + 1]) & 0xFF) == 'X'))
+        i += 2;
+    uint64_t acc = 0;
+    int any = 0;
+    for (; i < len; i++) {
+        int c = (int)(as_i(&str->v[i]) & 0xFF);
+        int d;
+        if (c >= '0' && c <= '9') d = c - '0';
+        else if (c >= 'a' && c <= 'z') d = c - 'a' + 10;
+        else if (c >= 'A' && c <= 'Z') d = c - 'A' + 10;
+        else break;
+        if (d >= radix) break;
+        acc = acc * (unsigned)radix + (unsigned)d;
+        any = 1;
+    }
+    if (!any) {
+        fail(vm, "Convert.ToInt32 of a string with no digits in its radix");
+        return 0;
+    }
+    out->kind = ILV_I4;
+    out->i = neg ? -(int64_t)acc : (int64_t)acc;
+    out->d = 0;
+    return 1;
+}
+
 /* ParseNumbers.IntToString is the BCL's own integer formatting primitive -- an InternalCall that
  * mscorlib's IL reaches directly, which is why an intrinsic on Int32.ToString never saw it.
  * TimeSpanFormat.IntToString is the immediate caller: `ParseNumbers.IntToString(n, 10, digits,
@@ -6895,6 +7019,11 @@ static const wet_intrin g_intrin[] = {
     {"System.Enum", "GetNames", 1, 0, i_enum_getnames, 1},
     {"System.Runtime.CompilerServices.RuntimeHelpers", "ProbeForSufficientStack", 0, 0,
      i_probe_stack, 1},
+    {"System.Convert", "ToInt32", 1, 0, i_conv_parse_radix, 1},
+    {"System.Convert", "ToInt32", 2, 0, i_conv_parse_radix, 1},
+    {"System.Convert", "ToInt64", 1, 0, i_conv_parse_radix, 1},
+    {"System.Convert", "ToInt64", 2, 0, i_conv_parse_radix, 1},
+    {"System.Convert", "ToString", 2, 0, i_conv_tostring_radix, 1},
     {"System.Convert", "ToBase64String", 1, 0, i_conv_tobase64, 1},
     {"System.Convert", "FromBase64String", 1, 0, i_conv_frombase64, 1},
     {"System.BitConverter", "GetBytes", 1, 0, i_bc_getbytes, 1},
@@ -7395,8 +7524,12 @@ static int own_method_in_image(wet_ilvm *vm, int idx, uint32_t tyrow, const char
                 size_t blen = 0;
                 wet_sig_method sg;
                 if (!wet_netmeta_blob(vm->buf, vm->len, ms[k].sig_idx, &blob, &blen) ||
-                    !wet_sig_parse_method(blob, blen, &sg))
+                    !wet_sig_parse_method(blob, blen, &sg)) {
+                    if (getenv("WET_TRACE"))
+                        fprintf(stderr, "[sigskip] %s row=%u sig_idx=%u: signature did not parse\n",
+                                mname, (unsigned)ms[k].row, (unsigned)ms[k].sig_idx);
                     continue;
+                }
                 if ((int)sg.nparams != nparams || !ms[k].rva) continue;
                 *row_out = ms[k].row;
                 found = 1;
@@ -8078,7 +8211,17 @@ static int find_in_image(wet_ilvm *vm, int idx, const char *ns, const char *name
                 if (!wet_netmeta_blob(vm->buf, vm->len, ms[k].sig_idx, &blob, &blen) ||
                     !wet_sig_parse_method(blob, blen, &sg))
                     continue;
-                if (!sig_same(&sg, sig)) continue;
+                if (!sig_same(&sg, sig)) {
+                    if (getenv("WET_TRACE"))
+                        fprintf(stderr,
+                                "[sigmiss] %s: cand(%s %s,%s) vs call(%s %s,%s) np=%u/%u rva=%d\n",
+                                mname, sg.ret, sg.nparams > 0 ? sg.params[0] : "",
+                                sg.nparams > 1 ? sg.params[1] : "", sig->ret,
+                                sig->nparams > 0 ? sig->params[0] : "",
+                                sig->nparams > 1 ? sig->params[1] : "", sg.nparams, sig->nparams,
+                                (int)ms[k].rva);
+                    continue;
+                }
                 if (!ms[k].rva) {
                     /* The method EXISTS and its signature matches, but it has no IL: it is
                      * InternalCall (or abstract). Skipping it silently made the caller report
@@ -8356,12 +8499,45 @@ static int ret_ok(const char *a, const char *b) {
     return strchr(a, '#') != NULL || strchr(b, '#') != NULL;
 }
 
+/* One type, two spellings. The signature parser writes a primitive as `int32` -- that is the
+ * only text the blob carries -- while a metadata row spells the same type `System.Int32`. An
+ * overload chosen by text alone therefore misses, and a call to `Convert.ToInt32(string,int)`
+ * ends up "unresolvable" beside eighteen other ToInt32s. A byref or an array keeps its suffix, so
+ * `int32&` and `System.Int32&` still compare with each other and not with their values. */
+static void tn_full(const char *in, char *out, size_t cap) {
+    static const struct { const char *s, *f; } nm[] = {
+        {"bool", "System.Boolean"}, {"char", "System.Char"}, {"int8", "System.SByte"},
+        {"uint8", "System.Byte"}, {"int16", "System.Int16"}, {"uint16", "System.UInt16"},
+        {"int32", "System.Int32"}, {"uint32", "System.UInt32"}, {"int64", "System.Int64"},
+        {"uint64", "System.UInt64"}, {"float32", "System.Single"}, {"float64", "System.Double"},
+        {"string", "System.String"}, {"object", "System.Object"},
+        {"native int", "System.IntPtr"}, {"native uint", "System.UIntPtr"},
+        {"typedref", "System.TypedReference"},
+    };
+    for (size_t i = 0; i < sizeof nm / sizeof nm[0]; i++) {
+        size_t ls = strlen(nm[i].s);
+        if (!strncmp(in, nm[i].s, ls)) {
+            snprintf(out, cap, "%s%s", nm[i].f, in + ls);
+            return;
+        }
+    }
+    snprintf(out, cap, "%s", in);
+}
+
+static int tn_same(const char *a, const char *b) {
+    if (!strcmp(a, b)) return 1;
+    char xa[WET_SIG_NAME_MAX], xb[WET_SIG_NAME_MAX];
+    tn_full(a, xa, sizeof xa);
+    tn_full(b, xb, sizeof xb);
+    return !strcmp(xa, xb);
+}
+
 static int sig_same(const wet_sig_method *a, const wet_sig_method *b) {
     if (a->nparams != b->nparams) return 0;
     if (!ret_ok(a->ret, b->ret)) return 0;
     uint32_t n = a->nparams < 8 ? a->nparams : 8;
     for (uint32_t i = 0; i < n; i++)
-        if (strcmp(a->params[i], b->params[i])) return 0;
+        if (!tn_same(a->params[i], b->params[i])) return 0;
     return 1;
 }
 

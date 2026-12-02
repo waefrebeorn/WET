@@ -1894,3 +1894,30 @@ form takes `Base64FormattingOptions.None`). The other overloads still refuse by 
 
 Measured: corpus **38 programs: 37 same, 0 differ, 0 refused, 1 excluded**; probes **98/98**; all
 nine unit suites 0 failed.
+
+## An overload is chosen by its types, and a radix is not a format provider
+
+`Convert.ToInt32("ff", 16)` refused as "the method could not be resolved". Two separate causes,
+and neither was arity.
+
+The first is spelling. A signature blob writes a primitive as `int32` -- that is the only text it
+carries -- while a metadata row names the same type `System.Int32`. Comparing the two as text says
+they differ, so an overload that was right there was skipped. `tn_same` now expands the short
+spellings to their framework names before comparing, keeping any `&` or `[]` suffix, so
+`int32&` and `System.Int32&` still compare with each other and not with their values. This is a
+correction to the comparison, not a relaxation of it: every parameter is still compared.
+
+The second is that a signature alone cannot decide between `ToInt32(string, int)` and
+`ToInt32(string, NumberStyles)` -- same name, same arity, and in this representation the argument
+values do not say which was asked for. The CALL SITE does: `vm->cparam[1]` is the declared type of
+the second argument. An integral type means a radix and is answered (2, 8, 10, 16, with `+`/`-`, `0x`
+and surrounding whitespace); anything else is REFUSED BY THE TYPE IT ASKED FOR, never answered as if
+it had asked for a radix. The same rule covers `Convert.ToString(value, toBase)`.
+
+One rule in there is the BCL's and not an accident: outside base 10 the value is read as UNSIGNED.
+`Convert.ToString(-1, 16)` is `ffffffff` for an `Int32` and `ffffffffffffffff` for an `Int64`, and
+the declared type of the first argument says which width the complement is taken in. Base 10 keeps
+the sign.
+
+Measured: corpus **38 programs: 37 same, 0 differ, 0 refused, 1 excluded**; probes **98/98**; all
+nine unit suites 0 failed.

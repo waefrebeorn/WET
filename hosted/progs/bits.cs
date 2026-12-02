@@ -41,5 +41,18 @@ class Program
         byte[] dec = Convert.FromBase64String("AQL6");
         Console.WriteLine(dec.Length + ":" + dec[0] + "," + dec[1] + "," + dec[2]);
         Console.WriteLine(Convert.FromBase64String(Convert.ToBase64String(BitConverter.GetBytes(4242))).Length);
+
+        // Convert.ToString(value, toBase): two arguments, and the arity is shared with the
+        // format-provider overload -- the declared type of the second argument is what decides.
+        // Outside base 10 the value is read as unsigned, the BCL's own rule.
+        Console.WriteLine(Convert.ToInt32("ff", 16));
+        Console.WriteLine(Convert.ToInt32("1010", 2));
+        Console.WriteLine(Convert.ToInt32("-42"));
+        Console.WriteLine(Convert.ToString(255, 16));
+        Console.WriteLine(Convert.ToString(255, 2));
+        Console.WriteLine(Convert.ToString(-1, 16));
+        Console.WriteLine(Convert.ToString(-1L, 16));
+        Console.WriteLine(Convert.ToInt32("7fffffff", 16));
+        Console.WriteLine(Convert.ToString(65535, 8) + " " + Convert.ToInt32("777", 8));
     }
 }
