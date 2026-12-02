@@ -720,6 +720,9 @@ static int num_tostring_fmt_impl(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, we
                                  int flt);
 static int i_str_format(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out);
 static int i_sb_append(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out);
+static int i_timespan_tostring(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out);
+static int i_timespan_tostring_c(wet_ilvm *vm, wet_rt *rt, wet_ilv recv, const char *fmt,
+                                 wet_ilv *out);
 static int i_num_tostring_fmt(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out);
 static int full_name_of(wet_ilvm *vm, const wobj *o, char *out, size_t cap);
 
@@ -745,6 +748,15 @@ static wet_ilv mk_str(wet_ilvm *vm, wet_rt *rt, const int64_t *u, int n) {
         s->v[i].d = 0;
     }
     return ref_of(s);
+}
+
+/* A string from a C string -- the format-specifier path needs one and building the int64 array by
+ * hand at every call site is how the two get out of step. */
+static wet_ilv mk_str_c(wet_ilvm *vm, wet_rt *rt, const char *z) {
+    int64_t u[128];
+    int k = 0;
+    for (; z[k] && k < 128; k++) u[k] = (unsigned char)z[k];
+    return mk_str(vm, rt, u, k);
 }
 
 /* String.CompareTo: the ORDER a comparer needs, without a culture. .NET's own `String.CompareTo`
@@ -850,19 +862,41 @@ static int i_str_chars(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out
  * and it is the same set of formatters the values' own ToString(spec) intrinsics use. */
 static int format_any(wet_ilvm *vm, wet_rt *rt, wet_ilv v, const char *spec, wet_ilv *out) {
     wobj *o = obj_of(&v);
-    int pri = (o && o->kind == WOBJ_BOX) ? (int)o->pri : 0;
-    if (!pri) {
-        if (v.kind == ILV_I4) pri = PRI_I4;
-        else if (v.kind == ILV_I8) pri = PRI_I8;
-        else if (v.kind == ILV_R8) pri = PRI_R8;
-    }
-    if (pri == PRI_I4 || pri == PRI_I8 || pri == PRI_R8 || pri == PRI_R4)
-        return num_format(vm, rt, &v, spec, pri == PRI_R4, out);
     char fn[256];
     fn[0] = 0;
-    if (o && o->kind == WOBJ_BOX && o->type_row) full_name_of(vm, o, fn, sizeof fn);
-    if (!strcmp(fn, "System.DateTime") || !strcmp(fn, "System.TimeSpan") ||
-        !strcmp(fn, "System.Decimal")) {
+    if (o && o->type_row) full_name_of(vm, o, fn, sizeof fn);
+    /* The TYPE decides which formatter runs -- its name, not the shape of the cell it happens to
+     * live in. A boxed Boolean is an I4 cell and a boxed Int32 may carry no primitive marker, so
+     * guessing from the cell sent `true` into the integer formatter and a boxed 42 out of it. */
+    int numeric = 0, flt = 0;
+    if (fn[0]) {
+        static const char *nums[] = {"System.Int32", "System.Int64", "System.Byte",
+                                     "System.SByte", "System.Int16", "System.UInt16",
+                                     "System.UInt32", "System.UInt64", "System.IntPtr",
+                                     "System.UIntPtr", "System.Double", "System.Single"};
+        for (size_t i = 0; i < sizeof nums / sizeof *nums; i++)
+            if (!strcmp(fn, nums[i])) numeric = 1;
+        flt = !strcmp(fn, "System.Single");
+    } else {
+        int pri = (o && o->kind == WOBJ_BOX) ? (int)o->pri : 0;
+        if (!pri) {
+            if (v.kind == ILV_I4) pri = PRI_I4;
+            else if (v.kind == ILV_I8) pri = PRI_I8;
+            else if (v.kind == ILV_R8) pri = PRI_R8;
+        }
+        if (pri == PRI_I4 || pri == PRI_I8 || pri == PRI_R4 || pri == PRI_R8) {
+            numeric = 1;
+            flt = (pri == PRI_R4);
+        }
+    }
+    /* No specifier is not "the general format": it is the value's own ToString(), which for a
+     * number is the same digits but reached through the type rather than the formatter. */
+    if (numeric)
+        return spec[0] ? num_format(vm, rt, &v, spec, flt, out)
+                       : i_obj_tostring(vm, rt, &v, 1, out);
+    if (!strcmp(fn, "System.TimeSpan"))
+        return i_timespan_tostring_c(vm, rt, v, spec, out);
+    if (!strcmp(fn, "System.DateTime") || !strcmp(fn, "System.Decimal")) {
         int64_t u[24];
         int sl = (int)strlen(spec);
         if (sl > 23) sl = 23;
@@ -871,11 +905,9 @@ static int format_any(wet_ilvm *vm, wet_rt *rt, wet_ilv v, const char *spec, wet
         args[0] = v;
         args[1] = mk_str(vm, rt, u, sl);
         if (!strcmp(fn, "System.DateTime")) return i_datetime_tostring(vm, rt, args, 2, out);
-        if (!strcmp(fn, "System.Decimal")) return i_dec_tostring(vm, rt, args, 2, out);
-        fail(vm, "String.Format: a format specifier on a TimeSpan, whose formatter this runtime "
-                 "does not have");
-        return 0;
+        return i_dec_tostring(vm, rt, args, 2, out);
     }
+    if (!spec[0]) return i_obj_tostring(vm, rt, &v, 1, out);
     fail(vm, "String.Format: a format specifier on a value whose type has no formatter here");
     return 0;
 }
@@ -958,8 +990,21 @@ static int i_str_format(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *ou
             if (j >= f->n || f->v[j].i != '}') { rc = intrin_raise(vm, rt, "System.FormatException"); break; }
             if (idx >= nargs) { rc = intrin_raise(vm, rt, "System.FormatException"); break; }
             wet_ilv one = args[idx], text;
-            int tr = have_spec ? format_any(vm, rt, one, fspec, &text)
-                               : i_obj_tostring(vm, rt, &one, 1, &text);
+            int tr;
+            /* A null reference reaches here as a zero cell with no object behind it -- possibly an
+             * I8 rather than a REF, depending on how the argument array was built. A boxed zero
+             * always HAS an object, so "no object and zero" is only ever a null. */
+            if (!obj_of(&one) &&
+                (one.kind == ILV_REF || one.kind == ILV_ADDR || one.kind == ILV_I8 ||
+                 one.kind == ILV_I4) && as_i(&one) == 0) {
+                /* A null argument contributes NOTHING to a format string -- the CLR does not
+                 * call ToString on it, so "{0}|" with null is "|" and not a NullReferenceException. */
+                int64_t none = 0;
+                text = mk_str(vm, rt, &none, 0);
+                tr = 1;
+            } else {
+                tr = format_any(vm, rt, one, fspec, &text);
+            }
             if (tr != 1) { rc = tr ? tr : 0; break; }
             const wobj *s2 = obj_of(&text);
             if (!s2 || s2->kind != WOBJ_STR) { rc = 0; break; }
@@ -3483,6 +3528,164 @@ static int i_datetime_leapseconds(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, w
  * is what every program that writes a literal time means. That grammar is answered here; the
  * culture-specific forms (a bare "1:30 PM") would need a pattern table this runtime does not
  * have and are refused by the grammar rather than guessed. */
+/* TimeSpan.ToString. The constant formats were MEASURED, and two of them are not what the names
+ * suggest: "c" is `[-][d.]hh:mm:ss[.fffffff]` with the fraction written only when it is not zero but
+ * ALWAYS seven digits when it is ("00:00:00.5000000"), "g" leaves the hours unpadded and joins the
+ * days with a colon ("1:2:03:04"), and "G" always writes the fraction ("1:02:03:04.0000000"). */
+static void ts_emit(char *buf, int *bl, int64_t ticks, const char *pattern, int sign) {
+    int neg = ticks < 0;
+    uint64_t t = neg ? (uint64_t)(-(ticks + 1)) + 1 : (uint64_t)ticks;
+    int64_t days = (int64_t)(t / 864000000000ULL);
+    uint64_t rest = t % 864000000000ULL;
+    int hh = (int)(rest / 36000000000ULL);
+    int mm = (int)((rest / 600000000ULL) % 60);
+    int ss = (int)((rest / 10000000ULL) % 60);
+    int frac = (int)(rest % 10000000ULL);
+    if (neg && sign) buf[(*bl)++] = '-';
+    for (const char *p = pattern; *p;) {
+        char c = *p;
+        int run = 1;
+        while (p[run] == c) run++;
+        char d[24];
+        int k = 0;
+        switch (c) {
+        case 'd':
+            k = (run > 1) ? snprintf(d, sizeof d, "%0*lld", run, (long long)days)
+                          : snprintf(d, sizeof d, "%lld", (long long)days);
+            for (int i = 0; i < k; i++) buf[(*bl)++] = d[i];
+            p += run;
+            continue;
+        case 'h':
+            k = (run > 1) ? snprintf(d, sizeof d, "%02d", hh) : snprintf(d, sizeof d, "%d", hh);
+            for (int i = 0; i < k; i++) buf[(*bl)++] = d[i];
+            p += run;
+            continue;
+        case 'm':
+            k = snprintf(d, sizeof d, "%02d", mm);
+            for (int i = 0; i < k; i++) buf[(*bl)++] = d[i];
+            p += run;
+            continue;
+        case 's':
+            k = snprintf(d, sizeof d, "%02d", ss);
+            for (int i = 0; i < k; i++) buf[(*bl)++] = d[i];
+            p += run;
+            continue;
+        case 'f':
+            snprintf(d, sizeof d, "%07d", frac);
+            for (int i = 0; i < run && i < 7; i++) buf[(*bl)++] = d[i];
+            p += run;
+            continue;
+        case '\\':
+            if (p[1]) { buf[(*bl)++] = p[1]; p += 2; } else p++;
+            continue;
+        case '\'': case '"': {
+            char q = c;
+            p++;
+            while (*p && *p != q) buf[(*bl)++] = *p++;
+            if (*p == q) p++;
+            continue;
+        }
+        default:
+            buf[(*bl)++] = c;
+            p++;
+            continue;
+        }
+    }
+}
+
+static int i_timespan_tostring_c(wet_ilvm *vm, wet_rt *rt, wet_ilv recv, const char *fmt_in,
+                                wet_ilv *out) {
+    /* A struct method can arrive with its receiver as an ADDRESS to the value's cell rather than a
+     * reference to an object -- `a.ToString("c")` compiles to a managed pointer, and reading it as
+     * an object made a perfectly good TimeSpan "not a TimeSpan". */
+    if (recv.kind == ILV_ADDR) {
+        wet_ilv *pc = cell_of(&recv);
+        if (pc && (pc->kind == ILV_REF || pc->kind == ILV_I8)) recv = *pc;
+    }
+    wobj *o = obj_of(&recv);
+    if (!o || (o->kind != WOBJ_VAL && o->kind != WOBJ_BOX) || o->n < 1) {
+        if (getenv("WET_TRACE"))
+            fprintf(stderr, "[ts] recv kind=%d obj=%p o_n=%d\n", (int)recv.kind, (void *)o,
+                    o ? (int)o->n : -1);
+        fail(vm, "TimeSpan.ToString on something that is not a TimeSpan");
+        return 0;
+    }
+    /* A boxed struct is addressed one level down: the box holds a reference to the value, not the
+     * value's payload. Reading the box's slot directly printed a plausible-looking garbage
+     * TimeSpan for `string.Format("{0,14}", ts)`. */
+    if (o->kind == WOBJ_BOX && o->n > 0) {
+        wobj *inner = obj_of(&o->v[0]);
+        if (inner && inner->kind == WOBJ_VAL && inner->n > 0) o = inner;
+    }
+    int64_t ticks = as_i(&o->v[0]);
+    char fmt[32] = {0};
+    if (fmt_in) {
+        int sl = (int)strlen(fmt_in);
+        if (sl > (int)sizeof fmt - 1) sl = (int)sizeof fmt - 1;
+        memcpy(fmt, fmt_in, (size_t)sl);
+    }
+    char buf[256];
+    int bl = 0;
+    uint64_t t = ticks < 0 ? (uint64_t)(-(ticks + 1)) + 1 : (uint64_t)ticks;
+    int64_t days = (int64_t)(t / 864000000000ULL);
+    int frac = (int)(t % 10000000ULL);
+    int neg = ticks < 0;
+    if (neg) buf[bl++] = '-';
+    if (!fmt[0] || !strcmp(fmt, "c") || !strcmp(fmt, "t") || !strcmp(fmt, "T")) {
+        /* c: days only when present, joined with '.', fraction only when non-zero */
+        if (days) {
+            char d[24];
+            int k = snprintf(d, sizeof d, "%lld.", (long long)days);
+            for (int i = 0; i < k; i++) buf[bl++] = d[i];
+        }
+        ts_emit(buf, &bl, ticks, "hh:mm:ss", 0);
+        if (frac) {
+            char d[16];
+            snprintf(d, sizeof d, ".%07d", frac);
+            for (int i = 0; d[i]; i++) buf[bl++] = d[i];
+        }
+    } else if (!strcmp(fmt, "g")) {
+        if (days) {
+            char d[24];
+            int k = snprintf(d, sizeof d, "%lld:", (long long)days);
+            for (int i = 0; i < k; i++) buf[bl++] = d[i];
+        }
+        ts_emit(buf, &bl, ticks, "h:mm:ss", 0);
+        if (frac) {
+            char d[16];
+            snprintf(d, sizeof d, ".%07d", frac);
+            for (int i = 0; d[i]; i++) buf[bl++] = d[i];
+        }
+    } else if (!strcmp(fmt, "G")) {
+        if (days) {
+            char d[24];
+            int k = snprintf(d, sizeof d, "%lld:", (long long)days);
+            for (int i = 0; i < k; i++) buf[bl++] = d[i];
+        }
+        ts_emit(buf, &bl, ticks, "hh:mm:ss", 0);
+        char d[16];
+        snprintf(d, sizeof d, ".%07d", frac);
+        for (int i = 0; d[i]; i++) buf[bl++] = d[i];
+    } else {
+        ts_emit(buf, &bl, ticks, fmt, 0);      /* the sign was written above */
+    }
+    buf[bl] = 0;
+    int64_t u[256];
+    for (int i = 0; i < bl; i++) u[i] = (unsigned char)buf[i];
+    *out = mk_str(vm, rt, u, bl);
+    return 1;
+}
+
+static int i_timespan_tostring(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    char fmt[32] = {0};
+    if (n >= 2 && is_str(&a[1])) {
+        const wobj *fs = obj_of(&a[1]);
+        int sl = fs->n < (int)sizeof fmt - 1 ? fs->n : (int)sizeof fmt - 1;
+        for (int i = 0; i < sl; i++) fmt[i] = (char)(fs->v[i].i & 0x7F);
+    }
+    return i_timespan_tostring_c(vm, rt, a[0], fmt, out);
+}
+
 static int i_timespan_parse(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     (void)n;
     wobj *so = obj_of(&a[0]);
@@ -6552,6 +6755,26 @@ static int i_num_tostring_fmt2(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_
     return rc;
 }
 
+/* IFormattable.ToString(format, provider) called DIRECTLY -- `((IFormattable)x).ToString("F2",
+ * provider)` -- is the interface's own method, not the value's, so no per-type intrinsic covers it
+ * and the call fell into mscorlib's dispatch. It is the same three decisions as a format field:
+ * the value picks the formatter, the provider picks the culture. */
+static int i_iformattable_tostring(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    if (n < 3) { fail(vm, "IFormattable.ToString without a format and a provider"); return 0; }
+    char spec[24] = {0};
+    int sl = str_len(&a[1]);
+    const wobj *fs = obj_of(&a[1]);
+    if (fs && fs->kind == WOBJ_STR) {
+        if (sl > (int)sizeof spec - 1) sl = (int)sizeof spec - 1;
+        for (int i = 0; i < sl; i++) spec[i] = (char)(fs->v[i].i & 0x7F);
+    }
+    wet_culture saved = vm->cul;
+    if (provider_is_invariant(vm, &a[2])) culture_invariant(&vm->cul);
+    int rc = format_any(vm, rt, a[0], spec, out);
+    vm->cul = saved;
+    return rc;
+}
+
 static int i_num_tostring_fmt2_d(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     return i_num_tostring_fmt2(vm, rt, a, n, out, 0);
 }
@@ -7620,6 +7843,9 @@ static const wet_intrin g_intrin[] = {
     {"System.AppDomain", "nGetAppXFlags", 0, 0, i_appx_flags, 1},
     {"System.Environment", "nGetAppXFlags", 0, 0, i_appx_flags, 1},
     {"System.ParseNumbers", "IntToString", 5, 0, i_parsenumbers_inttostring, 1},
+    {"System.TimeSpan", "ToString", 0, 1, i_timespan_tostring, 1},
+    {"System.TimeSpan", "ToString", 1, 1, i_timespan_tostring, 1},
+    {"System.TimeSpan", "ToString", 2, 1, i_timespan_tostring, 1},
     {"System.TimeSpan", "Parse", 1, 1, i_timespan_parse, 1},
     {"System.TimeSpan", "Parse", 2, 1, i_timespan_parse, 1},
     {"System.DateTime", "ToString", 0, 1, i_datetime_tostring, 1},
@@ -7792,6 +8018,7 @@ static const wet_intrin g_intrin[] = {
     {"System.Single", "Parse", 2, 0, i_flt_parse, 1},
     {"System.Int64", "ToString", 1, 1, i_num_tostring_fmt, 1},
     {"System.Double", "ToString", 1, 1, i_num_tostring_fmt, 1},
+    {"System.IFormattable", "ToString", 2, 1, i_iformattable_tostring, 1},
     {"System.Double", "ToString", 2, 1, i_num_tostring_fmt2_d, 1},
     {"System.Single", "ToString", 2, 1, i_num_tostring_fmt2_f, 1},
     {"System.Int32", "ToString", 2, 1, i_num_tostring_fmt2_d, 1},

@@ -2149,3 +2149,38 @@ two cannot drift.
 
 Measured: corpus **42 programs: 41 same, 0 differ, 0 refused, 1 excluded**; probes **98/98**; all
 nine unit suites 0 failed.
+
+## The value's type picks the formatter, and two of TimeSpan's names lie
+
+`IFormattable.ToString(format, provider)` called **directly** -- `((IFormattable)x).ToString("F2",
+provider)` -- is the interface's own method, so no per-type intrinsic covers it and the call fell
+into mscorlib's dispatch. It is the same three decisions as a format field, and it now goes through
+the same function: the value picks the formatter, the provider picks the culture.
+
+Which formatter runs is decided by the value's **type name**, not by the shape of the cell it
+happens to live in. Two bugs came from guessing: a boxed `Boolean` is an I4 cell, so `true` went
+through the integer formatter; and a boxed `Int32` may carry no primitive marker at all, so a boxed
+`42` fell out of the numeric path entirely. And **no specifier is not the general format** -- it is
+the value's own `ToString()`, which must go through the type, not through the formatter.
+
+TimeSpan's constant formats were measured, and two of them are not what the names suggest:
+
+- `"c"` (and the default, and `"t"`/`"T"`) is `[-][d.]hh:mm:ss[.fffffff]`: the fraction is written
+  only when it is non-zero, but it is ALWAYS seven digits when it is (`00:00:00.5000000`), and the
+  days join with a dot.
+- `"g"` leaves the hours **unpadded** and joins the days with a **colon**: `1:2:03:04`.
+- `"G"` joins the days with a colon AND always writes the fraction: `1:02:03:04.0000000`.
+- Custom patterns (`"hh"`, `"dd"`, `"mm\:ss"`) read the components, not the total.
+
+Two smaller ones, both about receivers and nulls:
+
+- A struct method can arrive with its receiver as an **address to the value's cell** rather than a
+  reference to an object; reading it as an object made a perfectly good TimeSpan "not a TimeSpan".
+- A **boxed struct is addressed one level down**, so the box's slot is not the payload: reading it
+  directly printed a plausible-looking garbage TimeSpan for `string.Format("{0,14}", ts)`.
+- A **null argument contributes nothing** to a format string. The CLR does not call `ToString` on
+  it, so `"{0}|"` with null is `|`; and a null reaches the runtime as a zero cell with no object
+  behind it (a boxed zero always has one), which is what distinguishes it from an argument of 0.
+
+Measured: corpus **43 programs: 42 same, 0 differ, 0 refused, 1 excluded**; probes **98/98**; all
+nine unit suites 0 failed.
