@@ -3082,3 +3082,7 @@ The element type is the parameter's own type without its brackets (`object[]` â†
 is now what every part of a params-form concat uses. `hosted/progs/concatnull.cs` holds both forms
 plus `"" + 0` (still "0"), `"" + 0.0` ("0"), nullable null and nullable 7, and
 `string.Concat(null, null) == ""`.
+
+| after typing params-form concat | 314 | 38 | 193 |
+
+`gtest-509` was the program that moved: it printed its nulls as "0" through `Concat(object[])`.
