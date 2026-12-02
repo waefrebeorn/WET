@@ -15484,10 +15484,27 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                 uint32_t p = (uint32_t)body.code_off + next - in.nswitch * 4;
                 if (sel >= 0 && (uint32_t)sel < in.nswitch) {
                     uint32_t q = p + (uint32_t)sel * 4;
+                    if (q > vm->len || (uint64_t)q + 4 > vm->len) {
+                        char wsw[192];
+                        snprintf(wsw, sizeof wsw,
+                                 "switch table entry lies outside the image (sel=%lld n=%u base=%u "
+                                 "table=%u len=%u code_off=%u)",
+                                 (long long)sel, in.nswitch, base, q, (unsigned)vm->len,
+                                 (unsigned)body.code_off);
+                        fail(vm, wsw);
+                        ok = 0;
+                        break;
+                    }
                     uint32_t d = (uint32_t)vm->buf[q] | ((uint32_t)vm->buf[q + 1] << 8) |
                                  ((uint32_t)vm->buf[q + 2] << 16) | ((uint32_t)vm->buf[q + 3] << 24);
                     pc = base + (uint32_t)(int32_t)d;
+                    if (trace_on())
+                        fprintf(stderr, "[switch] sel=%lld n=%u base=il_%04X -> il_%04X size=%u\n",
+                                (long long)sel, in.nswitch, base, pc, (unsigned)body.code_size);
                 } else {
+                    if (trace_on())
+                        fprintf(stderr, "[switch] sel=%lld n=%u OUT OF RANGE -> il_%04X size=%u\n",
+                                (long long)sel, in.nswitch, base, (unsigned)body.code_size);
                     pc = base;
                 }
                 continue;

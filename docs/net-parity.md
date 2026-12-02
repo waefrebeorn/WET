@@ -3293,3 +3293,22 @@ The nineteen that still differ, measured and NOT asserted fixed:
   `null`), `gtest-150`, `gtest-261`, `gtest-285`, `gtest-439`, `gtest-605`, `test-30`, `test-437`,
   `test-621`, `test-775`, `test-826`, `test-anon-53`, `gtest-anontype-11` (an anonymous type's
   `GetHashCode`).
+
+## A switch table can be longer than 255 bytes
+
+`switch (b)` over a `byte` with cases 0..255 is one instruction 1029 bytes long: the opcode, the
+four-byte count, then 256 four-byte deltas. `wet_cil_ins.size` was a `uint8_t`, so the decoded size
+wrapped to 5, and two things followed from it: the next instruction was read from the middle of the
+jump table, and the table was then looked for 1024 bytes too early (`next - nswitch*4`). The early
+address underflowed, the four-byte read landed outside the image, and the run ended with NO OUTPUT
+AT ALL and a zero exit code -- `test-49` printed nothing where the CLR prints "Batch 2", and the gate
+saw the next program's section marker arrive in its place.
+
+The size is `uint32_t` now, which is what an instruction's length is. A switch-table read is also
+bounds-checked and refuses with the offset, the table entry's index and the count, so the failure
+mode is a refusal instead of a wild read.
+
+`hosted/progs/bigswitch.cs` holds a 256-case switch over a byte, a small one, and a loop that checks
+all 256 answers.
+
+Measured: `test-49` prints `Batch 2 / value: 1 / ...` byte-identically to the CLR.

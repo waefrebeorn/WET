@@ -160,7 +160,7 @@ int wet_cil_decode(const uint8_t *buf, size_t len, const wet_cil_body *body, uin
     }
     if (bad) return 0;
 
-    tmp.size = (uint8_t)(p - (body->code_off + offset));
+    tmp.size = (uint32_t)(p - (body->code_off + offset));
     if (body->code_off + offset + tmp.size > end) return 0;
     if (kind == WET_CIL_BR || kind == WET_CIL_SHORTBR) {
         int64_t t = (int64_t)(offset + tmp.size) + tmp.imm;

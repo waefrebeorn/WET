@@ -31,7 +31,7 @@ typedef enum {
 
 typedef struct {
     uint32_t offset;      /* offset within the code stream                        */
-    uint8_t  size;        /* bytes this instruction occupies                      */
+    uint32_t size;        /* bytes this instruction occupies                      */
     uint8_t  prefix;      /* 0, or 0xFE for the two-byte map                      */
     uint8_t  op;          /* the opcode byte                                      */
     uint8_t  kind;        /* wet_cil_kind                                         */
