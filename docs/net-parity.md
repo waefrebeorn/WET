@@ -3019,3 +3019,23 @@ in flight this refuses and says exactly that. One instantiation in flight stays 
 in a generic method, `typeof(t)` in `G<D>`: `System.Int32/Int32`, `D/D`, `G`1[System.Int32]`).
 
 Measured after the slice: **same=310, differ=42, refused=193** of 545 (was 309/44/192).
+
+## `!T` belongs to the type, `!!T` to the method — and the type frame now says which type it is
+
+The refusal added for gtest-203 is gone; the answer is exact. Two facts were missing and both are
+now recorded rather than guessed:
+
+- Each `targ` frame carries its OWNER (the TypeDef row it instantiates). When a call site writes
+  its type argument as `!X` — a method of `C<X,Y>` called with C's own parameters, from inside a
+  nested `Q<A,B>` — the parameter must be resolved against the frame that instantiates C, not
+  against the frame on top, which is Q's. Resolving against the top printed float (Q's A) where
+  the CLR prints int (C's X).
+- `!T` reads the TYPE frame and `!!T` the METHOD frame. Reading the type frame for both made
+  `typeof(A)` in `bar<A,B>` answer Int32 (C's argument) instead of Single (the method's own).
+
+Measured: gtest-203 is byte-identical (`Int32 String Single String`). `hosted/progs/generictypes.cs`
+holds the nested case plus `typeof(T)` in a generic method.
+
+Still open and recorded: a CLOSED nested instantiation `C<int,string>.Q<string,byte>` names four
+arguments (the enclosing type's included) and arrives with a VAR encoding `ldtoken` does not
+resolve there, so `typeof` on it refuses.

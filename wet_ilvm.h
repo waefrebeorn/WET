@@ -130,7 +130,17 @@ typedef struct {
     /* A call on a generic TYPE's instantiation (`Dictionary<int,string>::Add`): the type's
      * ARGUMENTS, which is what `!0` means inside a method that declares none of its own. Kept
      * apart from gbind because `!0` and `!!0` are different parameters and must not alias. */
-    struct { uint32_t t[4]; int8_t img[4]; int n; } targ[WET_ILVM_GENSTACK];
+    struct {
+        uint32_t t[4];
+        int8_t img[4];
+        int n;
+        /* WHICH type this frame instantiates. `!0` is relative to the type a method is declared
+         * in, and a nested `Q<A,B>` inside `C<X,Y>` pushes its own frame: without the owner,
+         * resolving `!T` in C's method picked the nested type's arguments (measured on
+         * gtest-203: float where the CLR answers int). */
+        uint32_t owner;
+        int8_t owner_img;
+    } targ[WET_ILVM_GENSTACK];
     int ntarg;
     int resolving_mspec; /* set while a MethodSpec's own MemberRef is being resolved */
     int no_chain_walk;   /* set while asking whether a type DECLARES a method: a body inherited

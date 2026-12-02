@@ -12799,16 +12799,41 @@ static int parse_geninst(wet_ilvm *vm, const uint8_t *b, size_t n, uint32_t *out
 
 /* Returns 1 when a binding was pushed, so the caller pops exactly what it pushed: a call
  * with no instantiation must not decrement someone else's binding. */
-static int targ_push(wet_ilvm *vm, const uint32_t *t, const int8_t *img, int n) {
+/* `!T` is relative to the type a method is DECLARED in. When the call site writes the argument
+ * as `!X` (a method of C<X,Y> called with C's own parameters), it must be resolved against the
+ * frame that instantiates C -- not against whatever frame is on top, which for a call made from a
+ * nested `Q<A,B>` is Q's. The owner travels with each frame so that question can be asked. */
+static int targ_push_owned(wet_ilvm *vm, const uint32_t *t, const int8_t *img, int n,
+                           uint32_t owner, int owner_img) {
     if (!vm || n <= 0 || vm->ntarg >= WET_ILVM_GENSTACK) return 0;
+    uint32_t res[4];
+    int8_t rimg[4];
+    for (int i = 0; i < n && i < 4; i++) {
+        res[i] = t[i];
+        rimg[i] = img[i];
+        if ((t[i] >> 24) == 0xF0u) {                 /* ELEMENT_TYPE_VAR, decoded as 0xF0|<idx> */
+            uint32_t vi = t[i] & 0xFFFFFFu;
+            for (int f = vm->ntarg - 1; f >= 0; f--) {
+                if (!owner || vm->targ[f].owner != owner) continue;
+                if ((int)vi < vm->targ[f].n) {
+                    res[i] = vm->targ[f].t[vi];
+                    rimg[i] = vm->targ[f].img[vi];
+                }
+                break;
+            }
+        }
+    }
     vm->targ[vm->ntarg].n = n;
     for (int i = 0; i < n && i < 4; i++) {
-        vm->targ[vm->ntarg].t[i] = t[i];
-        vm->targ[vm->ntarg].img[i] = img[i];
+        vm->targ[vm->ntarg].t[i] = res[i];
+        vm->targ[vm->ntarg].img[i] = rimg[i];
     }
+    vm->targ[vm->ntarg].owner = owner;
+    vm->targ[vm->ntarg].owner_img = (int8_t)owner_img;
     vm->ntarg++;
     return 1;
 }
+
 
 static void targ_pop(wet_ilvm *vm) {
     if (vm && vm->ntarg > 0) vm->ntarg--;
@@ -14451,7 +14476,7 @@ static int do_call(wet_ilvm *vm, frame *f, uint32_t token, wet_ilv *out) {
     }
     int pushed = gen_push(vm, c.mv, c.mimg, c.nmv); /* a MethodSpec call binds the callee's !!T's */
     int tpushed = 0;
-    if (c.nta > 0) tpushed = targ_push(vm, c.ta, c.taimg, c.nta);
+    if (c.nta > 0) tpushed = targ_push_owned(vm, c.ta, c.taimg, c.nta, c.owner, c.img);
     else if (np > 0) {
         /* The call site names no instantiation (`grouped.GetEnumerator()` -- an interface
          * receiver), so the witness is the receiver itself: an object built from a TypeSpec
@@ -14459,7 +14484,7 @@ static int do_call(wet_ilvm *vm, frame *f, uint32_t token, wet_ilv *out) {
         uint32_t ot[4];
         int8_t oi[4];
         int on = objgen_of(obj_of(argv), ot, oi);
-        if (on > 0) tpushed = targ_push(vm, ot, oi, on);
+        if (on > 0) tpushed = targ_push_owned(vm, ot, oi, on, c.owner, c.img);
     }
     int rr = run_in_image(vm, dimg, row, argv, np, &rv);
     if (tpushed) targ_pop(vm);
@@ -15648,7 +15673,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                         wet_ilv crv;
                         memset(&crv, 0, sizeof crv);
                         int pushed = gen_push(vm, c.mv, c.mimg, c.nmv);
-                        int tpushed2 = cnta ? targ_push(vm, cta, ctaimg, cnta) : 0;
+                        int tpushed2 = cnta ? targ_push_owned(vm, cta, ctaimg, cnta, c.owner, c.img) : 0;
                         /* A type whose formatting THIS runtime owns must not run mscorlib's IL:
                          * Guid.ToString's body builds a 36-character array through internal
                          * helpers this interpreter does not model, and the answer was 35 NULs.
@@ -16361,7 +16386,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                 memset(&rv, 0, sizeof rv);
                 int pushed = gen_push(vm, c.mv, c.mimg, c.nmv);
                 int tpushed = 0;
-                if (c.nta > 0) tpushed = targ_push(vm, c.ta, c.taimg, c.nta);
+                if (c.nta > 0) tpushed = targ_push_owned(vm, c.ta, c.taimg, c.nta, c.owner, c.img);
                 else {
                     /* `IW w = new W<int>(); w.Who()` -- the call site names an INTERFACE, so it
                      * carries no instantiation and `typeof(T)` inside the body had nothing to
@@ -16369,7 +16394,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                     uint32_t ot[4];
                     int8_t oi[4];
                     int on = objgen_of(o, ot, oi);
-                    if (on > 0) tpushed = targ_push(vm, ot, oi, on);
+                    if (on > 0) tpushed = targ_push_owned(vm, ot, oi, on, c.owner, c.img);
                 }
                 int rr = run_in_image(vm, timg, target, argv, np + 1, &rv);
                 if (tpushed) targ_pop(vm);
@@ -16590,7 +16615,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                 /* The constructor runs under the SAME bindings a call would carry: the arguments
                  * of `new Dictionary<int,string>()` are what `!0` means inside its own IL. */
                 int npushed = gen_push(vm, c.mv, c.mimg, c.nmv);
-                int tps = targ_push(vm, c.ta, c.taimg, c.nta);
+                int tps = targ_push_owned(vm, c.ta, c.taimg, c.nta, c.owner, c.img);
                 int rr = run_in_image(vm, cimg, ctor, argv, np + 1, &rv);
                 if (tps) targ_pop(vm);
                 if (npushed) gen_pop(vm);
@@ -17776,22 +17801,27 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                              * type-binding stack's top is NOT necessarily the running method's
                              * declaring type -- and nothing here records which one it is. Naming
                              * the wrong argument is the forbidden failure, so this refuses. */
-                            if (!mvar2 && vm->ngbind > 1) {
-                                fail(vm, "ldtoken of !T inside a nested generic type: more than one "
-                                         "type instantiation is in flight and this runtime does not "
-                                         "record which one the method belongs to");
-                                ok = 0;
-                                break;
-                            }
-                            if (vm->ntarg > 0 && (int)idx2 < vm->targ[vm->ntarg - 1].n) {
+                            /* `!T` (VAR) means the TYPE's argument -- the targ frame, whose owner
+                             * is now tracked. `!!T` (MVAR) means the METHOD's own -- the gbind
+                             * frame. Reading targ for both answered Int32 for a `!!0` bound to
+                             * float (measured on gtest-203). */
+                            int meth_ok2 = vm->ntarg > 0 && (int)idx2 < vm->targ[vm->ntarg - 1].n;
+                            int near_ok2 = vm->ngbind > 0 && (int)idx2 < vm->gbind[vm->ngbind - 1].n;
+                            if (mvar2 && near_ok2) {
+                                tk2 = vm->gbind[vm->ngbind - 1].t[idx2];
+                                okbind = 1;
+                            } else if (!mvar2 && meth_ok2) {
                                 tk2 = vm->targ[vm->ntarg - 1].t[idx2];
                                 bimg2 = vm->targ[vm->ntarg - 1].img[idx2];
                                 okbind = 1;
-                            } else if (vm->ngbind > 0 && (int)idx2 < vm->gbind[vm->ngbind - 1].n) {
+                            } else if (meth_ok2) {
+                                tk2 = vm->targ[vm->ntarg - 1].t[idx2];
+                                bimg2 = vm->targ[vm->ntarg - 1].img[idx2];
+                                okbind = 1;
+                            } else if (near_ok2) {
                                 tk2 = vm->gbind[vm->ngbind - 1].t[idx2];
                                 okbind = 1;
                             }
-                            (void)mvar2;
                             if (!okbind) {
                                 /* The real obstacle, named: a MethodSpec call binds its !!T's, but
                                  * a method reached through a generic TYPE's instantiation
