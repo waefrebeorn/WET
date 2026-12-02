@@ -1267,16 +1267,32 @@ static int i_str_concat_n(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *
      * array, so the sources are its elements rather than the arguments. */
     wet_ilv *src = a;
     int ns = n;
+    int arr_form = 0;
     if (n == 1 && a[0].kind == ILV_REF) {
         wobj *arr = obj_of(&a[0]);
-        if (arr && arr->kind == WOBJ_ARR) { src = arr->v; ns = arr->n; }
+        if (arr && arr->kind == WOBJ_ARR) { src = arr->v; ns = arr->n; arr_form = 1; }
+    }
+    /* A params-array call names ONE parameter (`object[]`), so indexing cparam by element read
+     * past its end and every element lost its declared type: `" [" + <null object> + "]"` printed
+     * "0" through Concat(object[]) while the same null through Concat(string, object) printed "".
+     * The ELEMENT type is the parameter's type without its brackets. */
+    char elem_pt[64];
+    elem_pt[0] = 0;
+    if (arr_form && vm->ncparam >= 1) {
+        const char *p0 = vm->cparam[0];
+        size_t l0 = strlen(p0);
+        if (l0 > 2 && p0[l0 - 1] == ']' && p0[l0 - 2] == '[' && l0 - 2 < sizeof elem_pt) {
+            memcpy(elem_pt, p0, l0 - 2);
+            elem_pt[l0 - 2] = 0;
+        }
     }
     if (ns > 64) { fail(vm, "String.Concat with more than 64 parts"); return 0; }
     wobj *parts[64];
     int np = 0;
     for (int k = 0; k < ns; k++) {
         wobj *p = NULL;
-        const char *pt9 = (k < vm->ncparam && vm->cparam[k][0]) ? vm->cparam[k] : "";
+        const char *pt9 = arr_form ? elem_pt
+                                   : ((k < vm->ncparam && vm->cparam[k][0]) ? vm->cparam[k] : "");
         int pr = concat_part(vm, rt, src[k], pt9, &p);
         if (pr != 1) return pr;
         parts[np++] = p;

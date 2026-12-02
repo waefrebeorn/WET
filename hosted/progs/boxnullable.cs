@@ -17,9 +17,7 @@ class P {
     Console.WriteLine(o + " " + (o is int) + " " + o.GetType().Name);
     int? none = null;
     object n = none;
-    /* The bracketed text is left out: `"" + <null>` needs the call site's declared parameter
-     * type, which is not recorded for every String.Concat call (docs/net-parity.md). */
-    Console.WriteLine((n == null).ToString());
+    Console.WriteLine((n == null) + " [" + n + "]");
     S tmp = new S();
     tmp.n = 3;
     S? s = tmp;

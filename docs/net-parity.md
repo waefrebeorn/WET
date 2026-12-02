@@ -3069,3 +3069,16 @@ recorded reliably.
 
 
 | after the nullable box's type | 313 | 39 | 193 |
+
+## The params form names ONE parameter, so the element type comes from it
+
+`" [" + <null object> + "]"` printed "0" while `"[" + <null object> + "]"` printed "" — the same
+null, two answers. The difference is which overload the compiler chose: `Concat(object[])`, the
+params form, arrives as ONE argument that is an array, and the concat loop indexed `cparam` by
+ELEMENT (`cparam[1]`, `cparam[2]`…), reading past the end of a one-parameter signature. Every
+element lost its declared type, fell to "the value's kind decides", and a zero became the integer 0.
+
+The element type is the parameter's own type without its brackets (`object[]` → `object`), and that
+is now what every part of a params-form concat uses. `hosted/progs/concatnull.cs` holds both forms
+plus `"" + 0` (still "0"), `"" + 0.0` ("0"), nullable null and nullable 7, and
+`string.Concat(null, null) == ""`.
