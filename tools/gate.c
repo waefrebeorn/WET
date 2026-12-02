@@ -504,6 +504,23 @@ static int gate_programs(int keep) {
                 if (solo_out) { strip_cr(solo_out); ours = solo_out; }
             }
         }
+        /* A WATCHDOG FIRING IS NOT A RESULT. Under a full batch a program that finishes in a
+         * second on its own was reported "still running after 30000 ms" -- four in one run,
+         * three of them correct when run alone, and the totals moved with the machine's load.
+         * Re-run such a one alone before believing it. */
+        if (ours && strstr(ours, "TIMEOUT:")) {
+            char nrun3[MAXNAME], cmd3[MAXLINE * 2];
+            nat(nrun3, sizeof nrun3, progs);
+            snprintf(cmd3, sizeof cmd3, "\"%s\" \"%s\"", nrun3, nexe2);
+            if (getenv("WET_GATE_VERBOSE")) fprintf(stderr, "[solo-timeout] %s\n", cmd3);
+            char *solo3 = NULL;
+            run_capture(cmd3, &solo3);
+            if (solo3) {
+                strip_cr(solo3);
+                if (!strstr(solo3, "TIMEOUT:")) { free(ours); ours = solo3; }
+                else free(solo3);
+            }
+        }
         if (!ours) {
             note_add(clrfail, &nclrfail, name, "the interpreter run reported no section for it");
             continue;

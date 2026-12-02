@@ -3039,3 +3039,11 @@ holds the nested case plus `typeof(T)` in a generic method.
 Still open and recorded: a CLOSED nested instantiation `C<int,string>.Q<string,byte>` names four
 arguments (the enclosing type's included) and arrives with a VAR encoding `ldtoken` does not
 resolve there, so `typeof` on it refuses.
+
+## A watchdog firing is not a result
+
+Four programs in one batch run were reported "still running after 30000 ms" and three of them were
+byte-identical to the CLR when run alone. The totals moved with the machine's load, not with the
+interpreter. The gate now re-runs such a program alone and uses that answer; it fired seven times
+in one 545-program run and changed the totals by four programs. Measured after the fix:
+**same=312, differ=39, refused=194** of 545.
