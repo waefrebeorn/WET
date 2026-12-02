@@ -2944,3 +2944,30 @@ before. `gtest-021` prints an `X` where the CLR prints NULL (the element of `new
 its arguments spelled, which `type_name_of_token` still does not do for a TypeSpec. Three programs
 now loop instead of refusing (`gtest-636`, `gtest-anontype-02`, `gtest-anontype-07`) — they get
 further than they did, and what they reach does not terminate.
+
+## `box !T` for a class is the identity, and that is a fact about the BINDING
+
+`t[0] == null` on a `T[]` answered False for every class instantiation, and printing the element
+printed the type's own ToString where the CLR prints nothing. One cause: the box path substituted a
+binding only when it was a primitive (`0xFF`), so `box !T` with T bound to a program-declared class
+wrapped the null in a REAL object. A box is needed exactly when the bound type is a value type, and
+the metadata says which — `rt->isval` for a TypeDef/TypeRef binding, the element type for a
+primitive one.
+
+The same slice had a second half: `initobj !T` written as a TypeSpec whose blob is `13 00` (VAR 0)
+also went unsubstituted, so `default(T)` left an ILV_I4 zero in the destination. Zero-ness is not
+null-ness: `"" + o` printed "0". `String.Concat` now reads the DECLARED parameter type — `Concat
+(string, object)` with a zero and no object is empty, `Concat (string, int)` with a zero is "0" —
+which is the only thing that tells the two apart, since `ldnull` pushes a zero too.
+
+`hosted/progs/genericnull.cs` holds it: class null True/True, after-put False/"X()", string null
+True/True, int 0. Byte-identical to the CLR.
+
+## What must NOT be normalised
+
+Making every zero stored into a reference array into a null reference "fixed" the first of those and
+broke `Queue<int>`: `newarr !T` cannot name its element kind (the token is a TypeSpec), so such an
+array is marked ILV_REF and stores whatever it is given. That is correct — `Queue<int>`'s backing
+array holds ILV_I4 values, and `Dequeue()` of the element 0 printed nothing once zeros were
+nullified. An array marked ILV_REF because the ELEMENT KIND IS UNKNOWN is not an array of
+references; the fix belongs in the box and in `initobj`, not in the store.

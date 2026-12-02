@@ -1233,10 +1233,17 @@ static int i_str_format(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *ou
  * primitive contributes its ToString, through the same intrinsic every other ToString uses, so
  * "a" + 1 and (1).ToString() cannot drift apart; null contributes nothing, as the CLR's
  * Concat treats null. */
-static int concat_part(wet_ilvm *vm, wet_rt *rt, wet_ilv v, wobj **out) {
+static int concat_part(wet_ilvm *vm, wet_rt *rt, wet_ilv v, const char *pt, wobj **out) {
     *out = NULL;
     if (is_str(&v)) { *out = obj_of(&v); return 1; }
     if (v.kind == ILV_REF && !obj_of(&v)) return 1;          /* null */
+    /* A null REFERENCE arrives as `ldnull`, which pushes a zero -- not an ILV_REF with a null
+     * pointer. The DECLARED parameter type is what separates `"" + null` (empty) from `"" + 0`
+     * ("0"): the first compiles to Concat(string, object), the second to Concat(string, int).
+     * Printing "0" for a null object was visible on every `"[" + maybeNull + "]"`. */
+    if (!obj_of(&v) && pt && pt[0] &&
+        (strstr(pt, "object") || strstr(pt, "class ") || !strcmp(pt, "string") || !strcmp(pt, "pstring")))
+        return 1;
     wet_ilv tv;
     memset(&tv, 0, sizeof tv);
     int r = 0;
@@ -1269,7 +1276,8 @@ static int i_str_concat_n(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *
     int np = 0;
     for (int k = 0; k < ns; k++) {
         wobj *p = NULL;
-        int pr = concat_part(vm, rt, src[k], &p);
+        const char *pt9 = (k < vm->ncparam && vm->cparam[k][0]) ? vm->cparam[k] : "";
+        int pr = concat_part(vm, rt, src[k], pt9, &p);
         if (pr != 1) return pr;
         parts[np++] = p;
     }
@@ -17340,10 +17348,19 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                              * way the rest of the interpreter expects. */
                             size_t ov2 = 1;
                             uint32_t vi = 0;
-                            int fr = vm->ntarg - 1;
-                            if (rd_cu(tbx, tbnx, &ov2, &vi) && vi < (uint32_t)vm->targ[fr].n &&
-                                (vm->targ[fr].t[vi] >> 24) == 0xFFu)
-                                tx = vm->targ[fr].t[vi];
+                            /* ANY binding, not only a primitive one: `box !T` where T is a
+                             * program-declared CLASS is identity too, and taking only 0xFF
+                             * bindings meant `t[0] == null` on a `T[]` boxed the null into a real
+                             * object -- every such comparison answered False, and printing the
+                             * element printed the type's ToString where the CLR prints nothing. */
+                            if (rd_cu(tbx, tbnx, &ov2, &vi)) {
+                                for (int fq = vm->ntarg - 1; fq >= 0; fq--) {
+                                    if (vi < (uint32_t)vm->targ[fq].n && vm->targ[fq].t[vi]) {
+                                        tx = vm->targ[fq].t[vi];
+                                        break;
+                                    }
+                                }
+                            }
                         }
                         if (getenv("WET_TRACE"))
                             fprintf(stderr, "[box] spec row=%u blob0=0x%02X tx=0x%08X ntarg=%d n0=%d\n",
@@ -17352,6 +17369,18 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                         if ((tx >> 24) == 0xFFu) {
                             uint8_t pe = (uint8_t)(tx & 0xFF);
                             if (pe == 0x0E || pe == 0x1C || pe == 0x14 || pe == 0x1D) {
+                                f.st[f.sp++] = v;                     /* a reference: no box */
+                                break;
+                            }
+                        } else if ((tx >> 24) == 0x02u || (tx >> 24) == 0x01u) {
+                            /* A binding that names a TYPE: the metadata says whether boxing is
+                             * the identity here, not the shape of the token. */
+                            uint32_t tr9 = (tx >> 24) == 0x02u ? (tx & 0xFFFFFFu) : 0;
+                            int ti9 = (int)vm->cur;
+                            if ((tx >> 24) == 0x01u) type_row_any(vm, tx, &tr9, &ti9);
+                            wet_rt *tr9rt = rt_for(vm, ti9);
+                            if (tr9 && tr9rt && tr9 <= (uint32_t)tr9rt->ntypes &&
+                                !tr9rt->isval[tr9]) {
                                 f.st[f.sp++] = v;                     /* a reference: no box */
                                 break;
                             }
@@ -17633,6 +17662,12 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                 if (arr->ek == ILV_R8) { v.kind = ILV_R8; v.d = as_d(&v); v.i = 0; }
                 else if (arr->ek == ILV_I8) { v.kind = ILV_I8; v.i = as_i(&v); v.d = 0; }
                 else if (arr->ek == ILV_I4) { v.kind = ILV_I4; v.i = i4(as_i(&v)); v.d = 0; }
+                /* NOTHING IS NORMALISED HERE. `newarr !T` cannot name the element's kind (the
+                 * token is a TypeSpec), so such an array is marked ILV_REF and stores whatever it
+                 * is given -- which is exactly right: `Queue<int>`'s backing array holds ILV_I4
+                 * values, and boxing them on the way in would be a different model. A zero-valued
+                 * I4 written here must stay an I4: turning it into a null reference made
+                 * `Queue<int>.Dequeue()` answer null for the element 0 and print nothing. */
                 arr->v[idx] = v;
                 break;
             }
@@ -17922,6 +17957,49 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                         t = t3;
                         timg2 = i3;
                         got2 = 1;
+                    }
+                }
+                if (!got2 && (in.token >> 24) == 0x1B && vm->ntarg > 0) {
+                    /* `initobj !T` written as a TYPESPEC whose blob is just `13 00` (VAR 0) --
+                     * which is how `t[i] = default(T)` inside a generic type is emitted. The
+                     * open_type resolver answers 0 for a variable (it is not a type), so the
+                     * destination got an ILV_I4 zero and every `T[]` element read as 0 rather
+                     * than null: `Console.WriteLine(o)` on it printed "0". */
+                    const uint8_t *tb5 = NULL;
+                    size_t tn5 = 0;
+                    if (wet_netmeta_typespec_blob(vm->buf, vm->len, in.token & 0xFFFFFFu, &tb5, &tn5) &&
+                        tn5 > 0 && (tb5[0] == 0x13 || tb5[0] == 0x1E)) {
+                        size_t ov5 = 1;
+                        uint32_t vi5 = 0;
+                        if (rd_cu(tb5, tn5, &ov5, &vi5)) {
+                            for (int fq5 = vm->ntarg - 1; fq5 >= 0 && !got2; fq5--) {
+                                if (vi5 < (uint32_t)vm->targ[fq5].n && vm->targ[fq5].t[vi5]) {
+                                    uint32_t tk5 = vm->targ[fq5].t[vi5];
+                                    if ((tk5 >> 24) == 0x01 || (tk5 >> 24) == 0x02) {
+                                        t = tk5; timg2 = (int)vm->cur; got2 = 1;
+                                    } else if ((tk5 >> 24) == 0xFF) {
+                                        *cell = (wet_ilv){ILV_I4, 0, 0};
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if (!got2 && ((in.token >> 24) == 0x13 || (in.token >> 24) == 0x1E)) {
+                    /* `initobj !T` -- `default(T)` inside a generic type. The token names the
+                     * VARIABLE, and only the binding says whether the default is null or a zeroed
+                     * struct. Without this the slot received an ILV_I4 zero, so `t[i] = default(T)`
+                     * over a `T[]` left every element reading as non-null: `new Foo<X>(2)` printed
+                     * an X instance where the CLR prints NULL. */
+                    uint32_t vi4 = in.token & 0x00FFFFFFu;
+                    for (int fr4 = 0; fr4 < vm->ntarg && !got2; fr4++) {
+                        if (vi4 >= (uint32_t)vm->targ[fr4].n) continue;
+                        uint32_t tk4 = vm->targ[fr4].t[vi4];
+                        uint32_t tb4 = (tk4 >> 24) & 0xFF;
+                        if (tb4 == 0x01 || tb4 == 0x02) {
+                            t = tk4; timg2 = (int)vm->cur; got2 = 1;
+                        }
                     }
                 }
                 if (got2 && t >= 1) {
