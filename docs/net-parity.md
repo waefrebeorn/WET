@@ -2755,3 +2755,56 @@ re-run alone, so a hang costs one program instead of a hole in the measurement.
 
 `hosted/progs` stays at **56 programs: 55 same, 0 differ, 0 refused, 1 excluded**; probes **98/98**;
 nine unit suites 0 failed.
+
+## A corpus is only as big as the number you did not cap
+
+The Mono corpus grew from 170 programs to **545** — all 2742 `*.cs` in `mcs/tests` were fetched, and
+the CLR itself decided which ones count (compiles, runs twice identically, non-empty, ≤60 lines, no
+machine-dependent text). Two traps sat between "downloaded" and "measured", and neither one failed
+loudly:
+
+* **`curl` is a native binary here.** `-o /c/Users/.../x.cs` is not a path it can write, so the
+  first fetch wrote nothing and still exited **0** — the script then printed `now: 991`, the same
+  number it started with. Fixed by running inside the destination with bare file names.
+* **The gate capped its directory listing at 512.** 545 files in, `programs=512` measured, and the
+  summary said nothing. A silent cap is worse than a slow run: it reports a number that looks like
+  an answer.
+
+    before this slice: 545 programs, 220 identical, 41 differ, 284 refused
+    after:             545 programs, 257 identical, 44 differ, 244 refused, 0 lost
+
+## `ldvirtftn`: the value is the token, the DISPATCH is the promise
+
+`new G(b.F)` on a *virtual* method compiles to `ldvirtftn` (FE 07). This runtime refused the opcode
+outright. Pushing the token, as `ldftn` does, is the easy half — and it is where a reader gets it
+wrong:
+
+```
+class B { public virtual string F() { return "B"; } }
+class D : B { public override string F() { return "D"; } }
+
+B b = new D();  G g = new G(b.F);  Console.WriteLine(g());
+CLR: D          naive token push: B        <- a silent wrong value
+```
+
+A delegate carries (target, MethodDef row). The row names the *slot*, not the implementation, so
+`delegate_virtual_row` walks the target's runtime type upward for a method with the same name, the
+same **signature blob**, and `MethodAttributes.NewSlot` **clear** — an override reuses the slot, and
+a `new` method with the same signature is a different slot. Only virtual methods are looked up at
+all: `ldftn` already named the exact method, and looking it up again would be a different question.
+
+The same probe found the second half of the pair: `new G(...)` refused with *".ctor has no body"*
+when `G` was **declared in the program** (`delegate string G();`) while working for `Func<int,int>`.
+The delegate construction path was gated on `!c.owner` — "the ctor is external" — which is true of a
+framework delegate and false of a program's own. The question is not where the constructor lives but
+**what the type is**: `type_is_delegate` walks the base chain to `System.MulticastDelegate`, and a
+delegate's `.ctor(object, native int)` is supplied by the runtime with no IL to run.
+
+## `Environment.WinRTSupported` is a platform fact, not a computation
+
+`InternalCall`, and the answer decides which path mscorlib's own IL takes through `Console`'s
+initialization. On Windows the CLR says true; this host is Windows; saying false would be describing
+a different machine. Stated once, in one function, with the reason.
+
+Measured: `hosted/progs` **59 programs — 58 same, 0 differ, 0 refused, 1 excluded** (`async.cs`,
+excluded by name); probes **98/98**; nine unit suites **0 failed**.

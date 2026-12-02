@@ -1319,6 +1319,42 @@ int wet_netmeta_entry_point(const uint8_t *buf, size_t len, char *type_full, siz
  * carries its arity (`List`1`). wet_netmeta_token_name answers the metadata's own view, where a
  * nested type's namespace is empty and its enclosing type is not part of the name; the two agree
  * for every top-level type and differ exactly where a program prints a nested type. */
+/* One TypeDef row, and one MethodDef row, by number. A caller that holds a ROW (a delegate carries
+ * the MethodDef it was built from; an override walk holds the base type's row) has no type to hand
+ * to wet_netmeta_types, and reading the whole table to find one row is both slower and a different
+ * question. */
+int wet_netmeta_type_at(const uint8_t *buf, size_t len, uint32_t row, wet_netmeta_type *out) {
+    const char *why = "ok";
+    const netimg *img = NULL;
+    if (!out || !row || !(img = net_load(buf, len, &why))) return 0;
+    const deftables *d = &img->d;
+    if (!d->nrows[T_TYPEDEF] || row > d->nrows[T_TYPEDEF]) return 0;
+    memset(out, 0, sizeof *out);
+    if (!type_row_fill(img, d, row, out)) return 0;
+    if (d->nrows[T_NESTEDCLASS] && d->rowsize[T_NESTEDCLASS]) {
+        size_t nrs = d->rowsize[T_NESTEDCLASS];
+        size_t twid = idxsz(d, T_TYPEDEF);
+        for (uint32_t i = 1; i <= d->nrows[T_NESTEDCLASS]; i++) {
+            size_t o = d->off[T_NESTEDCLASS] + (size_t)(i - 1) * nrs;
+            int ok = 1;
+            uint32_t nested = rd_idx(img->tbl, img->tblsz, o, twid == 4, &ok);
+            uint32_t encl = rd_idx(img->tbl, img->tblsz, o + twid, twid == 4, &ok);
+            if (!ok) break;
+            if (nested == row) { out->enclosing = encl; break; }
+        }
+    }
+    return 1;
+}
+
+int wet_netmeta_method_at(const uint8_t *buf, size_t len, uint32_t row, wet_netmeta_method *out) {
+    wet_netmeta_type t;
+    memset(&t, 0, sizeof t);
+    t.row = 0;
+    t.methods_first = row;
+    t.methods_last = row;
+    return wet_netmeta_methods(buf, len, &t, out, 1) == 1;
+}
+
 int wet_netmeta_type_full_name(const uint8_t *buf, size_t len, uint32_t row, char *out, size_t cap) {
     if (!out || cap < 2 || !row) return 0;
     out[0] = 0;

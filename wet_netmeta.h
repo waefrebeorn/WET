@@ -72,6 +72,11 @@ int wet_netmeta_types(const uint8_t *buf, size_t len, wet_netmeta_type *out, int
 int wet_netmeta_methods(const uint8_t *buf, size_t len, const wet_netmeta_type *type,
                         wet_netmeta_method *out, int max);
 
+/* One TypeDef row and one MethodDef row by number (a delegate carries a MethodDef row; an
+ * override walk holds a base type's row). */
+int wet_netmeta_type_at(const uint8_t *buf, size_t len, uint32_t row, wet_netmeta_type *out);
+int wet_netmeta_method_at(const uint8_t *buf, size_t len, uint32_t row, wet_netmeta_method *out);
+
 /* The type's full name as the CLR spells it, which differs from token_name for a NESTED type:
  * "App+MyClass", not "MyClass" -- NestedClass (0x29) is the only place that says which type
  * encloses which. */

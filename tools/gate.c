@@ -305,10 +305,13 @@ static int gate_programs(int keep) {
 
     DIR *d = opendir(dir);
     if (!d) { fprintf(stderr, "cannot read %s\n", dir); return 1; }
-    char *names[512];
+    /* Not 512: an external corpus is as large as it is, and a silent cap does not stop the run --
+     * it quietly measures the first 512 names and reports what it happened to see. 545 files in,
+     * 512 measured, and nothing said so. */
+    char *names[8192];
     int n = 0;
     struct dirent *e;
-    while ((e = readdir(d)) && n < 512) {
+    while ((e = readdir(d)) && n < 8192) {
         size_t l = strlen(e->d_name);
         if (l < 4 || strcmp(e->d_name + l - 3, ".cs")) continue;
         names[n++] = strdup(e->d_name);

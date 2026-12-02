@@ -11,9 +11,8 @@ This directory is the opposite. The programs come from **Mono's own C# compiler 
     https://github.com/mono/mono/tree/main/mcs/tests     (MIT)
 
 2742 programs in the directory (the git tree, not a paginated listing — the contents API stops at
-1000 entries and would have silently given a corpus that never reached `test-*.cs`). **170 are here**:
-the first 991 were filtered and 170 survived; the rest are not yet downloaded. They are copied
-unmodified.
+1000 entries and would have silently given a corpus that never reached `test-*.cs`). **545 are here**:
+all 2742 were fetched and filtered, and 545 survived. They are copied unmodified.
 
 ## How a program earned its place
 
@@ -56,7 +55,7 @@ and the gate does not care which.
 
 ## Where it stands (measured)
 
-    170 programs: 54 identical, 29 differ, 87 refused, 0 lost
+    545 programs: 257 identical, 44 differ, 244 refused, 0 lost
 
 Two of those numbers were once much worse for a reason that had nothing to do with the interpreter:
 the runner looked for a method named `Program.Main`, and a hung program took its whole batch with it

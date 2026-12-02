@@ -4926,6 +4926,19 @@ static int i_appx_flags(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *ou
     return 1;
 }
 
+/* Environment.WinRTSupported is an InternalCall whose answer is a PLATFORM FACT, not a
+ * computation: on Windows the CLR says true, and that true is what steers mscorlib's own IL down
+ * the Win32 paths (Console's initialization among them). This host is Windows, so it says true for
+ * the same reason -- and a runtime that answered false here would be describing a different
+ * machine. */
+static int i_winrt_supported(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)vm; (void)rt; (void)a; (void)n;
+    out->kind = ILV_I4;
+    out->i = 1;
+    out->d = 0;
+    return 1;
+}
+
 /* ParseNumbers.IntToString is the BCL's own integer formatting primitive -- an InternalCall that
  * mscorlib's IL reaches directly, which is why an intrinsic on Int32.ToString never saw it.
  * TimeSpanFormat.IntToString is the immediate caller: `ParseNumbers.IntToString(n, 10, digits,
@@ -8867,6 +8880,75 @@ static int dl_is_list(const wobj *o) {
     return o && o->kind == WOBJ_ARR && o->ek == DELEGATE_LIST_EK;
 }
 
+/* Is this type a delegate -- does its base chain reach System.MulticastDelegate? A delegate's
+ * `.ctor(object, native int)` is supplied by the runtime and has no IL, so `new G(b.F)` on a
+ * delegate DECLARED IN THE PROGRAM (`delegate string G();`) refused with ".ctor has no body" while
+ * one over a framework delegate type (`Func<int,int>`) worked: the delegate construction path was
+ * reached only when the ctor was external. */
+/* The method a delegate built with `ldvirtftn` actually calls: the MOST DERIVED override for the
+ * target's runtime type, not the row the delegate was created from. `G g = new G(b.F);` with b
+ * holding a D must print D; before this, it printed B -- a silent wrong value, which is the one
+ * failure this project does not allow.
+ *
+ * The walk takes a method with the same NAME and the same SIGNATURE BLOB that is an OVERRIDE
+ * (ReuseSlot: MethodAttributes.NewSlot 0x0100 clear). A `new` method with the same name is a
+ * different slot and is skipped, which is the one case where name+signature alone would lie.
+ * Only VIRTUAL methods are looked up: `ldftn` already named the exact method. */
+static uint32_t delegate_virtual_row(wet_ilvm *vm, int dimg, uint32_t row, wobj *target,
+                                     int *out_img) {
+    const uint8_t *b = (dimg == vm->cur) ? vm->buf : (dimg >= 0 && dimg < vm->nimg) ? vm->img[dimg].buf : NULL;
+    size_t l = (dimg == vm->cur) ? vm->len : (dimg >= 0 && dimg < vm->nimg) ? vm->img[dimg].len : 0;
+    if (!b) return row;
+    wet_netmeta_method m;
+    if (!wet_netmeta_method_at(b, l, row, &m)) return row;
+    if (!(m.flags & 0x0040u)) return row;                 /* not virtual: the row IS the method */
+    if (!target || !target->type_row) return row;         /* a static method has no receiver */
+    const uint8_t *sb = NULL;
+    size_t sl = 0;
+    if (!wet_netmeta_blob(b, l, m.sig_idx, &sb, &sl)) return row;
+    uint32_t trow = target->type_row;
+    int timg = (int)target->img;
+    for (int depth = 0; depth < 16 && trow; depth++) {
+        const uint8_t *tb = (timg == vm->cur) ? vm->buf : (timg >= 0 && timg < vm->nimg) ? vm->img[timg].buf : NULL;
+        size_t tl = (timg == vm->cur) ? vm->len : (timg >= 0 && timg < vm->nimg) ? vm->img[timg].len : 0;
+        if (!tb) break;
+        wet_netmeta_type ty;
+        if (!wet_netmeta_type_at(tb, tl, trow, &ty)) break;
+        wet_netmeta_method ms[256];
+        int nm = wet_netmeta_methods(tb, tl, &ty, ms, 256);
+        for (int k = 0; k < nm; k++) {
+            if (strcmp(ms[k].name, m.name)) continue;
+            if (ms[k].flags & 0x0100u) continue;          /* `new`: a different slot */
+            const uint8_t *sb2 = NULL;
+            size_t sl2 = 0;
+            if (!wet_netmeta_blob(tb, tl, ms[k].sig_idx, &sb2, &sl2)) continue;
+            if (sl2 != sl || memcmp(sb2, sb, sl)) continue;
+            if (out_img) *out_img = timg;
+            return ms[k].row;
+        }
+        uint32_t ext = wet_netmeta_type_extends_token(tb, tl, trow);
+        if ((ext >> 24) != 0x02u) break;                  /* base is in another image */
+        trow = ext & 0x00FFFFFFu;
+    }
+    return row;
+}
+
+static int type_is_delegate(wet_ilvm *vm, uint32_t row, int img) {
+    for (int depth = 0; depth < 8 && row; depth++) {
+        const uint8_t *b = (img == vm->cur) ? vm->buf : (img >= 0 && img < vm->nimg) ? vm->img[img].buf : NULL;
+        size_t l = (img == vm->cur) ? vm->len : (img >= 0 && img < vm->nimg) ? vm->img[img].len : 0;
+        if (!b) return 0;
+        uint32_t ext = wet_netmeta_type_extends_token(b, l, row);
+        if (!ext) return 0;
+        char nm[WET_NET_NAME_MAX];
+        if (!wet_netmeta_token_name(b, l, ext, nm, sizeof nm)) return 0;
+        if (!strcmp(nm, "System.MulticastDelegate") || !strcmp(nm, "System.Delegate")) return 1;
+        if ((ext >> 24) != 0x02u) return 0;      /* the base is in another image and is not a delegate */
+        row = ext & 0x00FFFFFFu;                 /* walk up: a delegate may extend another delegate type */
+    }
+    return 0;
+}
+
 static int dl_is_delegate(const wet_ilv *v) {
     wobj *o = obj_of(v);
     return o && o->kind == WOBJ_DELEGATE;
@@ -10020,7 +10102,12 @@ static int type_token_tostring(wet_ilvm *vm, wet_rt *rt, wobj *tt, wet_ilv *out)
             size_t used = strlen(args);
             snprintf(args + used, sizeof args - used, "%s%s", i ? "," : "", one);
         }
-        snprintf(full, sizeof full, "%s[%s]", full, args);
+        /* NOT snprintf(full, ..., full, ...): the destination and an argument would be the same
+         * object, which is undefined behaviour -- gcc says so, and a name that overlaps can come
+         * out garbled on another compiler. */
+        char both[WET_NET_NAME_MAX * 6];
+        snprintf(both, sizeof both, "%s[%s]", full, args);
+        snprintf(full, sizeof full, "%s", both);
     }
     int len = (int)strlen(full);
     int64_t u[WET_NET_NAME_MAX * 8];
@@ -10657,6 +10744,8 @@ static const wet_intrin g_intrin[] = {
     {"System.DateTime", "IsLeapSecondsSupportedSystem", 0, 0, i_datetime_leapseconds, 1},
     {"System.AppDomain", "nGetAppXFlags", 0, 0, i_appx_flags, 1},
     {"System.Environment", "nGetAppXFlags", 0, 0, i_appx_flags, 1},
+    {"System.Environment", "WinRTSupported", 0, 0, i_winrt_supported, 1},
+    {"System.Environment", "get_IsWindows8OrAbove", 0, 0, i_winrt_supported, 1},
     {"System.ParseNumbers", "IntToString", 5, 0, i_parsenumbers_inttostring, 1},
     {"System.TimeSpan", "ToString", 0, 1, i_timespan_tostring, 1},
     {"System.TimeSpan", "ToString", 1, 1, i_timespan_tostring, 1},
@@ -15638,6 +15727,11 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                 if (o->kind == WOBJ_DELEGATE) {
                     wet_ilv dargv[17];
                     int dn = 0;
+                    /* A delegate over a VIRTUAL method calls the override for its target, not the
+                     * row it was built from -- see delegate_virtual_row. */
+                    int vimg = (int)o->img;
+                    uint32_t vrow = delegate_virtual_row(vm, (int)o->img, (uint32_t)o->n,
+                                                         obj_of(&o->v[0]), &vimg);
                     if (obj_of(&o->v[0])) dargv[dn++] = o->v[0];   /* instance: target is `this` */
                     for (int i = 0; i < np; i++) dargv[dn + i] = f.st[f.sp - np + i];
                     dn += np;
@@ -15645,7 +15739,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                     wet_ilv drv;
                     memset(&drv, 0, sizeof drv);
                     int pushed = gen_push(vm, c.mv, c.mimg, c.nmv);
-                    int rr = run_in_image(vm, (int)o->img, (uint32_t)o->n, dargv, dn, &drv);
+                    int rr = run_in_image(vm, vimg, vrow, dargv, dn, &drv);
                     if (pushed) gen_pop(vm);
                     if (rr == 2) {
                         uint32_t npc = pc;
@@ -16123,7 +16217,8 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                 /* `Func<int,int> f = Twice;` is ldnull/ldftn + newobj Func`2::.ctor(object,
                  * native int). The ctor is InternalCall in mscorlib, so the object it would
                  * build is exactly the pair on the stack. */
-                if (!c.owner && !strcmp(c.name, ".ctor") && c.sig.nparams == 2) {
+                if (!strcmp(c.name, ".ctor") && c.sig.nparams == 2 &&
+                    (!c.owner || type_is_delegate(vm, c.owner, c.img))) {
                     uint32_t ftok = (uint32_t)f.st[f.sp - 1].i;
                     uint32_t frow = 0;
                     int fimg = vm->cur;
@@ -17548,6 +17643,15 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                 continue;
             }
             case 0x06:                                                        /* ldftn */
+                push_i4(&f, (int64_t)in.token);
+                break;
+            case 0x07:                                                        /* ldvirtftn */
+                /* The same VALUE as ldftn -- the token -- and the difference is a promise: ldvirtftn
+                 * says the slot is virtual, so the call must go to the receiver's runtime type. A
+                 * delegate built from it holds (target, token), and this runtime resolves the token
+                 * on the receiver's chain at INVOKE time, so `G g = new G(b.F);` where b holds a D
+                 * prints D. A reader that bound the token statically would print B -- this is
+                 * measured, not assumed. */
                 push_i4(&f, (int64_t)in.token);
                 break;
             case 0x16:                                                        /* constrained. */
