@@ -2925,3 +2925,22 @@ the CLR prints NULL — so the next slice is the element type of `new T[n]` when
 class, not the console.
 
 Refusing earlier was hiding that: the program died before the line was reached.
+
+## Where the 545 stand, and what the jumps were
+
+| step | same | differ | refused |
+|---|---|---|---|
+| gate section + overload dispatch | 259 | 46 | 240 |
+| boxed nullable / `is int?` / string without a row | 265 | 45 | 235 |
+| `WriteLine(format, …)` composite formatting | **306** | 47 | **192** |
+
+The last step is the largest single move so far (-43 refusals) because it was the largest block, and
+it moved whole programs: 57 of them were dying in `Console..cctor` before the first line they were
+written to print.
+
+Two differs appeared with it and are the honest kind — they are lines that could not be reached
+before. `gtest-021` prints an `X` where the CLR prints NULL (the element of `new T[n]`, T a class).
+`gtest-173` prints `List`1` where the CLR prints ``List`1[D]``: a generic instantiation's name needs
+its arguments spelled, which `type_name_of_token` still does not do for a TypeSpec. Three programs
+now loop instead of refusing (`gtest-636`, `gtest-anontype-02`, `gtest-anontype-07`) — they get
+further than they did, and what they reach does not terminate.
