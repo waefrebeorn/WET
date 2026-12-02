@@ -228,7 +228,12 @@ int main(int argc, char **argv) {
             char *nl = strpbrk(line, "\r\n");
             if (nl) *nl = 0;
             if (!line[0]) continue;
-            printf("=== %s\n", line);
+            /* The marker must start on a line of its own: the gate splits sections on "\n=== ".
+             * A program that ends with Console.Write (no newline) used to glue its output to the
+             * NEXT program's marker -- "ok=== C:\\...\\gtest-292.exe" -- so the gate read that
+             * program's section as the following program's, and nine programs "differed" by
+             * printing the runner's own path. One newline before every marker fixes both. */
+            printf("\n=== %s\n", line);
             fflush(stdout);
             int rc = run_one(line, ref_path, "Program", "Main", rbuf, rlen);
             fflush(stdout);

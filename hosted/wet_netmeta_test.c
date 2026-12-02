@@ -182,6 +182,34 @@ int main(int argc, char **argv) {
     ck(have_object, "System.Object is defined");
     ck(have_string, "System.String is defined");
 
+    /* ---- generic parameters, by OWNER ----------------------------------------
+     * The Owner column of GenericParam is a TypeOrMethodDef coded index with ONE tag bit,
+     * so the declaring row is `owner >> 1`. These are the CLR's own answers for mscorlib:
+     * List`1 declares one parameter and the OPEN type's ToString lists it by name. */
+    {
+        uint32_t rl = 0;
+        for (int i = 0; i < nt; i++) {
+            char fn[512];
+            full_name(types, nt, i, fn, sizeof fn);
+            if (!strcmp(fn, "System.Collections.Generic.List`1")) { rl = types[i].row; break; }
+        }
+        ck(rl != 0, "List`1 is in the type table");
+        if (rl) {
+            int ng = wet_netmeta_type_generic_params(buf, len, rl);
+            char oa[256];
+            int na = wet_netmeta_open_type_args(buf, len, rl, oa, sizeof oa);
+            printf("  List`1 row=%u params=%d open-args=[%s]\n", rl, ng, oa);
+            ck(ng == 1, "List`1 declares exactly one generic parameter");
+            ck(na == 1 && !strcmp(oa, "T"), "the open type's parameter list is its own name, T");
+            /* A non-generic type answers none -- the same read, on a row that has no list. */
+            uint32_t ro = 0;
+            for (int i = 0; i < nt; i++)
+                if (!strcmp(types[i].ns, "System") && !strcmp(types[i].name, "Object")) ro = types[i].row;
+            ck(ro && wet_netmeta_type_generic_params(buf, len, ro) == 0,
+               "System.Object declares no generic parameters");
+        }
+    }
+
     /* ---- the object model's half of the reader ---------------------------------- */
     /* The FieldDef ranges must partition the table the same way the MethodDef ranges do:
      * a wrong column offset for FieldList shows up here as overlap or gap, not as a

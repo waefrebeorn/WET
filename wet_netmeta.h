@@ -150,6 +150,14 @@ int wet_netmeta_type_generic_params(const uint8_t *buf, size_t len, uint32_t typ
 int wet_netmeta_interfaces(const uint8_t *buf, size_t len, uint32_t class_row,
                            uint32_t *toks, int cap);
 
+/* The generic parameters an OPEN generic type answers in brackets, as `Type.ToString()` spells
+ * them: a comma-joined list of the NAMES ("T,U"), outermost declaring type first, because
+ * `typeof(Foo<>.Bar<>)` prints "Foo`1+Bar`1[T,U]" -- the nested type's list is its own
+ * parameters appended to the enclosing type's. Returns the count, or 0 when the row declares
+ * none. `Name`/`FullName` do NOT carry this list; only ToString does. */
+int wet_netmeta_open_type_args(const uint8_t *buf, size_t len, uint32_t typedef_row,
+                               char *out, size_t cap);
+
 /* The signature blob of a TypeSpec row (0x1B). `constrained. !!T` names its type through one:
  * the blob begins with ELEMENT_TYPE_MVAR, not with a TypeDef handle. */
 int wet_netmeta_typespec_blob(const uint8_t *buf, size_t len, uint32_t row,

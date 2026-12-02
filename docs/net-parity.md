@@ -3139,3 +3139,71 @@ Measured on the desktop CLR, and none of it is guessable from the declaration:
 `hosted/progs/enumflags.cs` holds all of it, plus D and F on the same value. `test-769` -- two
 `MethodAttributes` lines from the Mono corpus -- is now byte-identical, which is the evidence that
 the two-zero rule is the framework's and not an artifact of one enum.
+
+## A marker is not glued to the output in front of it
+
+Nine programs "differed" by printing `C:\...\build\runmain.snap.exe` -- the runner's own path -- in
+place of their output. The interpreter was innocent: the batch runner writes `=== <path>` before
+each program so the gate can split the one process's output into sections, and it wrote that marker
+straight onto the previous program's last line. A program ending in `Console.Write` (no newline)
+therefore produced `ok=== <next path>`, the gate's `"\n=== "` split never matched, and the section
+it read as this program's was the NEXT program's header. The marker now starts with a newline of its
+own; the sections come apart and the nine lines become program output again. Measured: five of the
+nine are byte-identical after that fix alone, and the rest had real defects behind the same display
+truncation.
+
+## An object of an instantiation answers the CLOSED name
+
+`Console.WriteLine(new Foo<int>())` printed "Foo`1": Object.ToString's answer is the type's
+ToString, and this runtime built it from the TypeDef row alone, dropping the arguments the object
+recorded when it was constructed. `GetType().ToString()` already built the closed token, so the two
+paths disagreed about one type -- `obj_full_name` now names both. A nested type keeps its declaring
+type: `new Foo<int>.ConcatNode()` is "Foo`1+ConcatNode[System.Int32]", which also means the naming
+has to come from `wet_netmeta_type_full_name` (namespace + `+` chain) and not from the
+metadata's own `token_name`, which answers only the leaf, "ConcatNode".
+
+`hosted/progs/gennames.cs` holds the four object shapes, `"" + object`, and `GetType()`.
+
+## An OPEN generic's ToString lists its parameters, and Name does not
+
+`typeof(Foo<>)` printed "Foo`1" where the CLR prints "Foo`1[T]", and
+`typeof(Foo<>.Bar<>)` printed "Bar`1" where the CLR prints "Foo`1+Bar`1[T,U]". Two facts:
+
+- The bracket list is the type's GenericParam rows, in `Number` order, and the NAMES are the
+  parameters' own -- `typeof(List<>)` is "System.Collections.Generic.List`1[T]". It is not part of
+  `Name`: that stays "Foo`1", so the list is added by `Type.ToString()` only.
+- A nested open type needs no walk of the enclosing chain: csc already writes the enclosing type's
+  parameters at the FRONT of the nested type's own list (`Foo`1+Bar`1` declares T and U, which is
+  why the CLR prints two names for a type whose name says arity one). Walking NestedClass as well
+  printed "T,T,U".
+
+The GenericParam `Owner` column is a `TypeOrMethodDef` coded index with ONE tag bit over two
+tables, so the row is `own >> 1`. `wet_netmeta_type_generic_params` read it as a 2-bit tag
+(`own >> 2`) and reported the wrong owner for every parameter -- `Foo`1` answered 2, `Foo`1+Bar`1`
+answered 0. That count is what `Type.IsGenericType` and the new parameter list are built from, so
+it was wrong in two places at once.
+
+`hosted/progs/gennames.cs` holds open and closed ToString, `Name` on both, and a nested open type.
+
+## A body that returns nothing does not answer a call that returns a value
+
+`f.Bar()` and `f.Bar<int>()` on `Foo : IFoo` -- one void, one `IList<T>`, both with no parameters --
+printed "Bar" twice. The call carries `Bar<int>`'s own MethodDef (the trace says so: MethodSpec row 1
+-> method token 0x06000004, row 4), and dispatch then walked the type's methods in row order, found
+the NON-generic `Bar` first, and accepted it.
+
+The comparison that let it through is `ret_ok`, which answers "same" whenever either spelling
+contains a '#' -- a placeholder for a row that could not be resolved across images. A site's return
+type spelled `class#2<!!0>` therefore agreed with a declaration spelled `void`. Void is not
+unknown: a method that returns nothing can never be the body of a call that uses its result, so that
+pair now answers no and the walk continues to the row the call named.
+
+`hosted/progs/genoverload.cs` holds the interface pair, the returned value, and three same-arity
+overloads distinguished only by return type and generic arity.
+
+Measured open, and NOT asserted: the call site's own signature spelling is `class#2<!!0>` -- the
+signature parser writes a generic instantiation as `class#<row>` with no table tag
+(`wet_sig.c`, ET_GENERICINST), so `sig_type_name` cannot expand it and every return-type comparison
+involving one falls back to the '#' escape. Naming it would make these decisions exact instead of
+nearly-right; it is one spelling change in the parser plus its consumer, and the 545-program corpus
+is the check that it does not move anything it should not.

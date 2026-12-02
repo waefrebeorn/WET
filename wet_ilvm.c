@@ -581,6 +581,28 @@ static int rd_cu(const uint8_t *b, size_t n, size_t *o, uint32_t *out) {
     return 1;
 }
 
+/* The ELEMENT's width in bytes, from the same code `sig_elem_kind` reads -- and it must READ the
+ * code to advance past it, so it takes the same (b, n, o) walk. Kind cannot answer this: 0x02
+ * through 0x09 (one to four bytes wide) all answer ILV_I4, which is right for a value and wrong
+ * for a byte count. */
+static uint8_t elem_size(wet_ilvm *vm, uint32_t token);
+static uint8_t sig_elem_bytes(wet_ilvm *vm, const uint8_t *b, size_t n, size_t o) {
+    if (o >= n) return 8;                          /* a reference cell */
+    switch (b[o]) {
+    case 0x02: case 0x04: case 0x05: return 1;     /* bool, i1, u1 */
+    case 0x03: case 0x06: case 0x07: return 2;     /* char, i2, u2 */
+    case 0x08: case 0x09: case 0x0C: return 4;     /* i4, u4, r4 */
+    case 0x0A: case 0x0B: case 0x0D: return 8;     /* i8, u8, r8 */
+    case 0x11: case 0x12: {                        /* VALUETYPE / CLASS + a compressed token */
+        size_t o2 = o + 1;
+        uint32_t r = 0;
+        if (!rd_cu(b, n, &o2, &r)) return 8;
+        return elem_size(vm, ((uint32_t)b[o] << 24) | r);
+    }
+    default: return 8;                             /* string, array, object: a reference */
+    }
+}
+
 /* The element kind of the type at *o in a signature blob, advancing past it. */
 static uint8_t sig_elem_kind(wet_ilvm *vm, const uint8_t *b, size_t n, size_t *o) {
     if (*o >= n) return ILV_REF;
@@ -602,7 +624,7 @@ static uint8_t sig_elem_kind(wet_ilvm *vm, const uint8_t *b, size_t n, size_t *o
 
 /* If this TypeSpec names an array, its element kind and rank. Returns 0 otherwise, because a
  * TypeSpec can also name a generic instantiation, a pointer, or a byref. */
-static int typespec_array_kind(wet_ilvm *vm, uint32_t row, uint8_t *ek, int *rank) {
+static int typespec_array_kind(wet_ilvm *vm, uint32_t row, uint8_t *ek, int *rank, uint8_t *esz) {
     const uint8_t *b = NULL;
     size_t n = 0;
     if (!wet_netmeta_typespec_blob(vm->buf, vm->len, row, &b, &n) || n < 2) return 0;
@@ -615,12 +637,14 @@ static int typespec_array_kind(wet_ilvm *vm, uint32_t row, uint8_t *ek, int *ran
     if (b[0] == 0x1D) {
         size_t o = 1;
         *ek = sig_elem_kind(vm, b, n, &o);
+        if (esz) *esz = sig_elem_bytes(vm, b, n, 1);
         *rank = 1;
         return 1;
     }
     if (b[0] == 0x14) {
         size_t o = 1;
         *ek = sig_elem_kind(vm, b, n, &o);
+        if (esz) *esz = sig_elem_bytes(vm, b, n, 1);
         uint32_t r = 0;
         if (!rd_cu(b, n, &o, &r) || r < 1 || r > 8) return 0;
         *rank = (int)r;
@@ -634,10 +658,14 @@ static int typespec_array_kind(wet_ilvm *vm, uint32_t row, uint8_t *ek, int *ran
  * which is what ldlen and a flattened walk read. `dims` is NULL for a one-dimensional array --
  * there is one representation for both, and the rank-1 case is the existing one unchanged.
  */
-static wobj *obj_new_mdarr(wet_ilvm *vm, wet_rt *rt, uint8_t ek, int rank, const int32_t *dims,
-                          int64_t total) {
+static wobj *obj_new_mdarr(wet_ilvm *vm, wet_rt *rt, uint8_t ek, uint8_t esz, int rank,
+                          const int32_t *dims, int64_t total) {
     wobj *o = obj_new(vm, rt, WOBJ_ARR, 0, (int32_t)total, ek);
     if (!o) return NULL;
+    /* The element width comes from the TypeSpec's element CODE, not from ek: `short[,]` and
+     * `int[,]` are both ILV_I4 cells here, and an initializer blob copied at four bytes per
+     * element filled {0,1},{2,3} as 0,2,4,6. */
+    o->esz = esz;
     if (rank > 1) {
         int32_t *d = (int32_t *)malloc((size_t)rank * sizeof *d);
         if (!d) { fail(vm, "out of memory"); return NULL; }
@@ -2059,6 +2087,37 @@ static int full_name_of(wet_ilvm *vm, const wobj *o, char *out, size_t cap) {
             return wet_netmeta_token_name(vm->img[k].buf, vm->img[k].len,
                                           (0x02u << 24) | o->type_row, out, cap);
     return 0;
+}
+
+/* The name of an OBJECT's type: the open name, plus the instantiation's arguments when the object
+ * recorded them. `Console.WriteLine(new Foo<int>())` and `"x" + new Bar<int>()` both reach
+ * Object.ToString, and its answer is the type's ToString -- the CLOSED name. Naming only the open
+ * row printed "Foo`1" where the CLR prints "Foo`1[System.Int32]", which is a wrong value: two
+ * different instantiations with one name. The arguments are TOKENS, as `objgen_record` stored them
+ * from the call site's TypeSpec, so `enc_type_name` names each one. */
+static int obj_full_name(wet_ilvm *vm, const wobj *o, char *out, size_t cap) {
+    /* type_full_in, not full_name_of: a NESTED type's full name carries its declaring type
+     * ("Foo`1+ConcatNode"), and wet_netmeta_token_name answers only the leaf ("ConcatNode"). The
+     * nested form is the one the CLR prints and the one the arguments attach to. */
+    if (!o || !o->type_row || !type_full_in(vm, (int)o->img, o->type_row, out, cap)) return 0;
+    uint32_t t[4];
+    int8_t im[4];
+    int n = objgen_of(o, t, im);
+    if (n <= 0) return 1;
+    char args[WET_NET_NAME_MAX * 4];
+    args[0] = 0;
+    for (int i = 0; i < n && i < 4; i++) {
+        char one[WET_NET_NAME_MAX * 2];
+        /* An argument this runtime cannot name leaves the OPEN name in place: a shorter name is
+         * still true about the type, a guessed one would not be. */
+        if (!enc_type_name(vm, t[i], im[i], one, sizeof one)) return 1;
+        size_t used = strlen(args);
+        snprintf(args + used, sizeof args - used, "%s%s", i ? "," : "", one);
+    }
+    char both[WET_NET_NAME_MAX * 6];
+    snprintf(both, sizeof both, "%s[%s]", out, args);
+    snprintf(out, cap, "%s", both);
+    return 1;
 }
 
 /* A type token: the object `GetType()` answers and `ldtoken` pushes. Its row and image name the
@@ -10409,6 +10468,19 @@ static int type_token_tostring(wet_ilvm *vm, wet_rt *rt, wobj *tt, wet_ilv *out)
         char both[WET_NET_NAME_MAX * 6];
         snprintf(both, sizeof both, "%s[%s]", full, args);
         snprintf(full, sizeof full, "%s", both);
+    } else {
+        /* An OPEN generic's ToString lists its parameters by NAME: `typeof(List<>)` is
+         * "System.Collections.Generic.List`1[T]", not "List`1". The bracket list is not part of
+         * `Name` -- that stays "List`1" -- so it is added here and nowhere else. */
+        const uint8_t *ib = vm->buf;
+        size_t il = vm->len;
+        if (tt->img >= 0 && tt->img < vm->nimg) { ib = vm->img[tt->img].buf; il = vm->img[tt->img].len; }
+        char oa[WET_NET_NAME_MAX * 2];
+        if (wet_netmeta_open_type_args(ib, il, tt->type_row, oa, sizeof oa) > 0 && oa[0]) {
+            char both[WET_NET_NAME_MAX * 6];
+            snprintf(both, sizeof both, "%s[%s]", full, oa);
+            snprintf(full, sizeof full, "%s", both);
+        }
     }
     int len = (int)strlen(full);
     int64_t u[WET_NET_NAME_MAX * 8];
@@ -10483,16 +10555,17 @@ static int i_obj_tostring(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *
         if (tr < 0) return 0;
         if (tr == 1) return 1;
     }
-    char full[WET_NET_NAME_MAX * 2];
+    char full[WET_NET_NAME_MAX * 6];
     /* The row belongs to the object's OWN image: an exception allocated from mscorlib has a
      * row that means a different type in this image's table, and reading it here named the
-     * wrong type (or reported one that does not exist). */
-    if (!full_name_of(vm, o, full, sizeof full)) {
+     * wrong type (or reported one that does not exist). An object of an instantiation also
+     * carries its arguments, and the name is the CLOSED one. */
+    if (!obj_full_name(vm, o, full, sizeof full)) {
         fail(vm, "ToString on an object whose type row is not in any loaded image's metadata");
         return 0;
     }
     int len = (int)strlen(full);
-    int64_t u[WET_NET_NAME_MAX * 2];
+    int64_t u[WET_NET_NAME_MAX * 6];
     for (int i = 0; i < len; i++) u[i] = (unsigned char)full[i];
     *out = mk_str(vm, rt, u, len);
     return 1;
@@ -10568,6 +10641,22 @@ static int i_init_array(wet_ilvm *vm, wet_rt *rt, wet_ilv *argv, int nargs, wet_
                 arr->v[i].d = dv;
                 arr->v[i].i = 0;
             } else arr->v[i].kind = ILV_I8;
+        }
+        else if (esz == 4) {
+            /* An R4 element is four bytes of FLOAT in the blob even when the cell is a double:
+             * `float[] { 1.23F }` read back as 0 because those four bytes landed in the cell's
+             * integer half and the cell was then read as a double. Decode it, widen it. */
+            if (arr->ek == ILV_R8) {
+                float fv = 0;
+                memcpy(&fv, src, sizeof fv);
+                arr->v[i].kind = ILV_R8;
+                arr->v[i].d = (double)fv;
+                arr->v[i].i = 0;
+            } else {
+                int32_t iv = 0;
+                memcpy(&iv, src, sizeof iv);
+                arr->v[i].i = (int64_t)iv;
+            }
         }
         else memcpy(&arr->v[i].i, src, (size_t)esz);
         arr->v[i].kind = arr->ek;
@@ -11442,6 +11531,17 @@ static int write_object_tostring(wet_ilvm *vm, wet_rt *rt, wet_ilv v) {
         if (c) o = obj_of(c);
     }
     if (!o) return 1;                                   /* null prints nothing */
+    /* A TYPE TOKEN (`typeof(X)`, `GetType()`) prints through the same name builder as
+     * `Type.ToString()`: an instantiation carries its arguments, an OPEN generic its parameter
+     * names. Falling through to the plain full name printed "Foo`1" where the CLR prints
+     * "Foo`1[T]". */
+    if (o->kind == WOBJ_BOX && o->ek == 0xFF) {
+        wet_ilv s;
+        memset(&s, 0, sizeof s);
+        if (!type_token_tostring(vm, rt, o, &s)) return 0;
+        put_units(obj_of(&s));
+        return 1;
+    }
     uint32_t row = o->type_row;
     int img = (int)o->img;
     if (!row && o->kind == WOBJ_BOX && o->n > 0) {
@@ -11559,9 +11659,9 @@ static int write_object_tostring(wet_ilvm *vm, wet_rt *rt, wet_ilv v) {
          * ValueType.ToString, both InternalCall -- and their answer is the type's FULL NAME. So
          * `Console.WriteLine(new MyClass())` prints "App+MyClass" instead of nothing. Refusing
          * here was refusing to implement a documented default. */
-        char nm9[2 * WET_NET_NAME_MAX + 2];
-        if (row && type_full_in(vm, img, row, nm9, sizeof nm9)) {
-            int64_t u9[2 * WET_NET_NAME_MAX + 2];
+        char nm9[WET_NET_NAME_MAX * 6];
+        if (row && obj_full_name(vm, o, nm9, sizeof nm9)) {
+            int64_t u9[WET_NET_NAME_MAX * 6];
             int len9 = u8_units(nm9, u9, (int)(sizeof u9 / sizeof u9[0]));
             wet_ilv s9 = mk_str(vm, rt, u9, len9);
             put_units(obj_of(&s9));
@@ -12221,7 +12321,11 @@ static int tparam_name(wet_ilvm *vm, uint32_t idx, char *out, size_t cap) {
 static int type_name_of_token(wet_ilvm *vm, uint32_t tok, char *out, size_t cap) {
     out[0] = 0;
     uint32_t tbl = (tok >> 24) & 0xFF, r = tok & 0x00FFFFFFu;
-    if (tbl == 0x02) return wet_netmeta_token_name(vm->buf, vm->len, tok, out, cap);
+    if (tbl == 0x02) {
+        /* The type's FULL name, not the metadata's own view: a nested type is "Foo`1+Bar`1" to
+         * every program that prints it, and wet_netmeta_token_name answers only the leaf. */
+        return wet_netmeta_type_full_name(vm->buf, vm->len, r, out, cap);
+    }
     if (tbl == 0x01) {
         char ns[WET_NET_NAME_MAX], nm[WET_NET_NAME_MAX];
         if (!wet_netmeta_typeref_name(vm->buf, vm->len, r, ns, sizeof ns, nm, sizeof nm)) return 0;
@@ -13128,6 +13232,16 @@ typedef struct {
     uint8_t  arr;
     uint8_t  arr_rank;
     uint8_t  arr_ek;
+    /* The call names a member of an INTERFACE (the resolved method was abstract), so the body is
+     * the receiver's implementation of it -- not necessarily the method of the same name. C#
+     * writes an explicit implementation under a dotted name, and `callvirt IDisposable::Dispose`
+     * must reach `void S.IDisposable.Dispose()` rather than S's own public `Dispose`. */
+    uint8_t  iface;
+    /* The ELEMENT's width in CLR bytes. ek cannot answer it -- every primitive from one to four
+     * bytes is ILV_I4 here -- and it is what an initializer blob is copied by: a `short[,]` filled
+     * from a FieldRVA read every OTHER element ("0,2,4,6" for {0,1},{2,3}) because the copy used
+     * four bytes per element. */
+    uint8_t  arr_esz;
     /* A call on a generic TYPE's instantiation: the type's arguments (see wet_ilvm.targ). */
     uint32_t ta[4];
     int8_t   taimg[4];
@@ -13227,6 +13341,12 @@ static void sig_type_name(wet_ilvm *vm, int img, const char *in, char *out, size
 
 static int ret_ok(const char *a, const char *b) {
     if (!strcmp(a, b)) return 1;
+    /* VOID IS NOT UNKNOWN. The placeholder escape below exists because a signature written in one
+     * image cannot spell another image's rows; it must not let a body that returns nothing answer a
+     * call that returns a value. `f.Bar<int>()` beside `f.Bar()` -- one generic, one not, both with
+     * no parameters -- dispatched to the void body and printed "Bar" twice, because the site's
+     * return spelling carried a '#' and that was taken as agreement. */
+    if (!strcmp(a, "void") || !strcmp(b, "void")) return 0;
     return strchr(a, '#') != NULL || strchr(b, '#') != NULL;
 }
 
@@ -13478,6 +13598,7 @@ static int resolve_call_raw(wet_ilvm *vm, wet_rt *rt, uint32_t token, call_t *ou
         if (((class_tok >> 24) & 0xFF) == 0x1B) {
             uint8_t aek = 0;
             int arank = 0;
+            uint8_t aesz = 0;
             /* GENERICINST: 0x15 <TypeDefOrRefOrSpec coded> <argc> <arg>*. When the generic type
              * is a TypeDef in this image its members are ordinary methods, so the call resolves
              * to a real MethodDef and the ctor's own IL runs. `Box<int>` is this case; a
@@ -13648,7 +13769,7 @@ static int resolve_call_raw(wet_ilvm *vm, wet_rt *rt, uint32_t token, call_t *ou
                     }
                 }
             }
-            if (typespec_array_kind(vm, class_tok & 0x00FFFFFFu, &aek, &arank)) {
+            if (typespec_array_kind(vm, class_tok & 0x00FFFFFFu, &aek, &arank, &aesz)) {
                 int id = intrin_find("<array>", nm, (int)out->sig.nparams);
                 if (id && !getenv("WET_PREFER_IL")) {
                     out->intrin = id;
@@ -13657,7 +13778,9 @@ static int resolve_call_raw(wet_ilvm *vm, wet_rt *rt, uint32_t token, call_t *ou
                     out->arr = 1;
                     out->arr_rank = (uint8_t)arank;
                     out->arr_ek = aek;
-                    if (trace) fprintf(stderr, "[resolve]   intrinsic <array>::%s rank=%d\n", nm, arank);
+                    out->arr_esz = aesz;
+                    if (trace) fprintf(stderr, "[resolve]   intrinsic <array>::%s rank=%d ret='%s' np=%d\n", nm, arank,
+                                       out->sig.ret, (int)out->sig.nparams);
                     return 1;
                 }
                 if (!strcmp(nm, ".ctor")) {
@@ -13667,6 +13790,7 @@ static int resolve_call_raw(wet_ilvm *vm, wet_rt *rt, uint32_t token, call_t *ou
                     out->arr = 1;
                     out->arr_rank = (uint8_t)arank;
                     out->arr_ek = aek;
+                    out->arr_esz = aesz;
                     if (trace) fprintf(stderr, "[resolve]   array .ctor rank=%d\n", arank);
                     return 1;
                 }
@@ -13694,6 +13818,7 @@ static int resolve_call_raw(wet_ilvm *vm, wet_rt *rt, uint32_t token, call_t *ou
             out->owner = 0;
             out->row = 0;
             out->img = vm->cur;
+            out->iface = 1;
             if (trace) fprintf(stderr, "[resolve]   interface member: dispatch by name at the call\n");
             return 1;
         }
@@ -13880,9 +14005,11 @@ static int dispatch_once(wet_ilvm *vm, wet_rt *rt, const call_t *c, uint32_t rty
              * generic parameter (!0), so the same name and arity is accepted as a second
              * pass -- recorded here because it is a real relaxation, not a formality. */
             int same9 = sig_same(&sg, &c->sig);
-            if (trace) fprintf(stderr, "[dispatch]   row=%u same=%d fallback=%d\n", ms[k].row, same9,
-                               fallback);
+            if (trace) fprintf(stderr, "[dispatch]   row=%u same=%d fallback=%d def='%s' call='%s'\n",
+                               ms[k].row, same9, fallback, sg.ret, c->sig.ret);
             if (!same9) {
+                if (trace) fprintf(stderr, "[dispatch]   row=%u ret def='%s' call='%s'\n", ms[k].row,
+                                   sg.ret, c->sig.ret);
                 if (trace && sg.nparams == c->sig.nparams && sg.nparams <= 2) {
                     for (uint32_t q = 0; q < sg.nparams; q++)
                         fprintf(stderr, "[dispatch]   row=%u p%u def='%s' call='%s'\n", ms[k].row, q,
@@ -13968,6 +14095,78 @@ static int dispatch_method(wet_ilvm *vm, wet_rt *rt, const call_t *c, uint32_t r
 
 /* Dispatch in the image the runtime type belongs to: an object made by mscorlib's IL has a
  * type row that only means something in mscorlib's metadata. */
+/* An EXPLICIT interface implementation carries the interface's name in its own metadata name:
+ * `void IDisposable.Dispose()` is a MethodDef named "System.IDisposable.Dispose". A call through
+ * the interface token names only "Dispose", so a name-only search finds the type's PUBLIC
+ * `Dispose` -- a different method, and in the corpus one that throws while the explicit one counts
+ * (`using (s)` raised ApplicationException where the CLR incremented a counter). Try the qualified
+ * name first; the unqualified search still answers every IMPLICIT implementation, where the public
+ * method is the implementation. */
+static uint32_t explicit_iface_impl(wet_ilvm *vm, int timg, uint32_t trow, const call_t *c) {
+    if (!trow || !c->owner || !c->name || !c->name[0]) return 0;
+    char iname[WET_NET_NAME_MAX];
+    if (!type_full_in(vm, (int)c->img, c->owner, iname, sizeof iname) || !iname[0]) return 0;
+    char want[WET_NET_NAME_MAX * 2];
+    snprintf(want, sizeof want, "%s.%s", iname, c->name);
+    uint32_t r = 0;
+    char why[WET_NET_NAME_MAX * 2];
+    why[0] = 0;
+    return method_on_row_in_image(vm, timg, trow, want, (int)c->sig.nparams, &r, why, sizeof why) ? r : 0;
+}
+
+/* When nothing names the interface -- the resolver reached the member "loosely", so the call
+ * carries no owner -- an explicit implementation is still identifiable by its SHAPE: its metadata
+ * name is "<Interface>.<Method>", the only place a '.' appears in a method name. Exactly one such
+ * method of this arity answers; two are a refusal, because choosing between them would be a guess.
+ * `struct S : IDisposable { void IDisposable.Dispose(){} public void Dispose(){throw ...;} }` is
+ * the corpus case: `using (s)` must increment, not throw. */
+static uint32_t explicit_any_impl(wet_ilvm *vm, int timg, uint32_t trow, const char *mname, int np) {
+    if (!trow || !mname || !mname[0]) return 0;
+    int save = vm->cur;
+    uint32_t found = 0;
+    int cands = 0;
+    if (timg != save) {
+        vm->img[save].rt = vm->rt;
+        if (!img_switch(vm, timg)) return 0;
+    }
+    wet_netmeta m;
+    if (wet_netmeta_parse(vm->buf, vm->len, &m)) {
+        int cap = (int)m.nrows_typedef + 4;
+        wet_netmeta_type *ts = (wet_netmeta_type *)calloc((size_t)cap, sizeof *ts);
+        int nt = ts ? wet_netmeta_types(vm->buf, vm->len, ts, cap) : 0;
+        for (int i = 0; i < nt && cands < 2; i++) {
+            if (ts[i].row != trow) continue;
+            wet_netmeta_method ms_small[256];
+            wet_netmeta_method *ms = NULL;
+            int nm = methods_of(vm, &ts[i], ms_small, &ms);
+            if (!ms) continue;
+            size_t ml = strlen(mname);
+            for (int k = 0; k < nm && cands < 2; k++) {
+                const char *n = ms[k].name;
+                size_t nl = strlen(n);
+                if (nl <= ml + 1 || strcmp(n + nl - ml, mname)) continue;
+                if (n[nl - ml - 1] != '.') continue;
+                const uint8_t *blob = NULL;
+                size_t blen = 0;
+                wet_sig_method sg;
+                if (!wet_netmeta_blob(vm->buf, vm->len, ms[k].sig_idx, &blob, &blen) ||
+                    !wet_sig_parse_method(blob, blen, &sg))
+                    continue;
+                if ((int)sg.nparams != np || !ms[k].rva) continue;
+                cands++;
+                found = ms[k].row;
+            }
+            if (ms != ms_small) free(ms);
+        }
+        free(ts);
+    }
+    if (timg != save) {
+        vm->img[timg].rt = vm->rt;
+        img_switch(vm, save);
+    }
+    return cands == 1 ? found : 0;
+}
+
 static int dispatch_in_image(wet_ilvm *vm, const call_t *c, uint32_t rtype, int img,
                              uint32_t *row, int *target_img) {
     *target_img = img;
@@ -14087,6 +14286,25 @@ static int dispatch_up_chain(wet_ilvm *vm, const call_t *c, uint32_t rtype, int 
 
 static int dispatch_method(wet_ilvm *vm, wet_rt *rt, const call_t *c, uint32_t rtype,
                            uint32_t *row, int *img) {
+    /* A call through an INTERFACE names the interface's member, and the body is the receiver's
+     * implementation OF THAT MEMBER. When the implementation is explicit, C# writes it under the
+     * dotted name `Ns.IFace.Method` and keeps the public `Method` as a different function --
+     * `struct S : IDisposable { void IDisposable.Dispose(){hit++;} public void Dispose(){throw
+     * ...;} }` -- so a name-only dispatch picks the public one and `using (s)` throws where the
+     * CLR increments. The dotted name is the only method name with a '.' in it, so a unique
+     * suffix match of this arity is the implementation; two are left to the ordinary search,
+     * because choosing between them would be a guess. */
+    if (c->iface && c->name[0]) {
+        uint32_t ifx = explicit_any_impl(vm, (int)vm->cur, rtype, c->name, (int)c->sig.nparams);
+        if (ifx) {
+            *row = ifx;
+            if (img) *img = (int)vm->cur;
+            if (getenv("WET_TRACE"))
+                fprintf(stderr, "[disp] %s np=%d rtype=%u -> explicit implementation row=%u\n",
+                        c->name, (int)c->sig.nparams, rtype, ifx);
+            return 1;
+        }
+    }
     if (dispatch_once(vm, rt, c, rtype, row, img, 0)) {
         if (getenv("WET_TRACE"))
             fprintf(stderr, "[disp] %s np=%d rtype=%u -> row=%u img=%d\n", c->name,
@@ -14779,10 +14997,28 @@ static int static_rva_value(wet_ilvm *vm, wet_rt *rt, uint32_t frow, wet_ilv *ou
     if (!decl || decl > rt->ntypes) return 0;
     uint32_t rva = 0;
     if (!wet_netmeta_field_rva(vm->buf, vm->len, frow, &rva) || !rva) {
-        /* No blob at all: an uninitialised static of a VALUE TYPE is its DEFAULT VALUE, not
-         * null. `Guid.Empty` is exactly this -- sixteen zero bytes and a .cctor that is
-         * literally `ret`, because the default Guid already IS Empty. */
-        if (decl <= (uint32_t)rt->ntypes && rt->isval[decl]) {
+        /* No blob at all: a static FIELD WHOSE TYPE IS A VALUE TYPE is its default value, not
+         * null. `Guid.Empty` is exactly this -- sixteen zero bytes and a .cctor that is literally
+         * `ret`, because the default Guid already IS Empty.
+         *
+         * The check is on the FIELD's type, not on the declaring type: `struct S { public static
+         * int hit; }` has no blob either, and answering with a default S put a value-type object
+         * in an int's cell -- `S.hit` read back as the name of the type. */
+        int field_is_valuetype = 0;
+        if (decl && decl <= (uint32_t)rt->ntypes) {
+            wet_netmeta_field fs0[64];
+            int nf0 = wet_netmeta_fields(vm->buf, vm->len, &rt->types[decl - 1], fs0, 64);
+            for (int i = 0; i < nf0; i++) {
+                if (fs0[i].row != frow) continue;
+                const uint8_t *fb = NULL;
+                size_t fn = 0;
+                if (wet_netmeta_blob(vm->buf, vm->len, fs0[i].sig_idx, &fb, &fn) && fn >= 2 &&
+                    fb[0] == 0x06 && fb[1] == 0x11)     /* FIELD, ELEMENT_TYPE_VALUETYPE */
+                    field_is_valuetype = 1;
+                break;
+            }
+        }
+        if (field_is_valuetype && decl <= (uint32_t)rt->ntypes && rt->isval[decl]) {
             int32_t n = rt->ninst[decl];
             wobj *z = obj_new(vm, rt, WOBJ_VAL, decl, n > 0 ? n : 1, 0);
             if (!z) { fail(vm, "out of memory"); return 0; }
@@ -15889,12 +16125,21 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                      * entry, and letting that entry preempt the search is wrong for this
                      * prefix: ECMA-335 resolves the constrained call to T's override FIRST,
                      * and the intrinsic only applies when T does not provide one. */
-                    int cfound = crow
-                                     ? dispatch_in_image(vm, &c, crow,
-                                                         crow_img_early >= 0 ? crow_img_early
-                                                                             : (int)c.img,
-                                                         &ctarget, &cimg)
-                                     : 0;
+                    int cximg0 = crow_img_early >= 0 ? crow_img_early : (int)c.img;
+                    /* Where the CONSTRAINED type lives: its own row space, not the call's. An
+                     * explicit interface implementation is declared ON the value type, so the
+                     * qualified-name search runs in the value type's image. */
+                    int crowimg = crow_img_early >= 0 ? crow_img_early : (int)vm->cur;
+                    uint32_t cexp = crow ? explicit_iface_impl(vm, crowimg, crow, &c) : 0;
+                    if (!cexp && crow) cexp = explicit_any_impl(vm, crowimg, crow, c.name, (int)c.sig.nparams);
+                    int cfound = 0;
+                    if (cexp) {
+                        cfound = 1;
+                        ctarget = cexp;
+                        cimg = crowimg;
+                    } else if (crow) {
+                        cfound = dispatch_in_image(vm, &c, crow, cximg0, &ctarget, &cimg);
+                    }
                     if (c_ximg >= 0) {
                         cfound = 1;
                         ctarget = c_xrow;
@@ -16681,7 +16926,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                         if (total > 1000000) { fail(vm, "new array larger than 1000000 elements"); ok = 0; break; }
                     }
                     if (ok == 0) break;
-                    wobj *a = obj_new_mdarr(vm, rt, c.arr_ek, rank, dims, total);
+                    wobj *a = obj_new_mdarr(vm, rt, c.arr_ek, c.arr_esz, rank, dims, total);
                     if (!a) { fail(vm, "out of memory"); ok = 0; break; }
                     f.sp -= rank;
                     f.st[f.sp++] = ref_of(a);
@@ -17027,6 +17272,9 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                     }
                     wet_ilv sv2 = copy_val(vm, srt, *scell);
                     if (sv2.kind == ILV_VOID) sv2.kind = (uint8_t)srt->fkind[srow];
+                    if (trace_on())
+                        fprintf(stderr, "[ldsfld] tok=0x%08X row=%u decl=%u kind=%d i=%lld d=%g\n", in.token,
+                                srow, srt->fdecl[srow], (int)sv2.kind, (long long)sv2.i, sv2.d);
                     if (simg != ssave) { vm->img[simg].rt = vm->rt; img_switch(vm, ssave); }
                     f.st[f.sp++] = sv2;
                     break;

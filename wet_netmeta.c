@@ -626,10 +626,72 @@ int wet_netmeta_type_generic_params(const uint8_t *buf, size_t len, uint32_t typ
         int ok = 1;
         uint32_t own = rd_idx(img->tbl, img->tblsz, o + 4, wown, &ok);
         if (!ok) return n;
-        /* Owner is TypeOrMethodDef: tag 0 is a TypeDef, tag 1 a MethodDef. */
-        if ((own & 1u) == 0 && (own >> 2) == typedef_row) n++;
+        /* Owner is TypeOrMethodDef: ONE tag bit over two tables, so the row is own >> 1. Reading
+         * it as a 2-bit tag (own >> 2) reported the wrong owner for every parameter: `Foo`1<>
+         * answered 2 and `Foo`1+Bar`1` answered none, and the count is what IsGenericType and the
+         * open type's parameter list are built from. */
+        if ((own & 1u) == 0 && (own >> 1) == typedef_row) n++;
     }
     return n;
+}
+
+/* One TypeDef row's OWN generic parameter names, in Number order. */
+static int own_generic_names(const netimg *img, uint32_t row,
+                             char names[][WET_NET_NAME_MAX], int cap) {
+    const deftables *d = &img->d;
+    if (!row || !d->nrows[T_GENERICPARAM] || !d->rowsize[T_GENERICPARAM]) return 0;
+    size_t rs = d->rowsize[T_GENERICPARAM];
+    int wown = codedsz(d, &CODED_TYPEORMETHODDEF) == 4;
+    uint32_t num[32];
+    const char *nm[32];
+    int n = 0;
+    for (uint32_t r = 1; r <= d->nrows[T_GENERICPARAM] && n < 32; r++) {
+        size_t o = d->off[T_GENERICPARAM] + (size_t)(r - 1) * rs;
+        int ok = 1;
+        uint32_t own = rd_idx(img->tbl, img->tblsz, o + 4, wown, &ok);
+        if (!ok) break;
+        if ((own & 1u) || (own >> 1) != row) continue;          /* tag 1 is a MethodDef's list */
+        uint32_t number = (uint32_t)img->tbl[o] | ((uint32_t)img->tbl[o + 1] << 8);
+        size_t noff = o + 4 + (wown ? 4u : 2u);
+        if (noff + 2 > img->tblsz) break;
+        uint32_t sidx = (uint32_t)img->tbl[noff] | ((uint32_t)img->tbl[noff + 1] << 8);
+        num[n] = number;
+        nm[n] = heap_str(img, sidx);
+        n++;
+    }
+    /* Number order, not row order: the rows are ordered by Owner then Number in every image the
+     * C# compiler writes, and that is an accident of one writer, not a rule of the format. */
+    for (int i = 1; i < n; i++) {
+        uint32_t kn = num[i];
+        const char *ks = nm[i];
+        int j = i - 1;
+        while (j >= 0 && num[j] > kn) { num[j + 1] = num[j]; nm[j + 1] = nm[j]; j--; }
+        num[j + 1] = kn;
+        nm[j + 1] = ks;
+    }
+    for (int i = 0; i < n && i < cap; i++) copy_name(names[i], WET_NET_NAME_MAX, nm[i]);
+    return n;
+}
+
+int wet_netmeta_open_type_args(const uint8_t *buf, size_t len, uint32_t typedef_row,
+                               char *out, size_t cap) {
+    const char *why = "ok";
+    const netimg *img = NULL;
+    if (!out || cap < 2) return 0;
+    out[0] = 0;
+    if (!typedef_row || !(img = net_load(buf, len, &why))) return 0;
+    /* The row's OWN list, and nothing else: csc already writes the enclosing type's parameters at
+     * the FRONT of a nested type's GenericParam list (Foo`1+Bar`1 declares T and U), which is why
+     * the CLR prints "Foo`1+Bar`1[T,U]" for a type whose name says arity one. Walking the
+     * NestedClass chain as well printed "T,T,U" -- the same parameter twice. */
+    char names[8][WET_NET_NAME_MAX];
+    int total = own_generic_names(img, typedef_row, names, 8);
+    size_t used = 0;
+    for (int i = 0; i < total; i++) {
+        if (used + strlen(names[i]) + 2 >= cap) break;
+        used += (size_t)snprintf(out + used, cap - used, "%s%s", i ? "," : "", names[i]);
+    }
+    return total;
 }
 
 int wet_netmeta_interfaces(const uint8_t *buf, size_t len, uint32_t class_row,
