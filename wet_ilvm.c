@@ -789,6 +789,42 @@ enum { PRI_NONE = 0, PRI_BOOL, PRI_CHAR, PRI_I1, PRI_U1, PRI_I2, PRI_U2, PRI_I4,
 /* Defined with the boxed-primitive helpers below; the string intrinsics need it first. */
 static int intrin_raise(wet_ilvm *vm, wet_rt *rt, const char *name);
 /* Defined with the object intrinsics below; Format needs it for each argument. */
+/* A MONITOR HERE CANNOT CONTEND. This runtime runs one thread, so `lock (o) { }` never blocks and
+ * Enter/Exit are the identity -- the same thing the CLR does when no other thread holds the lock.
+ * The `lockTaken` flag is NOT nothing: `lock` compiles to Enter(o, ref lockTaken) and the C#
+ * finally tests that flag, so it is set the way the CLR sets it. TryEnter without a timeout
+ * answers true for the same reason.
+ */
+static int i_mon_void(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)vm; (void)rt; (void)a; (void)n;
+    memset(out, 0, sizeof *out);
+    return 1;
+}
+
+static int i_mon_enter2(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)vm; (void)rt; (void)n;
+    wet_ilv *c = cell_of(&a[1]);
+    if (c) { c->kind = ILV_I4; c->i = 1; c->d = 0; }
+    memset(out, 0, sizeof *out);
+    return 1;
+}
+
+static int i_mon_enter4(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)vm; (void)rt; (void)n;
+    wet_ilv *c = cell_of(&a[3]);
+    if (c) { c->kind = ILV_I4; c->i = 1; c->d = 0; }
+    memset(out, 0, sizeof *out);
+    return 1;
+}
+
+static int i_mon_try1(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)vm; (void)rt; (void)a; (void)n;
+    out->kind = ILV_I4;
+    out->i = 1;
+    out->d = 0;
+    return 1;
+}
+
 static int i_obj_tostring(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out);
 static int i_i32_tostring(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out);
 static int i_i64_tostring(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out);
@@ -818,6 +854,10 @@ static int i_timespan_tostring_c(wet_ilvm *vm, wet_rt *rt, wet_ilv recv, const c
 static int i_guid_tostring(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out);
 static int i_num_tostring_fmt(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out);
 static int full_name_of(wet_ilvm *vm, const wobj *o, char *out, size_t cap);
+static int type_full_in(wet_ilvm *vm, int img, uint32_t row, char *out, size_t cap);
+static const char *elem_full_name(unsigned e);
+static int enc_type_name(wet_ilvm *vm, uint32_t tk, int im, char *out, size_t cap);
+static int type_token_tostring(wet_ilvm *vm, wet_rt *rt, wobj *tt, wet_ilv *out);
 static int dto_tostring_impl(wet_ilvm *vm, wet_rt *rt, wet_ilv recv, const char *spec,
                              wet_ilv *out);
 
@@ -2832,7 +2872,7 @@ static int i_type_fullname(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv 
         return 0;
     }
     char full[WET_NET_NAME_MAX * 2];
-    if (!full_name_of(vm, tt, full, sizeof full)) {
+    if (!type_full_in(vm, (int)tt->img, tt->type_row, full, sizeof full)) {
         fail(vm, "get_FullName: the type's name is not in any loaded image's metadata");
         return 0;
     }
@@ -9941,11 +9981,68 @@ static int i_enum_tostring_fmt(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_
     return enum_tostring_in(vm, rt, o->type_row, (int)o->img, as_i(&o->v[0]), f, out);
 }
 
+/* The full name of a (row, image) type as the CLR spells it (nested types with '+'). */
+static int type_full_in(wet_ilvm *vm, int img, uint32_t row, char *out, size_t cap) {
+    if (!row) return 0;
+    if (img == vm->cur) return wet_netmeta_type_full_name(vm->buf, vm->len, row, out, cap);
+    if (img >= 0 && img < vm->nimg)
+        return wet_netmeta_type_full_name(vm->img[img].buf, vm->img[img].len, row, out, cap);
+    return 0;
+}
+
+/* One generic ARGUMENT as a type token stores it: 0xFF0000ee is a primitive, anything else is a
+ * (row, image) pair. */
+static int enc_type_name(wet_ilvm *vm, uint32_t tk, int im, char *out, size_t cap) {
+    if ((tk >> 24) == 0xFFu) {
+        const char *nm = elem_full_name(tk & 0xFFu);
+        if (!nm) return 0;
+        snprintf(out, cap, "%s", nm);
+        return 1;
+    }
+    return type_full_in(vm, im, tk, out, cap);
+}
+
+static int type_token_tostring(wet_ilvm *vm, wet_rt *rt, wobj *tt, wet_ilv *out) {
+    char full[WET_NET_NAME_MAX * 2];
+    if (!type_full_in(vm, (int)tt->img, tt->type_row, full, sizeof full)) return 0;
+    if (tt->pri == 1 && tt->n >= 2) {
+        /* Type.ToString() of an instantiation is the OPEN name plus its arguments in brackets:
+         * "System.Collections.Generic.List`1[System.Int32]". FullName (assembly-qualified) is a
+         * different string and is still refused. */
+        char args[WET_NET_NAME_MAX * 4];
+        args[0] = 0;
+        int nargs = (int)tt->n / 2;
+        for (int i = 0; i < nargs && i < 4; i++) {
+            uint32_t tk = (uint32_t)tt->v[2 * i].i;
+            int im = (int)tt->v[2 * i + 1].i;
+            char one[WET_NET_NAME_MAX * 2];
+            if (!enc_type_name(vm, tk, im, one, sizeof one)) return 0;
+            size_t used = strlen(args);
+            snprintf(args + used, sizeof args - used, "%s%s", i ? "," : "", one);
+        }
+        snprintf(full, sizeof full, "%s[%s]", full, args);
+    }
+    int len = (int)strlen(full);
+    int64_t u[WET_NET_NAME_MAX * 8];
+    if (len > (int)(sizeof u / sizeof u[0])) return 0;
+    len = u8_units(full, u, (int)(sizeof u / sizeof u[0]));
+    *out = mk_str(vm, rt, u, len);
+    return 1;
+}
+
 static int i_obj_tostring(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     (void)n;
     wobj *o = obj_of(&a[0]);
     if (!o) { fail(vm, "NullReferenceException (ToString on null)"); return 0; }
     if (o->kind == WOBJ_STR) { *out = a[0]; return 1; }   /* String overrides it: identity */
+    /* A TYPE TOKEN (`GetType()`, `typeof(X)`) is a WOBJ_BOX with ek 0xFF. Its ToString is the
+     * type's full name -- the CLR prints "System.Int32" where this runtime printed a row number,
+     * because the token fell through to "an object with no type row". */
+    if (o->kind == WOBJ_BOX && o->ek == 0xFF) {
+        if (type_token_tostring(vm, rt, o, out)) return 1;
+        fail(vm, "ToString of a type token whose type is not in any loaded image");
+        return 0;
+    }
     /* The three value types whose ToString is a HOST SERVICE here, not mscorlib IL: a TimeSpan or
      * DateTime built by an intrinsic carries mscorlib's row, and looking that row up in the calling
      * image's metadata found no override at all -- so `"" + offset` printed the type NAME while
@@ -9973,6 +10070,12 @@ static int i_obj_tostring(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *
                     return dto_tostring_impl(vm, rt, inner, "", out);
                 if (!strcmp(fq, "System.Guid"))
                     return i_guid_tostring(vm, rt, (wet_ilv[]){ inner }, 1, out);
+                /* Decimal overrides ToString in mscorlib IL, and dispatching to that body here
+                 * answered with the TYPE NAME -- `"x" + d` printed "xSystem.Decimal" while
+                 * `d.ToString()` printed the value, because the direct call found the intrinsic
+                 * and the boxed one went looking for an override that lands on ValueType. */
+                if (!strcmp(fq, "System.Decimal"))
+                    return i_dec_tostring(vm, rt, (wet_ilv[]){ inner }, 1, out);
             }
         }
     }
@@ -10702,6 +10805,16 @@ static const wet_intrin g_intrin[] = {
     {"System.RuntimeTypeHandle", "CreateInstanceForAnotherGenericParameter", 2, 0,
      i_create_for_generic_param, 1},
     {"System.Threading.Interlocked", "CompareExchange", 3, 0, i_interlocked_cas, 1},
+    {"System.Threading.Monitor", "Enter", 1, 0, i_mon_void, 1},
+    {"System.Threading.Monitor", "Enter", 2, 0, i_mon_enter2, 1},
+    {"System.Threading.Monitor", "ReliableEnter", 2, 0, i_mon_enter2, 1},
+    {"System.Threading.Monitor", "Exit", 1, 0, i_mon_void, 1},
+    {"System.Threading.Monitor", "Pulse", 1, 0, i_mon_void, 1},
+    {"System.Threading.Monitor", "PulseAll", 1, 0, i_mon_void, 1},
+    {"System.Threading.Monitor", "TryEnter", 1, 0, i_mon_try1, 1},
+    {"System.Threading.Monitor", "TryEnter", 2, 0, i_mon_enter2, 1},
+    {"System.Threading.Monitor", "TryEnter", 3, 0, i_mon_try1, 1},
+    {"System.Threading.Monitor", "TryEnter", 4, 0, i_mon_enter4, 1},
     {"System.Delegate", "Combine", 2, 0, i_del_combine, 1},
     {"System.Delegate", "Remove", 2, 0, i_del_remove, 1},
     {"System.String", "Format", 2, 0, i_str_format, 0},
@@ -10989,6 +11102,18 @@ static int write_object_tostring(wet_ilvm *vm, wet_rt *rt, wet_ilv v) {
                 return 0;
             }
             put_units(obj_of(&tv));
+            return 1;
+        }
+        /* No override anywhere in the chain -- which is exactly Object.ToString and
+         * ValueType.ToString, both InternalCall -- and their answer is the type's FULL NAME. So
+         * `Console.WriteLine(new MyClass())` prints "App+MyClass" instead of nothing. Refusing
+         * here was refusing to implement a documented default. */
+        char nm9[2 * WET_NET_NAME_MAX + 2];
+        if (row && type_full_in(vm, img, row, nm9, sizeof nm9)) {
+            int64_t u9[2 * WET_NET_NAME_MAX + 2];
+            int len9 = u8_units(nm9, u9, (int)(sizeof u9 / sizeof u9[0]));
+            wet_ilv s9 = mk_str(vm, rt, u9, len9);
+            put_units(obj_of(&s9));
             return 1;
         }
         fail(vm, "Console.Write of an object whose ToString this runtime does not implement");
@@ -11587,6 +11712,61 @@ static int sig_loose_same(const wet_sig_method *a, const wet_sig_method *b) {
  * another assembly, or a TypeSpec whose class is one of those. The generic ARGUMENTS are dropped
  * (`ICollection`1<!0>` and `ICollection`1<string>` compare equal): an interface is identified by
  * its open definition. */
+/* The primitive a 0xFF0000ee instantiation marker names, by its ELEMENT TYPE byte (II.23.1.16) --
+ * the marker records the element type, not the internal PRI_* index. */
+static const char *elem_full_name(unsigned e) {
+    switch (e) {
+    case 0x02: return "System.Boolean";
+    case 0x03: return "System.Char";
+    case 0x04: return "System.SByte";
+    case 0x05: return "System.Byte";
+    case 0x06: return "System.Int16";
+    case 0x07: return "System.UInt16";
+    case 0x08: return "System.Int32";
+    case 0x09: return "System.UInt32";
+    case 0x0A: return "System.Int64";
+    case 0x0B: return "System.UInt64";
+    case 0x0C: return "System.Single";
+    case 0x0D: return "System.Double";
+    case 0x0E: return "System.String";
+    case 0x1C: return "System.Object";
+    default: return NULL;
+    }
+}
+
+/* The name of the generic ARGUMENT bound to parameter `idx` in flight: `!T` in `o is T`, a
+ * TypeSpec whose blob is ELEMENT_TYPE_VAR and one index. The binding is the same one `ldtoken !T`
+ * and `constrained.` read -- vm->targ (the method instantiation) or vm->gbind (the type's) -- and
+ * each entry is a token in the 0xFF0000ee encoding for a primitive or a real metadata token. */
+static int tparam_name(wet_ilvm *vm, uint32_t idx, char *out, size_t cap) {
+    out[0] = 0;
+    uint32_t tk = 0;
+    int im = (int)vm->cur;
+    if (vm->ntarg > 0 && (int)idx < vm->targ[vm->ntarg - 1].n) {
+        tk = vm->targ[vm->ntarg - 1].t[idx];
+        im = vm->targ[vm->ntarg - 1].img[idx];
+    } else if (vm->ngbind > 0 && (int)idx < vm->gbind[vm->ngbind - 1].n) {
+        tk = vm->gbind[vm->ngbind - 1].t[idx];
+    } else {
+        return 0;
+    }
+    if (!tk) return 0;
+    if ((tk >> 24) == 0xFFu) {
+        const char *nm = elem_full_name(tk & 0xFFu);
+        if (!nm) return 0;
+        snprintf(out, cap, "%s", nm);
+        return 1;
+    }
+    int save = vm->cur;
+    if (im >= 0 && im < vm->nimg && im != save) {
+        vm->img[save].rt = vm->rt;
+        if (!img_switch(vm, im)) return 0;
+    }
+    int ok = type_name_of_token(vm, tk, out, cap);
+    if (im != save && save >= 0 && save < vm->nimg) img_switch(vm, save);
+    return ok;
+}
+
 static int type_name_of_token(wet_ilvm *vm, uint32_t tok, char *out, size_t cap) {
     out[0] = 0;
     uint32_t tbl = (tok >> 24) & 0xFF, r = tok & 0x00FFFFFFu;
@@ -11602,6 +11782,12 @@ static int type_name_of_token(wet_ilvm *vm, uint32_t tok, char *out, size_t cap)
         size_t sl = 0;
         if (!wet_netmeta_typespec_blob(vm->buf, vm->len, r, &sb, &sl) || sl < 2) return 0;
         size_t o = 0;
+        /* `o is T` and `(T)obj` compile to a TypeSpec whose blob is just ELEMENT_TYPE_VAR + index.
+         * Before this, that TypeSpec had no name at all, so every such test answered False. */
+        if (sb[0] == 0x13 || sb[0] == 0x1E) {
+            if (sb[1] & 0x80) return 0;                 /* multi-byte index: not needed yet */
+            return tparam_name(vm, sb[1], out, cap);
+        }
         if (sb[o] == 0x15) o++;
         if (sb[o] != 0x11 && sb[o] != 0x12) return 0;
         o++;
@@ -11777,10 +11963,30 @@ static int open_type_of_token(wet_ilvm *vm, uint32_t tok, uint32_t *row, int *im
 static int obj_fits_name(wet_ilvm *vm, wobj *o, const char *fq) {
     if (!o || !fq[0]) return 0;
     if (!strcmp(fq, "System.Object")) return 1;
+    /* A STRING HAS NO TYPE ROW -- row 0 is how this runtime spells `string` -- so the chain walk
+     * below never ran and `object o = "text"; o as string` answered null while the CLR answers the
+     * string. Its interfaces are fixed by the CLI, so they are stated rather than discovered. */
+    if (o->kind == WOBJ_STR && !o->type_row) {
+        static const char *sif[] = {"System.String", "System.IComparable", "System.ICloneable",
+                                    "System.IConvertible", "System.IComparable`1<System.String>",
+                                    "System.IEquatable`1<System.String>",
+                                    "System.Collections.Generic.IEnumerable`1<System.Char>"};
+        for (size_t i = 0; i < sizeof sif / sizeof sif[0]; i++)
+            if (!strcmp(fq, sif[i])) return 1;
+        return 0;
+    }
     int save = vm->cur;
     int img = (int)o->img;
     uint32_t r = o->type_row;
     int answer = 0;
+    /* A BOXED PRIMITIVE HAS NO TYPE ROW EITHER: `object o = 1; o is T` with T = int asked for
+     * "System.Int32", the chain below started at row 0 and never ran, and the answer was False
+     * where the CLR answers True. A box knows its own primitive kind, so the comparison is one
+     * step. */
+    if (o->kind == WOBJ_BOX && o->pri) {
+        int p = prim_of_name(fq);
+        if (p == (int)o->pri) return 1;
+    }
     for (int depth = 0; depth < 16 && r && !answer; depth++) {
         if (img < 0 || img >= vm->nimg || !img_switch(vm, img)) break;
         char nm[2 * WET_NET_NAME_MAX + 2];
@@ -14048,6 +14254,29 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
         fprintf(stderr, "\n");
     }
 
+    /* An entry point may declare `string[] args`. Starting it with no arguments underflows the
+     * frame, so the array the CLR would have passed is built here: empty, never NULL -- a program
+     * asks `args.Length` and the two answers differ. */
+    wet_ilv entry_arg;
+    if (vm->entry_args && nargs == 0) {
+        wet_sig_method sm0;
+        const uint8_t *sb0 = NULL;
+        size_t sl0 = 0;
+        memset(&sm0, 0, sizeof sm0);
+        if (wet_netmeta_blob(vm->buf, vm->len, m.sig_idx, &sb0, &sl0) &&
+            wet_sig_parse_method(sb0, sl0, &sm0) && sm0.nparams == 1 &&
+            (!strcmp(sm0.params[0], "string[]") || !strcmp(sm0.params[0], "System.String[]"))) {
+            wobj *ea = obj_new(vm, rt, WOBJ_ARR, 0, 0, ILV_REF);
+            if (!ea) { fail(vm, "out of memory"); vm->depth--; return 0; }
+            ea->esz = 8;
+            ea->v[0].kind = ILV_REF;
+            memset(&entry_arg, 0, sizeof entry_arg);
+            entry_arg = ref_of(ea);
+            args = &entry_arg;
+            nargs = 1;
+        }
+    }
+
     frame f;
     memset(&f, 0, sizeof f);
     f.buf = vm->buf;
@@ -15819,7 +16048,25 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                      * plus the arguments to the intrinsic. Decimal's five-argument constructor
                      * has no IL at all in mscorlib -- it is InternalCall -- so without this the
                      * cctor that builds MaxValue and MinValue cannot run. */
-                    if (c.intrin == 1) { fail(vm, "newobj of System.Object's own constructor"); ok = 0; break; }
+                    if (c.intrin == 1) {
+                        /* `new object()`: resolve_call marks exactly ONE external method as a
+                         * body-less no-op -- Object::.ctor ("the ONE external method treated as a
+                         * no-op here") -- so this branch is that constructor and nothing else. The
+                         * allocation IS the whole operation: refusing it made every
+                         * `static readonly object gate = new object();` -- the first line of most
+                         * programs that lock -- unloadable. */
+                        uint32_t orow = 0;
+                        int oimg = (int)vm->cur;
+                        char why9[160];
+                        why9[0] = 0;
+                        if (!type_row_of_name(vm, "System", "Object", &orow, &oimg, why9, sizeof why9))
+                            orow = 0;
+                        wobj *oo = obj_new(vm, rt, WOBJ_OBJ, orow, 0, 0);
+                        if (!oo) { fail(vm, "out of memory"); ok = 0; break; }
+                        oo->img = (uint8_t)(orow ? oimg : (int)vm->cur);
+                        f.st[f.sp++] = ref_of(oo);
+                        break;
+                    }
                     int iown = (int)c.owner;
                     int iownimg = c.img;
                     if (!iown) {
@@ -16378,10 +16625,16 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                     wobj *bo = obj_of(&bv);
                     int bfit = 0;
                     if (bo && bo->kind == WOBJ_BOX && bo->pri) {
-                        char bn[WET_NET_NAME_MAX];
-                        if (wet_netmeta_token_name(vm->buf, vm->len, in.token, bn, sizeof bn)) {
+                        /* The token may be a TypeSpec or a Var (`o is T`): wet_netmeta_token_name
+                         * reads tables, and a chain of tables is not a name. type_name_of_token
+                         * follows the generic binding to the type in flight, which is what the
+                         * question is actually about. */
+                        char bn[2 * WET_NET_NAME_MAX + 2];
+                        if (type_name_of_token(vm, in.token, bn, sizeof bn) && bn[0]) {
+                            char *lt = strchr(bn, '<');
+                            if (lt) *lt = 0;
                             if (!strcmp(bn, "System.Object")) bfit = 1;
-                            else bfit = (prim_of_name(bn) == bo->pri);
+                            else bfit = (prim_of_name(bn) == (int)bo->pri);
                         }
                     } else if (!bo && as_i(&bv) == 0) {
                         /* a null reference (ldnull pushes a zero, not an ILV_REF): isinst gives
@@ -16630,15 +16883,40 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                             }                     ok = 0;
                         break;
                     } else if (bo) {
-                        char dw5[300];
-                        snprintf(dw5, sizeof dw5,
-                                 "castclass/isinst: kind=%d ek=0x%02X rank=%u n=%d row=%u img=%u "
-                                 "token=0x%08X", (int)bo->kind, (unsigned)bo->ek, (unsigned)bo->rank,
-                                 (int)bo->n, (unsigned)bo->type_row, (unsigned)bo->img,
-                                 (unsigned)in.token);
-                        fail(vm, dw5);
-                        ok = 0;
-                        break;
+                        /* The branches above cover a boxed primitive, a delegate, a list and an
+                         * array. A STRING (`object o = "text"; o as string`) and any other object
+                         * whose target is a TypeRef fell through to a refusal here, because the
+                         * name-resolution chain that would have answered belongs to the branch
+                         * this one is the fallback for. Ask the target token for its name and ask
+                         * the OBJECT whether it fits: the same question, one level down. */
+                        char nw6[2 * WET_NET_NAME_MAX + 2] = "";
+                        int fit6 = 0;
+                        if (type_name_of_token(vm, in.token, nw6, sizeof nw6) && nw6[0]) {
+                            char *lt6 = strchr(nw6, '<');
+                            if (lt6) *lt6 = 0;
+                            fit6 = obj_fits_name(vm, bo, nw6);
+                        }
+                        if (fit6) { bfit = 1; }
+                        else if (op == 0x75 && nw6[0]) {
+                            /* `isinst` to a name that resolved: null is the answer, and the
+                             * branch around it decides. */
+                            wet_ilv nv6;
+                            memset(&nv6, 0, sizeof nv6);
+                            nv6.kind = ILV_REF;
+                            f.st[f.sp - 1] = nv6;
+                            break;
+                        } else {
+                            char dw5[400];
+                            snprintf(dw5, sizeof dw5,
+                                     "castclass/isinst: kind=%d ek=0x%02X rank=%u n=%d row=%u "
+                                     "img=%u token=0x%08X target='%s'",
+                                     (int)bo->kind, (unsigned)bo->ek, (unsigned)bo->rank,
+                                     (int)bo->n, (unsigned)bo->type_row, (unsigned)bo->img,
+                                     (unsigned)in.token, nw6[0] ? nw6 : "?");
+                            fail(vm, dw5);
+                            ok = 0;
+                            break;
+                        }
                     }
                     if (op == 0x74) f.st[f.sp - 1] = bv;
                     else if (!bfit) { f.st[f.sp - 1].kind = ILV_REF; f.st[f.sp - 1].i = 0;

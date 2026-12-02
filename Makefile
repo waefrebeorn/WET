@@ -158,6 +158,13 @@ program-check: build/runmain$(EXE) | build
 programs: build/runmain$(EXE) build/gate$(EXE) | build
 	./build/gate$(EXE) programs
 
+# The EXTERNAL corpus: Mono's own compiler test suite (mcs/tests), filtered down to the programs
+# the desktop CLR compiles, runs deterministically, and whose output is small and machine
+# independent. Same differential gate, different directory: the oracle is still the CLR at run
+# time, so nothing here is a stored expected value. See hosted/mono/README.md.
+mono: build/runmain$(EXE) build/gate$(EXE) | build
+	WET_CORPUS=hosted/mono ./build/gate$(EXE) programs
+
 layout-check: build/layoutdump$(EXE) | build
 	./build/layoutdump$(EXE) "$(MSLIB)" > build/our_sizes.tsv
 	powershell -NoProfile -ExecutionPolicy Bypass -File tools/clr_marshal_sizes.ps1 \

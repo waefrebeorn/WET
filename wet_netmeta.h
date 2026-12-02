@@ -72,6 +72,17 @@ int wet_netmeta_types(const uint8_t *buf, size_t len, wet_netmeta_type *out, int
 int wet_netmeta_methods(const uint8_t *buf, size_t len, const wet_netmeta_type *type,
                         wet_netmeta_method *out, int max);
 
+/* The type's full name as the CLR spells it, which differs from token_name for a NESTED type:
+ * "App+MyClass", not "MyClass" -- NestedClass (0x29) is the only place that says which type
+ * encloses which. */
+int wet_netmeta_type_full_name(const uint8_t *buf, size_t len, uint32_t row, char *out, size_t cap);
+
+/* The assembly's entry point from the CLI header's EntryPointToken: fills the FULL name of the type
+ * that owns it and the method name. 1 on success, 0 when the image has no managed entry point, -1
+ * when the headers cannot be read. A program need not call its entry `Program.Main`. */
+int wet_netmeta_entry_point(const uint8_t *buf, size_t len, char *type_full, size_t tcap,
+                            char *method, size_t mcap, uint32_t *method_row);
+
 /* FieldRVA for a Field row: the RVA of that field's initial data blob. 1 on success, 0 when the
  * field has no blob (most fields do not) or the table is missing. */
 int wet_netmeta_field_rva(const uint8_t *buf, size_t len, uint32_t field_row, uint32_t *rva);

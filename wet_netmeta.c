@@ -1248,6 +1248,117 @@ int wet_netmeta_type_has_attr(const uint8_t *buf, size_t len, uint32_t typedef_r
     return 0;
 }
 
+/* The assembly's ENTRY POINT, as the CLI states it: the Cor20 header's EntryPointToken (II.24.2.3,
+ * at offset 0x14 of the CLI header), which is a MethodDef token for a managed image. A program does
+ * not have to call its entry `Program.Main` -- Mono's compiler test suite alone contains forty
+ * different entry classes -- and looking for a NAME is what made every one of them report "no
+ * Program.Main()". The token says which method runs; the TypeDef whose MethodList covers that row
+ * says who owns it.
+ *
+ * Returns 1 and fills the full type name and the method name, 0 when the image has no managed entry
+ * point (a library, or a native entry), -1 when the headers cannot be read.
+ */
+static uint32_t rd_le32(const uint8_t *p);
+
+int wet_netmeta_entry_point(const uint8_t *buf, size_t len, char *type_full, size_t tcap,
+                            char *method, size_t mcap, uint32_t *method_row) {
+    if (method_row) *method_row = 0;
+    if (!buf || len < 0x40) return -1;
+    uint32_t pe = rd_le32(buf + 0x3C);
+    if (pe + 24 + 2 > len || buf[pe] != 'P' || buf[pe + 1] != 'E') return -1;
+    size_t opt = (size_t)pe + 24;
+    uint16_t magic = (uint16_t)(buf[opt] | (buf[opt + 1] << 8));
+    size_t dd = opt + (magic == 0x20B ? 112 : 96);
+    size_t cli_dir = dd + 14 * 8;
+    if (cli_dir + 8 > len) return -1;
+    uint32_t cli_rva = rd_le32(buf + cli_dir);
+    if (!cli_rva) return 0;
+    size_t cli_off = 0;
+    if (!wet_netmeta_rva_to_off(buf, len, cli_rva, &cli_off)) return -1;
+    if (cli_off + 0x18 > len) return -1;
+    uint32_t ep = rd_le32(buf + cli_off + 0x14);
+    if (getenv("WET_ENTRY_TRACE"))
+        fprintf(stderr, "[ep] pe=0x%X magic=0x%X cli_rva=0x%X off=0x%X token=0x%08X\n", (unsigned)pe,
+                (unsigned)magic, (unsigned)cli_rva, (unsigned)cli_off, (unsigned)ep);
+    if ((ep >> 24) != 0x06u) return 0;                  /* not a MethodDef: IL-only image, native */
+    uint32_t mrow = ep & 0x00FFFFFFu;
+    const char *why = "ok";
+    const netimg *img = net_load(buf, len, &why);
+    if (!img || !img->d.nrows[T_TYPEDEF]) return -1;
+    wet_netmeta_type *types = (wet_netmeta_type *)calloc(4096, sizeof *types);
+    if (!types) return -1;
+    int nt = wet_netmeta_types(buf, len, types, 4096);
+    if (nt < 0) { free(types); return -1; }
+    for (int i = 0; i < nt; i++) {
+        /* methods_last is INCLUSIVE (TypeDef.MethodList of the NEXT type minus one): a type whose
+         * entry point is its last method was skipped by `>=`, which is most classes. */
+        if (mrow < types[i].methods_first || mrow > types[i].methods_last) continue;
+        /* The row of this type in the TypeDef table is i+1 (wet_netmeta_types fills from row 1). */
+        if (!wet_netmeta_token_name(buf, len, 0x02000000u | (uint32_t)(i + 1), type_full, tcap)) {
+            free(types);
+            return -1;
+        }
+        wet_netmeta_method meth[64];
+        int nm = wet_netmeta_methods(buf, len, &types[i], meth, 64);
+        for (int k = 0; k < nm; k++) {
+            /* methods[] is filled in row order starting at methods_first. */
+            if (meth[k].row != mrow) continue;
+            snprintf(method, mcap, "%s", meth[k].name);
+            if (method_row) *method_row = mrow;
+            free(types);
+            return method[0] ? 1 : 0;
+        }
+        break;
+    }
+    free(types);
+    return 0;
+}
+
+/* The type's full name AS THE CLR SPELLS IT: namespace, then the enclosing types joined by '+'
+ * (only the NestedClass table says which type encloses which), then the name -- which already
+ * carries its arity (`List`1`). wet_netmeta_token_name answers the metadata's own view, where a
+ * nested type's namespace is empty and its enclosing type is not part of the name; the two agree
+ * for every top-level type and differ exactly where a program prints a nested type. */
+int wet_netmeta_type_full_name(const uint8_t *buf, size_t len, uint32_t row, char *out, size_t cap) {
+    if (!out || cap < 2 || !row) return 0;
+    out[0] = 0;
+    const char *why = "ok";
+    const netimg *img = net_load(buf, len, &why);
+    if (!img || !img->d.nrows[T_TYPEDEF] || row > img->d.nrows[T_TYPEDEF]) return 0;
+    /* The enclosing row, from NestedClass: NestedClass(tab) then EnclosingClass(tab). */
+    uint32_t encl = 0;
+    const deftables *d = &img->d;
+    if (d->nrows[T_NESTEDCLASS] && d->rowsize[T_NESTEDCLASS]) {
+        size_t rs2 = d->rowsize[T_NESTEDCLASS];
+        int twid = idxsz(d, T_TYPEDEF);
+        for (uint32_t i = 0; i < d->nrows[T_NESTEDCLASS]; i++) {
+            size_t o2 = d->off[T_NESTEDCLASS] + (size_t)i * rs2;
+            int ok2 = 1;
+            uint32_t nested = rd_idx(img->tbl, img->tblsz, o2, twid == 4, &ok2);
+            if (!ok2) break;
+            if (nested != row) continue;
+            encl = rd_idx(img->tbl, img->tblsz, o2 + (size_t)twid, twid == 4, &ok2);
+            break;
+        }
+    }
+    char ns[WET_NET_NAME_MAX], nm[WET_NET_NAME_MAX];
+    if (!wet_netmeta_token_name(buf, len, 0x02000000u | row, ns, sizeof ns)) return 0;
+    /* token_name answers "Ns.Name" (or "Name"); split at the last dot that is not inside the name.
+     * A nested type's own namespace is empty, so the dot is absent and ns keeps the whole string. */
+    const char *dot = strrchr(ns, '.');
+    if (dot) { snprintf(nm, sizeof nm, "%s", dot + 1); }
+    else snprintf(nm, sizeof nm, "%s", ns);
+    if (!encl) {
+        if (dot) snprintf(out, cap, "%s", ns);
+        else snprintf(out, cap, "%s", nm);
+        return 1;
+    }
+    char outer[WET_NET_NAME_MAX * 2];
+    if (!wet_netmeta_type_full_name(buf, len, encl, outer, sizeof outer)) return 0;
+    snprintf(out, cap, "%s+%s", outer, nm);
+    return 1;
+}
+
 int wet_netmeta_methods(const uint8_t *buf, size_t len, const wet_netmeta_type *type,
                         wet_netmeta_method *out, int max) {
     const netimg *img = NULL;

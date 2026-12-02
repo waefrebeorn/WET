@@ -141,6 +141,10 @@ typedef struct {
      * call site fills this immediately before invoking an intrinsic. */
     char cparam[8][64];
     int ncparam;
+    /* The CLR hands an entry point an EMPTY string[] when the image starts with no arguments. Set
+     * before wet_ilvm_call and `Main(string[] args)` receives that array instead of nothing at all
+     * (which underflows the frame); a `Main()` is unaffected. */
+    int entry_args;
 } wet_ilvm;
 
 /* Register another assembly whose types and methods calls may resolve into. Image 0 is the

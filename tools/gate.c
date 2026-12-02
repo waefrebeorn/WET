@@ -280,7 +280,13 @@ static int is_excluded(const char *dir, const char *name, char *why, size_t whyc
 
 static int gate_programs(int keep) {
     char dir[MAXNAME], progs[MAXNAME];
-    snprintf(dir, sizeof dir, "%s/hosted/progs", REPO);
+    /* The corpus is a DIRECTORY, and there is more than one: the hand-written programs that grew
+     * one refusal at a time, and an EXTERNAL set (Mono's mcs/tests) taken from a compiler's own
+     * test suite. WET_CORPUS selects it; the compile cache is kept per corpus so switching between
+     * them does not recompile the other one's programs. */
+    const char *corpus = getenv("WET_CORPUS");
+    if (!corpus || !*corpus) corpus = "hosted/progs";
+    snprintf(dir, sizeof dir, "%s/%s", REPO, corpus);
     snprintf(progs, sizeof progs, "%s/build/runmain.exe", REPO);
     if (!file_exists(progs)) {
         fprintf(stderr, "no interpreter runner at %s (run `make build/runmain.exe`)\n", progs);
@@ -289,7 +295,12 @@ static int gate_programs(int keep) {
     char cache[MAXNAME];
     snprintf(cache, sizeof cache, "%s/build/cache", REPO);
     MKDIR(cache);
-    snprintf(cache, sizeof cache, "%s/build/cache/progs", REPO);
+    {
+        char tag[MAXNAME];
+        snprintf(tag, sizeof tag, "%s", corpus);
+        for (char *q = tag; *q; q++) if (*q == '/' || *q == '\\') *q = '-';
+        snprintf(cache, sizeof cache, "%s/build/cache/%s", REPO, tag);
+    }
     MKDIR(cache);
 
     DIR *d = opendir(dir);
@@ -443,6 +454,21 @@ static int gate_programs(int keep) {
             size_t len = end ? (size_t)(end - p) : strlen(p);
             ours = (char *)malloc(len + 1);
             if (ours) { memcpy(ours, p, len); ours[len] = 0; }
+        }
+        if (!ours) {
+            /* The chunk it belonged to did not finish: one program in it hung (the watchdog names
+             * the reason and the process stops), and every program after it in that chunk lost its
+             * section too. Run this one ALONE -- it costs a second of mscorlib parse and turns
+             * "one program hangs" into one fact instead of a hole in the rest of the chunk. */
+            {
+                char nrun2[MAXNAME], cmd2[MAXLINE * 2];
+                nat(nrun2, sizeof nrun2, progs);
+                snprintf(cmd2, sizeof cmd2, "\"%s\" \"%s\"", nrun2, nexe2);
+                if (getenv("WET_GATE_VERBOSE")) fprintf(stderr, "[solo] %s\n", cmd2);
+                char *solo_out = NULL;
+                run_capture(cmd2, &solo_out);
+                if (solo_out) { strip_cr(solo_out); ours = solo_out; }
+            }
         }
         if (!ours) {
             note_add(clrfail, &nclrfail, name, "the interpreter run reported no section for it");

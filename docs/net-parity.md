@@ -2693,3 +2693,65 @@ not only its own.
 
 Measured: corpus **55 programs: 54 same, 0 differ, 0 refused, 1 excluded**; probes **98/98**; nine
 unit suites 0 failed.
+
+## A program's entry point is a token, and a type's name is its nesting
+
+The first external corpus, run for the first time, said `no Program.Main()` **forty-nine times out of
+170** — which was not forty-nine facts about other people's programs, it was one fact about this
+one: the runner looked for a method *named* `Program.Main`, and a C# program does not have to be
+called that. ECMA-335 says where the entry point is: the CLI header's `EntryPointToken`
+(II.24.2.3, offset 0x14 of the Cor20 header), a MethodDef token. `wet_netmeta_entry_point` now reads
+it, and the row's owner comes from the TypeDef whose `MethodList` range covers it.
+
+Two mistakes sat inside that, and both were one comparison:
+
+* **`methods_last` is INCLUSIVE.** It is the next type's `MethodList` minus one. Written as
+  `mrow >= methods_last` it skipped every type whose entry point was its *last* method, which is
+  most classes; written as `erow >= methods_last` in the runner it skipped the same ones again. A
+  program whose `Main` is followed by a compiler-generated constructor was unreachable.
+* **`Main(string[] args)` is an entry point too.** Starting it with no arguments underflows the
+  frame. The CLR hands it an *empty* array, never null — a program asks `args.Length` and the two
+  answers differ — so `wet_ilvm.entry_args` builds exactly that array, once, before the frame.
+
+Then the corpus started answering, and the answers named the next defect. `o.GetType()` printed a
+row number where the CLR prints `System.Int32`; a nested class printed `MyClass` where the CLR
+prints `App+MyClass`; `typeof(List<int>).ToString()` printed `True`.
+
+The rule these share: **a type object's ToString is its full name, and a full name is a chain.**
+The metadata does not store a nested type's full name — `NestedClass` (0x29) is the only place that
+says which type encloses which — so `wet_netmeta_type_full_name` walks that chain and joins with
+`+`, exactly as the CLR does. `Name` stays the bare name; `FullName` and `ToString` are the chain.
+An *instantiation* appends its arguments in brackets (`List`1[System.Int32]`) and is a different
+string from the assembly-qualified `FullName`, which is still refused rather than approximated.
+
+The same class of gap, in `isinst`, was silent rather than loud:
+
+```
+object o = 1;  Foo<int>() { return o is T; }     CLR True, here False
+```
+
+`!T` in a TypeSpec blob is `ELEMENT_TYPE_VAR` + index. `type_name_of_token` knew `PTR` and `BYREF`
+wrappers and nothing else, so the token had **no name at all**, the boxed-int comparison never ran,
+and the test answered False. Resolving the index through the binding in flight (`vm->targ`, or
+`vm->gbind` for a type's own arguments) gives `System.Int32`, and a boxed primitive compares its own
+`pri` — one step, no metadata required. A string had the same shape for a different reason: it has
+no type row, so the row-driven chain never ran and `o as string` answered null.
+
+**Two host facts, stated rather than mimicked.** `lock (o)` compiles to
+`Monitor.ReliableEnter(o, ref lockTaken)`; this runtime executes one thread, so the monitor cannot
+contend and Enter/Exit/Pulse are the identity — but `lockTaken` is set, because the compiler's
+`finally` tests it. And `new object()` allocates: `Object::.ctor` is the one external method
+`resolve_call` already marked as a body-less no-op, and refusing it made every
+`static readonly object gate = new object();` unloadable.
+
+Measured on the external corpus (Mono `mcs/tests`, 170 programs, unmodified):
+
+    before the entry-point fix: 170 programs, 39 same, 70 differ, 58 refused, 3 lost
+    after:                      170 programs, 54 same, 29 differ, 87 refused, 0 lost
+
+The 3 "lost" are the reason the gate changed too: one hanging program stopped its whole batch of six
+and every program after it in that chunk reported no output. A program without a section is now
+re-run alone, so a hang costs one program instead of a hole in the measurement.
+
+`hosted/progs` stays at **56 programs: 55 same, 0 differ, 0 refused, 1 excluded**; probes **98/98**;
+nine unit suites 0 failed.

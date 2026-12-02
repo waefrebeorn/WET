@@ -49,6 +49,33 @@ static DWORD WINAPI watchdog(LPVOID arg) {
 /* One assembly, one VM. `rbuf` is passed in rather than loaded here because the batch mode below
  * runs every program against ONE mscorlib buffer: wet_netmeta's parse cache is keyed by the
  * buffer, so the first program pays the ~1 s mscorlib parse and the rest do not. */
+/* Find a method by (type short name, method name) that can be an entry point: no parameters, or a
+ * single `string[]`. Returns the MethodDef row, 0 when there is none. */
+static uint32_t find_entry(const uint8_t *abuf, size_t alen, const wet_netmeta_type *ts, int nt,
+                           const char *want_type, const char *want_name, int *entry_args) {
+    for (int i = 0; i < nt; i++) {
+        if (strcmp(ts[i].name, want_type)) continue;
+        wet_netmeta_method ms[1024];
+        int nm = wet_netmeta_methods(abuf, alen, &ts[i], ms, 1024);
+        for (int k = 0; k < nm; k++) {
+            if (strcmp(ms[k].name, want_name)) continue;
+            const uint8_t *blob = NULL;
+            size_t blen = 0;
+            wet_sig_method sm;
+            memset(&sm, 0, sizeof sm);
+            if (!wet_netmeta_blob(abuf, alen, ms[k].sig_idx, &blob, &blen)) continue;
+            if (!wet_sig_parse_method(blob, blen, &sm)) continue;
+            if (sm.nparams > 1) continue;
+            if (sm.nparams == 1 && strcmp(sm.params[0], "string[]") &&
+                strcmp(sm.params[0], "System.String[]"))
+                continue;
+            if (entry_args) *entry_args = (sm.nparams == 1);
+            return ms[k].row;
+        }
+    }
+    return 0;
+}
+
 static int run_one(const char *asm_path, const char *ref_path, const char *want_type,
                    const char *want_name, uint8_t *rbuf, size_t rlen) {
     size_t alen = 0;
@@ -66,25 +93,24 @@ static int run_one(const char *asm_path, const char *ref_path, const char *want_
     if (!ts) { free(abuf); return 2; }
     int nt = wet_netmeta_types(abuf, alen, ts, cap);
 
-    uint32_t row = 0;
-    for (int i = 0; i < nt && !row; i++) {
-        if (strcmp(ts[i].name, want_type)) continue;
-        wet_netmeta_method ms[1024];
-        int nm = wet_netmeta_methods(abuf, alen, &ts[i], ms, 1024);
-        for (int k = 0; k < nm; k++) {
-            if (strcmp(ms[k].name, want_name)) continue;
-            const uint8_t *blob = NULL;
-            size_t blen = 0;
-            wet_sig_method sm;
-            memset(&sm, 0, sizeof sm);
-            if (!wet_netmeta_blob(abuf, alen, ms[k].sig_idx, &blob, &blen)) continue;
-            if (!wet_sig_parse_method(blob, blen, &sm)) continue;
-            if (sm.nparams) continue;               /* an entry point takes none here */
-            row = ms[k].row;
-            break;
+    int entry_args = 0;
+    uint32_t row = find_entry(abuf, alen, ts, nt, want_type, want_name, &entry_args);
+    /* Not found by NAME. A program need not call its entry `Program.Main` -- Mono's compiler test
+     * suite alone has forty different entry class names -- and the image STATES which method runs:
+     * the CLI header's EntryPointToken. Read the owner of that row, then ask for it by name through
+     * the same path, so a `Main(string[])` is judged by the same rule. */
+    if (!row) {
+        char efull[2 * WET_NET_NAME_MAX + 2] = "";
+        char emeth[WET_NET_NAME_MAX] = "";
+        uint32_t erow = 0;
+        int erc = wet_netmeta_entry_point(abuf, alen, efull, sizeof efull, emeth, sizeof emeth, &erow);
+        if (erc == 1 && erow && emeth[0]) {
+            for (int i = 0; i < nt && !row; i++) {
+                if (erow < ts[i].methods_first || erow > ts[i].methods_last) continue;
+                row = find_entry(abuf, alen, &ts[i], 1, ts[i].name, emeth, &entry_args);
+            }
         }
     }
-    free(ts);
     if (!row) {
         fprintf(stderr, "no %s.%s() in %s\n", want_type, want_name, asm_path);
         free(abuf);
@@ -134,6 +160,7 @@ static int run_one(const char *asm_path, const char *ref_path, const char *want_
     }
     /* A program, not a probe: the guard is generous. WET_BUDGET lowers it, which is how a hang
      * gets a location instead of a timeout. */
+    vm.entry_args = entry_args;
     vm.budget = 400000000;
     if (getenv("WET_BUDGET")) vm.budget = atoi(getenv("WET_BUDGET"));
     wet_ilv rv;
