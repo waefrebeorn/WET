@@ -3,6 +3,10 @@
 
     python3 tools/triage.py <gate log> [-o docs/parity-backlog.md]
 
+On Windows the interpreter is a NATIVE program, so an MSYS path is not translated for it:
+pass `C:/Users/.../mg22.txt`, never `/c/Users/.../mg22.txt` (the latter is opened literally and
+reports FileNotFoundError). Same for `-o`.
+
 The gate answers one question per program ("did stdout agree?") and nothing else. The cost of a
 failing program is finding out WHERE it stopped, and that is what this tool pays once:
 
