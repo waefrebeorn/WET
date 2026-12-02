@@ -3277,17 +3277,17 @@ Measured in one run (`WET_CORPUS=hosted/mono WET_GATE_VERBOSE=1 build/gate.exe p
 and after the four fixes above:
 
     before: 545 programs, 333 same, 24 differ, 188 refused, 0 clr-fail
-    after:  545 programs, 338 same, 19 differ, 188 refused, 0 clr-fail
+    after:  545 programs, 339 same, 18 differ, 188 refused, 0 clr-fail
 
-`hosted/progs` (WET's own suite): 73 programs, 72 same, 0 differ, 0 refused, 1 excluded (`async.cs`).
+`hosted/progs` (WET's own suite): 74 programs, 73 same, 0 differ, 0 refused, 1 excluded (`async.cs`).
 
-The nineteen that still differ, measured and NOT asserted fixed:
+The eighteen that still differ, measured and NOT asserted fixed:
 
-- silent, exit 0, and the next program's section marker is read as their output: `gtest-optional-13`,
-  `gtest-variance-8`, `test-283`, `test-49`, `test-644`. Each stops at a different instruction --
-  optional-argument binding through a delegate, a variance `castclass`, a delegate `Invoke` on a
-  value, a DateTime batch, `object.Equals`. A program that stops without saying so is the worst
-  failure this runtime has, so these are the next five.
+- silent, exit 0, nothing on stdout or stderr, where the CLR prints `ok`/`OK`/`good`:
+  `gtest-optional-13`, `gtest-variance-8`, `test-283`, `test-644`. Each stops at a different
+  instruction -- optional-argument binding through a delegate, a variance `castclass`, a delegate
+  `Invoke` on a value, `object.Equals` -- and a program that says nothing is the worst failure this
+  runtime has, so these four are next.
 - `test-anon-124` runs past the 30 s watchdog.
 - value differences: `gtest-134` (a `Nullable` printed as its type name where the CLR prints
   `null`), `gtest-150`, `gtest-261`, `gtest-285`, `gtest-439`, `gtest-605`, `test-30`, `test-437`,
