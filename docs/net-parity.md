@@ -2338,3 +2338,40 @@ newline are exact.
 
 Measured: corpus **47 programs: 46 same, 0 differ, 0 refused, 1 excluded**; probes **98/98**; all
 nine unit suites 0 failed.
+
+## DateTimeOffset is a clock and an offset, and the two never travel together
+
+`DateTimeOffset` had no representation at all, so anything touching one refused. It is now a
+two-field value -- the clock time and the offset in minutes, which is exactly what mscorlib stores
+(measured by reflection: `m_dateTime`, then `m_offsetMinutes`) -- and the four rules that matter are
+all measured, not assumed:
+
+- **The default `ToString` is the culture's general pattern PLUS the offset**
+  (`12/1/2026 1:45:30 PM -05:00`), while `"G"` alone carries no offset. They are not the same call.
+- **`"O"` never writes `Z`**: a UTC value is `+00:00`.
+- **Comparison is on the INSTANT**, not the fields: two values with different offsets are equal
+  exactly when they name the same moment, which is also why `ToOffset` is the one operation that
+  moves the clock *with* the offset.
+- **Arithmetic moves the CLOCK and leaves the offset alone.** `AddHours(2)` across a DST boundary
+  keeps `-05:00`; the same `DateTime` would silently re-zone. That difference is the reason the type
+  exists.
+
+Parsing reuses the DateTime shape list, plus a suffix: **no suffix means the LOCAL offset**, `Z`
+means `+00:00`, and an explicit offset is kept exactly as written -- `Parse` never converts, because
+the offset is the answer rather than an intermediate. A failed `TryParse` leaves
+`0001-01-01T00:00:00+00:00`, which is `MinValue` rather than a null.
+
+Two interpreter bugs fell out of the first probe, neither of them about dates:
+
+- **A struct constructor arrives WITH its receiver.** `a[0]` is the managed pointer to the struct
+  being built and the arguments start at `a[1]`, so the count is one more than the signature's. The
+  first version read `a[0]` as the DateTime and produced an `ArgumentException` from garbage.
+- **`"" + offset` printed `System.TimeSpan`** while `((object)offset).ToString()` printed the value.
+  A `TimeSpan` built by an intrinsic carries **mscorlib's** type row, and the ToString override was
+  looked up in the *calling* image's metadata, where that row names some other type -- so no
+  override was found and the fallback printed the full name. The three host-formatted value types
+  (`TimeSpan`, `DateTime`, `DateTimeOffset`) are now unwrapped -- struct or box -- and named
+  directly, and the override lookup uses the object's own image.
+
+Measured: corpus **48 programs: 47 same, 0 differ, 0 refused, 1 excluded**; probes **98/98**; all
+nine unit suites 0 failed.

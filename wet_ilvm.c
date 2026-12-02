@@ -729,12 +729,18 @@ static int i_timespan_tostring(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_
 static int provider_is_invariant(wet_ilvm *vm, const wet_ilv *p);
 static int dt_make(wet_ilvm *vm, wet_rt *rt, uint64_t dateData, wet_ilv *out);
 static int dt_offset_min(int64_t ticks, int kind);
+#define DTO_NOFF 1000000
+static int g_dto_off = DTO_NOFF;
+static int64_t dt_day_number(int y, int mo, int d);
+static uint64_t dt_ticks_of(int y, int mo, int d, int h, int mi, int s2, int frac);
 static int dt_try_fail(wet_ilvm *vm, wet_rt *rt, wet_ilv *out, wet_ilv *cellarg);
 static void culture_invariant(wet_culture *c);
 static int i_timespan_tostring_c(wet_ilvm *vm, wet_rt *rt, wet_ilv recv, const char *fmt,
                                  wet_ilv *out);
 static int i_num_tostring_fmt(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out);
 static int full_name_of(wet_ilvm *vm, const wobj *o, char *out, size_t cap);
+static int dto_tostring_impl(wet_ilvm *vm, wet_rt *rt, wet_ilv recv, const char *spec,
+                             wet_ilv *out);
 
 /* UTF-8 (which is how the locale's strings are read) to the code units a string holds. */
 static int u8_units(const char *s, int64_t *u, int cap) {
@@ -4796,6 +4802,548 @@ static const char *dt_std_pattern(wet_ilvm *vm, char c, char *tmp, size_t cap) {
     }
 }
 
+/* ---- DateTimeOffset ---------------------------------------------------------------------
+ * A DateTimeOffset is a CLOCK TIME and an offset from UTC, and its two fields are exactly those
+ * (measured by reflection: m_dateTime, then m_offsetMinutes). Four consequences, all measured:
+ *
+ *   - the default ToString is the culture's general pattern PLUS the offset,
+ *     "12/1/2026 1:45:30 PM -05:00", while "G" alone carries no offset;
+ *   - "O" writes the offset, never a "Z" -- a UTC value is "+00:00";
+ *   - comparison is on UTC ticks, so two values at different offsets are equal exactly when they
+ *     name the same instant;
+ *   - arithmetic moves the CLOCK and leaves the offset alone: AddHours across a DST boundary keeps
+ *     -05:00, where the same DateTime would silently re-zone.
+ */
+static int dto_val(wet_ilvm *vm, wet_rt *rt, int64_t clock, int offmin, wet_ilv *out) {
+    uint32_t row = 0;
+    int img = vm->cur;
+    if (!type_row_by_fullname(vm, "System.DateTimeOffset", &row, &img)) {
+        fail(vm, "DateTimeOffset: this image has no System.DateTimeOffset to name");
+        return 0;
+    }
+    wet_rt *r2 = rt;
+    if (img != vm->cur) { wet_rt *rr = rt_for(vm, img); if (rr) r2 = rr; }
+    wobj *o = obj_new(vm, r2, WOBJ_VAL, row, 2, 0);
+    if (!o) { fail(vm, "out of memory"); return 0; }
+    o->img = (uint8_t)img;
+    o->n = 2;
+    o->v[0].kind = ILV_I8;
+    o->v[0].i = clock;                            /* m_dateTime, Kind=Unspecified */
+    o->v[0].d = 0;
+    o->v[1].kind = ILV_I4;
+    o->v[1].i = offmin;                           /* m_offsetMinutes */
+    o->v[1].d = 0;
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_REF;
+    out->i = (int64_t)(intptr_t)o;
+    return 1;
+}
+
+static int ts_val(wet_ilvm *vm, wet_rt *rt, int64_t ticks, wet_ilv *out) {
+    uint32_t row = 0;
+    int img = vm->cur;
+    if (!type_row_by_fullname(vm, "System.TimeSpan", &row, &img)) {
+        fail(vm, "TimeSpan: this image has no System.TimeSpan to name");
+        return 0;
+    }
+    wet_rt *r2 = rt;
+    if (img != vm->cur) { wet_rt *rr = rt_for(vm, img); if (rr) r2 = rr; }
+    wobj *o = obj_new(vm, r2, WOBJ_VAL, row, 1, 0);
+    if (!o) { fail(vm, "out of memory"); return 0; }
+    o->img = (uint8_t)img;
+    o->n = 1;
+    o->v[0].kind = ILV_I8;
+    o->v[0].i = ticks;
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_REF;
+    out->i = (int64_t)(intptr_t)o;
+    return 1;
+}
+
+static int ts_ticks_of(wet_ilvm *vm, wet_ilv v, int64_t *ticks) {
+    if (v.kind == ILV_ADDR) { wet_ilv *c = cell_of(&v); if (c) v = *c; }
+    wobj *o = obj_of(&v);
+    if (o && o->kind == WOBJ_BOX) { v = o->v[0]; o = obj_of(&v); }
+    if (!o || o->kind != WOBJ_VAL || o->n < 1) return 0;
+    *ticks = o->v[0].i;
+    (void)vm;
+    return 1;
+}
+
+static int dto_read(wet_ilvm *vm, wet_ilv v, int64_t *clock, int *off) {
+    if (v.kind == ILV_ADDR) { wet_ilv *c = cell_of(&v); if (c) v = *c; }
+    wobj *o = obj_of(&v);
+    if (o && o->kind == WOBJ_BOX) { v = o->v[0]; o = obj_of(&v); }
+    if (!o || o->kind != WOBJ_VAL || o->n < 2) return 0;
+    *clock = o->v[0].i;
+    *off = (int)o->v[1].i;
+    (void)vm;
+    return 1;
+}
+
+/* A DateTime arrives as a struct, a boxed struct, a managed pointer to one, or a bare I8 with the
+ * kind in the top two bits -- all four shapes occur in compiled code. */
+static int dt_read_val(wet_ilv v, int64_t *ticks, int *kind) {
+    if (v.kind == ILV_ADDR) { wet_ilv *c = cell_of(&v); if (c) v = *c; }
+    wobj *o = obj_of(&v);
+    if (o && o->kind == WOBJ_BOX) { v = o->v[0]; o = obj_of(&v); }
+    uint64_t raw;
+    if (o && o->kind == WOBJ_VAL && o->n >= 1) raw = (uint64_t)o->v[0].i;
+    else if (v.kind == ILV_I8) raw = (uint64_t)v.i;
+    else return 0;
+    *kind = (int)(raw >> 62);
+    *ticks = (int64_t)(raw & 0x3FFFFFFFFFFFFFFFULL);
+    return 1;
+}
+
+static int64_t dto_utc(int64_t clock, int off) {
+    return clock - (int64_t)off * 600000000LL;
+}
+
+static int dto_off_ok(int off) {
+    return off >= -840 && off <= 840;
+}
+
+/* yyyy-MM-ddTHH:mm:ss.fffffff + the offset, never a Z. */
+static int dto_parts(int64_t clock, int *y, int *mo, int *d, int *h, int *mi, int *s2, int *f,
+                     int *dow) {
+    dt_split((uint64_t)clock, y, mo, d, h, mi, s2, f, dow);
+    return 1;
+}
+
+static int dto_iso(int64_t clock, int off, char *buf, size_t cap) {
+    int y, mo, d, h, mi, s2, f, dow;
+    dto_parts(clock, &y, &mo, &d, &h, &mi, &s2, &f, &dow);
+    int oh = off / 60, om = off % 60;
+    char sg = oh < 0 ? '-' : '+';
+    if (om < 0) om = -om;
+    if (oh < 0) oh = -oh;
+    return snprintf(buf, cap, "%04d-%02d-%02dT%02d:%02d:%02d.%07d%c%02d:%02d",
+                    y, mo, d, h, mi, s2, f, sg, oh, om);
+}
+
+static int dto_tostring_impl(wet_ilvm *vm, wet_rt *rt, wet_ilv recv, const char *spec,
+                             wet_ilv *out) {
+    int64_t clock;
+    int off;
+    if (!dto_read(vm, recv, &clock, &off)) {
+        fail(vm, "DateTimeOffset.ToString on something that is not a DateTimeOffset");
+        return 0;
+    }
+    int dflt = (!spec || !*spec);
+    if (dflt) {
+        /* the general pattern, a space, then the offset */
+        wet_ilv dv;
+        if (!dt_make(vm, rt, (uint64_t)clock | (2ULL << 62), &dv)) return 0;
+        wet_ilv aa[2];
+        aa[0] = dv;
+        int64_t gu[1] = { 'G' };
+        aa[1] = mk_str(vm, rt, gu, 1);
+        g_dto_off = off;
+        int rc = i_datetime_tostring(vm, rt, aa, 2, out);
+        g_dto_off = DTO_NOFF;
+        if (!rc) return 0;
+        char z[16];
+        int oh = off / 60, om = off % 60;
+        char sg = oh < 0 ? '-' : '+';
+        if (om < 0) om = -om;
+        if (oh < 0) oh = -oh;
+        snprintf(z, sizeof z, " %c%02d:%02d", sg, oh, om);
+        wobj *so = obj_of(out);
+        int sl = so ? so->n : 0;
+        int64_t u[128];
+        int nu = 0;
+        for (int i = 0; i < sl && nu < 120; i++) u[nu++] = so->v[i].i;
+        for (int i = 0; z[i] && nu < 127; i++) u[nu++] = (unsigned char)z[i];
+        *out = mk_str(vm, rt, u, nu);
+        return 1;
+    }
+    const char *use = spec;
+    if (!strcmp(spec, "O") || !strcmp(spec, "o")) {
+        char b[64];
+        dto_iso(clock, off, b, sizeof b);
+        int64_t u[64];
+        int nu = 0;
+        for (const char *q = b; *q; q++) u[nu++] = (unsigned char)*q;
+        *out = mk_str(vm, rt, u, nu);
+        return 1;
+    }
+    if (!strcmp(spec, "R") || !strcmp(spec, "r") || !strcmp(spec, "u")) {
+        /* RFC1123 is UTC: the value is converted, then formatted as a DateTime would be. */
+        int64_t utc = dto_utc(clock, off);
+        wet_ilv dv;
+        if (!dt_make(vm, rt, (uint64_t)utc | (1ULL << 62), &dv)) return 0;
+        wet_ilv aa[2];
+        aa[0] = dv;
+        int64_t su[1] = { (int64_t)spec[0] };
+        aa[1] = mk_str(vm, rt, su, 1);
+        g_dto_off = DTO_NOFF;
+        return i_datetime_tostring(vm, rt, aa, 2, out);
+    }
+    wet_ilv dv;
+    if (!dt_make(vm, rt, (uint64_t)clock | (2ULL << 62), &dv)) return 0;
+    wet_ilv aa[2];
+    aa[0] = dv;
+    int64_t su[8];
+    int nu = 0;
+    for (const char *q = use; *q && nu < 7; q++) su[nu++] = (unsigned char)*q;
+    aa[1] = mk_str(vm, rt, su, nu);
+    g_dto_off = off;
+    int rc = i_datetime_tostring(vm, rt, aa, 2, out);
+    g_dto_off = DTO_NOFF;
+    return rc;
+}
+
+static int i_dto_tostring(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    char spec[32];
+    spec[0] = 0;
+    if (n >= 2 && is_str(&a[1])) {
+        wobj *so = obj_of(&a[1]);
+        int k = so && so->n > 0 ? so->n : 0;
+        if (k > 30) k = 30;
+        for (int i = 0; i < k; i++) spec[i] = (char)(so->v[i].i & 0xFF);
+        spec[k] = 0;
+    }
+    return dto_tostring_impl(vm, rt, a[0], spec, out);
+}
+
+/* The constructors are told apart by the KINDS of their arguments, not by their count: both
+ * (long ticks, TimeSpan) and (DateTime, TimeSpan) take two. */
+static int i_dto_ctor(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    /* A struct constructor ARRIVES WITH ITS RECEIVER: a[0] is the managed pointer to the struct
+     * being built and the arguments start at a[1], so the count is one more than the signature's.
+     * The value is written THROUGH the receiver, which is where the compiler expects it. */
+    int64_t clock = 0;
+    int off = 0;
+    memset(out, 0, sizeof *out);
+    int nargs = n - 1;
+    wet_ilv *dst = (a[0].kind == ILV_ADDR) ? cell_of(&a[0]) : NULL;
+    if (nargs == 1) {
+        /* (DateTime) -- an Unspecified or Local time takes the LOCAL offset, a Utc one takes 0 */
+        int64_t raw = 0;
+        int kind = 0;
+        if (!dt_read_val(a[1], &raw, &kind)) {
+            fail(vm, "DateTimeOffset(DateTime) without a DateTime");
+            return 0;
+        }
+        clock = raw;
+        off = (kind == 1) ? 0 : dt_offset_min(raw, 0);
+    } else if (nargs == 2) {
+        int64_t tenths = 0;
+        if (a[1].kind == ILV_I8 || (a[1].kind == ILV_REF && obj_of(&a[1]) && obj_of(&a[1])->kind == WOBJ_BOX)) {
+            /* (long ticks, TimeSpan offset) -- ticks, not a DateTime */
+            int64_t raw = 0;
+            int kind = 0;
+            if (!dt_read_val(a[1], &raw, &kind)) { fail(vm, "DateTimeOffset(long, TimeSpan)"); return 0; }
+            clock = raw;
+        } else {
+            int64_t raw = 0;
+            int kind = 0;
+            if (!dt_read_val(a[1], &raw, &kind)) {
+                fail(vm, "DateTimeOffset(DateTime, TimeSpan) without a DateTime");
+                return 0;
+            }
+            clock = raw;
+        }
+        if (!ts_ticks_of(vm, a[2], &tenths)) {
+            fail(vm, "DateTimeOffset(..., TimeSpan) without a TimeSpan");
+            return 0;
+        }
+        if (tenths % 600000000LL) return intrin_raise(vm, rt, "System.ArgumentException");
+        off = (int)(tenths / 600000000LL);
+        if (!dto_off_ok(off)) return intrin_raise(vm, rt, "System.ArgumentException");
+    } else if (nargs == 7 || nargs == 8) {
+        int64_t tenths = 0;
+        if (!ts_ticks_of(vm, a[nargs], &tenths)) {
+            fail(vm, "DateTimeOffset(...) without a TimeSpan offset");
+            return 0;
+        }
+        if (tenths % 600000000LL) return intrin_raise(vm, rt, "System.ArgumentException");
+        off = (int)(tenths / 600000000LL);
+        if (!dto_off_ok(off)) return intrin_raise(vm, rt, "System.ArgumentException");
+        int ms = (nargs == 8) ? (int)as_i(&a[7]) : 0;
+        clock = (int64_t)dt_ticks_of((int)as_i(&a[1]), (int)as_i(&a[2]), (int)as_i(&a[3]),
+                                     (int)as_i(&a[4]), (int)as_i(&a[5]), (int)as_i(&a[6]),
+                                     ms * 10000);
+    } else {
+        fail(vm, "DateTimeOffset with an argument list this runtime does not know");
+        return 0;
+    }
+    wet_ilv v;
+    if (!dto_val(vm, rt, clock, off, &v)) return 0;
+    if (dst) *dst = v;
+    *out = v;
+    return 1;
+}
+
+/* Every scalar property, in one place: they all read the same two fields. */
+enum { DTO_TICKS, DTO_UTC_TICKS, DTO_YEAR, DTO_MONTH, DTO_DAY, DTO_HOUR, DTO_MINUTE, DTO_SECOND,
+       DTO_MILLI, DTO_DOW, DTO_DOY, DTO_OFFSET, DTO_DATETIME, DTO_UTCDT, DTO_LOCALDT };
+
+static int dto_get(wet_ilvm *vm, wet_rt *rt, const wet_ilv *a, int n, wet_ilv *out, int which) {
+    int64_t clock;
+    int off;
+    memset(out, 0, sizeof *out);
+    if (n < 1 || !dto_read(vm, a[0], &clock, &off)) {
+        fail(vm, "a DateTimeOffset property on something that is not a DateTimeOffset");
+        return 0;
+    }
+    switch (which) {
+    case DTO_OFFSET: return ts_val(vm, rt, (int64_t)off * 600000000LL, out);
+    case DTO_DATETIME: return dt_make(vm, rt, (uint64_t)clock, out);
+    case DTO_UTCDT: return dt_make(vm, rt, (uint64_t)dto_utc(clock, off) | (1ULL << 62), out);
+    case DTO_LOCALDT: {
+        int64_t utc = dto_utc(clock, off);
+        int loff = dt_offset_min(utc, 0);
+        return dt_make(vm, rt, (uint64_t)(utc + (int64_t)loff * 600000000LL) | (2ULL << 62), out);
+    }
+    default: break;
+    }
+    int64_t v = 0;
+    if (which == DTO_TICKS) v = clock;
+    else if (which == DTO_UTC_TICKS) v = dto_utc(clock, off);
+    else {
+        int y, mo, d, h, mi, s2, f, dow;
+        dto_parts(clock, &y, &mo, &d, &h, &mi, &s2, &f, &dow);
+        int64_t days = clock / DT_TICKS_PER_DAY;
+        switch (which) {
+        case DTO_YEAR: v = y; break;
+        case DTO_MONTH: v = mo; break;
+        case DTO_DAY: v = d; break;
+        case DTO_DOW: v = dow; break;
+        case DTO_DOY: v = (int)(days - dt_day_number(y, 1, 1)) + 1; break;
+        case DTO_HOUR: v = h; break;
+        case DTO_MINUTE: v = mi; break;
+        case DTO_SECOND: v = s2; break;
+        case DTO_MILLI: v = f / 10000; break;
+        default: break;
+        }
+    }
+    if (which == DTO_TICKS || which == DTO_UTC_TICKS) {
+        out->kind = ILV_I8;                        /* Ticks is Int64: narrowing it to I4 truncated */
+        out->i = v;
+        return 1;
+    }
+    out->kind = ILV_I4;
+    out->i = (int32_t)v;
+    return 1;
+}
+
+#define DTO_GET(fn, w) static int fn(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) \
+    { return dto_get(vm, rt, a, n, out, w); }
+DTO_GET(i_dto_ticks, DTO_TICKS)
+DTO_GET(i_dto_utcticks, DTO_UTC_TICKS)
+DTO_GET(i_dto_year, DTO_YEAR)
+DTO_GET(i_dto_month, DTO_MONTH)
+DTO_GET(i_dto_day, DTO_DAY)
+DTO_GET(i_dto_hour, DTO_HOUR)
+DTO_GET(i_dto_minute, DTO_MINUTE)
+DTO_GET(i_dto_second, DTO_SECOND)
+DTO_GET(i_dto_milli, DTO_MILLI)
+DTO_GET(i_dto_dow, DTO_DOW)
+DTO_GET(i_dto_doy, DTO_DOY)
+DTO_GET(i_dto_offset, DTO_OFFSET)
+DTO_GET(i_dto_datetime, DTO_DATETIME)
+DTO_GET(i_dto_utcdatetime, DTO_UTCDT)
+DTO_GET(i_dto_localdatetime, DTO_LOCALDT)
+#undef DTO_GET
+
+/* Arithmetic moves the CLOCK: the offset is a property of where the value was read, not of what it
+ * is, so it survives every Add. */
+enum { DTO_ADD_TICKS, DTO_ADD_MS, DTO_ADD_S, DTO_ADD_MIN, DTO_ADD_H, DTO_ADD_D, DTO_ADD_MO,
+       DTO_ADD_Y, DTO_ADD_SPAN };
+
+static int dto_add(wet_ilvm *vm, wet_rt *rt, const wet_ilv *a, int n, wet_ilv *out, int which) {
+    int64_t clock;
+    int off;
+    if (n < 2 || !dto_read(vm, a[0], &clock, &off)) {
+        fail(vm, "DateTimeOffset arithmetic on something that is not a DateTimeOffset");
+        return 0;
+    }
+    if (which == DTO_ADD_SPAN) {
+        int64_t t = 0;
+        if (!ts_ticks_of(vm, *&a[1], &t)) { fail(vm, "Add without a TimeSpan"); return 0; }
+        return dto_val(vm, rt, clock + t, off, out);
+    }
+    int64_t k = as_i(&a[1]);
+    int64_t add = 0;
+    switch (which) {
+    case DTO_ADD_TICKS: add = k; break;
+    case DTO_ADD_MS: add = k * 10000LL; break;
+    case DTO_ADD_S: add = k * 10000000LL; break;
+    case DTO_ADD_MIN: add = k * 600000000LL; break;
+    case DTO_ADD_H: add = k * 36000000000LL; break;
+    case DTO_ADD_D: add = k * DT_TICKS_PER_DAY; break;
+    default: {
+        /* months and years move the CALENDAR, so the day has to be clamped */
+        int y, mo, d, h, mi, s2, f, dow;
+        dto_parts(clock, &y, &mo, &d, &h, &mi, &s2, &f, &dow);
+        int64_t rem = (int64_t)h * 36000000000LL + (int64_t)mi * 600000000LL +
+                      (int64_t)s2 * 10000000LL + f;
+        int total = y * 12 + (mo - 1) + (int)((which == DTO_ADD_Y) ? k * 12 : k);
+        int ny = total / 12, nm = total % 12 + 1;
+        if (nm <= 0) { nm += 12; ny--; }
+        int nd = d;
+        int dim = (nm == 2) ? ((ny % 4 == 0 && (ny % 100 != 0 || ny % 400 == 0)) ? 29 : 28)
+                            : ((nm == 4 || nm == 6 || nm == 9 || nm == 11) ? 30 : 31);
+        if (nd > dim) nd = dim;
+        return dto_val(vm, rt, (int64_t)dt_ticks_of(ny, nm, nd, 0, 0, 0, 0) + rem, off, out);
+    }
+    }
+    return dto_val(vm, rt, clock + add, off, out);
+}
+
+#define DTO_ADDW(fn, w) static int fn(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) \
+    { return dto_add(vm, rt, a, n, out, w); }
+DTO_ADDW(i_dto_addticks, DTO_ADD_TICKS)
+DTO_ADDW(i_dto_addms, DTO_ADD_MS)
+DTO_ADDW(i_dto_adds, DTO_ADD_S)
+DTO_ADDW(i_dto_addmi, DTO_ADD_MIN)
+DTO_ADDW(i_dto_addh, DTO_ADD_H)
+DTO_ADDW(i_dto_addd, DTO_ADD_D)
+DTO_ADDW(i_dto_addmo, DTO_ADD_MO)
+DTO_ADDW(i_dto_addy, DTO_ADD_Y)
+DTO_ADDW(i_dto_addspan, DTO_ADD_SPAN)
+#undef DTO_ADDW
+
+/* ToOffset keeps the INSTANT and changes the clock: that is the one operation where the offset
+ * moves the value with it. */
+static int i_dto_tooffset(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    int64_t clock, t = 0;
+    int off;
+    if (n < 2 || !dto_read(vm, a[0], &clock, &off) || !ts_ticks_of(vm, *&a[1], &t)) {
+        fail(vm, "DateTimeOffset.ToOffset without a value and a TimeSpan");
+        return 0;
+    }
+    if (t % 600000000LL) return intrin_raise(vm, rt, "System.ArgumentException");
+    int noff = (int)(t / 600000000LL);
+    if (!dto_off_ok(noff)) return intrin_raise(vm, rt, "System.ArgumentException");
+    int64_t utc = dto_utc(clock, off);
+    return dto_val(vm, rt, utc + (int64_t)noff * 600000000LL, noff, out);
+}
+
+static int i_dto_touniversal(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    int64_t clock;
+    int off;
+    if (n < 1 || !dto_read(vm, a[0], &clock, &off)) {
+        fail(vm, "DateTimeOffset.ToUniversalTime without a value");
+        return 0;
+    }
+    return dto_val(vm, rt, dto_utc(clock, off), 0, out);
+}
+
+static int i_dto_tolocal(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    int64_t clock;
+    int off;
+    if (n < 1 || !dto_read(vm, a[0], &clock, &off)) {
+        fail(vm, "DateTimeOffset.ToLocalTime without a value");
+        return 0;
+    }
+    int64_t utc = dto_utc(clock, off);
+    int loff = dt_offset_min(utc, 0);
+    return dto_val(vm, rt, utc + (int64_t)loff * 600000000LL, loff, out);
+}
+
+/* Comparison is on the INSTANT, not the fields. */
+static int i_dto_compareto(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    int64_t c1 = 0, c2 = 0;
+    int o1 = 0, o2 = 0;
+    (void)rt;
+    memset(out, 0, sizeof *out);
+    if (n < 2 || !dto_read(vm, a[0], &c1, &o1) || !dto_read(vm, a[1], &c2, &o2)) {
+        fail(vm, "DateTimeOffset.CompareTo against something that is not a DateTimeOffset");
+        return 0;
+    }
+    int64_t u1 = dto_utc(c1, o1), u2 = dto_utc(c2, o2);
+    out->kind = ILV_I4;
+    out->i = u1 < u2 ? -1 : (u1 > u2 ? 1 : 0);
+    return 1;
+}
+
+static int i_dto_equals(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    int64_t c1 = 0, c2 = 0;
+    int o1 = 0, o2 = 0;
+    (void)rt;
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_I4;
+    if (n < 2 || !dto_read(vm, a[0], &c1, &o1) || !dto_read(vm, a[1], &c2, &o2)) return 1;
+    out->i = dto_utc(c1, o1) == dto_utc(c2, o2);
+    return 1;
+}
+
+static int i_dto_not_equal(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    int rc = i_dto_equals(vm, rt, a, n, out);
+    if (rc) out->i = !out->i;
+    return rc;
+}
+
+static int i_dto_lt(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    int rc = i_dto_compareto(vm, rt, a, n, out);
+    if (rc) out->i = out->i < 0;
+    return rc;
+}
+
+static int i_dto_gt(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    int rc = i_dto_compareto(vm, rt, a, n, out);
+    if (rc) out->i = out->i > 0;
+    return rc;
+}
+
+static int i_dto_gethash(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    int64_t clock;
+    int off;
+    (void)rt;
+    memset(out, 0, sizeof *out);
+    if (n < 1 || !dto_read(vm, a[0], &clock, &off)) return 1;
+    int64_t utc = dto_utc(clock, off);
+    out->kind = ILV_I4;
+    out->i = (int32_t)(utc ^ (utc >> 32));
+    return 1;
+}
+
+/* Subtract answers a TimeSpan between the two INSTANTS. */
+static int i_dto_subtract(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    int64_t c1 = 0, c2 = 0;
+    int o1 = 0, o2 = 0;
+    if (n < 2 || !dto_read(vm, a[0], &c1, &o1) || !dto_read(vm, a[1], &c2, &o2)) {
+        fail(vm, "DateTimeOffset subtraction without two DateTimeOffsets");
+        return 0;
+    }
+    return ts_val(vm, rt, dto_utc(c1, o1) - dto_utc(c2, o2), out);
+}
+
+static int i_dto_now(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)a; (void)n;
+    time_t now = time(NULL);
+    struct tm g = *gmtime(&now);
+    struct tm l = g;
+    l.tm_isdst = -1;
+    time_t lt = mktime(&l);
+    int off = lt == (time_t)-1 ? 0 : (int)((double)(now - lt) / 60.0);
+    int64_t clock = (int64_t)dt_ticks_of(l.tm_year + 1900, l.tm_mon + 1, l.tm_mday, l.tm_hour,
+                                         l.tm_min, l.tm_sec, 0);
+    return dto_val(vm, rt, clock, off, out);
+}
+
+static int i_dto_utcnow(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)a; (void)n;
+    time_t now = time(NULL);
+    struct tm g = *gmtime(&now);
+    int64_t clock = (int64_t)dt_ticks_of(g.tm_year + 1900, g.tm_mon + 1, g.tm_mday, g.tm_hour,
+                                         g.tm_min, g.tm_sec, 0);
+    return dto_val(vm, rt, clock, 0, out);
+}
+
+static int i_dto_min(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)a; (void)n;
+    return dto_val(vm, rt, 0, 0, out);
+}
+
+static int i_dto_max(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)a; (void)n;
+    return dto_val(vm, rt, 3155378975999999999LL, 0, out);
+}
+
 /* ---- DateTime.Parse ----------------------------------------------------------------
  * Parsing is the inverse of the pattern, so it is written as a pattern MATCHER and Parse is a list
  * of the shapes the CLR's own flexible parser accepts -- the list being measured, not remembered
@@ -5155,6 +5703,110 @@ static int dt_parseexact_impl(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_i
     return dt_try_ok(vm, rt, dd, out, &a[n - 1]);
 }
 
+/* DateTimeOffset.Parse: the same shapes, plus a suffix that says WHERE the value was read. NO
+ * suffix means the LOCAL offset (measured: "2026-12-01 13:45:30" is -05:00 here), a "Z" is +00:00,
+ * and an explicit offset is kept as written -- the instant is never converted. */
+static int i_dto_parse(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out, int want) {
+    if (n < 1 || !is_str(&a[0])) { fail(vm, "DateTimeOffset.Parse without a string"); return 0; }
+    wobj *so = obj_of(&a[0]);
+    if (!so) {
+        if (!want) {
+            wet_ilv *cell = cell_of(&a[n - 1]);
+            if (cell) {
+                wet_ilv v;
+                if (!dto_val(vm, rt, 0, 0, &v)) return 0;
+                *cell = v;
+            }
+            memset(out, 0, sizeof *out);
+            out->kind = ILV_I4;
+            return 1;
+        }
+        return intrin_raise(vm, rt, "System.ArgumentNullException");
+    }
+    char text[256];
+    int tl = so->n < (int)sizeof text - 1 ? so->n : (int)sizeof text - 1;
+    for (int i = 0; i < tl; i++) text[i] = (char)(so->v[i].i & 0xFF);
+    text[tl] = 0;
+    int last = want ? n : n - 1;
+    wet_culture saved = vm->cul;
+    int swapped = 0;
+    for (int k = 1; k < last; k++) {
+        if (a[k].kind == ILV_I4) continue;
+        if (provider_is_invariant(vm, &a[k])) { culture_invariant(&vm->cul); swapped = 1; }
+        break;
+    }
+    if (!vm->cul.got) wet_culture_from_host(&vm->cul);
+    /* strip a trailing zone marker before the shapes see it */
+    int have_off = 0, off = 0;
+    int L = (int)strlen(text);
+    while (L > 0 && (text[L - 1] == ' ' || text[L - 1] == '\t')) text[--L] = 0;
+    if (L > 0 && (text[L - 1] == 'Z' || text[L - 1] == 'z')) {
+        have_off = 1;
+        off = 0;
+        text[--L] = 0;
+    } else if (L >= 6) {
+        char *q = text + L - 6;
+        if ((q[0] == '+' || q[0] == '-') && q[3] == ':' &&
+            q[1] >= '0' && q[1] <= '9' && q[2] >= '0' && q[2] <= '9' &&
+            q[4] >= '0' && q[4] <= '9' && q[5] >= '0' && q[5] <= '9') {
+            int oh = (q[1] - '0') * 10 + (q[2] - '0');
+            int om = (q[4] - '0') * 10 + (q[5] - '0');
+            off = (q[0] == '-' ? -1 : 1) * (oh * 60 + om);
+            have_off = 1;
+            text[L - 6] = 0;
+        }
+    }
+    dt_fields f;
+    memset(&f, 0, sizeof f);
+    uint64_t dd = 0;
+    const char *t = text;
+    while (*t == ' ' || *t == '\t') t++;
+    int ok = 0;
+    for (int i = 0; DT_PARSE_SHAPES[i] && !ok; i++)
+        if (dt_match(vm, t, DT_PARSE_SHAPES[i], &f)) ok = 1;
+    if (ok) {
+        f.utc = 0;                                     /* the offset is OURS, not a conversion */
+        f.have_off = 0;
+        ok = dt_assemble(vm, &f, &dd);
+    }
+    vm->cul = saved;
+    (void)swapped;
+    if (!ok) {
+        if (!want) {
+            wet_ilv *cell = cell_of(&a[n - 1]);
+            if (cell) {
+                wet_ilv v;
+                if (!dto_val(vm, rt, 0, 0, &v)) return 0;
+                *cell = v;
+            }
+            memset(out, 0, sizeof *out);
+            out->kind = ILV_I4;
+            return 1;
+        }
+        return intrin_raise(vm, rt, "System.FormatException");
+    }
+    int64_t clock = (int64_t)(dd & 0x3FFFFFFFFFFFFFFFULL);
+    if (!have_off) off = dt_offset_min(clock, 0);
+    wet_ilv v;
+    if (!dto_val(vm, rt, clock, off, &v)) return 0;
+    if (want) { *out = v; return 1; }
+    wet_ilv *cell = cell_of(&a[n - 1]);
+    if (!cell) { fail(vm, "DateTimeOffset.TryParse: the out argument is not a managed pointer"); return 0; }
+    *cell = v;
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_I4;
+    out->i = 1;
+    return 1;
+}
+
+static int i_dto_parse_pub(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    return i_dto_parse(vm, rt, a, n, out, 1);
+}
+
+static int i_dto_tryparse_pub(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    return i_dto_parse(vm, rt, a, n, out, 0);
+}
+
 static int dt_parse_impl(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out, int want) {
     if (n < 1 || !is_str(&a[0])) { fail(vm, "DateTime.Parse without a string"); return 0; }
     wobj *so = obj_of(&a[0]);
@@ -5365,7 +6017,9 @@ static int i_datetime_tostring(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_
             break;
         }
         case 'z': {
-            int off = dt_offset_min(ticks, kind);
+            /* A DateTimeOffset formats ITS OWN offset, not the zone's: the override is set while
+             * one is being printed. */
+            int off = (g_dto_off != DTO_NOFF) ? g_dto_off : dt_offset_min(ticks, kind);
             int oh = off / 60, om = off % 60;
             if (om < 0) om = -om;
             char sign = oh < 0 ? '-' : '+';
@@ -5378,7 +6032,15 @@ static int i_datetime_tostring(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_
         case 'K': {
             /* Kind: "Z" for Utc, the offset for Local, nothing for Unspecified -- which is why
              * the round-trip format of an unspecified value has no suffix at all. */
-            if (kind == 1) buf[bl++] = 'Z';
+            if (g_dto_off != DTO_NOFF) {
+                int off = g_dto_off;
+                int oh = off / 60, om = off % 60;
+                if (om < 0) om = -om;
+                char sign = oh < 0 ? '-' : '+';
+                if (oh < 0) oh = -oh;
+                bl += snprintf(buf + bl, sizeof buf - (size_t)bl, "%c%02d:%02d", sign, oh, om);
+            }
+            else if (kind == 1) buf[bl++] = 'Z';
             else if (kind == 2) {
                 int off = dt_offset_min(ticks, kind);
                 int oh = off / 60, om = off % 60;
@@ -8397,6 +9059,34 @@ static int i_obj_tostring(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *
     wobj *o = obj_of(&a[0]);
     if (!o) { fail(vm, "NullReferenceException (ToString on null)"); return 0; }
     if (o->kind == WOBJ_STR) { *out = a[0]; return 1; }   /* String overrides it: identity */
+    /* The three value types whose ToString is a HOST SERVICE here, not mscorlib IL: a TimeSpan or
+     * DateTime built by an intrinsic carries mscorlib's row, and looking that row up in the calling
+     * image's metadata found no override at all -- so `"" + offset` printed the type NAME while
+     * `((object)offset).ToString()` printed the value. */
+    {
+        /* The value may arrive as the struct itself or BOXED, and the box of a non-primitive has
+         * no primitive marker -- so both shapes are unwrapped before the type is named. */
+        wet_ilv inner = a[0];
+        wobj *iv = o;
+        if (o->kind == WOBJ_BOX && o->n > 0 && obj_of(&o->v[0])) {
+            inner = o->v[0];
+            iv = obj_of(&inner);
+        }
+        if (iv && iv->kind == WOBJ_VAL && iv->n >= 1) {
+            char fq[WET_NET_NAME_MAX * 2];
+            if (full_name_of(vm, iv, fq, sizeof fq)) {
+                if (!strcmp(fq, "System.TimeSpan"))
+                    return i_timespan_tostring_c(vm, rt, inner, "", out);
+                if (!strcmp(fq, "System.DateTime")) {
+                    wet_ilv aa[1];
+                    aa[0] = inner;
+                    return i_datetime_tostring(vm, rt, aa, 1, out);
+                }
+                if (!strcmp(fq, "System.DateTimeOffset"))
+                    return dto_tostring_impl(vm, rt, inner, "", out);
+            }
+        }
+    }
     if (o->kind == WOBJ_BOX && o->pri) return fmt_prim(vm, rt, o->pri, o->v[0], out);
     {
         uint32_t erow = 0;
@@ -8404,7 +9094,12 @@ static int i_obj_tostring(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *
             return enum_tostring_in(vm, rt, erow, (int)o->img, as_i(&o->v[0]), 'G', out);
     }
     if (o->type_row) {
-        int tr = call_tostring_override(vm, rt, o->type_row, a[0], out);
+        /* The row is an index into the metadata of the image the OBJECT came from: a TimeSpan
+         * built by a host intrinsic carries mscorlib's row, and reading it in the calling image's
+         * table named some other type -- which is how `"" + offset` printed "System.TimeSpan"
+         * while `((object)offset).ToString()` printed the value. */
+        wet_rt *rt2 = rt_for(vm, o->img);
+        int tr = call_tostring_override(vm, rt2 ? rt2 : rt, o->type_row, a[0], out);
         if (tr < 0) return 0;
         if (tr == 1) return 1;
     }
@@ -8993,6 +9688,58 @@ static const wet_intrin g_intrin[] = {
     {"System.Globalization.NumberFormatInfo", "get_PositiveInfinitySymbol", 0, 1, i_nf_posinf, 1},
     {"System.Globalization.NumberFormatInfo", "get_NegativeInfinitySymbol", 0, 1, i_nf_neginf, 1},
     {"System.Globalization.NumberFormatInfo", "get_NaNSymbol", 0, 1, i_nf_nan, 1},
+    {"System.DateTimeOffset", ".ctor", 1, 0, i_dto_ctor, 1},
+    {"System.DateTimeOffset", ".ctor", 2, 0, i_dto_ctor, 1},
+    {"System.DateTimeOffset", ".ctor", 7, 0, i_dto_ctor, 1},
+    {"System.DateTimeOffset", ".ctor", 8, 0, i_dto_ctor, 1},
+    {"System.DateTimeOffset", "get_Offset", 0, 1, i_dto_offset, 1},
+    {"System.DateTimeOffset", "get_DateTime", 0, 1, i_dto_datetime, 1},
+    {"System.DateTimeOffset", "get_UtcDateTime", 0, 1, i_dto_utcdatetime, 1},
+    {"System.DateTimeOffset", "get_LocalDateTime", 0, 1, i_dto_localdatetime, 1},
+    {"System.DateTimeOffset", "get_Ticks", 0, 1, i_dto_ticks, 1},
+    {"System.DateTimeOffset", "get_UtcTicks", 0, 1, i_dto_utcticks, 1},
+    {"System.DateTimeOffset", "get_Year", 0, 1, i_dto_year, 1},
+    {"System.DateTimeOffset", "get_Month", 0, 1, i_dto_month, 1},
+    {"System.DateTimeOffset", "get_Day", 0, 1, i_dto_day, 1},
+    {"System.DateTimeOffset", "get_Hour", 0, 1, i_dto_hour, 1},
+    {"System.DateTimeOffset", "get_Minute", 0, 1, i_dto_minute, 1},
+    {"System.DateTimeOffset", "get_Second", 0, 1, i_dto_second, 1},
+    {"System.DateTimeOffset", "get_Millisecond", 0, 1, i_dto_milli, 1},
+    {"System.DateTimeOffset", "get_DayOfWeek", 0, 1, i_dto_dow, 1},
+    {"System.DateTimeOffset", "get_DayOfYear", 0, 1, i_dto_doy, 1},
+    {"System.DateTimeOffset", "get_Now", 0, 1, i_dto_now, 1},
+    {"System.DateTimeOffset", "get_UtcNow", 0, 1, i_dto_utcnow, 1},
+    {"System.DateTimeOffset", "get_MinValue", 0, 1, i_dto_min, 1},
+    {"System.DateTimeOffset", "get_MaxValue", 0, 1, i_dto_max, 1},
+    {"System.DateTimeOffset", "Add", 1, 1, i_dto_addspan, 1},
+    {"System.DateTimeOffset", "AddTicks", 1, 1, i_dto_addticks, 1},
+    {"System.DateTimeOffset", "AddMilliseconds", 1, 1, i_dto_addms, 1},
+    {"System.DateTimeOffset", "AddSeconds", 1, 1, i_dto_adds, 1},
+    {"System.DateTimeOffset", "AddMinutes", 1, 1, i_dto_addmi, 1},
+    {"System.DateTimeOffset", "AddHours", 1, 1, i_dto_addh, 1},
+    {"System.DateTimeOffset", "AddDays", 1, 1, i_dto_addd, 1},
+    {"System.DateTimeOffset", "AddMonths", 1, 1, i_dto_addmo, 1},
+    {"System.DateTimeOffset", "AddYears", 1, 1, i_dto_addy, 1},
+    {"System.DateTimeOffset", "ToOffset", 1, 1, i_dto_tooffset, 1},
+    {"System.DateTimeOffset", "ToUniversalTime", 0, 1, i_dto_touniversal, 1},
+    {"System.DateTimeOffset", "ToLocalTime", 0, 1, i_dto_tolocal, 1},
+    {"System.DateTimeOffset", "CompareTo", 1, 1, i_dto_compareto, 1},
+    {"System.DateTimeOffset", "Equals", 1, 0, i_dto_equals, 0},
+    {"System.DateTimeOffset", "GetHashCode", 0, 1, i_dto_gethash, 1},
+    {"System.DateTimeOffset", "Subtract", 1, 1, i_dto_subtract, 0},
+    {"System.DateTimeOffset", "op_Subtraction", 1, 1, i_dto_subtract, 0},
+    {"System.DateTimeOffset", "op_Equality", 1, 0, i_dto_equals, 1},
+    {"System.DateTimeOffset", "op_Inequality", 1, 0, i_dto_not_equal, 1},
+    {"System.DateTimeOffset", "op_LessThan", 1, 0, i_dto_lt, 1},
+    {"System.DateTimeOffset", "op_GreaterThan", 1, 0, i_dto_gt, 1},
+    {"System.DateTimeOffset", "Parse", 1, 1, i_dto_parse_pub, 1},
+    {"System.DateTimeOffset", "Parse", 2, 1, i_dto_parse_pub, 1},
+    {"System.DateTimeOffset", "Parse", 3, 1, i_dto_parse_pub, 1},
+    {"System.DateTimeOffset", "TryParse", 2, 0, i_dto_tryparse_pub, 1},
+    {"System.DateTimeOffset", "TryParse", 3, 0, i_dto_tryparse_pub, 1},
+    {"System.DateTimeOffset", "ToString", 0, 1, i_dto_tostring, 1},
+    {"System.DateTimeOffset", "ToString", 1, 1, i_dto_tostring, 1},
+    {"System.DateTimeOffset", "ToString", 2, 1, i_dto_tostring, 1},
     {"System.DateTime", "Parse", 1, 1, i_datetime_parse, 1},
     {"System.DateTime", "Parse", 2, 1, i_datetime_parse, 1},
     {"System.DateTime", "Parse", 3, 1, i_datetime_parse, 1},
