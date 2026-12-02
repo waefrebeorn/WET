@@ -2375,3 +2375,43 @@ Two interpreter bugs fell out of the first probe, neither of them about dates:
 
 Measured: corpus **48 programs: 47 same, 0 differ, 0 refused, 1 excluded**; probes **98/98**; all
 nine unit suites 0 failed.
+
+## A Guid is eleven fields, and a value type that lives in another image is not "inherited"
+
+`Guid` printed the type NAME and `Guid.Empty.ToString()` was an unhandled `NullReferenceException`.
+Six separate facts had to be measured before either was right, and five of them are about the
+interpreter rather than about Guids:
+
+- **A struct value has one slot per METADATA FIELD.** Guid declares `_a`, `_b`, `_c` and eight loose
+  bytes, so eleven -- not the four I first packed it into. `initobj` sizes a value by field count,
+  so an eleven-field type became an eleven-slot value and the four-slot reader found nothing:
+  `Guid.Empty` arrived **empty**, not zero. The slot layout is now the metadata's, one slot per
+  field, in declaration order.
+- **An unwritten static of a value type is its DEFAULT VALUE, not null.** Guid's own `.cctor` is
+  literally `ret` (`ildump`: row 3832, `il_0000 ret`): the zero Guid *is* `Empty`, so the compiler
+  has nothing to emit. Reading the cell gave `VOID`, the default-kind fallback turned that into a
+  null reference, and `ToString()` on it was an NRE.
+- **`initobj` may name a TYPEREF.** `default(Guid)` is `ldloca; initobj [mscorlib]System.Guid`, and
+  the old code only accepted a `0x02` TypeDef token, so the local stayed an `I4` zero.
+- **`constrained.` may name a TYPEREF too**, and the "a hit in another image means an inherited
+  method" rule is about a value type declared in *this* image. When the constrained type lives in
+  the other image, the hit is its own override and it must be called directly.
+- **A host-service type must not run mscorlib's IL.** `Guid.ToString()`'s body builds a 36-character
+  array through internal helpers this runtime does not model, and the answer was 35 NUL characters.
+  The intrinsic now wins over the IL body for the types whose formatting this runtime owns.
+- **`TryParseExact`'s out parameter is the LAST argument.** `TryParse`'s is `a[1]`; the format
+  argument pushes it to `a[2]`, and writing `a[1]` left the real cell untouched.
+
+The Guid-specific rules, all measured against the CLR:
+
+- **The grouping is not the byte order.** `_a` prints as a 32-bit number in host order and the last
+  eight bytes in stored order, while `ToByteArray` reverses the three leading fields to
+  little-endian; `_b` and `_c` are two separate 16-bit fields and packing them into one int lost the
+  split (`bytes=[91,15,159,14]` against the CLR's `[91,15,203,14]`).
+- **`X` is `{0x%08x,0x%04x,0x%04x,{0x%02x,...}}`**, and any other specifier is a `FormatException`.
+- **Parse takes D, N, B, P and X**; a hex run that is not 32 digits is a `FormatException`, and a
+  failed `TryParse` leaves the **empty** Guid.
+- **Ordering compares field by field as unsigned**; the hash is the XOR of the four pieces.
+
+Measured: corpus **49 programs: 48 same, 0 differ, 0 refused, 1 excluded**; probes **98/98**; all
+nine unit suites 0 failed.

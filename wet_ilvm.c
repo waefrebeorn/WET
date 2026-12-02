@@ -21,6 +21,7 @@
 #include <io.h>
 #endif
 #include <string.h>
+#include <ctype.h>
 
 #define STACKMAX 64
 #define LOCALMAX 32
@@ -737,6 +738,7 @@ static int dt_try_fail(wet_ilvm *vm, wet_rt *rt, wet_ilv *out, wet_ilv *cellarg)
 static void culture_invariant(wet_culture *c);
 static int i_timespan_tostring_c(wet_ilvm *vm, wet_rt *rt, wet_ilv recv, const char *fmt,
                                  wet_ilv *out);
+static int i_guid_tostring(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out);
 static int i_num_tostring_fmt(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out);
 static int full_name_of(wet_ilvm *vm, const wobj *o, char *out, size_t cap);
 static int dto_tostring_impl(wet_ilvm *vm, wet_rt *rt, wet_ilv recv, const char *spec,
@@ -929,6 +931,18 @@ static int format_any(wet_ilvm *vm, wet_rt *rt, wet_ilv v, const char *spec, wet
                        : i_obj_tostring(vm, rt, &v, 1, out);
     if (!strcmp(fn, "System.TimeSpan"))
         return i_timespan_tostring_c(vm, rt, v, spec, out);
+    if (!strcmp(fn, "System.Guid") || !strcmp(fn, "System.DateTimeOffset")) {
+        /* Both take their format string as an ARGUMENT rather than expanding it themselves. */
+        int64_t u[24];
+        int sl = (int)strlen(spec);
+        if (sl > 23) sl = 23;
+        for (int i = 0; i < sl; i++) u[i] = (unsigned char)spec[i];
+        wet_ilv args[2];
+        args[0] = v;
+        args[1] = mk_str(vm, rt, u, sl);
+        if (!strcmp(fn, "System.Guid")) return i_guid_tostring(vm, rt, args, 2, out);
+        return dto_tostring_impl(vm, rt, v, spec, out);
+    }
     if (!strcmp(fn, "System.DateTime") || !strcmp(fn, "System.Decimal")) {
         int64_t u[24];
         int sl = (int)strlen(spec);
@@ -4800,6 +4814,391 @@ static const char *dt_std_pattern(wet_ilvm *vm, char c, char *tmp, size_t cap) {
     case 'o': case 'O': return "yyyy'-'MM'-'dd'T'HH':'mm':'ss'.'fffffffK";
     default: return NULL;
     }
+}
+
+/* ---- Guid ---------------------------------------------------------------------------------
+ * mscorlib's Guid is sixteen bytes read as int, short, short, then eight loose bytes, and the
+ * grouping is NOT the byte order: "D" prints the first field as a 32-bit number in HOST order and
+ * the last eight bytes in the order they are stored, while ToByteArray reverses the three leading
+ * fields to little-endian. Measured, not assumed:
+ *
+ *   ToString()     0f8fad5b-d9cb-469f-a165-70867728950e
+ *   ToString("N")  0f8fad5bd9cb469fa16570867728950e
+ *   ToString("X")  {0x0f8fad5b,0xd9cb,0x469f,{0xa1,...,0x0e}}
+ *   ToByteArray()  5b ad 8f 0f | cb d9 | 9f 46 | a1 ...
+ *   Parse          takes D, N, B, P and X forms; a short hex run is a FormatException
+ */
+static int guid_val(wet_ilvm *vm, wet_rt *rt, uint32_t a, uint32_t bc, uint32_t de, uint32_t hj,
+                    wet_ilv *out) {
+    uint32_t row = 0;
+    int img = vm->cur;
+    if (!type_row_by_fullname(vm, "System.Guid", &row, &img)) {
+        fail(vm, "Guid: this image has no System.Guid to name");
+        return 0;
+    }
+    wet_rt *r2 = rt;
+    if (img != vm->cur) { wet_rt *rr = rt_for(vm, img); if (rr) r2 = rr; }
+    /* ELEVEN slots -- one per metadata field (_a, _b, _c, then the eight loose bytes), because
+     * that is what initobj makes for a struct: `Guid.Empty` read as a four-slot value arrived
+     * empty, and ldfld of _e would have read the wrong field. */
+    wobj *o = obj_new(vm, r2, WOBJ_VAL, row, 11, 0);
+    if (!o) { fail(vm, "out of memory"); return 0; }
+    o->img = (uint8_t)img;
+    o->n = 11;
+    o->v[0].kind = ILV_I4; o->v[0].i = (int32_t)a;      /* _a */
+    o->v[1].kind = ILV_I4; o->v[1].i = (int32_t)(int16_t)((bc >> 16) & 0xFFFF);   /* _b */
+    o->v[2].kind = ILV_I4; o->v[2].i = (int32_t)(int16_t)(bc & 0xFFFF);           /* _c */
+    o->v[3].kind = ILV_I4; o->v[3].i = (de >> 24) & 0xFF;   /* _d */
+    o->v[4].kind = ILV_I4; o->v[4].i = (de >> 16) & 0xFF;   /* _e */
+    o->v[5].kind = ILV_I4; o->v[5].i = (de >> 8) & 0xFF;    /* _f */
+    o->v[6].kind = ILV_I4; o->v[6].i = de & 0xFF;           /* _g */
+    o->v[7].kind = ILV_I4; o->v[7].i = (hj >> 24) & 0xFF;   /* _h */
+    o->v[8].kind = ILV_I4; o->v[8].i = (hj >> 16) & 0xFF;   /* _i */
+    o->v[9].kind = ILV_I4; o->v[9].i = (hj >> 8) & 0xFF;    /* _j */
+    o->v[10].kind = ILV_I4; o->v[10].i = hj & 0xFF;         /* _k */
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_REF;
+    out->i = (int64_t)(intptr_t)o;
+    return 1;
+}
+
+static int guid_read(wet_ilv v, uint32_t *a, uint32_t *bc, uint32_t *de, uint32_t *hj) {
+    if (v.kind == ILV_ADDR) { wet_ilv *c = cell_of(&v); if (c) v = *c; }
+    wobj *o = obj_of(&v);
+    if (o && o->kind == WOBJ_BOX) { v = o->v[0]; o = obj_of(&v); }
+    if (!o || o->kind != WOBJ_VAL) return 0;
+    if (o->n >= 11) {
+        *a = (uint32_t)o->v[0].i;
+        *bc = ((uint32_t)(o->v[1].i & 0xFFFF) << 16) | ((uint32_t)o->v[2].i & 0xFFFF);
+        *de = ((uint32_t)(o->v[3].i & 0xFF) << 24) | ((uint32_t)(o->v[4].i & 0xFF) << 16) |
+              ((uint32_t)(o->v[5].i & 0xFF) << 8) | ((uint32_t)o->v[6].i & 0xFF);
+        *hj = ((uint32_t)(o->v[7].i & 0xFF) << 24) | ((uint32_t)(o->v[8].i & 0xFF) << 16) |
+              ((uint32_t)(o->v[9].i & 0xFF) << 8) | ((uint32_t)o->v[10].i & 0xFF);
+        return 1;
+    }
+    if (o->n >= 4) {                                  /* a four-slot value from an older path */
+        *a = (uint32_t)o->v[0].i;
+        *bc = (uint32_t)o->v[1].i;
+        *de = (uint32_t)o->v[2].i;
+        *hj = (uint32_t)o->v[3].i;
+        return 1;
+    }
+    return 0;
+}
+
+static int guid_hex(char *buf, uint32_t a, uint32_t bc, uint32_t de, uint32_t hj, char fmt) {
+    int n = 0;
+    if (fmt == 'X') {
+        n += sprintf(buf + n, "{0x%08x,0x%04x,0x%04x,{0x%02x,0x%02x,0x%02x,0x%02x,0x%02x,0x%02x,0x%02x,0x%02x}}",
+                     a, (bc >> 16) & 0xFFFF, bc & 0xFFFF,
+                     (de >> 24) & 0xFF, (de >> 16) & 0xFF, (de >> 8) & 0xFF, de & 0xFF,
+                     (hj >> 24) & 0xFF, (hj >> 16) & 0xFF, (hj >> 8) & 0xFF, hj & 0xFF);
+        return n;
+    }
+    if (fmt == 'B') n += sprintf(buf + n, "{");
+    if (fmt == 'P') n += sprintf(buf + n, "(");
+    n += sprintf(buf + n, "%08x", a);
+    if (fmt == 'D' || fmt == 'B' || fmt == 'P') n += sprintf(buf + n, "-");
+    n += sprintf(buf + n, "%04x", (bc >> 16) & 0xFFFF);
+    if (fmt == 'D' || fmt == 'B' || fmt == 'P') n += sprintf(buf + n, "-");
+    n += sprintf(buf + n, "%04x", bc & 0xFFFF);
+    if (fmt == 'D' || fmt == 'B' || fmt == 'P') n += sprintf(buf + n, "-");
+    n += sprintf(buf + n, "%02x%02x", (de >> 24) & 0xFF, (de >> 16) & 0xFF);
+    if (fmt == 'D' || fmt == 'B' || fmt == 'P') n += sprintf(buf + n, "-");
+    n += sprintf(buf + n, "%02x%02x%02x%02x%02x%02x", (de >> 8) & 0xFF, de & 0xFF,
+                 (hj >> 24) & 0xFF, (hj >> 16) & 0xFF, (hj >> 8) & 0xFF, hj & 0xFF);
+    if (fmt == 'B') n += sprintf(buf + n, "}");
+    if (fmt == 'P') n += sprintf(buf + n, ")");
+    return n;
+}
+
+static int i_guid_tostring(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    uint32_t g0, g1, g2, g3;
+    if (!guid_read(a[0], &g0, &g1, &g2, &g3)) {
+        fail(vm, "Guid.ToString on something that is not a Guid");
+        return 0;
+    }
+    char fmt = 'D';
+    if (n >= 2 && is_str(&a[1])) {
+        wobj *so = obj_of(&a[1]);
+        if (so && so->n >= 1) fmt = (char)(so->v[0].i & 0xFF);
+        if (so && so->n > 1) return intrin_raise(vm, rt, "System.FormatException");
+    }
+    if (!strchr("DNBPX", fmt)) return intrin_raise(vm, rt, "System.FormatException");
+    char buf[96];
+    int len = guid_hex(buf, g0, g1, g2, g3, fmt);
+    int64_t u[96];
+    for (int i = 0; i < len; i++) u[i] = (unsigned char)buf[i];
+    *out = mk_str(vm, rt, u, len);
+    return 1;
+}
+
+static int i_guid_tobytes(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)n;
+    uint32_t g0, g1, g2, g3;
+    if (!guid_read(a[0], &g0, &g1, &g2, &g3)) {
+        fail(vm, "Guid.ToByteArray on something that is not a Guid");
+        return 0;
+    }
+    /* The three leading fields come out LITTLE-endian; the last eight bytes stay as stored. */
+    uint8_t b[16];
+    b[0] = (uint8_t)g0; b[1] = (uint8_t)(g0 >> 8); b[2] = (uint8_t)(g0 >> 16); b[3] = (uint8_t)(g0 >> 24);
+    b[4] = (uint8_t)(g1 >> 16); b[5] = (uint8_t)(g1 >> 24);   /* _b, little-endian */
+    b[6] = (uint8_t)g1; b[7] = (uint8_t)(g1 >> 8);            /* _c, little-endian */
+    b[8] = (uint8_t)(g2 >> 24); b[9] = (uint8_t)(g2 >> 16);
+    b[10] = (uint8_t)(g2 >> 8); b[11] = (uint8_t)g2;
+    b[12] = (uint8_t)(g3 >> 24); b[13] = (uint8_t)(g3 >> 16);
+    b[14] = (uint8_t)(g3 >> 8); b[15] = (uint8_t)g3;
+    wobj *arr = obj_new(vm, rt, WOBJ_ARR, 0, 16, ILV_I4);
+    if (!arr) { fail(vm, "out of memory"); return 0; }
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_REF;
+    out->i = (int64_t)(intptr_t)arr;
+    for (int i = 0; i < 16; i++) { arr->v[i].kind = ILV_I4; arr->v[i].i = b[i]; }
+    return 1;
+}
+
+static int guid_from_text(const char *t, int len, uint32_t *a, uint32_t *bc, uint32_t *de,
+                          uint32_t *hj) {
+    char h[32];
+    int nh = 0;
+    int i = 0;
+    if (len >= 2 && (t[0] == '{' || t[0] == '(')) { i = 1; len--; }
+    if (len >= 1 && (t[i + len - 1] == '}' || t[i + len - 1] == ')')) len--;
+    /* the X form: {0x...,0x...,0x...,{0xa1,...}} */
+    if (len >= 4 && t[i] == '0' && (t[i + 1] == 'x' || t[i + 1] == 'X')) {
+        uint32_t v[3] = {0, 0, 0};
+        uint8_t bb[8];
+        int nb = 0;
+        const char *q = t + i;
+        const char *end = t + i + len;
+        for (int k = 0; k < 3; k++) {
+            if (q + 2 > end || q[0] != '0' || (q[1] != 'x' && q[1] != 'X')) return 0;
+            q += 2;
+            uint32_t x = 0;
+            int nd = 0;
+            while (q < end && nd < 8 && isxdigit((unsigned char)*q)) {
+                char c = *q++;
+                x = x * 16 + (uint32_t)(c <= '9' ? c - '0' : (c | 32) - 'a' + 10);
+                nd++;
+            }
+            if (!nd) return 0;
+            v[k] = x;
+            while (q < end && (*q == ',' || *q == ' ')) q++;
+        }
+        if (q < end && *q == '{') q++;
+        while (nb < 8 && q < end) {
+            if (*q == '0' && q + 1 < end && (q[1] == 'x' || q[1] == 'X')) {
+                q += 2;
+                uint32_t x = 0;
+                int nd = 0;
+                while (q < end && nd < 2 && isxdigit((unsigned char)*q)) {
+                    char c = *q++;
+                    x = x * 16 + (uint32_t)(c <= '9' ? c - '0' : (c | 32) - 'a' + 10);
+                    nd++;
+                }
+                if (!nd) return 0;
+                bb[nb++] = (uint8_t)x;
+            } else if (*q == ',' || *q == ' ' || *q == '}') q++;
+            else return 0;
+        }
+        if (nb != 8) return 0;
+        *a = v[0];
+        *bc = (v[1] << 16) | (v[2] & 0xFFFF);
+        *de = ((uint32_t)bb[0] << 24) | ((uint32_t)bb[1] << 16) | ((uint32_t)bb[2] << 8) | bb[3];
+        *hj = ((uint32_t)bb[4] << 24) | ((uint32_t)bb[5] << 16) | ((uint32_t)bb[6] << 8) | bb[7];
+        return 1;
+    }
+    for (int k = 0; k < len; k++) {
+        char c = t[i + k];
+        if (c == '-' || c == ' ') continue;
+        if (!isxdigit((unsigned char)c) || nh >= 32) return 0;
+        h[nh++] = c;
+    }
+    if (nh != 32) return 0;
+    uint32_t v[16];
+    for (int k = 0; k < 16; k++) {
+        char c1 = h[2 * k], c2 = h[2 * k + 1];
+        v[k] = (uint32_t)((c1 <= '9' ? c1 - '0' : (c1 | 32) - 'a' + 10) * 16 +
+                          (c2 <= '9' ? c2 - '0' : (c2 | 32) - 'a' + 10));
+    }
+    *a = (v[0] << 24) | (v[1] << 16) | (v[2] << 8) | v[3];
+    *bc = ((v[4] << 8) | v[5]) << 16 | ((v[6] << 8) | v[7]);
+    *de = (v[8] << 24) | (v[9] << 16) | (v[10] << 8) | v[11];
+    *hj = (v[12] << 24) | (v[13] << 16) | (v[14] << 8) | v[15];
+    return 1;
+}
+
+static int i_guid_ctor(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    int nargs = n - 1;
+    wet_ilv *dst = (a[0].kind == ILV_ADDR) ? cell_of(&a[0]) : NULL;
+    uint32_t g0 = 0, g1 = 0, g2 = 0, g3 = 0;
+    memset(out, 0, sizeof *out);
+    if (nargs == 1 && is_str(&a[1])) {
+        wobj *so = obj_of(&a[1]);
+        char t[128];
+        int tl = so && so->n < 127 ? so->n : 127;
+        for (int i = 0; i < tl; i++) t[i] = (char)(so->v[i].i & 0xFF);
+        t[tl] = 0;
+        if (!guid_from_text(t, tl, &g0, &g1, &g2, &g3))
+            return intrin_raise(vm, rt, "System.FormatException");
+    } else if (nargs == 1) {
+        /* (byte[16]) -- the array is already in ToByteArray order */
+        wobj *arr = obj_of(&a[1]);
+        if (!arr || arr->kind != WOBJ_ARR || arr->n < 16) {
+            fail(vm, "Guid(byte[]) without sixteen bytes");
+            return 0;
+        }
+        uint8_t b[16];
+        for (int i = 0; i < 16; i++) b[i] = (uint8_t)arr->v[i].i;
+        g0 = b[0] | ((uint32_t)b[1] << 8) | ((uint32_t)b[2] << 16) | ((uint32_t)b[3] << 24);
+        g1 = (((uint32_t)b[5] << 8 | b[4]) << 16) | ((uint32_t)b[7] << 8 | b[6]);
+        g2 = ((uint32_t)b[8] << 24) | ((uint32_t)b[9] << 16) | ((uint32_t)b[10] << 8) | b[11];
+        g3 = ((uint32_t)b[12] << 24) | ((uint32_t)b[13] << 16) | ((uint32_t)b[14] << 8) | b[15];
+    } else if (nargs == 11) {
+        g0 = (uint32_t)as_i(&a[1]);
+        g1 = ((uint32_t)(as_i(&a[2]) & 0xFFFF) << 16) | ((uint32_t)as_i(&a[3]) & 0xFFFF);
+        g2 = ((uint32_t)(as_i(&a[4]) & 0xFF) << 24) | ((uint32_t)(as_i(&a[5]) & 0xFF) << 16) |
+             ((uint32_t)(as_i(&a[6]) & 0xFF) << 8) | ((uint32_t)as_i(&a[7]) & 0xFF);
+        g3 = ((uint32_t)(as_i(&a[8]) & 0xFF) << 24) | ((uint32_t)(as_i(&a[9]) & 0xFF) << 16) |
+             ((uint32_t)(as_i(&a[10]) & 0xFF) << 8) | ((uint32_t)as_i(&a[11]) & 0xFF);
+    } else {
+        fail(vm, "Guid with an argument list this runtime does not know");
+        return 0;
+    }
+    wet_ilv v;
+    if (!guid_val(vm, rt, g0, g1, g2, g3, &v)) return 0;
+    if (dst) *dst = v;
+    *out = v;
+    return 1;
+}
+
+static int i_guid_empty(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)a; (void)n;
+    return guid_val(vm, rt, 0, 0, 0, 0, out);
+}
+
+static int i_guid_equals(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    uint32_t p0, p1, p2, p3, q0, q1, q2, q3;
+    (void)rt;
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_I4;
+    if (n < 2 || !guid_read(a[0], &p0, &p1, &p2, &p3) || !guid_read(a[1], &q0, &q1, &q2, &q3))
+        return 1;
+    out->i = p0 == q0 && p1 == q1 && p2 == q2 && p3 == q3;
+    return 1;
+}
+
+static int i_guid_nequals(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    int rc = i_guid_equals(vm, rt, a, n, out);
+    if (rc) out->i = !out->i;
+    return rc;
+}
+
+static int i_guid_compare(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    uint32_t p0, p1, p2, p3, q0, q1, q2, q3;
+    (void)rt;
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_I4;
+    if (n < 2 || !guid_read(a[0], &p0, &p1, &p2, &p3) || !guid_read(a[1], &q0, &q1, &q2, &q3))
+        return 1;
+    /* field by field, and the 32-bit and 16-bit fields compare as UNSIGNED */
+    int r = 0;
+    if (p0 != q0) r = p0 < q0 ? -1 : 1;
+    else if ((p1 >> 16) != (q1 >> 16)) r = (p1 >> 16) < (q1 >> 16) ? -1 : 1;
+    else if ((p1 & 0xFFFF) != (q1 & 0xFFFF)) r = (p1 & 0xFFFF) < (q1 & 0xFFFF) ? -1 : 1;
+    else if (p2 != q2) r = p2 < q2 ? -1 : 1;
+    else if (p3 != q3) r = p3 < q3 ? -1 : 1;
+    out->i = r;
+    return 1;
+}
+
+static int i_guid_hash(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    uint32_t p0, p1, p2, p3;
+    (void)rt;
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_I4;
+    if (n < 1 || !guid_read(a[0], &p0, &p1, &p2, &p3)) return 1;
+    out->i = (int32_t)(p0 ^ p1 ^ p2 ^ p3);
+    return 1;
+}
+
+/* TryParseExact is the same grammar with the SHAPE pinned: "N" wants 32 bare hex digits, "D" the
+ * dashed form, "B"/"P" the bracketed ones, "X" the 0x list. The out parameter is the LAST
+ * argument -- TryParse's is a[1], but TryParseExact's format argument pushes it to a[2], and
+ * writing a[1] left the real cell untouched. */
+static int guid_shape_ok(const char *t, int len, char fmt) {
+    if (fmt == 0) return 1;
+    int hex = 0, dash = 0, brace = 0, paren = 0, ox = 0;
+    for (int i = 0; i < len; i++) {
+        if (t[i] == '-') dash++;
+        else if (t[i] == '{' || t[i] == '}') brace = 1;
+        else if (t[i] == '(' || t[i] == ')') paren = 1;
+        else if (t[i] == 'x' || t[i] == 'X') ox = 1;
+        else if (isxdigit((unsigned char)t[i])) hex++;
+    }
+    switch (fmt) {
+    case 'N': return hex == 32 && !dash && !brace && !paren && !ox;
+    case 'D': return hex == 32 && dash == 4 && !brace && !paren && !ox;
+    case 'B': return hex == 32 && dash == 4 && brace && !paren && !ox;
+    case 'P': return hex == 32 && dash == 4 && paren && !brace && !ox;
+    case 'X': return ox && hex == 32;
+    default: return 0;
+    }
+}
+
+static int i_guid_parse(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out, int want) {
+    memset(out, 0, sizeof *out);
+    wet_ilv *cell = want ? NULL : (n >= 2 ? cell_of(&a[n - 1]) : NULL);
+    uint32_t g0 = 0, g1 = 0, g2 = 0, g3 = 0;
+    int ok = 0;
+    char fmt = 0;
+    if (n >= 3 && is_str(&a[1])) {
+        wobj *fo = obj_of(&a[1]);
+        if (fo && fo->n >= 1) fmt = (char)(fo->v[0].i & 0xFF);
+    }
+    if (n >= 1 && is_str(&a[0])) {
+        wobj *so = obj_of(&a[0]);
+        char t[128];
+        int tl = so && so->n < 127 ? so->n : 127;
+        for (int i = 0; i < tl; i++) t[i] = (char)(so->v[i].i & 0xFF);
+        t[tl] = 0;
+        ok = guid_from_text(t, tl, &g0, &g1, &g2, &g3) && guid_shape_ok(t, tl, fmt);
+    }
+    if (!ok && want == 0) {
+        /* a failed TryParse leaves the DEFAULT Guid: sixteen zero bytes */
+        if (cell) { wet_ilv v; if (!guid_val(vm, rt, 0, 0, 0, 0, &v)) return 0; *cell = v; }
+        out->kind = ILV_I4;
+        out->i = 0;
+        return 1;
+    }
+    if (!ok) return intrin_raise(vm, rt, "System.FormatException");
+    wet_ilv v;
+    if (!guid_val(vm, rt, g0, g1, g2, g3, &v)) return 0;
+    if (want) { *out = v; return 1; }
+    if (cell) *cell = v;
+    out->kind = ILV_I4;
+    out->i = 1;
+    return 1;
+}
+
+static int i_guid_parse_pub(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    return i_guid_parse(vm, rt, a, n, out, 1);
+}
+
+static int i_guid_tryparse_pub(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    return i_guid_parse(vm, rt, a, n, out, 0);
+}
+
+static int i_guid_new(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    static int seeded = 0;
+    (void)a; (void)n;
+    if (!seeded) { srand((unsigned)time(NULL)); seeded = 1; }
+    uint32_t g0 = ((uint32_t)rand() << 16) ^ (uint32_t)rand();
+    uint32_t g1 = (((uint32_t)rand() & 0xFFFF) << 16) | ((uint32_t)rand() & 0xFFF) | 0x4000;
+    uint32_t g2 = ((uint32_t)rand() << 16) ^ (uint32_t)rand();
+    uint32_t g3 = ((uint32_t)rand() << 16) ^ (uint32_t)rand();
+    return guid_val(vm, rt, g0, g1, g2, g3, out);
 }
 
 /* ---- DateTimeOffset ---------------------------------------------------------------------
@@ -9084,6 +9483,8 @@ static int i_obj_tostring(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *
                 }
                 if (!strcmp(fq, "System.DateTimeOffset"))
                     return dto_tostring_impl(vm, rt, inner, "", out);
+                if (!strcmp(fq, "System.Guid"))
+                    return i_guid_tostring(vm, rt, (wet_ilv[]){ inner }, 1, out);
             }
         }
     }
@@ -9688,6 +10089,22 @@ static const wet_intrin g_intrin[] = {
     {"System.Globalization.NumberFormatInfo", "get_PositiveInfinitySymbol", 0, 1, i_nf_posinf, 1},
     {"System.Globalization.NumberFormatInfo", "get_NegativeInfinitySymbol", 0, 1, i_nf_neginf, 1},
     {"System.Globalization.NumberFormatInfo", "get_NaNSymbol", 0, 1, i_nf_nan, 1},
+    {"System.Guid", ".ctor", 1, 0, i_guid_ctor, 1},
+    {"System.Guid", ".ctor", 11, 0, i_guid_ctor, 1},
+    {"System.Guid", "get_Empty", 0, 1, i_guid_empty, 1},
+    {"System.Guid", "NewGuid", 0, 1, i_guid_new, 1},
+    {"System.Guid", "ToString", 0, 1, i_guid_tostring, 1},
+    {"System.Guid", "ToString", 1, 1, i_guid_tostring, 1},
+    {"System.Guid", "ToByteArray", 0, 1, i_guid_tobytes, 1},
+    {"System.Guid", "Parse", 1, 1, i_guid_parse_pub, 1},
+    {"System.Guid", "TryParse", 2, 0, i_guid_tryparse_pub, 1},
+    {"System.Guid", "TryParseExact", 3, 0, i_guid_tryparse_pub, 1},
+    {"System.Guid", "TryParseExact", 4, 0, i_guid_tryparse_pub, 1},
+    {"System.Guid", "op_Equality", 1, 0, i_guid_equals, 1},
+    {"System.Guid", "op_Inequality", 1, 0, i_guid_nequals, 1},
+    {"System.Guid", "Equals", 1, 0, i_guid_equals, 0},
+    {"System.Guid", "CompareTo", 1, 1, i_guid_compare, 1},
+    {"System.Guid", "GetHashCode", 0, 1, i_guid_hash, 1},
     {"System.DateTimeOffset", ".ctor", 1, 0, i_dto_ctor, 1},
     {"System.DateTimeOffset", ".ctor", 2, 0, i_dto_ctor, 1},
     {"System.DateTimeOffset", ".ctor", 7, 0, i_dto_ctor, 1},
@@ -12723,6 +13140,85 @@ static int wellknown_static(wet_ilvm *vm, wet_rt *rt, uint32_t frow, wet_ilv *ou
     return 0;
 }
 
+/* A STATIC whose value is in the module's data rather than in IL: `public static readonly Guid
+ * Empty = new Guid(0,...)` never reaches a .cctor -- the compiler writes sixteen bytes into a
+ * FieldRVA blob and Guid's own .cctor is literally `ret`. Reading the cell gave VOID, which the
+ * default-kind fix turned into a null, and `Guid.Empty.ToString()` was an unhandled
+ * NullReferenceException. The blob is split into one slot per FIELD, in metadata order, which is
+ * the layout a sequentially-laid-out value type has. */
+static int static_rva_value(wet_ilvm *vm, wet_rt *rt, uint32_t frow, wet_ilv *out) {
+    uint32_t decl = rt->fdecl[frow];
+    if (!decl || decl > rt->ntypes) return 0;
+    uint32_t rva = 0;
+    if (!wet_netmeta_field_rva(vm->buf, vm->len, frow, &rva) || !rva) {
+        /* No blob at all: an uninitialised static of a VALUE TYPE is its DEFAULT VALUE, not
+         * null. `Guid.Empty` is exactly this -- sixteen zero bytes and a .cctor that is
+         * literally `ret`, because the default Guid already IS Empty. */
+        if (decl <= (uint32_t)rt->ntypes && rt->isval[decl]) {
+            int32_t n = rt->ninst[decl];
+            wobj *z = obj_new(vm, rt, WOBJ_VAL, decl, n > 0 ? n : 1, 0);
+            if (!z) { fail(vm, "out of memory"); return 0; }
+            z->n = n > 0 ? n : 1;
+            for (int i = 0; i < z->n; i++) { z->v[i].kind = ILV_I4; z->v[i].i = 0; }
+            memset(out, 0, sizeof *out);
+            out->kind = ILV_REF;
+            out->i = (int64_t)(intptr_t)z;
+            return 1;
+        }
+        return 0;
+    }
+    size_t off = 0;
+    if (!wet_netmeta_rva_to_off(vm->buf, vm->len, rva, &off)) return 0;
+    const wet_netmeta_type *t = &rt->types[decl - 1];
+    wet_netmeta_field fs[64];
+    int nf = wet_netmeta_fields(vm->buf, vm->len, t, fs, 64);
+    if (nf <= 0 || nf > 64) return 0;
+    int32_t sz[64];
+    size_t total = 0;
+    for (int i = 0; i < nf; i++) {
+        const uint8_t *b = NULL;
+        size_t bn = 0;
+        if (!wet_netmeta_blob(vm->buf, vm->len, fs[i].sig_idx, &b, &bn) || bn < 2 || b[0] != 0x06)
+            return 0;
+        switch (b[1]) {
+        case 0x02: case 0x04: case 0x05: sz[i] = 1; break;             /* bool, i1, u1 */
+        case 0x06: case 0x07: sz[i] = 2; break;                        /* i2, u2 */
+        case 0x03: case 0x08: case 0x09: case 0x0C: sz[i] = 4; break;  /* char, i4, u4, r4 */
+        case 0x0A: case 0x0B: case 0x0D: sz[i] = 8; break;             /* i8, u8, r8 */
+        default: return 0;                     /* a nested value type: not modelled here */
+        }
+        total += (size_t)sz[i];
+    }
+    if (off + total > vm->len) return 0;
+    wobj *o = obj_new(vm, rt, WOBJ_VAL, decl, nf, 0);
+    if (!o) { fail(vm, "out of memory"); return 0; }
+    o->n = nf;
+    size_t at = off;
+    for (int i = 0; i < nf; i++) {
+        const uint8_t *q = vm->buf + at;
+        int64_t v = 0;
+        if (sz[i] == 1) v = (int64_t)q[0];
+        else if (sz[i] == 2) v = (int64_t)(int16_t)(q[0] | (q[1] << 8));
+        else if (sz[i] == 4) {
+            int32_t x = (int32_t)((uint32_t)q[0] | ((uint32_t)q[1] << 8) | ((uint32_t)q[2] << 16) |
+                                  ((uint32_t)q[3] << 24));
+            v = x;
+        } else if (sz[i] == 8) {
+            uint64_t x = 0;
+            for (int k = 7; k >= 0; k--) x = (x << 8) | q[k];
+            v = (int64_t)x;
+        }
+        o->v[i].kind = sz[i] == 8 ? ILV_I8 : ILV_I4;
+        o->v[i].i = v;
+        o->v[i].d = 0;
+        at += (size_t)sz[i];
+    }
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_REF;
+    out->i = (int64_t)(intptr_t)o;
+    return 1;
+}
+
 static int g_op_row = -1;   /* WET_OP_TRACE: emit [op] for this MethodDef row only */
 
 static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_ilv *result);
@@ -13480,6 +13976,23 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                     uint32_t ctype = constrained_tok;
                     constrained_tok = 0;
                     uint32_t crow = (ctype >> 24) == 2 ? (ctype & 0xFFFFFFu) : 0;
+                    /* `constrained. [mscorlib]System.Guid` names the type through a TYPEREF, not a
+                     * TypeDef of this image: the IL of the program never holds another image's
+                     * rows. Reading only the 0x02 form left row 0, so the prefix became a no-op and
+                     * the following callvirt saw a managed pointer as a null receiver -- an NRE
+                     * from `default(Guid).ToString()`. The TypeRef is resolved here, and the image it
+                     * resolves INTO is remembered because the box must carry it. */
+                    int crow_img_early = -1;
+                    if (!crow && (ctype >> 24) == 0x01) {
+                        uint32_t r2 = 0;
+                        int i2 = -1;
+                        char why2[160];
+                        why2[0] = 0;
+                        if (type_row_of_typeref(vm, ctype & 0xFFFFFFu, &r2, &i2, why2, sizeof why2)) {
+                            crow = r2;
+                            crow_img_early = i2;
+                        }
+                    }
                     /* A constrained type that lives in ANOTHER image (the generic value type
                      * above): its method row is that image's, and calling it there is correct --
                      * the "a hit in another image needs the box" rule is about an INHERITED
@@ -13492,7 +14005,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                     int cprim = 0;
                     /* Which image `crow` belongs to, when the constrained value type lives
                      * outside the image whose IL is running: the box made below has to carry it. */
-                    int crow_img = -1;
+                    int crow_img = crow_img_early;
                     uint32_t cta[4];
                     int8_t ctaimg[4];
                     int cnta = 0;
@@ -13697,7 +14210,10 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                      * prefix: ECMA-335 resolves the constrained call to T's override FIRST,
                      * and the intrinsic only applies when T does not provide one. */
                     int cfound = crow
-                                     ? dispatch_in_image(vm, &c, crow, (int)c.img, &ctarget, &cimg)
+                                     ? dispatch_in_image(vm, &c, crow,
+                                                         crow_img_early >= 0 ? crow_img_early
+                                                                             : (int)c.img,
+                                                         &ctarget, &cimg)
                                      : 0;
                     if (c_ximg >= 0) {
                         cfound = 1;
@@ -13710,7 +14226,14 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                                 "cimg=%d ctarget=%u method=%s owner=%u row(of method)=%u off=%u\n",
                                 ctype, crow, vm->cur, cfound, cimg, ctarget, c.name, c.owner, c.row,
                                 (unsigned)pc);
-                    if (!cfound || (cimg != vm->cur && c_ximg < 0)) { vm->error = NULL; cfound = 0; }
+                    /* "A hit in another image is an inherited method" holds for a value type
+                     * declared in THIS image. When the constrained type itself lives in the other
+                     * image (System.Guid), the hit IS its own override and running it there is the
+                     * direct call this prefix is for -- treating it as inherited boxed and then
+                     * dispatched virtually, which called ToString on a box of a raw pointer. */
+                    if (!cfound ||
+                        (cimg != vm->cur && c_ximg < 0 && (crow_img_early < 0 || cimg != crow_img_early)))
+                    { vm->error = NULL; cfound = 0; }
                     if (cfound && ctarget) {
                         int npc0 = (int)c.sig.nparams;
                         if (npc0 + 1 > 16) { fail(vm, "constrained. call with more than 16 arguments"); ok = 0; break; }
@@ -13722,7 +14245,28 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                         memset(&crv, 0, sizeof crv);
                         int pushed = gen_push(vm, c.mv, c.mimg, c.nmv);
                         int tpushed2 = cnta ? targ_push(vm, cta, ctaimg, cnta) : 0;
-                        int rr = run_in_image(vm, (int)c.img, ctarget, cargv, npc0 + 1, &crv);
+                        /* A type whose formatting THIS runtime owns must not run mscorlib's IL:
+                         * Guid.ToString's body builds a 36-character array through internal
+                         * helpers this interpreter does not model, and the answer was 35 NULs.
+                         * The intrinsic is the definition here, so it wins. */
+                        int iid = 0;
+                        if (!getenv("WET_PREFER_IL")) {
+                            wet_rt *crt = rt_for(vm, cimg >= 0 ? cimg : (int)c.img);
+                            if (crt && crow >= 1 && crow <= (uint32_t)crt->ntypes) {
+                                const wet_netmeta_type *td = &crt->types[crow - 1];
+                                char full[2 * WET_NET_NAME_MAX];
+                                if (td->ns[0]) snprintf(full, sizeof full, "%s.%s", td->ns, td->name);
+                                else snprintf(full, sizeof full, "%s", td->name);
+                                iid = intrin_find(full, c.name, npc0);
+                                if (iid < 2) iid = 0;
+                            }
+                        }
+                        /* The method row is cimg's, which is NOT always the calling image: a
+                         * TypeRef-resolved constrained type carries its own row space. */
+                        int rr = iid >= 2
+                                     ? g_intrin[iid - 2].fn(vm, rt, cargv, npc0 + 1, &crv)
+                                     : run_in_image(vm, cimg >= 0 ? cimg : (int)c.img, ctarget,
+                                                    cargv, npc0 + 1, &crv);
                         if (tpushed2) targ_pop(vm);
                         if (pushed) gen_pop(vm);
                         if (rr == 2) {
@@ -14755,6 +15299,11 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                         break;
                     }
                     wet_ilv *scell = static_slot(vm, srt, srow);
+                    /* A static pre-initialised in the module's data, not by IL. */
+                    if (scell && scell->kind == ILV_VOID) {
+                        wet_ilv rvv;
+                        if (static_rva_value(vm, srt, srow, &rvv)) *scell = rvv;
+                    }
                     if (!scell) {
                         if (simg != ssave) { vm->img[simg].rt = vm->rt; img_switch(vm, ssave); }
                         ok = 0;
@@ -15766,15 +16315,24 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                 wet_ilv *cell = cell_of(&f.st[f.sp - 1]);
                 f.sp--;
                 if (!cell) { fail(vm, "initobj on a value that is not a managed pointer"); ok = 0; break; }
-                uint32_t t = in.token & 0x00FFFFFFu;
-                if (((in.token >> 24) & 0xFF) == 0x02 && t <= rt->ntypes && rt->isval[t]) {
-                    int32_t n = rt->ninst[t];
-                    wobj *z = obj_new(vm, rt, WOBJ_VAL, t, n > 0 ? n : 1, 0);
-                    if (!z) { fail(vm, "out of memory"); ok = 0; break; }
-                    *cell = ref_of(z);
-                } else {
-                    *cell = (wet_ilv){ILV_I4, 0, 0};      /* the default of a reference is null */
+                /* The token may be a TYPEREF into another image: `default(Guid)` is
+                 * `ldloca; initobj [mscorlib]System.Guid`, and reading only the 0x02 TypeDef form
+                 * left the local holding an I4 zero, so the value type was a plain integer and the
+                 * following `constrained.` call found a null where it expected a struct. */
+                uint32_t t = 0;
+                int timg2 = (int)vm->cur;
+                if (type_row_any(vm, in.token, &t, &timg2) && t >= 1) {
+                    wet_rt *trt = rt_for(vm, timg2);
+                    if (trt && t <= (uint32_t)trt->ntypes && trt->isval[t]) {
+                        int32_t n = trt->ninst[t];
+                        wobj *z = obj_new(vm, trt, WOBJ_VAL, t, n > 0 ? n : 1, 0);
+                        if (!z) { fail(vm, "out of memory"); ok = 0; break; }
+                        z->img = (uint8_t)timg2;
+                        *cell = ref_of(z);
+                        break;
+                    }
                 }
+                *cell = (wet_ilv){ILV_I4, 0, 0};          /* the default of a reference is null */
                 break;
             }
             case 0x1C: {                                                      /* sizeof   */
