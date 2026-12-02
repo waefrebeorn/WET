@@ -2646,3 +2646,50 @@ not.
 
 Measured: corpus **54 programs: 53 same, 0 differ, 0 refused, 1 excluded**; probes **98/98**; nine
 unit suites 0 failed.
+
+## An object remembers the instantiation it was built from
+
+`new W<int>(...)` is a **TypeSpec**, and the arguments of that TypeSpec are what `!0` means inside
+`W<T>`'s own methods. The call site that constructs the object knows them; the call sites that later
+call it do **not**, because their receiver is an **interface**:
+
+```csharp
+IW w = new W<int>(new int[] { 4, 9, 2 });
+Console.WriteLine(w.Who());      // W<T>::Who does typeof(T).Name
+```
+
+Measured before the change:
+
+```
+REFUSED: ldtoken of a type parameter with no binding in flight: this runtime resolves a generic
+         type's methods by name but does not carry that type's ARGUMENTS into the call, so !T has no
+         type to name
+```
+
+and after it, `who=Int32/3`, `big=1`, `big2=1` -- identical to the CLR, for both `W<int>` and
+`W<string>` (`Comparer<T>.Default` inside `Biggest` needs the same witness). `hosted/progs/
+genericinstance.cs` is the fixture.
+
+The rule is the same one `constrained.` follows: **the witness is the receiver, not the call site**.
+A TypeSpec-built object records its arguments once, in a small deduplicated table, and any call that
+enters one of its methods pushes them as the frame's instantiation when the call site itself is
+silent. Without this, every generic type whose methods say `typeof(T)`, `Comparer<T>.Default` or
+`EqualityComparer<T>.Default` was reachable only through a call site that spelled the type out.
+
+**Still refused, and the next slice:** the same missing binding one level out. `Enumerable.ToDictionary`
+reaches a generic type's static `Create`, whose TypeSpec arguments are the *caller's* `!0`/`!1`, and
+the caller is itself a generic type entered without its arguments:
+
+```
+REFUSED: generic method instantiation forwards !T but the type in flight has no binding for it
+         (call 'Resize' token 0x2B0002F6 arg 0 of 1, ntarg=3 ngbind=1)
+```
+
+The blob that fails is `15 12 85 54 02 13 00 13 01` -- `GENERICINST class Lookup`2 {!0, !1}` -- so
+the argument list is two variables and the row in flight holds zeros for both. That is a **static**
+method on a generic type, where there is no receiver to ask: the instantiation has to come from the
+frame that called it, which means a generic-method frame must carry its declaring type's arguments,
+not only its own.
+
+Measured: corpus **55 programs: 54 same, 0 differ, 0 refused, 1 excluded**; probes **98/98**; nine
+unit suites 0 failed.

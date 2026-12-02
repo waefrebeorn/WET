@@ -191,6 +191,7 @@ typedef struct {
     int32_t *dims;      /* rank > 1: the element count per dimension, malloc'd */
     uint8_t  img;       /* which loaded image type_row belongs to */
     uint8_t  esz;       /* array element size in CLR bytes; 0 = not known (see elem_size) */
+    int16_t  gin;       /* 0 = none; else 1 + the index of this object's instantiation */
     wet_ilv  v[1];
 } wobj;
 
@@ -460,6 +461,58 @@ static int32_t base_slots(wet_ilvm *vm, wet_rt *rt, int img, uint32_t t) {
     rt->bslot[t] = total;
     if (img != save) img_switch(vm, save);
     return total;
+}
+
+/* ---- an object remembers the instantiation it was made from -------------------------------
+ *
+ * `new Lookup<TKey,TElement>(...)` is a TypeSpec, and the arguments of that TypeSpec are what `!0`
+ * and `!1` mean inside the object's own methods. The CALL SITE that constructs it knows them; the
+ * call sites that later callvirt `GetEnumerator` on it do NOT -- their receiver is an interface --
+ * so `!0` had no binding and a generic method called from there could not forward its `!T`:
+ *
+ *   REFUSED: generic method instantiation forwards !T but the type in flight has no binding for it
+ *            (call 'Resize' token 0x0A000170 arg 0 of 1, ntarg=3 ngbind=1)
+ *
+ * measured through `Lookup`2<!0,!1>::Create` reached from `GroupedEnumerable`3::GetEnumerator`. The
+ * instantiation therefore travels WITH THE OBJECT: recorded once when it is built, pushed again
+ * whenever a call enters a method of that object and the call site itself says nothing. This is the
+ * same rule as `constrained.` reading the cell -- the witness is the receiver, not the call site.
+ */
+typedef struct {
+    uint32_t klass;
+    int8_t   kimg;
+    int      n;
+    uint32_t t[4];
+    int8_t   img[4];
+} objgen;
+
+enum { OBJGEN_MAX = 1024 };
+static objgen g_objgen[OBJGEN_MAX];
+static int g_nobjgen = 0;
+
+static int objgen_record(const uint32_t *t, const int8_t *img, int n) {
+    if (n <= 0 || n > 4) return 0;
+    for (int i = 0; i < g_nobjgen; i++) {
+        if (g_objgen[i].n != n) continue;
+        int same = 1;
+        for (int j = 0; j < n; j++)
+            if (g_objgen[i].t[j] != t[j] || g_objgen[i].img[j] != img[j]) { same = 0; break; }
+        if (same) return i + 1;
+    }
+    if (g_nobjgen >= OBJGEN_MAX) return 0;
+    objgen *g = &g_objgen[g_nobjgen];
+    g->klass = 0;
+    g->kimg = 0;
+    g->n = n;
+    for (int j = 0; j < n; j++) { g->t[j] = t[j]; g->img[j] = img[j]; }
+    return ++g_nobjgen;                    /* 1-based: 0 in a wobj means "none" */
+}
+
+static int objgen_of(const wobj *o, uint32_t *t, int8_t *img) {
+    if (!o || o->gin <= 0 || o->gin > g_nobjgen) return 0;
+    const objgen *g = &g_objgen[o->gin - 1];
+    for (int j = 0; j < g->n; j++) { t[j] = g->t[j]; img[j] = g->img[j]; }
+    return g->n;
 }
 
 static wobj *obj_new(wet_ilvm *vm, wet_rt *rt, int kind, uint32_t type_row, int32_t n,
@@ -13827,7 +13880,17 @@ static int do_call(wet_ilvm *vm, frame *f, uint32_t token, wet_ilv *out) {
         if (!dispatch_in_image(vm, &c, drtype, drimg, &row, &dimg)) return 0;
     }
     int pushed = gen_push(vm, c.mv, c.mimg, c.nmv); /* a MethodSpec call binds the callee's !!T's */
-    int tpushed = targ_push(vm, c.ta, c.taimg, c.nta);   /* and its instantiation binds the !T's */
+    int tpushed = 0;
+    if (c.nta > 0) tpushed = targ_push(vm, c.ta, c.taimg, c.nta);
+    else if (np > 0) {
+        /* The call site names no instantiation (`grouped.GetEnumerator()` -- an interface
+         * receiver), so the witness is the receiver itself: an object built from a TypeSpec
+         * carries the arguments of that TypeSpec. */
+        uint32_t ot[4];
+        int8_t oi[4];
+        int on = objgen_of(obj_of(argv), ot, oi);
+        if (on > 0) tpushed = targ_push(vm, ot, oi, on);
+    }
     int rr = run_in_image(vm, dimg, row, argv, np, &rv);
     if (tpushed) targ_pop(vm);
     if (pushed) gen_pop(vm);
@@ -15699,7 +15762,17 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                 wet_ilv rv;
                 memset(&rv, 0, sizeof rv);
                 int pushed = gen_push(vm, c.mv, c.mimg, c.nmv);
-                int tpushed = targ_push(vm, c.ta, c.taimg, c.nta);
+                int tpushed = 0;
+                if (c.nta > 0) tpushed = targ_push(vm, c.ta, c.taimg, c.nta);
+                else {
+                    /* `IW w = new W<int>(); w.Who()` -- the call site names an INTERFACE, so it
+                     * carries no instantiation and `typeof(T)` inside the body had nothing to
+                     * name. The receiver was built from a TypeSpec and remembers it. */
+                    uint32_t ot[4];
+                    int8_t oi[4];
+                    int on = objgen_of(o, ot, oi);
+                    if (on > 0) tpushed = targ_push(vm, ot, oi, on);
+                }
                 int rr = run_in_image(vm, timg, target, argv, np + 1, &rv);
                 if (tpushed) targ_pop(vm);
                 if (pushed) gen_pop(vm);
@@ -15888,6 +15961,8 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                 uint32_t ctor = c.row;
                 int cimg = dimg;
                 if (!ctor && !dispatch_method(vm, trt, &c, c.owner, &ctor, &cimg)) { ok = 0; break; }
+                /* The instantiation this object was built from: `!0`/`!1` inside its methods. */
+                if (c.nta > 0) o->gin = (int16_t)objgen_record(c.ta, c.taimg, c.nta);
                 wet_ilv argv[17];
                 wet_ilv self = ref_of(o);          /* lives until the ctor returns */
                 argv[0] = isval ? addr_of(&self) : ref_of(o);
