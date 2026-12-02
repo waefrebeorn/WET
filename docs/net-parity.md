@@ -2971,3 +2971,9 @@ array is marked ILV_REF and stores whatever it is given. That is correct — `Qu
 array holds ILV_I4 values, and `Dequeue()` of the element 0 printed nothing once zeros were
 nullified. An array marked ILV_REF because the ELEMENT KIND IS UNKNOWN is not an array of
 references; the fix belongs in the box and in `initobj`, not in the store.
+
+| `box !T` for a class / null in `Concat` | 309 | 44 | 192 |
+
+Fixing the binding question moved four programs into agreement (`gtest-021`, `gtest-257`,
+`gtest-636`, `gtest-anontype-05`) and pushed one into a loop (`gtest-590`), which is the same
+trade as before: a program that can now reach its own code reaches code that does not terminate.
