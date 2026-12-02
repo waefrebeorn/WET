@@ -175,6 +175,13 @@ static int run_one(const char *asm_path, const char *ref_path, const char *want_
     } else if (!rr) {
         fprintf(stderr, "REFUSED: %s\n", vm.error ? vm.error : "(no reason)");
         rc = 1;
+    } else if (rv.kind == ILV_I4 && rv.i != 0) {
+        /* Main returned a non-zero code: a program that asserts by returning 1, 2, 3... prints
+         * NOTHING, so "empty output" and "the third check failed" look identical to the gate.
+         * Report the code on stderr (the diff is stdout, so this does not pollute it) and exit
+         * with it: the number is the line the program stopped believing. */
+        fprintf(stderr, "[main returned %lld]\n", (long long)rv.i);
+        rc = (int)rv.i;
     }
     wet_ilvm_free(&vm);
     /* The parse cache is keyed by address and the caller is about to free these buffers (and the
