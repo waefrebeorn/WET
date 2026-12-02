@@ -10970,13 +10970,51 @@ static int sig_param_ref(const char *p) {
  * implements but does not name. Only the ARITY and which parameters are references are compared,
  * so this answers exactly when the overload set is not ambiguous -- a second match is a refusal,
  * never a pick. */
+/* The SHAPE of a parameter type: the name up to its first '<' (a generic name carries its arity
+ * in the backtick) and how many top-level arguments it takes. `Func`2<!0,bool>` and
+ * `Func`3<!0,int32,bool>` differ here, and that is the only thing telling Enumerable.Where's two
+ * overloads apart -- comparing just ref-ness left both as candidates, so the call site's own
+ * substituted signature could not choose and `list.Where(x => ...)` refused. A bare type
+ * PARAMETER (`!0`) is a wildcard: it is whatever the caller bound it to. */
+static int sig_shape_same(const char *x, const char *y) {
+    if (x[0] == '!' && (x[1] >= '0' && x[1] <= '9')) return 1;
+    if (y[0] == '!' && (y[1] >= '0' && y[1] <= '9')) return 1;
+    const char *lx = strchr(x, '<'), *ly = strchr(y, '<');
+    size_t nx = lx ? (size_t)(lx - x) : strlen(x);
+    size_t ny = ly ? (size_t)(ly - y) : strlen(y);
+    /* A name that did not resolve prints as `class#84` -- the token, not the type. The two sides of
+     * a call can disagree there and still mean the same type (`Predicate`1` named by a TypeDef row
+     * on one side and a TypeRef on the other), so an unresolved name is a wildcard rather than a
+     * mismatch: refusing `list.Find(...)` for it is what turned a working call into an error. */
+    int xunk = memchr(x, '#', nx) != NULL;
+    int yunk = memchr(y, '#', ny) != NULL;
+    if (!xunk && !yunk && (nx != ny || strncmp(x, y, nx))) return 0;
+    if (!lx && !ly) return 1;
+    /* One side may print the instantiation without its arguments (`Predicate`1` against
+     * `Predicate`1<int32>`): the NAME already carries the arity in its backtick, so the names
+     * agreeing is all there is to compare. */
+    if (!lx || !ly) return 1;
+    int cx = 1, cy = 1, dx = 0, dy = 0;
+    for (const char *p = lx + 1; *p && *p != '>'; p++) {
+        if (*p == '<') dx++;
+        else if (*p == '>') dx--;
+        else if (*p == ',' && !dx) cx++;
+    }
+    for (const char *p = ly + 1; *p && *p != '>'; p++) {
+        if (*p == '<') dy++;
+        else if (*p == '>') dy--;
+        else if (*p == ',' && !dy) cy++;
+    }
+    return cx == cy;
+}
+
 static int sig_loose_same(const wet_sig_method *a, const wet_sig_method *b) {
     if (a->nparams != b->nparams) return 0;
     if ((a->cc & 0x20) != (b->cc & 0x20)) return 0;
     for (size_t i = 0; i < a->nparams && i < b->nparams; i++) {
         int x = sig_param_ref(a->params[i]), y = sig_param_ref(b->params[i]);
-        if (x < 0 || y < 0) continue;
-        if (x != y) return 0;
+        if (x >= 0 && y >= 0 && x != y) return 0;
+        if (!sig_shape_same(a->params[i], b->params[i])) return 0;
     }
     return 1;
 }
@@ -12012,6 +12050,28 @@ static int resolve_call_raw(wet_ilvm *vm, wet_rt *rt, uint32_t token, call_t *ou
                                 owner, row);
                     return 1;
                 }
+                /* A GENERIC METHOD on a NON-generic type -- `Enumerable.OrderBy<TSource,TKey>` is
+                 * called with its type arguments already substituted into the call site's
+                 * signature, so an exact text match against the open `OrderBy<TSource,TKey>(
+                 * IEnumerable<TSource>, Func<TSource,TKey>)` cannot succeed: one side says
+                 * `IEnumerable<KeyValuePair<string,int32>>` and the other says
+                 * `IEnumerable<!0>`. The fallback is name + arity with a UNIQUE candidate, and the
+                 * MethodSpec's own arguments bind !0/!1 when the body runs. */
+                for (int k = 0; (out->nmv > 0 || vm->resolving_mspec) && k < vm->nimg; k++) {
+                    uint32_t owner = 0, row = 0;
+                    char whyg[220];
+                    whyg[0] = 0;
+                    if (!find_loose_in_image(vm, k, tns, tnm, nm, (int)out->sig.nparams, NULL,
+                                             &out->sig, &owner, &row, whyg, sizeof whyg)) continue;
+                    out->owner = owner;
+                    out->row = row;
+                    out->img = k;
+                    if (trace)
+                        fprintf(stderr, "[resolve]   generic method %s.%s in image %d: row %u "
+                                "(by name and %d parameter(s))\n", tns, tnm, k, row,
+                                (int)out->sig.nparams);
+                    return 1;
+                }
             }
         }
         /* An ARRAY type reached through a TypeSpec: `int32[0...,0...]::.ctor(int32,int32)`,
@@ -12276,7 +12336,10 @@ static int resolve_call_raw(wet_ilvm *vm, wet_rt *rt, uint32_t token, call_t *ou
             return 0;
         }
         if (trace) fprintf(stderr, "[resolve] MethodSpec -> method token 0x%08X\n", (unsigned)mtok);
-        if (!resolve_call(vm, rt, mtok, out)) return 0;
+        vm->resolving_mspec = 1;
+        int msok = resolve_call(vm, rt, mtok, out);
+        vm->resolving_mspec = 0;
+        if (!msok) return 0;
         if (!parse_geninst(vm, inst, ilen, out->mv, &out->nmv)) {
             fail(vm, "generic method instantiation names an argument this interpreter does not model "
                      "(only concrete valuetype/class handles are bound)");

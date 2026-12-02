@@ -132,6 +132,7 @@ typedef struct {
      * apart from gbind because `!0` and `!!0` are different parameters and must not alias. */
     struct { uint32_t t[4]; int8_t img[4]; int n; } targ[WET_ILVM_GENSTACK];
     int ntarg;
+    int resolving_mspec; /* set while a MethodSpec's own MemberRef is being resolved */
     /* The DECLARED parameter types of the intrinsic call in flight, from the call site's own
      * signature. The intrinsic table matches on (type, name, parameter count), so without this a
      * `bool` and an `int` argument are indistinguishable -- WriteLine(true) would print 1. The

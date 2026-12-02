@@ -2415,3 +2415,40 @@ The Guid-specific rules, all measured against the CLR:
 
 Measured: corpus **49 programs: 48 same, 0 differ, 0 refused, 1 excluded**; probes **98/98**; all
 nine unit suites 0 failed.
+
+## An extension method is a generic method on a non-generic class, and its signature is already substituted
+
+`dict.OrderBy(k => k.Key)` refused with "'OrderBy' with 2 argument(s) has no body on the runtime
+type chain; type 'Dictionary`2' declares 0 method(s) of that name and arity". Four separate things
+were wrong, and the first one is the interesting one:
+
+- **The call site's signature is substituted; the declaration's is not.** The compiler emits
+  `call Enumerable::OrderBy<KeyValuePair<string,int32>,string>(dict, lambda)`, so the MemberRef
+  signature reads `IEnumerable<KeyValuePair<string,int32>>` while the open declaration reads
+  `IEnumerable<!0>`. An exact text match can never succeed for a generic extension method -- which
+  is every LINQ call. The fallback is **name + arity with a UNIQUE candidate**, and the MethodSpec's
+  own arguments bind `!0`/`!1` when the body runs.
+- **Ref-ness is not enough to disambiguate an overload.** `Enumerable.Where` has two two-parameter
+  overloads, `Func<TSource,bool>` and `Func<TSource,int,bool>`; comparing only value-vs-ref left
+  both as candidates, so "not unique" spread to "not found". The discriminator is the parameter's
+  **shape**: the name up to its first `<` -- which carries the arity in its backtick -- and the
+  count of top-level generic arguments. `Func`2` and `Func`3` differ there.
+- **An unresolved name is a wildcard, not a mismatch.** One side of a call can print
+  `class#84<!0>` where the other prints `class#4<!0>`: the same `Predicate`1`, named by a TypeDef
+  row on one side and a TypeRef on the other. Comparing those as text rejected the only candidate
+  and turned a working `list.Find(x => ...)` into an error.
+- **A MethodSpec's arguments are not parsed until its MemberRef resolves.** The recursive
+  `resolve_call` for the inner token runs *before* `parse_geninst`, so a flag has to be set around
+  that call or the fallback cannot tell it is inside a generic instantiation -- and firing it
+  unconditionally breaks delegate construction instead: `new Action(m)` resolves to the bodyless
+  `Action..ctor` and then refuses with "row 572 has no body", when the correct answer is to dispatch
+  on the receiver's name.
+
+Known boundary, named rather than worked around: **LINQ's iterator types.** `Where` now resolves
+and runs, and the chain reaches `castclass Iterator`1<TSource>`, where the cast target is a generic
+TypeSpec this interpreter cannot yet compare against a runtime type's base chain. Casting to a
+generic base is the next wall; `Enumerable.OrderBy` additionally needs `OrderedEnumerable`2`'s
+enumerator.
+
+Measured: corpus **50 programs: 49 same, 0 differ, 0 refused, 1 excluded**; probes **98/98**; all
+nine unit suites 0 failed.
