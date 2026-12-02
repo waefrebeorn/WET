@@ -6551,7 +6551,11 @@ have_name:
 /* The enum a boxed value is: its type row, when that row derives from System.Enum. */
 static int box_enum_row(wet_ilvm *vm, const wobj *o, uint32_t *trow) {
     if (!o || o->kind != WOBJ_BOX || !o->type_row) return 0;
-    if (!enum_is_row(vm, o->type_row)) return 0;
+    /* The row belongs to the image that DECLARES the enum; testing it against the current image's
+     * tables asked about a different type entirely, so a boxed NumberStyles or DayOfWeek was not
+     * recognised as an enum at all and fell through to a ToString that could only print the type
+     * name. The object records which image its row came from. */
+    if (!enum_is_row_in(vm, (int)o->img, o->type_row)) return 0;
     *trow = o->type_row;
     return 1;
 }
@@ -6593,13 +6597,31 @@ static int i_enum_compareto(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv
     return 1;
 }
 
+/* An enum's literals live in the metadata of the image that DECLARES it, and a program's
+ * `box NumberStyles.Number` names a TypeRef whose definition is mscorlib's row. Reading the
+ * literals in the caller's image asks a different table and finds nothing -- which is why a
+ * framework enum printed as "System.Globalization.NumberStyles" while a program-defined one
+ * printed "Green". The lookup switches to the owning image for exactly as long as it takes. */
+static int enum_tostring_in(wet_ilvm *vm, wet_rt *rt, uint32_t trow, int img, int64_t val, char fmt,
+                            wet_ilv *out) {
+    if (img < 0 || img >= vm->nimg || img == (int)vm->cur) return enum_tostring(vm, rt, trow, val, fmt, out);
+    int save = (int)vm->cur;
+    vm->img[save].rt = vm->rt;
+    if (!img_switch(vm, img)) return enum_tostring(vm, rt, trow, val, fmt, out);
+    wet_rt *r2 = rt_get(vm);
+    int ok = enum_tostring(vm, r2 ? r2 : rt, trow, val, fmt, out);
+    vm->img[img].rt = vm->rt;
+    img_switch(vm, save);
+    return ok;
+}
+
 static int i_enum_tostring(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     (void)n;
     wobj *o = obj_of(&a[0]);
     uint32_t trow = 0;
     if (o && o->kind == WOBJ_BOX && o->type_row && enum_is_row(vm, o->type_row)) {
         trow = o->type_row;
-        return enum_tostring(vm, rt, trow, as_i(&o->v[0]), 'G', out);
+        return enum_tostring_in(vm, rt, trow, (int)o->img, as_i(&o->v[0]), 'G', out);
     }
     fail(vm, "Enum.ToString on a value whose enum type is not known here");
     return 0;
@@ -6620,7 +6642,7 @@ static int i_enum_tostring_fmt(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_
     }
     wobj *fs = obj_of(&a[1]);
     char f = (char)(fs->v[0].i & 0xFF);
-    return enum_tostring(vm, rt, o->type_row, as_i(&o->v[0]), f, out);
+    return enum_tostring_in(vm, rt, o->type_row, (int)o->img, as_i(&o->v[0]), f, out);
 }
 
 static int i_obj_tostring(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
@@ -6631,7 +6653,8 @@ static int i_obj_tostring(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *
     if (o->kind == WOBJ_BOX && o->pri) return fmt_prim(vm, rt, o->pri, o->v[0], out);
     {
         uint32_t erow = 0;
-        if (box_enum_row(vm, o, &erow)) return enum_tostring(vm, rt, erow, as_i(&o->v[0]), 'G', out);
+        if (box_enum_row(vm, o, &erow))
+            return enum_tostring_in(vm, rt, erow, (int)o->img, as_i(&o->v[0]), 'G', out);
     }
     if (o->type_row) {
         int tr = call_tostring_override(vm, rt, o->type_row, a[0], out);

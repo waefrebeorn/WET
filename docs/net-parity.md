@@ -2022,3 +2022,27 @@ nine unit suites 0 failed.
 One divergence the work exposed and did not fix yet: `"" + NumberStyles.Number` prints
 `System.Globalization.NumberStyles` here where the CLR prints `Number` -- a boxed enum whose box
 carries no type row, so its ToString has no member list to search.
+
+## An enum's names live in the image that declares it, and its attributes may be MethodDefs
+
+`"" + NumberStyles.Number` printed `System.Globalization.NumberStyles` while a program-declared
+`[Flags] enum` printed `A, B`. Two separate facts, both about metadata ownership:
+
+The literal NAMES are FieldDefs of the enum's own type, which for `NumberStyles` or `DayOfWeek` is a
+row in MSCRORLIB. The lookup ran against the caller's image, where that row means a different type,
+found nothing, and fell through to a ToString that could only print the type's name. `box_enum_row`
+and `enum_tostring_in` now read the literals in the image the OBJECT records (`o->img`) and switch
+for exactly as long as the read takes.
+
+The `[Flags]` ATTRIBUTE was missed for a different reason: `has_attr` only looked at
+`CustomAttribute` rows whose constructor is a MemberRef, and an attribute applied INSIDE the
+assembly that declares it references the constructor as a MethodDef. So every mscorlib flags enum
+looked like a plain enum, `(NumberStyles.AllowLeadingWhite | NumberStyles.AllowTrailingWhite)`
+decomposed to nothing, and the answer was the number `3`. MethodDef constructors now resolve their
+owner type and compare that name, which is what makes a framework flags enum decompose.
+
+Both bugs printed a plausible string, which is why neither was visible until a value was compared
+against the CLR rather than eyeballed.
+
+Measured: corpus **39 programs: 38 same, 0 differ, 0 refused, 1 excluded**; probes **98/98**; all
+nine unit suites 0 failed.

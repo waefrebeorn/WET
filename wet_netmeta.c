@@ -1215,7 +1215,29 @@ int wet_netmeta_type_has_attr(const uint8_t *buf, size_t len, uint32_t typedef_r
         if ((parent & 0x1Fu) != 3 || (parent >> 5) != typedef_row) continue;
         /* CustomAttributeType: 3 tag bits; tag 3 = MemberRef, tag 2 = MethodDef. */
         uint32_t tag = ctor & 0x7u, ctor_row = ctor >> 3;
-        if (tag != 3 || !ctor_row) continue;
+        if (!ctor_row) continue;
+        if (tag == 2) {
+            /* A MethodDef ctor: the attribute is applied INSIDE the assembly that declares it,
+             * which is how mscorlib marks its own `[Flags]` enums. Only MemberRef (tag 3) was
+             * handled, so a framework enum's FlagsAttribute was invisible -- a combined
+             * NumberStyles printed "3" while a program-declared flags enum printed "A, B". */
+            uint32_t cap = d->nrows[T_TYPEDEF] + 4;
+            wet_netmeta_type *ts = (wet_netmeta_type *)malloc((size_t)cap * sizeof *ts);
+            if (!ts) return 0;
+            int nt = wet_netmeta_types(buf, len, ts, (int)cap);
+            int hit = 0;
+            for (int i = 0; i < nt && !hit; i++) {
+                if (!ts[i].methods_last) continue;
+                if (ctor_row < ts[i].methods_first || ctor_row > ts[i].methods_last) continue;
+                char tn2[2 * WET_NET_NAME_MAX + 2];
+                snprintf(tn2, sizeof tn2, "%s%s%s", ts[i].ns, ts[i].ns[0] ? "." : "", ts[i].name);
+                if (!strcmp(tn2, attr_name)) hit = 1;
+            }
+            free(ts);
+            if (hit) return 1;
+            continue;
+        }
+        if (tag != 3) continue;
         uint32_t ctok = 0, sig = 0;
         char nm[WET_NET_NAME_MAX];
         if (!wet_netmeta_memberref(buf, len, ctor_row, &ctok, nm, sizeof nm, &sig)) continue;

@@ -65,5 +65,12 @@ class Program
 
         Console.WriteLine(int.Parse("  -0017  ") + " " + int.Parse("+0"));
         Console.WriteLine(long.Parse("1", NumberStyles.AllowLeadingWhite | NumberStyles.AllowLeadingSign));
+
+        // A framework enum is declared in mscorlib, so its literals and its [Flags] attribute live
+        // in mscorlib's metadata: a boxed NumberStyles printed its TYPE NAME until the lookup
+        // switched to the image that declares the enum.
+        Console.WriteLine("style=" + NumberStyles.Number + "|" + NumberStyles.Any + "|" +
+                          (NumberStyles.AllowLeadingWhite | NumberStyles.AllowTrailingWhite));
+        Console.WriteLine("dow=" + DayOfWeek.Monday + " " + ((int)DayOfWeek.Sunday));
     }
 }
