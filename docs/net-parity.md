@@ -2829,3 +2829,25 @@ slice here does not get closer to the answer; it turns a refusal into a silent w
 the one failure this project forbids. So the storage half stays in the tree, unused until the .cctor
 half exists beside it, and a second instantiation still refuses — with the reason naming both halves
 now instead of guessing at one.
+
+## `unbox.any` is two instructions wearing one opcode
+
+`(T)o` for an unconstrained `T` compiles to `unbox.any` (0xA5). It refused anything that was not a
+box, which refused every `(T)o` where `T` turned out to be a class — the majority. II.9.4 says what
+it is: on a **value type** it is `unbox` + `ldobj`, and on a **reference type** it is `castclass`.
+
+The differential is one program, seven lines, one opcode:
+
+    F<string>("text")   -> text        castclass, already that class
+    F<object>("text")   -> text        castclass to the box's own type
+    F<int>(5)           -> 5           unbox of a boxed int
+    F<int>("text")      -> ICE         InvalidCast, raised catchably
+    F<string>(null)     -> null        null to a class
+    F<int>(7 boxed)     -> 7
+    F<long>(7 boxed)    -> ICE         a box of int is not a box of long
+
+All seven now match the CLR byte for byte (`hosted/progs/unboxany.cs`). The eighth case — a box of
+`int` read as `int?` — still refuses, and the refusal is the point: **boxing a `Nullable<T>` is a
+special case of its own** (boxing yields a box of `T`, or null when there is no value), and this
+runtime has no nullable branch in `box` yet. It refuses with a name instead of printing a box whose
+type row is `Nullable` and whose ToString does not exist.

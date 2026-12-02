@@ -17305,10 +17305,44 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                 break;
             case 0xA5: {                                                       /* unbox.any */
                 NEED(1);
-                wobj *b = obj_of(&f.st[f.sp - 1]);
-                if (!b || b->kind != WOBJ_BOX) { fail(vm, "unbox.any on a value that is not a boxed value type"); ok = 0; break; }
-                f.st[f.sp - 1] = copy_val(vm, rt, b->v[0]);
-                break;
+                wet_ilv uv = f.st[f.sp - 1];
+                wobj *b = obj_of(&uv);
+                /* `unbox.any` is TWO instructions in one: on a value type it is `unbox` + `ldobj`,
+                 * and on a REFERENCE type (II.9.4 -- it is what `(T)o` compiles to for a generic T)
+                 * it is `castclass`. Treating it as "must be a box" refused every `(T)o` where T
+                 * turned out to be a class, which is most of them. */
+                char tn[2 * WET_NET_NAME_MAX + 2];
+                tn[0] = 0;
+                int named = type_name_of_token(vm, in.token, tn, sizeof tn) && tn[0];
+                if (named) {
+                    char *lt = strchr(tn, '<');
+                    if (lt) *lt = 0;
+                }
+                int tprim = named ? prim_of_name(tn) : 0;
+                if (b && b->kind == WOBJ_BOX) {
+                    /* A box of the target value type: the value. A box asked for as `object` (or as
+                     * an interface its type implements) is the box itself -- it IS a reference. */
+                    if (!tprim || tprim == (int)b->pri || !b->pri) {
+                        f.st[f.sp - 1] = copy_val(vm, rt, b->v[0]);
+                        break;
+                    }
+                }
+                if (!named) {
+                    fail(vm, "unbox.any: the target type's name is not in any loaded image's "
+                             "metadata, so neither the value-type nor the cast reading can be chosen");
+                    ok = 0;
+                    break;
+                }
+                if (b && obj_fits_name(vm, b, tn)) break;              /* castclass: same reference */
+                if (!b && !tprim && as_i(&uv) == 0) break;             /* null to a class: null */
+                /* The CLR raises here, catchably: a null to a value type is NullReference, a
+                 * reference that is not of the type is InvalidCast. */
+                const char *exn = (!b && as_i(&uv) == 0) ? "System.NullReferenceException"
+                                                         : "System.InvalidCastException";
+                int rz = raise_bcl(vm, rt, &f, exn, "", &pc, &esc);
+                if (rz < 0) { ok = 0; break; }
+                if (rz == 0) { ok = 3; break; }
+                continue;
             }
             case 0x8D: {                                                       /* newarr */
                 NEED(1);
