@@ -3006,3 +3006,16 @@ and an object constructed by mscorlib's own code does not record its instantiati
 
 `hosted/progs/typenames2.cs` holds what is true now: MVAR `typeof`, `G`1[System.Int32]` for both
 ToString and Name, and GetType equality on one instantiation.
+
+## Which instantiation does `!T` mean?
+
+Accepting ELEMENT_TYPE_MVAR made `typeof(A)` compile-able, and then gtest-203 printed
+"System.Single System.String System.Int32 System.String" where the CLR prints
+"System.Int32 System.String System.Single System.String": `typeof(X)` inside `C<X,Y>::bar`,
+reached through a nested `Q<float,string>`, named the NESTED type's arguments, because the
+type-binding stack's top is the innermost instantiation and nothing records which one a method
+belongs to. A wrong name is the forbidden failure, so with more than one generic type instantiation
+in flight this refuses and says exactly that. One instantiation in flight stays exact (`typeof(T)`
+in a generic method, `typeof(t)` in `G<D>`: `System.Int32/Int32`, `D/D`, `G`1[System.Int32]`).
+
+Measured after the slice: **same=310, differ=42, refused=193** of 545 (was 309/44/192).

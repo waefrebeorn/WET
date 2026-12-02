@@ -17765,16 +17765,25 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                             int okbind = 0;
                             int bimg2 = vm->cur;
                             int mvar2 = (sb2[0] == 0x1E);
-                            int used_method2 = 0;
-                            if (mvar2 && vm->ntarg > 0 && (int)idx2 < vm->targ[vm->ntarg - 1].n) {
-                                tk2 = vm->targ[vm->ntarg - 1].t[idx2];
-                                bimg2 = vm->targ[vm->ntarg - 1].img[idx2];
-                                okbind = 1; used_method2 = 1;
-                            } else if (!mvar2 && vm->ngbind > 0 &&
-                                       (int)idx2 < vm->gbind[vm->ngbind - 1].n) {
-                                tk2 = vm->gbind[vm->ngbind - 1].t[idx2];
-                                okbind = 1;
-                            } else if (vm->ntarg > 0 && (int)idx2 < vm->targ[vm->ntarg - 1].n) {
+                            /* The METHOD's arguments win when a method frame is in flight: the
+                             * type-binding stack holds the innermost generic type (a nested
+                             * `Q<A,B>` pushes its own), which is NOT the declaring type of every
+                             * method running inside it. Preferring the type stack there named
+                             * `!0` of `C<X,Y>::bar` after the nested `Q<float,string>`, and printed
+                             * float where the CLR prints int -- measured on gtest-203. */
+                            /* More than one generic type instantiation in flight (`C<int,
+                             * string>::bar` reached through a nested `Q<float,string>`) means the
+                             * type-binding stack's top is NOT necessarily the running method's
+                             * declaring type -- and nothing here records which one it is. Naming
+                             * the wrong argument is the forbidden failure, so this refuses. */
+                            if (!mvar2 && vm->ngbind > 1) {
+                                fail(vm, "ldtoken of !T inside a nested generic type: more than one "
+                                         "type instantiation is in flight and this runtime does not "
+                                         "record which one the method belongs to");
+                                ok = 0;
+                                break;
+                            }
+                            if (vm->ntarg > 0 && (int)idx2 < vm->targ[vm->ntarg - 1].n) {
                                 tk2 = vm->targ[vm->ntarg - 1].t[idx2];
                                 bimg2 = vm->targ[vm->ntarg - 1].img[idx2];
                                 okbind = 1;
@@ -17782,7 +17791,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                                 tk2 = vm->gbind[vm->ngbind - 1].t[idx2];
                                 okbind = 1;
                             }
-                            (void)used_method2;
+                            (void)mvar2;
                             if (!okbind) {
                                 /* The real obstacle, named: a MethodSpec call binds its !!T's, but
                                  * a method reached through a generic TYPE's instantiation
