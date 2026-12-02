@@ -46,6 +46,12 @@ typedef struct {
     char pct[8];            /* PercentSymbol */
     char cur[16];           /* CurrencySymbol */
     char curdec[8];         /* CurrencyDecimalSeparator */
+    /* The SPECIAL VALUES are culture data too, and the two cultures disagree: en-US writes
+     * infinity as the single character U+221E while InvariantCulture writes the WORD "Infinity"
+     * (measured). Both are read here rather than hardcoded. NaN is "NaN" in both. */
+    char posinf[20];        /* PositiveInfinitySymbol (LOCALE_SPOSINFINITY) */
+    char neginf[20];        /* NegativeInfinitySymbol (LOCALE_SNEGINFINITY) */
+    char nansym[20];        /* NaNSymbol (LOCALE_SNAN) */
     char curgrp[8];         /* CurrencyGroupSeparator */
     int groups[8];          /* NumberGroupSizes, most significant first */
     int ngroups;

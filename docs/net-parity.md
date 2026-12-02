@@ -2291,3 +2291,50 @@ could not have matched it. It now resolves the type row exactly as `intrin_raise
 
 Measured: corpus **46 programs: 45 same, 0 differ, 0 refused, 1 excluded**; probes **98/98**; all
 nine unit suites 0 failed.
+
+## A float literal is .NET's grammar, and the specials are culture data
+
+`Double.Parse` ran on `strtod` with a hand-checked character filter. Measured against the CLR, that
+grammar is wrong in four places, and the styles overload did not exist at all:
+
+- **The word `Infinity` does not parse.** `double.Parse("Infinity")` and `double.Parse("inf")` are
+  `FormatException`s in .NET Framework; only the culture's NaNSymbol is a symbolic token.
+- **`NaN` is matched CASE-SENSITIVELY** -- `"nan"` and `"NAN"` both fail. The earlier code used
+  `strcasecmp` and accepted all three.
+- **Overflow is an exception, underflow is a zero**: `"1.7976931348623159E+308"` is an
+  `OverflowException` (not an infinity), while `"1e-330"` is simply `0`.
+- **`NumberStyles.HexNumber` is an `ArgumentException` for a float**, exactly as it is for decimal:
+  the style is integral.
+
+Each style flag gates one token, and the failures are as informative as the successes: `" 5 "` is a
+`FormatException` under `NumberStyles.None` but parses by default; `"5e2"` needs `AllowExponent`;
+`"1,234"` needs `AllowThousands` (so it fails under `Integer`); `"$5"` needs `AllowCurrencySymbol`;
+`"- $5"`, `"5$"` and `"($5.00)"` all parse under `Currency`, because the symbol is a separator whose
+position the culture's currency patterns allow. All argument roles are decided by **kind**: an I4 is
+a `NumberStyles`, anything else is a provider.
+
+The infinity symbol turned out to be **culture data, and the two cultures disagree**. en-US writes
+`U+221E`; `InvariantCulture` writes the word `Infinity`:
+
+- `double.PositiveInfinity.ToString("F2", CultureInfo.InvariantCulture)` is `Infinity`;
+- `double.PositiveInfinity.ToString("F2")` on this host is the single character.
+
+Hardcoding the character made every invariant provider wrong, and the numeric formatter had its own
+copy of that hardcoding (along with a two-element array it wrote a third element into on every NaN).
+Both now read `PositiveInfinitySymbol`/`NegativeInfinitySymbol`/`NaNSymbol` from the culture table,
+which is filled from `LOCALE_SPOSINFINITY`, `LOCALE_SNEGINFINITY` and `LOCALE_SNAN`.
+
+That made `CultureInfo....NumberFormat.X` reachable for the first time, and it is not a formatting
+call -- it is two property reads into mscorlib, whose getter lazy-initialises through
+`nativeInitCultureData`. `CultureInfo.CurrentCulture` had the same shape. Both are host services
+now, and the `NumberFormatInfo` properties (separators, signs, symbols, digit counts, the three
+patterns) answer from the same table the formatters use; the object carries the culture's **name** in
+slot 0, empty for invariant, which is the same discriminator the providers already used.
+
+One console bug fell out of the byte comparison: **stdout was in text mode**, so every `\n` the C
+runtime saw became CR LF -- right for a line ending, wrong for a newline *inside* a string, which the
+CLR writes as a bare LF. Stdout is binary now and `WriteLine` spells its own CR LF, so both kinds of
+newline are exact.
+
+Measured: corpus **47 programs: 46 same, 0 differ, 0 refused, 1 excluded**; probes **98/98**; all
+nine unit suites 0 failed.

@@ -16,6 +16,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <time.h>
+#ifdef _WIN32
+#include <fcntl.h>
+#include <io.h>
+#endif
 #include <string.h>
 
 #define STACKMAX 64
@@ -732,6 +736,21 @@ static int i_timespan_tostring_c(wet_ilvm *vm, wet_rt *rt, wet_ilv recv, const c
 static int i_num_tostring_fmt(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out);
 static int full_name_of(wet_ilvm *vm, const wobj *o, char *out, size_t cap);
 
+/* UTF-8 (which is how the locale's strings are read) to the code units a string holds. */
+static int u8_units(const char *s, int64_t *u, int cap) {
+    int n = 0;
+    for (const unsigned char *p = (const unsigned char *)s; *p && n < cap;) {
+        unsigned c = *p;
+        if (c < 0x80) { u[n++] = c; p++; }
+        else if ((c & 0xE0) == 0xC0 && p[1]) { u[n++] = ((c & 0x1F) << 6) | (p[1] & 0x3F); p += 2; }
+        else if ((c & 0xF0) == 0xE0 && p[1] && p[2]) {
+            u[n++] = ((c & 0x0F) << 12) | ((p[1] & 0x3F) << 6) | (p[2] & 0x3F);
+            p += 3;
+        } else { u[n++] = '?'; p++; }
+    }
+    return n;
+}
+
 static int is_str(const wet_ilv *v) {
     wobj *o = obj_of(v);
     return o && o->kind == WOBJ_STR;
@@ -741,6 +760,8 @@ static int str_len(const wet_ilv *v) {
     wobj *o = obj_of(v);
     return (o && o->kind == WOBJ_STR) ? o->n : 0;
 }
+
+static int u8_units(const char *s, int64_t *u, int cap);
 
 static wet_ilv mk_str(wet_ilvm *vm, wet_rt *rt, const int64_t *u, int n) {
     wet_ilv v;
@@ -2798,17 +2819,24 @@ static int fmt_prim(wet_ilvm *vm, wet_rt *rt, int pri, wet_ilv v, wet_ilv *out) 
          * 0.1 -> "0.1", 1/3 -> "0.333333333333333", 1e20 -> "1E+20", 1e-5 -> "1E-05",
          * double.Epsilon -> "4.94065645841247E-324", -0.0 -> "0" (NOT "-0"). */
         double d = (pri == PRI_R4) ? (double)(float)as_d(&v) : as_d(&v);
-        if (d != d) { const char *s = "NaN"; int64_t u[3] = { 'N', 'a', 'N' };
-                      (void)s; *out = mk_str(vm, rt, u, 3); return 1; }
-        /* MEASURED: .NET's infinity symbol is the single character U+221E, not the word. */
+        if (d != d) {
+            int64_t u[16];
+            int nu = u8_units(vm->cul.nansym[0] ? vm->cul.nansym : "NaN", u, 16);
+            *out = mk_str(vm, rt, u, nu);
+            return 1;
+        }
+        /* MEASURED: the infinity symbol is CULTURE data -- en-US writes U+221E, InvariantCulture
+         * writes the word "Infinity". Hardcoding the character made every invariant provider wrong. */
         if (d > 1.7976931348623157e308) {
-            int64_t u[1] = { 0x221E };
-            *out = mk_str(vm, rt, u, 1);
+            int64_t u[24];
+            int nu = u8_units(vm->cul.posinf[0] ? vm->cul.posinf : "\xE2\x88\x9E", u, 24);
+            *out = mk_str(vm, rt, u, nu);
             return 1;
         }
         if (d < -1.7976931348623157e308) {
-            int64_t u[2] = { '-', 0x221E };
-            *out = mk_str(vm, rt, u, 2);
+            int64_t u[24];
+            int nu = u8_units(vm->cul.neginf[0] ? vm->cul.neginf : "-\xE2\x88\x9E", u, 24);
+            *out = mk_str(vm, rt, u, nu);
             return 1;
         }
         if (d == 0.0) { int64_t u = '0'; *out = mk_str(vm, rt, &u, 1); return 1; }
@@ -5409,6 +5437,161 @@ static int i_culture_invariant(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_
     return 1;
 }
 
+/* ---- the culture's numbers as PROPERTIES ------------------------------------------------
+ * `CultureInfo.InvariantCulture.NumberFormat.PositiveInfinitySymbol` is not formatting: it is two
+ * property reads into mscorlib, and the invariant CultureInfo this runtime holds has no NumberFormat
+ * field for mscorlib's getter to read (it refused at field slot 4). The values are all here already
+ * -- the same GetLocaleInfoEx source the formatters use -- so the properties answer from the table
+ * instead of from mscorlib's object graph. A NumberFormatInfo object carries its culture in slot 0
+ * (empty = invariant), which is the same discriminator the providers use. */
+enum { NF_DECSEP, NF_GRPSEP, NF_NEGSIGN, NF_POSSIGN, NF_PCT, NF_CUR, NF_CURDEC, NF_CURGRP,
+       NF_CURDIGITS, NF_CURPOSPAT, NF_CURNEGPAT, NF_POSINF, NF_NEGINF, NF_NAN, NF_DECDIGITS,
+       NF_NEGPAT };
+
+static int mk_str_u8(wet_ilvm *vm, wet_rt *rt, const char *s, wet_ilv *out) {
+    int64_t u[64];
+    int n = u8_units(s, u, 64);
+    *out = mk_str(vm, rt, u, n);
+    return out->kind != 0 || n == 0;
+}
+
+static int culture_of_recv(wet_ilvm *vm, const wet_ilv *recv, wet_culture *c) {
+    wobj *o = obj_of(recv);
+    int inv = 1;
+    if (o && o->n > 0) {
+        wobj *nm = obj_of(&o->v[0]);
+        if (nm && nm->n > 0) inv = 0;
+    }
+    if (inv) { culture_invariant(c); return 1; }
+    *c = vm->cul;
+    if (!c->got) wet_culture_from_host(c);
+    return 1;
+}
+
+static int nf_apply(wet_ilvm *vm, wet_rt *rt, const wet_ilv *a, int n, wet_ilv *out, int which) {
+    wet_culture c;
+    memset(out, 0, sizeof *out);
+    if (n < 1) { fail(vm, "a NumberFormatInfo property with no receiver"); return 0; }
+    culture_of_recv(vm, &a[0], &c);
+    switch (which) {
+    case NF_DECSEP: return mk_str_u8(vm, rt, c.dec[0] ? c.dec : ".", out);
+    case NF_GRPSEP: return mk_str_u8(vm, rt, c.grp[0] ? c.grp : ",", out);
+    case NF_NEGSIGN: return mk_str_u8(vm, rt, c.negsign[0] ? c.negsign : "-", out);
+    case NF_POSSIGN: return mk_str_u8(vm, rt, c.posign[0] ? c.posign : "+", out);
+    case NF_PCT: return mk_str_u8(vm, rt, c.pct[0] ? c.pct : "%", out);
+    case NF_CUR: return mk_str_u8(vm, rt, c.cur[0] ? c.cur : "$", out);
+    case NF_CURDEC: return mk_str_u8(vm, rt, c.curdec[0] ? c.curdec : c.dec, out);
+    case NF_CURGRP: return mk_str_u8(vm, rt, c.curgrp[0] ? c.curgrp : c.grp, out);
+    case NF_POSINF: return mk_str_u8(vm, rt, c.posinf[0] ? c.posinf : "\xE2\x88\x9E", out);
+    case NF_NEGINF: return mk_str_u8(vm, rt, c.neginf[0] ? c.neginf : "-\xE2\x88\x9E", out);
+    case NF_NAN: return mk_str_u8(vm, rt, c.nansym[0] ? c.nansym : "NaN", out);
+    default: break;
+    }
+    int v = 0;
+    switch (which) {
+    case NF_CURDIGITS: v = c.curdigits >= 0 ? c.curdigits : 2; break;
+    case NF_DECDIGITS: v = 2; break;
+    case NF_CURPOSPAT: v = c.cpospat; break;
+    case NF_CURNEGPAT: v = c.cnegpat; break;
+    case NF_NEGPAT: v = c.negpat; break;
+    default: break;
+    }
+    out->kind = ILV_I4;
+    out->i = v;
+    return 1;
+}
+
+#define NF_WRAP(fn, w) static int fn(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) \
+    { return nf_apply(vm, rt, a, n, out, w); }
+NF_WRAP(i_nf_decsep, NF_DECSEP)
+NF_WRAP(i_nf_grpsep, NF_GRPSEP)
+NF_WRAP(i_nf_negsign, NF_NEGSIGN)
+NF_WRAP(i_nf_possign, NF_POSSIGN)
+NF_WRAP(i_nf_pct, NF_PCT)
+NF_WRAP(i_nf_cur, NF_CUR)
+NF_WRAP(i_nf_curdec, NF_CURDEC)
+NF_WRAP(i_nf_curgrp, NF_CURGRP)
+NF_WRAP(i_nf_curdigits, NF_CURDIGITS)
+NF_WRAP(i_nf_curpospat, NF_CURPOSPAT)
+NF_WRAP(i_nf_curnnegpat, NF_CURNEGPAT)
+NF_WRAP(i_nf_posinf, NF_POSINF)
+NF_WRAP(i_nf_neginf, NF_NEGINF)
+NF_WRAP(i_nf_nan, NF_NAN)
+NF_WRAP(i_nf_decdigits, NF_DECDIGITS)
+NF_WRAP(i_nf_negpat, NF_NEGPAT)
+#undef NF_WRAP
+
+static void host_locale_name(char *out, size_t cap);
+
+/* CultureInfo.CurrentCulture: mscorlib's getter lazy-initialises through nativeInitCultureData,
+ * which has no IL -- so the ambient culture is made here, from the same locale this runtime already
+ * reads. The NAME is what marks it as the host culture rather than the invariant one. */
+static int i_ci_currentculture(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)a; (void)n;
+    uint32_t row = 0;
+    int img = vm->cur;
+    if (!type_row_by_fullname(vm, "System.Globalization.CultureInfo", &row, &img)) {
+        fail(vm, "this image has no System.Globalization.CultureInfo to name");
+        return 0;
+    }
+    wet_rt *r2 = rt;
+    if (img != vm->cur) { wet_rt *rr = rt_for(vm, img); if (rr) r2 = rr; }
+    wobj *o = obj_new(vm, r2, WOBJ_OBJ, row, 1, 0);
+    if (!o) { fail(vm, "out of memory"); return 0; }
+    o->img = (uint8_t)img;
+    o->n = 1;
+    char nm[64];
+    nm[0] = 0;
+    host_locale_name(nm, sizeof nm);
+    if (!nm[0]) snprintf(nm, sizeof nm, "en-US");
+    mk_str_u8(vm, rt, nm, &o->v[0]);
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_REF;
+    out->i = (int64_t)(intptr_t)o;
+    return 1;
+}
+
+/* CultureInfo.get_Name: the name in slot 0, which is "" for the invariant culture. */
+static int i_ci_name(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)rt;
+    memset(out, 0, sizeof *out);
+    if (n < 1) { fail(vm, "CultureInfo.Name with no receiver"); return 0; }
+    wobj *o = obj_of(&a[0]);
+    if (o && o->n > 0 && obj_of(&o->v[0])) { *out = o->v[0]; return 1; }
+    int64_t empty = 0;
+    *out = mk_str(vm, rt, &empty, 0);
+    return 1;
+}
+
+/* CultureInfo.get_NumberFormat: an object that carries the culture, for the properties above. */
+static int i_ci_numberformat(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)a; (void)n;
+    uint32_t row = 0;
+    int img = vm->cur;
+    if (!type_row_by_fullname(vm, "System.Globalization.NumberFormatInfo", &row, &img)) {
+        fail(vm, "this image has no System.Globalization.NumberFormatInfo to name");
+        return 0;
+    }
+    wet_rt *r2 = rt;
+    if (img != vm->cur) { wet_rt *rr = rt_for(vm, img); if (rr) r2 = rr; }
+    wobj *o = obj_new(vm, r2, WOBJ_OBJ, row, 1, 0);
+    if (!o) { fail(vm, "out of memory"); return 0; }
+    o->img = (uint8_t)img;
+    o->n = 1;
+    int64_t empty = 0;
+    /* slot 0 is the culture's NAME: empty means invariant, which is how every provider test here
+     * already discriminates, so the property getters read the same bit the formatters do. */
+    if (n >= 1) {
+        wobj *ci = obj_of(&a[0]);
+        if (ci && ci->n > 0 && obj_of(&ci->v[0])) o->v[0] = ci->v[0];
+        else o->v[0] = mk_str(vm, rt, &empty, 0);
+    } else o->v[0] = mk_str(vm, rt, &empty, 0);
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_REF;
+    out->i = (int64_t)(intptr_t)o;
+    return 1;
+}
+
 /* A fresh decimal value whose type row is the real System.Decimal, so a later box, cast or
  * ToString can name it. A value built with row 0 would print as "no type row". */
 static int dec_make(wet_ilvm *vm, wet_rt *rt, wetdec d, wet_ilv *out) {
@@ -5885,6 +6068,15 @@ static void loc_groups(unsigned lctype, int *out, int *n) {
     if (*n == 0) { out[0] = 3; *n = 1; }
 }
 
+static void host_locale_name(char *out, size_t cap) {
+    out[0] = 0;
+    wchar_t w[64];
+    if (GetLocaleInfoEx(LOCALE_NAME_USER_DEFAULT, LOCALE_SNAME, w, 64) > 0) {
+        int k = WideCharToMultiByte(CP_UTF8, 0, w, -1, out, (int)cap - 1, NULL, NULL);
+        if (k > 0) out[k - 1] = 0;
+    }
+}
+
 static void wet_culture_from_host(wet_culture *c) {
     memset(c, 0, sizeof *c);
     loc_str(LOCALE_SDECIMAL, c->dec, sizeof c->dec);
@@ -5893,6 +6085,9 @@ static void wet_culture_from_host(wet_culture *c) {
     loc_str(LOCALE_SPOSITIVESIGN, c->posign, sizeof c->posign);
     loc_str(LOCALE_SPERCENT, c->pct, sizeof c->pct);
     loc_str(LOCALE_SCURRENCY, c->cur, sizeof c->cur);
+    loc_str(LOCALE_SPOSINFINITY, c->posinf, sizeof c->posinf);
+    loc_str(LOCALE_SNEGINFINITY, c->neginf, sizeof c->neginf);
+    loc_str(LOCALE_SNAN, c->nansym, sizeof c->nansym);
     loc_str(LOCALE_SMONDECIMALSEP, c->curdec, sizeof c->curdec);
     loc_str(LOCALE_SMONTHOUSANDSEP, c->curgrp, sizeof c->curgrp);
     loc_groups(LOCALE_SGROUPING, c->groups, &c->ngroups);
@@ -6261,11 +6456,15 @@ static int num_format(wet_ilvm *vm, wet_rt *rt, const wet_ilv *vin, const char *
     if (isdbl) {
         double dx = (flt ? (double)(float)v.d : v.d);
         if (dx != dx || dx == 1.0 / 0.0 || dx == -1.0 / 0.0) {
-            int64_t u[2];
-            int nu = 0;
-            if (dx == -1.0 / 0.0) u[nu++] = '-';
-            u[nu++] = (dx != dx) ? 0 : 0x221E;
-            if (dx != dx) { u[0] = 'N'; u[1] = 'a'; u[2] = 'N'; nu = 3; }
+            /* The specials are CULTURE data, and the two cultures disagree -- en-US writes U+221E,
+             * InvariantCulture writes the word "Infinity". A specifier does not change that: NaN
+             * and infinity print the same under F2, N2 and C. (The old buffer here was declared
+             * with two elements and written at index 2 for NaN: an overflow on every NaN format.) */
+            const char *sym = (dx != dx) ? (vm->cul.nansym[0] ? vm->cul.nansym : "NaN")
+                            : (dx > 0 ? (vm->cul.posinf[0] ? vm->cul.posinf : "\xE2\x88\x9E")
+                                      : (vm->cul.neginf[0] ? vm->cul.neginf : "-\xE2\x88\x9E"));
+            int64_t u[24];
+            int nu = u8_units(sym, u, 24);
             *out = mk_str(vm, rt, u, nu);
             return 1;
         }
@@ -6873,57 +7072,214 @@ static int i_i64_parse(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out
     return 1;
 }
 
-static int i_dbl_parse(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
-    char tmp[512];
-    int len = 0;
-    if (n < 1) { fail(vm, "Double.Parse without a string"); return 0; }
-    if (!parse_arg_str(vm, &a[0], tmp, sizeof tmp, &len)) {
-        if (!obj_of(&a[0]) && as_i(&a[0]) == 0) return intrin_raise(vm, rt, "System.ArgumentNullException");
-        fail(vm, "Double.Parse of a value that is not a string");
-        return 0;
-    }
-    double d = 0;
-    switch (parse_dbl(tmp, len, &d)) {
-    case 3: fail(vm, "Double.Parse of a string with a group separator: which character is the "
-                     "separator is the culture's, and this runtime has none"); return 0;
-    case 2: return intrin_raise(vm, rt, "System.OverflowException");
-    case 0: return intrin_raise(vm, rt, "System.FormatException");
-    default: break;
-    }
-    out->kind = ILV_R8;
-    out->i = 0;
-    out->d = d;
+/* ---- Double.Parse with styles ---------------------------------------------------------
+ * The grammar is not "whatever strtod takes": MEASURED against the CLR, `double.Parse("Infinity")`
+ * and `double.Parse("inf")` are FormatExceptions (only the culture's NaNSymbol, "NaN", is a
+ * symbolic token -- and it is matched CASE-SENSITIVELY: "nan" and "NAN" both fail), a literal that
+ * overflows the type is an OverflowException rather than an infinity, and NumberStyles.HexNumber is
+ * an ArgumentException because hex is an INTEGRAL style. Everything below is one of those facts. */
+static int units_eq_u8(const wobj *so, int at, int end, const char *u8, int *used) {
+    int64_t u[24];
+    int nu = u8_units(u8, u, 24);
+    if (!nu || at + nu > end) return 0;
+    for (int k = 0; k < nu; k++)
+        if (so->v[at + k].i != u[k]) return 0;
+    if (used) *used = nu;
     return 1;
 }
 
-/* Single.Parse is the same text and the same rules, narrowed: a literal between float.MaxValue and
- * double.MaxValue is an OverflowException for Single and a perfectly good Double, which is why the
- * width has to be the DECLARED type's and not whatever fits. */
-static int i_flt_parse(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
-    char tmp[512];
-    int len = 0;
-    if (n < 1) { fail(vm, "Single.Parse without a string"); return 0; }
-    if (!parse_arg_str(vm, &a[0], tmp, sizeof tmp, &len)) {
-        if (!obj_of(&a[0]) && as_i(&a[0]) == 0) return intrin_raise(vm, rt, "System.ArgumentNullException");
-        fail(vm, "Single.Parse of a value that is not a string");
+static int u_iswhite(int64_t c) {
+    return c == ' ' || c == '\t' || c == '\n' || c == '\v' || c == '\f' || c == '\r';
+}
+
+/* 0 = FormatException, 1 = ok, 2 = overflow, 3 = ArgumentException (hex style). */
+static int parse_dbl_style(wet_ilvm *vm, const wobj *so, unsigned styles, double *out) {
+    wet_culture *c = &vm->cul;
+    int n = so->n;
+    if (n < 0) n = 0;
+    if (styles & 0x200u) return 3;
+    int i = 0, e = n, L2 = 0;
+    if (styles & 1u) while (i < n && u_iswhite(so->v[i].i)) i++;
+    if (styles & 2u) while (e > i && u_iswhite(so->v[e - 1].i)) e--;
+    if (i >= e) return 0;
+    /* the special values are symbolic regardless of the style flags (measured with None) */
+    if (units_eq_u8(so, i, e, c->nansym[0] ? c->nansym : "NaN", &L2) && i + L2 == e) {
+        *out = 0.0 / 0.0;
+        return 1;
+    }
+    int neg = 0, curseen = 0;
+    const char *cur = c->cur[0] ? c->cur : "$";
+    if ((styles & 0x100u) && units_eq_u8(so, i, e, cur, &L2)) {
+        i += L2;
+        curseen = 1;
+        while (i < e && u_iswhite(so->v[i].i)) i++;
+    }
+    if ((styles & 0x10u) && i < e && so->v[i].i == '(') {
+        neg = 1;
+        i++;
+        while (i < e && u_iswhite(so->v[i].i)) i++;
+    }
+    if ((styles & 4u) && i < e && (so->v[i].i == '-' || so->v[i].i == '+')) {
+        if (so->v[i].i == '-') neg ^= 1;
+        i++;
+        while (i < e && u_iswhite(so->v[i].i)) i++;
+    }
+    if ((styles & 0x100u) && !curseen && units_eq_u8(so, i, e, cur, &L2)) {
+        i += L2;
+        curseen = 1;
+        while (i < e && u_iswhite(so->v[i].i)) i++;
+    }
+    char lit[128];
+    int L = 0, ndig = 0, afterpoint = 0, seenexp = 0;
+    while (i < e) {
+        int64_t ch = so->v[i].i;
+        if (ch >= '0' && ch <= '9') {
+            if (L < (int)sizeof lit - 2) lit[L++] = (char)ch;
+            ndig++;
+            i++;
+            continue;
+        }
+        if ((styles & 0x20u) && !afterpoint && !seenexp &&
+            units_eq_u8(so, i, e, c->dec[0] ? c->dec : ".", &L2)) {
+            lit[L++] = '.';
+            afterpoint = 1;
+            i += L2;
+            continue;
+        }
+        if ((styles & 0x40u) && ndig && !seenexp &&
+            units_eq_u8(so, i, e, c->grp[0] ? c->grp : ",", &L2)) {
+            i += L2;                                   /* a separator to skip, not a digit */
+            continue;
+        }
+        if ((styles & 0x80u) && ndig && !seenexp && (ch == 'e' || ch == 'E')) {
+            int j = i + 1;
+            if (j < e && (so->v[j].i == '-' || so->v[j].i == '+')) j++;
+            if (j < e && so->v[j].i >= '0' && so->v[j].i <= '9') {
+                lit[L++] = 'e';
+                i++;
+                if (i < e && (so->v[i].i == '-' || so->v[i].i == '+')) lit[L++] = (char)so->v[i++].i;
+                seenexp = 1;
+                continue;
+            }
+        }
+        break;
+    }
+    if (!ndig) return 0;
+    if ((styles & 8u) && i < e && (so->v[i].i == '-' || so->v[i].i == '+')) {
+        if (so->v[i].i == '-') neg ^= 1;
+        i++;
+        while (i < e && u_iswhite(so->v[i].i)) i++;
+    }
+    if ((styles & 0x10u) && i < e && so->v[i].i == ')') i++;
+    if ((styles & 0x100u) && units_eq_u8(so, i, e, cur, &L2)) i += L2;
+    while (i < e && u_iswhite(so->v[i].i)) i++;
+    if (i != e) return 0;                              /* "1e", "1 2", "0x10" land here */
+    lit[L] = 0;
+    char *endp = NULL;
+    double d = strtod(lit, &endp);
+    if (!endp || endp != lit + L) return 0;
+    if (d == 1.0 / 0.0 || d == -1.0 / 0.0) return 2;   /* a finite literal past the type's range */
+    *out = neg ? -d : d;
+    return 1;
+}
+
+/* Which argument is the culture, and which is the style set. They are told apart by KIND, the same
+ * way Decimal's parse does: an I4 is a NumberStyles, anything else is a provider. */
+static int dbl_common(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out, int want,
+                      int single) {
+    unsigned styles = 0xE7u;                           /* Float | AllowThousands, the default */
+    int last = want ? n : n - 1;
+    if (n < 1) { fail(vm, single ? "Single.Parse without a string" : "Double.Parse without a string"); return 0; }
+    wobj *so = obj_of(&a[0]);
+    if (!so || so->kind != WOBJ_STR) {
+        if (!so && as_i(&a[0]) == 0) {
+            memset(out, 0, sizeof *out);
+            if (want) return intrin_raise(vm, rt, "System.ArgumentNullException");
+            if (n >= 2) {
+                wet_ilv *cell = cell_of(&a[n - 1]);
+                if (cell) { cell->kind = ILV_R8; cell->i = 0; cell->d = 0; }
+            }
+            out->kind = ILV_I4;
+            return 1;
+        }
+        fail(vm, single ? "Single.Parse of a value that is not a string"
+                        : "Double.Parse of a value that is not a string");
         return 0;
     }
-    double d = 0;
-    switch (parse_dbl(tmp, len, &d)) {
-    case 3: fail(vm, "Single.Parse of a string with a group separator: which character is the "
-                     "separator is the culture's, and this runtime has none"); return 0;
-    case 2: return intrin_raise(vm, rt, "System.OverflowException");
-    case 0: return intrin_raise(vm, rt, "System.FormatException");
-    default: break;
+    int prov = -1;
+    for (int k = 1; k < last; k++) {
+        if (a[k].kind == ILV_I4) styles = (unsigned)as_i(&a[k]);
+        else if (prov < 0) prov = k;
     }
-    if (d == d && d != 1.0 / 0.0 && d != -1.0 / 0.0 &&
-        (d > 3.40282346638528859e38 || d < -3.40282346638528859e38))
-        return intrin_raise(vm, rt, "System.OverflowException");
-    float f = (float)d;
-    out->kind = ILV_R8;
-    out->i = 0;
-    out->d = (double)f;
+    wet_culture saved = vm->cul;
+    int swapped = 0;
+    if (prov >= 0 && provider_is_invariant(vm, &a[prov])) { culture_invariant(&vm->cul); swapped = 1; }
+    if (!vm->cul.got) wet_culture_from_host(&vm->cul);
+    double d = 0;
+    int r2 = parse_dbl_style(vm, so, styles, &d);
+    if (swapped) vm->cul = saved;
+    else if (!saved.got) vm->cul = saved;
+    if (r2 == 0 || r2 == 3) {
+        memset(out, 0, sizeof *out);
+        if (!want) {
+            if (n >= 2) {
+                wet_ilv *cell = cell_of(&a[n - 1]);
+                if (cell) { cell->kind = ILV_R8; cell->i = 0; cell->d = 0; }
+            }
+            out->kind = ILV_I4;
+            return 1;
+        }
+        return intrin_raise(vm, rt, r2 == 3 ? "System.ArgumentException" : "System.FormatException");
+    }
+    if (r2 == 2 && want) return intrin_raise(vm, rt, "System.OverflowException");
+    if (single) {
+        if (d == d && (d > 3.40282346638528859e38 || d < -3.40282346638528859e38)) {
+            memset(out, 0, sizeof *out);
+            if (!want) {
+                if (n >= 2) {
+                    wet_ilv *cell = cell_of(&a[n - 1]);
+                    if (cell) { cell->kind = ILV_R8; cell->i = 0; cell->d = 0; }
+                }
+                out->kind = ILV_I4;
+                return 1;
+            }
+            return intrin_raise(vm, rt, "System.OverflowException");
+        }
+        d = (double)(float)d;
+    }
+    if (want) {
+        memset(out, 0, sizeof *out);
+        out->kind = ILV_R8;
+        out->d = d;
+        return 1;
+    }
+    if (n >= 2) {
+        wet_ilv *cell = cell_of(&a[n - 1]);
+        if (!cell) { fail(vm, "TryParse: the out argument is not a managed pointer"); return 0; }
+        cell->kind = ILV_R8;
+        cell->i = 0;
+        cell->d = d;
+    }
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_I4;
+    out->i = 1;
     return 1;
+}
+
+static int i_dbl_parse(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    return dbl_common(vm, rt, a, n, out, 1, 0);
+}
+
+static int i_flt_parse(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    return dbl_common(vm, rt, a, n, out, 1, 1);
+}
+
+static int i_dbl_tryparse(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    return dbl_common(vm, rt, a, n, out, 0, 0);
+}
+
+static int i_flt_tryparse(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    return dbl_common(vm, rt, a, n, out, 0, 1);
 }
 
 /* ---- multicast delegates ----------------------------------------------------------
@@ -7462,6 +7818,11 @@ static void culture_invariant(wet_culture *c) {
     c->cpospat = 0;         /* $n */
     c->cnegpat = 0;         /* ($n) */
     c->curdigits = 2;
+    /* InvariantCulture spells infinity with the WORD, where en-US spells it U+221E -- measured:
+     * double.PositiveInfinity.ToString("F2", InvariantCulture) is "Infinity", not the symbol. */
+    snprintf(c->posinf, sizeof c->posinf, "Infinity");
+    snprintf(c->neginf, sizeof c->neginf, "-Infinity");
+    snprintf(c->nansym, sizeof c->nansym, "NaN");
     /* ...and the date side, which is InvariantCulture's own patterns and its ENGLISH names --
      * "MM/dd/yyyy", not the host's "M/d/yyyy", and "HH:mm", not "h:mm tt". */
     snprintf(c->dshort, sizeof c->dshort, "MM/dd/yyyy");
@@ -7632,9 +7993,25 @@ static void put_units(const wobj *o) {
     for (int32_t i = 0; i < o->n; i++) put_unit((unsigned long)o->v[i].i);
 }
 
+/* STDOUT IS BINARY, and WriteLine spells its own CR LF. In text mode the C runtime turns every
+ * '\n' into CRLF, which is right for the line ending and WRONG for a newline INSIDE the string a
+ * program printed -- the CLR writes those as bare LF, so a program printing "a\nb" left this
+ * runtime one byte longer per embedded newline. Binary mode plus an explicit "\r\n" is exact in
+ * both cases. */
+static void con_binary(void) {
+#ifdef _WIN32
+    static int done;
+    if (!done) {
+        done = 1;
+        _setmode(_fileno(stdout), _O_BINARY);
+    }
+#endif
+}
+
 static int i_console_out(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out, int nl) {
+    con_binary();
     if (n == 0) {
-        if (nl) putchar('\n');
+        if (nl) { putchar('\r'); putchar('\n'); }
         fflush(stdout);
         memset(out, 0, sizeof *out);
         return 1;
@@ -7672,7 +8049,7 @@ static int i_console_out(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *o
         fail(vm, "Console.Write of a value whose kind this intrinsic does not model");
         return 0;
     }
-    if (nl) putchar('\n');
+    if (nl) { putchar('\r'); putchar('\n'); }
     fflush(stdout);
     memset(out, 0, sizeof *out);
     return 1;
@@ -8597,6 +8974,25 @@ static const wet_intrin g_intrin[] = {
     {"System.TimeSpan", "ToString", 2, 1, i_timespan_tostring, 1},
     {"System.TimeSpan", "Parse", 1, 1, i_timespan_parse, 1},
     {"System.TimeSpan", "Parse", 2, 1, i_timespan_parse, 1},
+    {"System.Globalization.CultureInfo", "get_CurrentCulture", 0, 1, i_ci_currentculture, 1},
+    {"System.Globalization.CultureInfo", "get_Name", 0, 1, i_ci_name, 1},
+    {"System.Globalization.CultureInfo", "get_NumberFormat", 0, 1, i_ci_numberformat, 1},
+    {"System.Globalization.NumberFormatInfo", "get_NumberDecimalSeparator", 0, 1, i_nf_decsep, 1},
+    {"System.Globalization.NumberFormatInfo", "get_NumberGroupSeparator", 0, 1, i_nf_grpsep, 1},
+    {"System.Globalization.NumberFormatInfo", "get_NegativeSign", 0, 1, i_nf_negsign, 1},
+    {"System.Globalization.NumberFormatInfo", "get_PositiveSign", 0, 1, i_nf_possign, 1},
+    {"System.Globalization.NumberFormatInfo", "get_PercentSymbol", 0, 1, i_nf_pct, 1},
+    {"System.Globalization.NumberFormatInfo", "get_CurrencySymbol", 0, 1, i_nf_cur, 1},
+    {"System.Globalization.NumberFormatInfo", "get_CurrencyDecimalSeparator", 0, 1, i_nf_curdec, 1},
+    {"System.Globalization.NumberFormatInfo", "get_CurrencyGroupSeparator", 0, 1, i_nf_curgrp, 1},
+    {"System.Globalization.NumberFormatInfo", "get_CurrencyDecimalDigits", 0, 1, i_nf_curdigits, 1},
+    {"System.Globalization.NumberFormatInfo", "get_NumberDecimalDigits", 0, 1, i_nf_decdigits, 1},
+    {"System.Globalization.NumberFormatInfo", "get_CurrencyPositivePattern", 0, 1, i_nf_curpospat, 1},
+    {"System.Globalization.NumberFormatInfo", "get_CurrencyNegativePattern", 0, 1, i_nf_curnnegpat, 1},
+    {"System.Globalization.NumberFormatInfo", "get_NumberNegativePattern", 0, 1, i_nf_negpat, 1},
+    {"System.Globalization.NumberFormatInfo", "get_PositiveInfinitySymbol", 0, 1, i_nf_posinf, 1},
+    {"System.Globalization.NumberFormatInfo", "get_NegativeInfinitySymbol", 0, 1, i_nf_neginf, 1},
+    {"System.Globalization.NumberFormatInfo", "get_NaNSymbol", 0, 1, i_nf_nan, 1},
     {"System.DateTime", "Parse", 1, 1, i_datetime_parse, 1},
     {"System.DateTime", "Parse", 2, 1, i_datetime_parse, 1},
     {"System.DateTime", "Parse", 3, 1, i_datetime_parse, 1},
@@ -8774,8 +9170,17 @@ static const wet_intrin g_intrin[] = {
     {"System.Int64", "Parse", 3, 0, i_i64_parse_style, 1},
     {"System.Int64", "Parse", 1, 0, i_i64_parse, 1},
     {"System.Double", "Parse", 1, 0, i_dbl_parse, 1},
+    {"System.Double", "Parse", 2, 0, i_dbl_parse, 1},
+    {"System.Double", "Parse", 3, 0, i_dbl_parse, 1},
+    {"System.Double", "TryParse", 2, 0, i_dbl_tryparse, 1},
+    {"System.Double", "TryParse", 3, 0, i_dbl_tryparse, 1},
+    {"System.Double", "TryParse", 4, 0, i_dbl_tryparse, 1},
     {"System.Single", "Parse", 1, 0, i_flt_parse, 1},
     {"System.Single", "Parse", 2, 0, i_flt_parse, 1},
+    {"System.Single", "Parse", 3, 0, i_flt_parse, 1},
+    {"System.Single", "TryParse", 2, 0, i_flt_tryparse, 1},
+    {"System.Single", "TryParse", 3, 0, i_flt_tryparse, 1},
+    {"System.Single", "TryParse", 4, 0, i_flt_tryparse, 1},
     {"System.Int64", "ToString", 1, 1, i_num_tostring_fmt, 1},
     {"System.Double", "ToString", 1, 1, i_num_tostring_fmt, 1},
     {"System.IFormattable", "ToString", 2, 1, i_iformattable_tostring, 1},
