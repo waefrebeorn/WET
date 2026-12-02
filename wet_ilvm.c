@@ -3801,6 +3801,255 @@ static int i_string_ctor_rep(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_il
     return 1;
 }
 
+/* ---- System.BitConverter ---------------------------------------------------------
+ * Its IL writes through `fixed (byte* p = arr)`, which in this representation would write over a
+ * slot's kind field instead of four bytes, so the conversions are answered directly: the value
+ * goes to little-endian bytes (the host's order, and the only order this runtime runs on) and a
+ * read reassembles the same way. The WIDTH is never guessed -- it is the declared parameter type
+ * of the call site (`vm->cparam`), because `GetBytes(1)` and `GetBytes(1L)` are the same number
+ * in this runtime until the signature says which one was written. */
+static wobj *buf_to_bytes(wet_ilvm *vm, wet_rt *rt, const unsigned char *b, int n) {
+    wobj *arr = obj_new(vm, rt, WOBJ_ARR, 0, n ? n : 1, ILV_I4);
+    if (!arr) return NULL;
+    arr->rank = 1;
+    arr->esz = 1;
+    arr->n = n;
+    for (int i = 0; i < n; i++) arr->v[i] = (wet_ilv){ILV_I4, b[i], 0};
+    return arr;
+}
+
+static int bc_width_of(const char *tn) {
+    if (!tn) return 0;
+    /* the signature parser spells a primitive both ways: `int32` at a call site and
+     * `System.Int32` in a definition, so both are read here rather than one guessed at */
+    static const struct { const char *a, *b; int w; } ww[] = {
+        {"System.Single", "float32", -4}, {"System.Double", "float64", 8},
+        {"System.Int64", "int64", 8}, {"System.UInt64", "uint64", 8},
+        {"System.Int16", "int16", 2}, {"System.UInt16", "uint16", 2},
+        {"System.Char", "char", 2}, {"System.Boolean", "bool", 1},
+        {"System.Byte", "uint8", 1}, {"System.SByte", "int8", 1},
+        {"System.Int32", "int32", 4}, {"System.UInt32", "uint32", 4},
+    };
+    for (size_t i = 0; i < sizeof ww / sizeof ww[0]; i++)
+        if (!strcmp(tn, ww[i].a) || !strcmp(tn, ww[i].b)) return ww[i].w;
+    return 0;
+}
+
+static int i_bc_getbytes(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    if (n < 1) { fail(vm, "BitConverter.GetBytes with no value"); return 0; }
+    int w = bc_width_of(vm->ncparam > 0 ? vm->cparam[0] : NULL);
+    unsigned char b[8];
+    memset(b, 0, sizeof b);
+    if (w == -4) {
+        float f = (float)a[0].d;
+        uint32_t bits;
+        memcpy(&bits, &f, 4);
+        for (int i = 0; i < 4; i++) b[i] = (unsigned char)((bits >> (8 * i)) & 0xFF);
+        w = 4;
+    } else if (w == 0) {
+        char why[240];
+        snprintf(why, sizeof why,
+                 "BitConverter.GetBytes of a type whose width this runtime cannot name "
+                 "(ncparam=%d cparam0='%s' kind=%d)", vm->ncparam,
+                 vm->ncparam > 0 ? vm->cparam[0] : "", (int)a[0].kind);
+        fail(vm, why);
+        return 0;
+    } else if (a[0].kind == ILV_R8) {
+        double d = a[0].d;
+        uint64_t bits;
+        memcpy(&bits, &d, 8);
+        for (int i = 0; i < w; i++) b[i] = (unsigned char)((bits >> (8 * i)) & 0xFF);
+    } else {
+        int64_t v = as_i(&a[0]);
+        for (int i = 0; i < w; i++) b[i] = (unsigned char)((v >> (8 * i)) & 0xFF);
+    }
+    wobj *arr = buf_to_bytes(vm, rt, b, w);
+    if (!arr) { fail(vm, "out of memory"); return 0; }
+    *out = ref_of(arr);
+    return 1;
+}
+
+static int bc_read(const wet_ilv *arg, int start, unsigned char *b, int n) {
+    wobj *arr = obj_of(arg);
+    if (!arr || arr->kind != WOBJ_ARR) return 0;
+    if (start < 0 || start + n > (int)arr->n) return 0;
+    for (int i = 0; i < n; i++) b[i] = (unsigned char)(as_i(&arr->v[start + i]) & 0xFF);
+    return 1;
+}
+
+static int bc_to_bits(wet_ilvm *vm, wet_ilv *a, int n, int width, uint64_t *u) {
+    if (n < 2) { fail(vm, "BitConverter.To* with too few arguments"); return 0; }
+    unsigned char b[8];
+    memset(b, 0, sizeof b);
+    if (!bc_read(&a[0], (int)as_i(&a[1]), b, width)) {
+        char why[200];
+        snprintf(why, sizeof why,
+                 "BitConverter.To*: %d byte(s) at offset %d are outside the array", width,
+                 (int)as_i(&a[1]));
+        fail(vm, why);
+        return 0;
+    }
+    *u = 0;
+    for (int i = 0; i < width; i++) *u |= (uint64_t)b[i] << (8 * i);
+    return 1;
+}
+
+static int bc_i4(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)rt;
+    uint64_t u;
+    if (!bc_to_bits(vm, a, n, 4, &u)) return 0;
+    out->kind = ILV_I4;
+    out->i = (int64_t)(int32_t)(uint32_t)u;
+    out->d = 0;
+    return 1;
+}
+
+static int bc_u4(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)rt;
+    uint64_t u;
+    if (!bc_to_bits(vm, a, n, 4, &u)) return 0;
+    out->kind = ILV_I4;
+    out->i = (int64_t)(uint32_t)u;
+    out->d = 0;
+    return 1;
+}
+
+static int bc_i2(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)rt;
+    uint64_t u;
+    if (!bc_to_bits(vm, a, n, 2, &u)) return 0;
+    out->kind = ILV_I4;
+    out->i = (int64_t)(int16_t)(uint16_t)u;
+    out->d = 0;
+    return 1;
+}
+
+static int bc_u2(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)rt;
+    uint64_t u;
+    if (!bc_to_bits(vm, a, n, 2, &u)) return 0;
+    out->kind = ILV_I4;
+    out->i = (int64_t)(uint16_t)u;
+    out->d = 0;
+    return 1;
+}
+
+static int bc_i8(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)rt;
+    uint64_t u;
+    if (!bc_to_bits(vm, a, n, 8, &u)) return 0;
+    out->kind = ILV_I8;
+    out->i = (int64_t)u;
+    out->d = 0;
+    return 1;
+}
+
+static int bc_r4(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)rt;
+    uint64_t u;
+    if (!bc_to_bits(vm, a, n, 4, &u)) return 0;
+    uint32_t f = (uint32_t)u;
+    float fv;
+    memcpy(&fv, &f, 4);
+    out->kind = ILV_R8;
+    out->i = 0;
+    out->d = (double)fv;
+    return 1;
+}
+
+static int bc_r8(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)rt;
+    uint64_t u;
+    if (!bc_to_bits(vm, a, n, 8, &u)) return 0;
+    double dv;
+    memcpy(&dv, &u, 8);
+    out->kind = ILV_R8;
+    out->i = 0;
+    out->d = dv;
+    return 1;
+}
+
+/* ---- Base64 ---------------------------------------------------------------------
+ * Convert.ToBase64String sits in a Convert family with nineteen `ToString`/`ToInt32` overloads,
+ * where a choice by name and arity is not a choice -- so the single-argument overloads that a
+ * program can name without ambiguity are answered here, and the rest still refuse by name. The
+ * alphabet is the standard one; no line breaks, because the 1-argument overload takes
+ * Base64FormattingOptions.None. */
+static const char b64a[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+static int i_conv_tobase64(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    if (n < 1) { fail(vm, "Convert.ToBase64String with no array"); return 0; }
+    wobj *arr = obj_of(&a[0]);
+    if (!arr || arr->kind != WOBJ_ARR) {
+        fail(vm, "Convert.ToBase64String with something that is not a byte array");
+        return 0;
+    }
+    int len = (int)arr->n;
+    int olen = ((len + 2) / 3) * 4;
+    int64_t *sl = (int64_t *)malloc(sizeof(int64_t) * (size_t)(olen ? olen : 1));
+    if (!sl) { fail(vm, "out of memory"); return 0; }
+    int k = 0;
+    for (int i = 0; i < len; i += 3) {
+        uint32_t b0 = (uint32_t)(as_i(&arr->v[i]) & 0xFF);
+        uint32_t b1 = (i + 1 < len) ? (uint32_t)(as_i(&arr->v[i + 1]) & 0xFF) : 0;
+        uint32_t b2 = (i + 2 < len) ? (uint32_t)(as_i(&arr->v[i + 2]) & 0xFF) : 0;
+        uint32_t trip = (b0 << 16) | (b1 << 8) | b2;
+        sl[k++] = (unsigned char)b64a[(trip >> 18) & 0x3F];
+        sl[k++] = (unsigned char)b64a[(trip >> 12) & 0x3F];
+        sl[k++] = (i + 1 < len) ? (unsigned char)b64a[(trip >> 6) & 0x3F] : '=';
+        sl[k++] = (i + 2 < len) ? (unsigned char)b64a[trip & 0x3F] : '=';
+    }
+    wet_ilv r = mk_str(vm, rt, sl, k);
+    free(sl);
+    if (r.kind == ILV_VOID) { fail(vm, "out of memory"); return 0; }
+    *out = r;
+    return 1;
+}
+
+static int b64val(int c) {
+    if (c >= 'A' && c <= 'Z') return c - 'A';
+    if (c >= 'a' && c <= 'z') return c - 'a' + 26;
+    if (c >= '0' && c <= '9') return c - '0' + 52;
+    if (c == '+') return 62;
+    if (c == '/') return 63;
+    return -1;
+}
+
+static int i_conv_frombase64(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    if (n < 1) { fail(vm, "Convert.FromBase64String with no string"); return 0; }
+    wobj *str = obj_of(&a[0]);
+    if (!str || str->kind != WOBJ_STR) {
+        fail(vm, "Convert.FromBase64String with something that is not a string");
+        return 0;
+    }
+    int len = (int)str->n;
+    unsigned char *buf = (unsigned char *)malloc((size_t)(len + 1));
+    if (!buf) { fail(vm, "out of memory"); return 0; }
+    int k = 0, acc = 0, bits = 0;
+    for (int i = 0; i < len; i++) {
+        int ch = (int)(as_i(&str->v[i]) & 0xFF);
+        if (ch == '=') break;
+        int v = b64val(ch);
+        if (v < 0) {
+            if (ch == ' ' || ch == '\r' || ch == '\n' || ch == '\t') continue;
+            free(buf);
+            fail(vm, "Convert.FromBase64String: a character outside the base64 alphabet");
+            return 0;
+        }
+        acc = (acc << 6) | v;
+        bits += 6;
+        if (bits >= 8) {
+            bits -= 8;
+            buf[k++] = (unsigned char)((acc >> bits) & 0xFF);
+        }
+    }
+    wobj *arr = buf_to_bytes(vm, rt, buf, k);
+    free(buf);
+    if (!arr) { fail(vm, "out of memory"); return 0; }
+    *out = ref_of(arr);
+    return 1;
+}
+
 /* ParseNumbers.IntToString is the BCL's own integer formatting primitive -- an InternalCall that
  * mscorlib's IL reaches directly, which is why an intrinsic on Int32.ToString never saw it.
  * TimeSpanFormat.IntToString is the immediate caller: `ParseNumbers.IntToString(n, 10, digits,
@@ -6646,6 +6895,18 @@ static const wet_intrin g_intrin[] = {
     {"System.Enum", "GetNames", 1, 0, i_enum_getnames, 1},
     {"System.Runtime.CompilerServices.RuntimeHelpers", "ProbeForSufficientStack", 0, 0,
      i_probe_stack, 1},
+    {"System.Convert", "ToBase64String", 1, 0, i_conv_tobase64, 1},
+    {"System.Convert", "FromBase64String", 1, 0, i_conv_frombase64, 1},
+    {"System.BitConverter", "GetBytes", 1, 0, i_bc_getbytes, 1},
+    {"System.BitConverter", "ToInt32", 2, 0, bc_i4, 1},
+    {"System.BitConverter", "ToUInt32", 2, 0, bc_u4, 1},
+    {"System.BitConverter", "ToInt16", 2, 0, bc_i2, 1},
+    {"System.BitConverter", "ToUInt16", 2, 0, bc_u2, 1},
+    {"System.BitConverter", "ToChar", 2, 0, bc_u2, 1},
+    {"System.BitConverter", "ToInt64", 2, 0, bc_i8, 1},
+    {"System.BitConverter", "ToUInt64", 2, 0, bc_i8, 1},
+    {"System.BitConverter", "ToSingle", 2, 0, bc_r4, 1},
+    {"System.BitConverter", "ToDouble", 2, 0, bc_r8, 1},
     {"System.String", ".ctor", 1, 1, i_string_ctor_arr, 1},
     {"System.String", ".ctor", 3, 1, i_string_ctor_arr3, 1},
     {"System.String", ".ctor", 2, 1, i_string_ctor_rep, 1},
@@ -7600,6 +7861,76 @@ static int find_loose_in_image(wet_ilvm *vm, int idx, const char *ns, const char
     vm->img[idx].rt = vm->rt;
     img_switch(vm, save);
     return found;
+}
+
+static uint32_t field_row_of_token(wet_ilvm *vm, wet_rt *rt, uint32_t token, int *ok,
+                                   uint64_t *inst_key);
+static int type_row_of_typeref(wet_ilvm *vm, uint32_t tr, uint32_t *row, int *img, char *why,
+                               size_t whycap);
+
+/* The FieldDef row AND the image that declares it. `field_row_of_token` answers for the image
+ * whose IL is running, which is where a program's own fields live -- but a framework static like
+ * `BitConverter.IsLittleEndian` is a FieldDef in MSCRORLIB, named from the program's IL by a
+ * MemberRef whose parent is a TypeRef. The row alone is not enough then: the row is only
+ * meaningful inside its own image, so the image comes back with it and the caller switches.
+ * A static field's storage belongs to its image's type cache, so reading one from another image
+ * is one switch, one .cctor and one cell -- not a copy. */
+static uint32_t field_row_any(wet_ilvm *vm, wet_rt *rt, uint32_t token, int *ok, uint64_t *key,
+                              int *fimg) {
+    *fimg = (int)vm->cur;
+    *ok = 1;
+    int ok0 = 1;
+    const char *err0 = vm->error;
+    vm->error = NULL;
+    uint32_t r0 = field_row_of_token(vm, rt, token, &ok0, key);
+    if (ok0 && r0) {
+        vm->error = err0;
+        return r0;
+    }
+    vm->error = NULL;
+    uint32_t table = (token >> 24) & 0xFF;
+    if (table == 0x04) { vm->error = err0; *ok = 0; return 0; }
+    if (table == 0x0A) {
+        uint32_t class_tok = 0, sig_idx = 0;
+        char nm[WET_NET_NAME_MAX];
+        if (wet_netmeta_memberref(vm->buf, vm->len, token & 0x00FFFFFFu, &class_tok, nm,
+                                  sizeof nm, &sig_idx) &&
+            ((class_tok >> 24) & 0xFF) == 0x01u) {
+            uint32_t trow = 0;
+            int timg = (int)vm->cur;
+            char why[200];
+            why[0] = 0;
+            if (type_row_of_typeref(vm, class_tok & 0x00FFFFFFu, &trow, &timg, why, sizeof why) &&
+                timg != (int)vm->cur) {
+                int save = (int)vm->cur;
+                vm->img[save].rt = vm->rt;
+                if (img_switch(vm, timg)) {
+                    wet_rt *rt2 = rt_get(vm);
+                    uint32_t fr = 0;
+                    if (rt2 && trow && trow <= (uint32_t)rt2->ntypes) {
+                        wet_netmeta_field fs[128];
+                        int nf = wet_netmeta_fields(vm->buf, vm->len, &rt2->types[trow - 1], fs, 128);
+                        for (int i = 0; i < nf; i++)
+                            if (!strcmp(fs[i].name, nm)) { fr = fs[i].row; break; }
+                    }
+                    vm->img[timg].rt = vm->rt;
+                    img_switch(vm, save);
+                    if (fr) { *fimg = timg; return fr; }
+                } else {
+                    vm->img[save].rt = vm->rt;
+                }
+            }
+        }
+    }
+    char why2[320];
+    snprintf(why2, sizeof why2,
+             "a field token could not be resolved in this image and its parent names no type in "
+             "another image%s%s", vm->error && vm->error != err0 ? ": " : "",
+             (vm->error && vm->error != err0) ? vm->error : "");
+    vm->error = NULL;
+    fail(vm, why2);
+    *ok = 0;
+    return 0;
 }
 
 /* The FieldDef row a field token names. A field of a generic type is reached through a
@@ -11304,28 +11635,50 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                 {
                     int stok = 1;
                     uint64_t skey = 0;
-                    uint32_t srow = field_row_of_token(vm, rt, in.token, &stok, &skey);
+                    int simg = (int)vm->cur;
+                    uint32_t srow = field_row_any(vm, rt, in.token, &stok, &skey, &simg);
                     if (!stok) { ok = 0; break; }
-                    /* A static field of a generic type is per-INSTANTIATION in the CLI: one cell
-                     * for Box<int>, another for Box<string>. This model has one cell per
-                     * FieldDef, so the FIRST instantiation claims the cell and a DIFFERENT one
-                     * refuses by name rather than share state silently. */
-                    if (skey && !claim_static_inst(vm, rt, srow, skey)) { ok = 0; break; }
-                    in.token = 0x04000000u | srow;
-                }
-                wet_ilv wsv;
-                memset(&wsv, 0, sizeof wsv);
-                if (wellknown_static(vm, rt, in.token & 0x00FFFFFFu, &wsv)) {
-                    f.st[f.sp++] = wsv;
+                    int ssave = (int)vm->cur;
+                    wet_rt *srt = rt;
+                    if (simg != ssave) {
+                        vm->img[ssave].rt = vm->rt;
+                        if (!img_switch(vm, simg)) { fail(vm, "ldsfld: cannot switch to the field's image"); ok = 0; break; }
+                        srt = rt_get(vm);
+                        if (!srt) { vm->img[simg].rt = vm->rt; img_switch(vm, ssave); fail(vm, "ldsfld: the field's image has no metadata"); ok = 0; break; }
+                    }
+                    if (skey && !claim_static_inst(vm, srt, srow, skey)) {
+                        if (simg != ssave) { vm->img[simg].rt = vm->rt; img_switch(vm, ssave); }
+                        ok = 0;
+                        break;
+                    }
+                    /* The declaring type's .cctor is what gives a framework static its value:
+                     * `static readonly bool IsLittleEndian = true` is assigned there, and a
+                     * .cctor that never ran reads as the type's zero -- the silent wrong value
+                     * this repo forbids. */
+                    if (!ensure_type_init(vm, srt, srt->fdecl[srow])) {
+                        if (simg != ssave) { vm->img[simg].rt = vm->rt; img_switch(vm, ssave); }
+                        ok = 0;
+                        break;
+                    }
+                    wet_ilv swv;
+                    memset(&swv, 0, sizeof swv);
+                    if (wellknown_static(vm, srt, srow, &swv)) {
+                        if (simg != ssave) { vm->img[simg].rt = vm->rt; img_switch(vm, ssave); }
+                        f.st[f.sp++] = swv;
+                        break;
+                    }
+                    wet_ilv *scell = static_slot(vm, srt, srow);
+                    if (!scell) {
+                        if (simg != ssave) { vm->img[simg].rt = vm->rt; img_switch(vm, ssave); }
+                        ok = 0;
+                        break;
+                    }
+                    wet_ilv sv2 = copy_val(vm, srt, *scell);
+                    if (sv2.kind == ILV_VOID) sv2.kind = (uint8_t)srt->fkind[srow];
+                    if (simg != ssave) { vm->img[simg].rt = vm->rt; img_switch(vm, ssave); }
+                    f.st[f.sp++] = sv2;
                     break;
                 }
-                wet_ilv *cell = static_slot(vm, rt, in.token & 0x00FFFFFFu);
-                if (!cell) { ok = 0; break; }
-                wet_ilv sv = copy_val(vm, rt, *cell);
-                /* a never-assigned static reads as its type's zero, not as "nothing" */
-                if (sv.kind == ILV_VOID) sv.kind = (uint8_t)rt->fkind[in.token & 0x00FFFFFFu];
-                f.st[f.sp++] = sv;
-                break;
             }
             case 0x80: {                                                       /* stsfld */
                 {

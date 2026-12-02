@@ -1860,3 +1860,37 @@ fields), and `Convert.ToBase64String`/`Convert.ToInt32(string,int)` (both land i
 
 Measured: corpus **37 programs: 36 same, 0 differ, 0 refused, 1 excluded**; probes **98/98**; all
 nine unit suites 0 failed.
+
+## A framework static belongs to its own image, and a width is the declaration's
+
+`BitConverter.IsLittleEndian` was refused with "field 'IsLittleEndian' is not a FieldDef of a type
+in this image". That sentence was true and the refusal was still the wrong answer: a program's IL
+names a framework static through a MemberRef whose parent is a TypeRef, and the FieldDef -- the row
+that means anything -- lives in MSCRORLIB. A field row is only meaningful inside its image, so the
+lookup now returns the ROW AND THE IMAGE, and `ldsfld` switches for exactly as long as the read
+takes. The storage is that image's own static cell, so this is not a copy of mscorlib's state, it IS
+mscorlib's state as this runtime holds it.
+
+The other half is that the value is not there yet: `static readonly bool IsLittleEndian = true;` is
+assigned by the type's `.cctor`, and a `.cctor` that never ran reads as the type's zero -- the
+silent wrong value this repo forbids. `ldsfld` runs the declaring type's `.cctor` first, exactly
+where the CLR is allowed to.
+
+`BitConverter.GetBytes` then refused for a different reason: its IL writes through
+`fixed (byte* p = arr)`, and a byte pointer into this representation would write over a slot's kind
+field rather than four bytes. So the conversions are answered directly -- and the WIDTH is never
+guessed. `GetBytes(1)` and `GetBytes(1L)` are the same number here until the signature says which
+one was written, and the signature at the call site is available: `vm->cparam[0]` is the declared
+parameter type, spelled `int32` at a call site and `System.Int32` in a definition, so both spellings
+are read. Little-endian, because that is the host's order and the only order this runtime runs on,
+and a read reassembles the same way. `ToInt32`/`ToInt64`/`ToUInt16`/`ToInt16`/`ToSingle`/`ToDouble`
+each get their own width rather than a shared "read something" that would answer the wrong integer
+for a two-byte field.
+
+`Convert.ToBase64String`/`FromBase64String` are in a family of nineteen `ToString`/`ToInt32`
+overloads, where a choice by name and arity is not a choice; the single-argument overloads are
+unambiguous, so those are answered, with the standard alphabet and no line breaks (the 1-argument
+form takes `Base64FormattingOptions.None`). The other overloads still refuse by name.
+
+Measured: corpus **38 programs: 37 same, 0 differ, 0 refused, 1 excluded**; probes **98/98**; all
+nine unit suites 0 failed.
