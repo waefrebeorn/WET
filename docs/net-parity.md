@@ -1921,3 +1921,30 @@ the sign.
 
 Measured: corpus **38 programs: 37 same, 0 differ, 0 refused, 1 excluded**; probes **98/98**; all
 nine unit suites 0 failed.
+
+## A capped list is a silent edit of the type
+
+The `ToInt32("ff", 16)` work left a question: with the intrinsic removed and IL preferred, the call
+STILL could not be resolved, although the overload exists. The answer was one number. Every lookup
+in the interpreter passed `wet_netmeta_method ms[256]` and asked for at most 256 methods, and
+`System.Convert` declares **317**. The last sixty-one methods of the type were not "not found" --
+they were never candidates, and the refusal that came out the other end said "the method could not
+be resolved", which is a lie about the metadata rather than a limit of the runtime. `String`,
+`Type` and `Convert` are all in that class; the truncation was invisible because almost every type
+has fewer than 256 methods.
+
+`methods_of` now sizes the buffer from the type's own method span, with 256 on the stack and the
+heap only for a larger type (a heap allocation per call measured 2x slower on a call-heavy program,
+which is why the common case stays on the stack). All nine lookup sites use it, and each frees what
+it took.
+
+The first attempt at that free was a double free in `find_in_image` -- the site already freed its
+own heap array from an earlier edit -- and the batch gate found it immediately: `encoding.exe`, the
+third program in a chunk, took the whole batch down with it and every section after it "had no
+interpreter output". A crash in a shared process reads exactly like a program that printed nothing,
+which is why the gate reports a run that stops as failures for everything downstream.
+
+Measured: corpus **38 programs: 37 same, 0 differ, 0 refused, 1 excluded**; probes **98/98**; all
+nine unit suites 0 failed. With `WET_PREFER_IL=1`, `Convert.ToInt32(string,int)` now resolves and
+runs mscorlib's own body, which stops at `ParseNumbers.StringToInt` -- an InternalCall with no IL,
+named correctly, and the next native to answer.

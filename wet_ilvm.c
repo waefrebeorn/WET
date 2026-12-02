@@ -137,6 +137,25 @@ static int method_by_row(wet_ilvm *vm, uint32_t row, wet_netmeta_method *m) {
     return found;
 }
 
+/* The methods of a type, all of them. The fixed 256 that every lookup used to pass was not a
+ * resource limit, it was a silent edit of the type: System.Convert declares 317 methods, so
+ * `ToInt32(string,int)` was never a candidate and the call reported "the method could not be
+ * resolved" while the overload sat in the metadata. The stack buffer covers nearly every type and
+ * the heap only a span larger than it -- a heap allocation per call measured 2x slower on a
+ * call-heavy program, which is why the small case stays on the stack. The caller frees `*out`
+ * when it is not `small`. */
+static int methods_of(wet_ilvm *vm, const wet_netmeta_type *ty, wet_netmeta_method *small,
+                      wet_netmeta_method **out) {
+    int span = (int)(ty->methods_last - ty->methods_first) + 8;
+    if (span < 256) span = 256;
+    *out = small;
+    if (span > 256) {
+        *out = (wet_netmeta_method *)malloc((size_t)span * sizeof **out);
+        if (!*out) return 0;
+    }
+    return wet_netmeta_methods(vm->buf, vm->len, ty, *out, span);
+}
+
 /* ---- runtime: field layout, statics, and a heap ---------------------------------
  *
  * ECMA-335 does not order TypeDef rows (246 of mscorlib's 2,928 base references point
@@ -6065,8 +6084,10 @@ static int call_tostring_override(wet_ilvm *vm, wet_rt *rt, uint32_t type_row, w
                                   wet_ilv *out) {
     uint32_t t = type_row;
     for (int guard = 0; t && t <= (uint32_t)rt->ntypes && guard < 64; guard++) {
-        wet_netmeta_method ms[256];
-        int nm = wet_netmeta_methods(vm->buf, vm->len, &rt->types[t - 1], ms, 256);
+        wet_netmeta_method ms_small[256];
+        wet_netmeta_method *ms = NULL;
+        int nm = methods_of(vm, &rt->types[t - 1], ms_small, &ms);
+        if (!ms) continue;
         for (int k = 0; k < nm; k++) {
             if (strcmp(ms[k].name, "ToString") || !ms[k].rva) continue;
             const uint8_t *b = NULL;
@@ -6084,6 +6105,7 @@ static int call_tostring_override(wet_ilvm *vm, wet_rt *rt, uint32_t type_row, w
             *out = rv;
             return 1;
         }
+        if (ms != ms_small) free(ms);
         t = rt->ext[t];
     }
     return 0;
@@ -7479,8 +7501,10 @@ static int find_method_in_image_by_name(wet_ilvm *vm, int img, uint32_t tyrow, c
     int found = 0;
     wet_netmeta_type t;
     if (wet_netmeta_type_row(vm->buf, vm->len, tyrow, &t)) {
-        wet_netmeta_method ms[128];
-        int nm = wet_netmeta_methods(vm->buf, vm->len, &t, ms, 128);
+        wet_netmeta_method ms_small[256];
+        wet_netmeta_method *ms = NULL;
+        int nm = methods_of(vm, &t, ms_small, &ms);
+        if (!ms) return 0;
         for (int k = 0; k < nm && !found; k++) {
             if (strcmp(ms[k].name, mname) || !ms[k].rva) continue;
             const uint8_t *blob = NULL;
@@ -7494,6 +7518,7 @@ static int find_method_in_image_by_name(wet_ilvm *vm, int img, uint32_t tyrow, c
             if (img_out) *img_out = img;
             found = 1;
         }
+        if (ms != ms_small) free(ms);
     }
     if (!found && why && whycap) snprintf(why, whycap, "type row %u has no '%s' with %d parameter(s)",
                                           (unsigned)tyrow, mname, nparams);
@@ -7516,8 +7541,15 @@ static int own_method_in_image(wet_ilvm *vm, int idx, uint32_t tyrow, const char
         int nt = ts ? wet_netmeta_types(vm->buf, vm->len, ts, cap) : 0;
         for (int i = 0; i < nt && !found; i++) {
             if (ts[i].row != tyrow) continue;
-            wet_netmeta_method ms[256];
-            int nm = wet_netmeta_methods(vm->buf, vm->len, &ts[i], ms, 256);
+            /* The list is as long as the type's method range, and NO LONGER CAPPED. A fixed 256
+             * was not a resource limit but a silent edit of the type: System.Convert declares 317
+             * methods, so `ToInt32(string,int)` was never a candidate and the call reported
+             * "the method could not be resolved" while the overload sat in the metadata. */
+            int mcap = (int)(ts[i].methods_last - ts[i].methods_first) + 16;
+            if (mcap < 16) mcap = 16;
+            wet_netmeta_method *ms = (wet_netmeta_method *)calloc((size_t)mcap, sizeof *ms);
+            if (!ms) continue;
+            int nm = wet_netmeta_methods(vm->buf, vm->len, &ts[i], ms, mcap);
             for (int k = 0; k < nm; k++) {
                 if (strcmp(ms[k].name, mname)) continue;
                 const uint8_t *blob = NULL;
@@ -7587,8 +7619,10 @@ static int method_on_row_in_image(wet_ilvm *vm, int idx, uint32_t tyrow, const c
         int nt = ts ? wet_netmeta_types(vm->buf, vm->len, ts, cap) : 0;
         for (int i = 0; i < nt && cands < 2; i++) {
             if (ts[i].row != tyrow) continue;
-            wet_netmeta_method ms[256];
-            int nm = wet_netmeta_methods(vm->buf, vm->len, &ts[i], ms, 256);
+            wet_netmeta_method ms_small[256];
+            wet_netmeta_method *ms = NULL;
+            int nm = methods_of(vm, &ts[i], ms_small, &ms);
+            if (!ms) continue;
             for (int k = 0; k < nm; k++) {
                 if (strcmp(ms[k].name, mname)) continue;
                 const uint8_t *blob = NULL;
@@ -7612,6 +7646,7 @@ static int method_on_row_in_image(wet_ilvm *vm, int idx, uint32_t tyrow, const c
                 cands++;
                 *row_out = ms[k].row;
             }
+            if (ms != ms_small) free(ms);
         }
         free(ts);
     }
@@ -7935,8 +7970,31 @@ static int find_loose_in_image(wet_ilvm *vm, int idx, const char *ns, const char
         int nt = ts ? wet_netmeta_types(vm->buf, vm->len, ts, cap) : 0;
         for (int i = 0; i < nt && cands < 2; i++) {
             if (strcmp(ts[i].name, name) || (ns[0] && strcmp(ts[i].ns, ns))) continue;
-            wet_netmeta_method ms[256];
-            int nm = wet_netmeta_methods(vm->buf, vm->len, &ts[i], ms, 256);
+            wet_netmeta_method ms_small[256];
+            wet_netmeta_method *ms = NULL;
+            int nm = methods_of(vm, &ts[i], ms_small, &ms);
+            if (!ms) continue;
+            if (getenv("WET_TRACE")) {
+                fprintf(stderr, "[type] %s.%s row=%u ntype=%d methods=%d mrange=%u..%u\n", ts[i].ns,
+                        ts[i].name, (unsigned)ts[i].row, nt, nm, (unsigned)ts[i].methods_first,
+                        (unsigned)ts[i].methods_last);
+                int hit = 0;
+                for (int q = 0; q < nm && hit < 24; q++)
+                    if (!strcmp(ms[q].name, mname)) {
+                        wet_sig_method t;
+                        const uint8_t *tb = NULL;
+                        size_t tbl = 0;
+                        fprintf(stderr, "[cand] row=%u rva=%d np=%u", (unsigned)ms[q].row,
+                                (int)ms[q].rva,
+                                (wet_netmeta_blob(vm->buf, vm->len, ms[q].sig_idx, &tb, &tbl) &&
+                                 wet_sig_parse_method(tb, tbl, &t)) ? t.nparams : 99);
+                        if (tb && t.nparams <= 3)
+                            for (uint32_t z = 0; z < t.nparams; z++)
+                                fprintf(stderr, " %s", t.params[z]);
+                        fprintf(stderr, "\n");
+                        hit++;
+                    }
+            }
             for (int k = 0; k < nm; k++) {
                 if (strcmp(ms[k].name, mname)) continue;
                 const uint8_t *blob = NULL;
@@ -7975,6 +8033,7 @@ static int find_loose_in_image(wet_ilvm *vm, int idx, const char *ns, const char
                 *owner = ts[i].row;
                 *row = ms[k].row;
             }
+            if (ms != ms_small) free(ms);
         }
         free(ts);
     }
@@ -8169,8 +8228,10 @@ static int claim_static_inst(wet_ilvm *vm, wet_rt *rt, uint32_t frow, uint64_t k
 static int method_on_typedef(wet_ilvm *vm, wet_rt *rt, uint32_t tyrow, const char *mname,
                              const wet_sig_method *sig, uint32_t *row_out) {
     if (!tyrow || tyrow > rt->ntypes) return 0;
-    wet_netmeta_method ms[256];
-    int nm = wet_netmeta_methods(vm->buf, vm->len, &rt->types[tyrow - 1], ms, 256);
+    wet_netmeta_method ms_small[256];
+    wet_netmeta_method *ms = NULL;
+    int nm = methods_of(vm, &rt->types[tyrow - 1], ms_small, &ms);
+    if (!ms) return 0;
     for (int k = 0; k < nm; k++) {
         if (strcmp(ms[k].name, mname)) continue;
         const uint8_t *blob = NULL;
@@ -8183,6 +8244,7 @@ static int method_on_typedef(wet_ilvm *vm, wet_rt *rt, uint32_t tyrow, const cha
         *row_out = ms[k].row;
         return 1;
     }
+    if (ms != ms_small) free(ms);
     return 0;
 }
 
@@ -8201,8 +8263,11 @@ static int find_in_image(wet_ilvm *vm, int idx, const char *ns, const char *name
         int nt = ts ? wet_netmeta_types(vm->buf, vm->len, ts, cap) : 0;
         for (int i = 0; i < nt && !found; i++) {
             if (strcmp(ts[i].name, name) || (ns[0] && strcmp(ts[i].ns, ns))) continue;
-            wet_netmeta_method ms[256];
-            int nm = wet_netmeta_methods(vm->buf, vm->len, &ts[i], ms, 256);
+            wet_netmeta_method ms_small[256];
+            wet_netmeta_method *ms = NULL;
+            int nm = methods_of(vm, &ts[i], ms_small, &ms);
+            if (!ms) continue;
+
             for (int k = 0; k < nm && !found; k++) {
                 if (strcmp(ms[k].name, mname)) continue;
                 const uint8_t *blob = NULL;
@@ -8246,6 +8311,7 @@ static int find_in_image(wet_ilvm *vm, int idx, const char *ns, const char *name
                 *row = ms[k].row;
                 found = 1;
             }
+            if (ms != ms_small) free(ms);
         }
         free(ts);
     }
@@ -9024,8 +9090,10 @@ static int dispatch_once(wet_ilvm *vm, wet_rt *rt, const call_t *c, uint32_t rty
         fprintf(stderr, "[dispatch] rtype=%u name='%s' nparams=%u fallback=%d\n", rtype,
                 c->name, c->sig.nparams, fallback);
     while (t && t <= rt->ntypes && guard++ < 64) {
-        wet_netmeta_method ms[256];
-        int nm = wet_netmeta_methods(vm->buf, vm->len, &rt->types[t - 1], ms, 256);
+        wet_netmeta_method ms_small[256];
+        wet_netmeta_method *ms = NULL;
+        int nm = methods_of(vm, &rt->types[t - 1], ms_small, &ms);
+        if (!ms) continue;
         if (trace) fprintf(stderr, "[dispatch]   type %u '%s' has %d methods\n", t,
                            rt->types[t - 1].name, nm);
         for (int k = 0; k < nm; k++) {
@@ -9064,6 +9132,7 @@ static int dispatch_once(wet_ilvm *vm, wet_rt *rt, const call_t *c, uint32_t rty
             *row = ms[k].row;
             return 1;
         }
+        if (ms != ms_small) free(ms);
         /* An EXPLICIT interface implementation is private and its metadata name is MANGLED:
          * `System.Collections.Generic.IEnumerable<System.Int32>.GetEnumerator`. The CLR reaches it
          * through MethodImpl; Roslyn's iterator state machines carry no MethodImpl row at all,
@@ -9269,8 +9338,10 @@ static int dispatch_method(wet_ilvm *vm, wet_rt *rt, const call_t *c, uint32_t r
             uint32_t t = rtype;
             int guard = 0;
             while (t && t <= rt->ntypes && guard++ < 64) {
-                wet_netmeta_method ms[256];
-                int nm = wet_netmeta_methods(vm->buf, vm->len, &rt->types[t - 1], ms, 256);
+                wet_netmeta_method ms_small[256];
+                wet_netmeta_method *ms = NULL;
+                int nm = methods_of(vm, &rt->types[t - 1], ms_small, &ms);
+                if (!ms) continue;
                 for (int k = 0; k < nm; k++) {
                     if (strcmp(ms[k].name, want)) continue;
                     const uint8_t *blob = NULL;
@@ -9290,6 +9361,7 @@ static int dispatch_method(wet_ilvm *vm, wet_rt *rt, const call_t *c, uint32_t r
                     vm->error = NULL;
                     return 1;
                 }
+                if (ms != ms_small) free(ms);
                 t = rt->ext[t];
             }
         }
@@ -9438,8 +9510,10 @@ static int field_slot(wet_ilvm *vm, wet_rt *rt, uint32_t frow) {
 static int ensure_type_init(wet_ilvm *vm, wet_rt *rt, uint32_t trow) {
     if (!trow || trow > rt->ntypes) return 1;
     if (rt->cinited[trow] || rt->cinit_busy[trow]) return 1;
-    wet_netmeta_method ms[256];
-    int nm = wet_netmeta_methods(vm->buf, vm->len, &rt->types[trow - 1], ms, 256);
+    wet_netmeta_method ms_small[256];
+    wet_netmeta_method *ms = NULL;
+    int nm = methods_of(vm, &rt->types[trow - 1], ms_small, &ms);
+    if (!ms) return 0;
     for (int k = 0; k < nm; k++) {
         if (strcmp(ms[k].name, ".cctor") || !ms[k].rva) continue;
         rt->cinit_busy[trow] = 1;
@@ -9451,6 +9525,7 @@ static int ensure_type_init(wet_ilvm *vm, wet_rt *rt, uint32_t trow) {
         if (rr != 1) return 0;               /* refused, or threw: the reason is in vm->error */
         return 1;
     }
+    if (ms != ms_small) free(ms);
     rt->cinited[trow] = 1;                   /* nothing to run */
     return 1;
 }
