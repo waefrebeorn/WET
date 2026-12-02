@@ -10022,6 +10022,8 @@ static const wet_intrin g_intrin[] = {
     {"System.Array", "get_Length", 0, 1, i_arr_length, 0},
     {"System.String", "FastAllocateString", 1, 0, i_str_fastalloc, 0},
     {"System.Environment", "get_CurrentManagedThreadId", 0, 0, i_cur_thread_id, 1},
+    /* The same answer through the property that LINQ's iterators ask it through. */
+    {"System.Threading.Thread", "get_ManagedThreadId", 0, 0, i_cur_thread_id, 1},
     {"System.Enum", "ToString", 0, 1, i_enum_tostring, 1},
     {"System.Enum", "CompareTo", 1, 1, i_enum_compareto, 1},
     {"System.Enum", "ToString", 1, 1, i_enum_tostring_fmt, 1},
@@ -12535,6 +12537,106 @@ static int dispatch_in_image(wet_ilvm *vm, const call_t *c, uint32_t rtype, int 
     return ok;
 }
 
+/* Walk the base chain across IMAGES and through generic instantiations. `extends` may be a
+ * TypeDef row in this image, a TypeRef into another assembly, or a TypeSpec naming a generic base
+ * -- `WhereSelectListIterator`2 : Iterator`1<!1>`, which is how every LINQ iterator inherits
+ * `GetEnumerator`. `rt->ext[t]` only follows the first case, so a nested runtime type looked like
+ * it declared no `GetEnumerator` at all. The search compares name, arity and parameter SHAPES (the
+ * site is closed, the declaration open, and shape is the only honest comparison), and answers only
+ * when exactly one candidate matches. */
+static int dispatch_up_chain(wet_ilvm *vm, const call_t *c, uint32_t rtype, int img,
+                             uint32_t *row, int *out_img) {
+    if (vm->no_chain_walk) return 0;
+    int save = vm->cur;
+    uint32_t t = 0, found = 0;
+    int ti = img, found_img = img, nf = 0;
+    /* Start at the receiver's FIRST BASE, not at the receiver: the same-image walk in
+     * dispatch_once has already searched the type and its base chain as far as `rt->ext` reaches,
+     * and only the step it cannot take -- cross-image, or through a generic instantiation -- is
+     * this function's business. Starting at the type itself shadowed top-level declarations
+     * (`Enum.InternalCompareTo` answered for a call that had its own override) and broke enums.cs. */
+    {
+        vm->img[vm->cur].rt = vm->rt;
+        if (ti != vm->cur && !img_switch(vm, ti)) return 0;
+        uint32_t etok = wet_netmeta_type_extends_token(vm->buf, vm->len, rtype);
+        int i2 = ti;
+        int ok0 = etok && open_type_of_token(vm, etok, &t, &i2);
+        vm->img[vm->cur].rt = vm->rt;
+        if (!ok0) {
+            if (save != vm->cur) img_switch(vm, save);
+            return 0;
+        }
+        ti = i2;
+    }
+    for (int guard = 0; guard < 64 && t; guard++) {
+        vm->img[vm->cur].rt = vm->rt;
+        if (ti != vm->cur && !img_switch(vm, ti)) break;
+        wet_rt *r = rt_get(vm);
+        if (!r || t > (uint32_t)r->ntypes) break;
+        wet_netmeta_method ms[256];
+        int nm = wet_netmeta_methods(vm->buf, vm->len, &r->types[t - 1], ms, 256);
+        for (int i = 0; i < nm && nf < 2; i++) {
+            if (strcmp(ms[i].name, c->name) || !ms[i].rva) continue;
+            const uint8_t *b = NULL;
+            size_t bl = 0;
+            wet_sig_method sg;
+            if (!wet_netmeta_blob(vm->buf, vm->len, ms[i].sig_idx, &b, &bl) ||
+                !wet_sig_parse_method(b, bl, &sg))
+                continue;
+            if (sg.nparams != c->sig.nparams) continue;
+            char cret[WET_NET_NAME_MAX * 2];
+            sig_type_name(vm, ti, sg.ret, cret, sizeof cret);
+            if (!sig_shape_same(cret, c->sig.ret)) continue;
+            int allok = 1;
+            uint32_t np = sg.nparams < 8 ? sg.nparams : 8;
+            for (uint32_t q = 0; q < np; q++) {
+                char cp[WET_NET_NAME_MAX * 2];
+                sig_type_name(vm, ti, sg.params[q], cp, sizeof cp);
+                if (!sig_shape_same(cp, c->sig.params[q])) { allok = 0; break; }
+            }
+            if (!allok) continue;
+            found = ms[i].row;
+            found_img = ti;
+            nf++;
+        }
+        if (nf) break;
+        uint32_t etok = wet_netmeta_type_extends_token(vm->buf, vm->len, t);
+        if (!etok) break;
+        uint32_t t2 = 0;
+        int i2 = ti;
+        if (!open_type_of_token(vm, etok, &t2, &i2)) break;
+        if (t2 == t && i2 == ti) break;
+        t = t2;
+        ti = i2;
+    }
+    vm->img[vm->cur].rt = vm->rt;
+    /* An intrinsic outranks a body found this way: `Enum.CompareTo(object)` exists in mscorlib but
+     * its body asks `InternalCompareTo`, an InternalCall with no IL, while this runtime answers the
+     * comparison itself from the enum's underlying type. Finding the body and running it would be
+     * a worse answer than the one already available, so a name+arity the intrinsic table owns is
+     * left to it. */
+    int intrin_wins = 0;
+    if (nf == 1) {
+        char tnm3[2 * WET_NET_NAME_MAX + 2];
+        tnm3[0] = 0;
+        if (ti != vm->cur && img_switch(vm, ti)) {
+            wet_netmeta_token_name(vm->buf, vm->len, 0x02000000u | t, tnm3, sizeof tnm3);
+            vm->img[vm->cur].rt = vm->rt;
+        }
+        if (tnm3[0] && intrin_find(tnm3, c->name, (int)c->sig.nparams) >= 0) intrin_wins = 1;
+    }
+    if (save != vm->cur) img_switch(vm, save);
+    if (nf == 1 && !intrin_wins) {
+        *row = found;
+        *out_img = found_img;
+        if (getenv("WET_TRACE"))
+            fprintf(stderr, "[disp]   %s found up the chain in image %d row %u\n", c->name,
+                    found_img, found);
+        return 1;
+    }
+    return 0;
+}
+
 static int dispatch_method(wet_ilvm *vm, wet_rt *rt, const call_t *c, uint32_t rtype,
                            uint32_t *row, int *img) {
     if (dispatch_once(vm, rt, c, rtype, row, img, 0)) {
@@ -12682,6 +12784,8 @@ static int dispatch_method(wet_ilvm *vm, wet_rt *rt, const call_t *c, uint32_t r
             }
         }
     }
+    if (vm->error) vm->error = NULL;
+    if (dispatch_up_chain(vm, c, rtype, *img, row, img)) return 1;
     {
         /* Name what the reader needs: the receiver's type, the method, and how many candidates of
          * that name and arity it declares. A bare "no method" hid that `List<T>` declares
@@ -12696,6 +12800,14 @@ static int dispatch_method(wet_ilvm *vm, wet_rt *rt, const call_t *c, uint32_t r
             else snprintf(tm, sizeof tm, "%s", td->name);
             wet_netmeta_method ms2[256];
             int nm2 = wet_netmeta_methods(vm->buf, vm->len, td, ms2, 256);
+            if (getenv("WET_TRACE")) {
+                int anyn = 0;
+                for (int q = 0; q < nm2; q++)
+                    if (!strcmp(ms2[q].name, c->name)) anyn++;
+                fprintf(stderr, "[dispdiag] rtype=%u img=%d cur=%d nmethods=%d anynamed=%d name=%s "
+                        "np=%d\n", (unsigned)rtype, *img, vm->cur, nm2, anyn, c->name,
+                        (int)c->sig.nparams);
+            }
             for (int k2 = 0; k2 < nm2; k2++) {
                 if (strcmp(ms2[k2].name, c->name)) continue;
                 const uint8_t *b2 = NULL;
@@ -14185,8 +14297,11 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                                     int npq = (int)c.sig.nparams;
                                     uint32_t xrow = 0;
                                     int ximg = (int)vimg;
-                                    if (dispatch_in_image(vm, &c, crow, (int)vimg, &xrow, &ximg) &&
-                                        xrow) {
+                                    vm->no_chain_walk++;
+                                    int din = dispatch_in_image(vm, &c, crow, (int)vimg, &xrow,
+                                                                &ximg);
+                                    vm->no_chain_walk--;
+                                    if (din && xrow) {
                                         c_ximg = ximg;
                                         c_xrow = xrow;
                                         crow = 0;
@@ -15720,10 +15835,79 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                          * `(ICollection<T>)list` inside mscorlib's own List<T> copy constructor
                          * has an answer, and `(IDisposable)somethingElse` still does not. */
                         char fq2[2 * WET_NET_NAME_MAX + 2];
-                        if (type_name_of_token(vm, in.token, fq2, sizeof fq2) && fq2[0]) {
+                        /* A TypeSpec target such as `Iterator`1<!0>` prints only the BARE name from
+                         * its blob, and `obj_fits_name` compares FULL names -- so a generic base
+                         * cast never matched and `isinst Iterator`1<TSource>` inside
+                         * Enumerable.Where refused on a List. Resolve the spec to its TypeDef row
+                         * and read the name out of the metadata instead: that carries the
+                         * namespace. */
+                        if ((in.token >> 24) == 0x1B) {
+                            uint32_t tr2 = 0;
+                            int ti2 = (int)vm->cur;
+                            if (open_type_of_token(vm, in.token, &tr2, &ti2) && tr2) {
+                                int save2 = vm->cur;
+                                if (ti2 >= 0 && ti2 < vm->nimg && img_switch(vm, ti2))
+                                    wet_netmeta_token_name(vm->buf, vm->len, 0x02000000u | tr2, fq2,
+                                                           sizeof fq2);
+                                if (save2 != vm->cur) img_switch(vm, save2);
+                            } else {
+                                fq2[0] = 0;
+                                /* A cast to `TSource[]` -- SZARRAY (0x1D) of a generic parameter.
+                                 * The element cannot be compared yet, but one answer needs no
+                                 * element at all: something that is not an array is not an array of
+                                 * anything. That is what `source is TSource[]` inside
+                                 * Enumerable.Where asks about a List, and the CLR answers false. */
+                                const uint8_t *sb5 = NULL;
+                                size_t sl5 = 0;
+                                if (wet_netmeta_typespec_blob(vm->buf, vm->len,
+                                                              in.token & 0x00FFFFFFu, &sb5, &sl5) &&
+                                    sl5 >= 1 && sb5[0] == 0x1D && bo->kind != WOBJ_ARR) {
+                                    if (op == 0x75) {
+                                        wet_ilv nv;
+                                        memset(&nv, 0, sizeof nv);
+                                        nv.kind = ILV_REF;
+                                        f.st[f.sp - 1] = nv;
+                                        break;
+                                    }
+                                    fail(vm, "castclass of a non-array to an array type");
+                                    ok = 0;
+                                    break;
+                                }
+                                if (getenv("WET_TRACE")) {
+                                    const uint8_t *bx = NULL;
+                                    size_t bxlen = 0;
+                                    fprintf(stderr, "[cast] typespec 0x%08X unresolved blob:",
+                                            (unsigned)in.token);
+                                    if (wet_netmeta_typespec_blob(vm->buf, vm->len,
+                                                                  in.token & 0x00FFFFFFu, &bx,
+                                                                  &bxlen))
+                                        for (size_t i = 0; i < bxlen && i < 24; i++)
+                                            fprintf(stderr, " %02X", bx[i]);
+                                    fprintf(stderr, "\n");
+                                }
+                            }
+                        } else if (!type_name_of_token(vm, in.token, fq2, sizeof fq2)) fq2[0] = 0;
+                        if (fq2[0]) {
                             char *lt = strchr(fq2, '<');
                             if (lt) *lt = 0;
+                            if (getenv("WET_TRACE"))
+                                fprintf(stderr, "[cast] tok=0x%08X target='%s' own=%u img=%u cur=%d\n",
+                                        (unsigned)in.token, fq2, bo->type_row, (unsigned)bo->img,
+                                        vm->cur);
                             if (obj_fits_name(vm, bo, fq2)) bfit = 1;
+                        }
+                        /* The target NAME resolved and the object's own base chain and
+                         * InterfaceImpl rows answered NO. That is not an approximation, it is the
+                         * answer: `isinst` pushes null and the branch around it decides, which is
+                         * exactly what `if (source is Iterator<TSource> iterator)` in
+                         * Enumerable.Where needs when the source is a List. `castclass` keeps
+                         * throwing, because a wrong castclass is a real program error. */
+                        if (!bfit && fq2[0] && op == 0x75) {
+                            wet_ilv nv;
+                            memset(&nv, 0, sizeof nv);
+                            nv.kind = ILV_REF;
+                            f.st[f.sp - 1] = nv;
+                            break;
                         }
                         if (!bfit) {
                             char dw3[400];

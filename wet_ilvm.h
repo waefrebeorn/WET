@@ -133,6 +133,8 @@ typedef struct {
     struct { uint32_t t[4]; int8_t img[4]; int n; } targ[WET_ILVM_GENSTACK];
     int ntarg;
     int resolving_mspec; /* set while a MethodSpec's own MemberRef is being resolved */
+    int no_chain_walk;   /* set while asking whether a type DECLARES a method: a body inherited
+                          * from a base is not a declaration, and `constrained.` must box instead */
     /* The DECLARED parameter types of the intrinsic call in flight, from the call site's own
      * signature. The intrinsic table matches on (type, name, parameter count), so without this a
      * `bool` and an `int` argument are indistinguishable -- WriteLine(true) would print 1. The

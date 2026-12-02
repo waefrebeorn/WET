@@ -2452,3 +2452,37 @@ enumerator.
 
 Measured: corpus **50 programs: 49 same, 0 differ, 0 refused, 1 excluded**; probes **98/98**; all
 nine unit suites 0 failed.
+
+## Dispatch has to climb a generic base, and `isinst` has to answer no
+
+Three walls stood between `list.Where(x => ...).Select(...)` and an answer, and each is a rule about
+the CLR rather than about LINQ.
+
+- **A base class can be named by a TypeSpec.** `WhereSelectListIterator`2` declares `.ctor`, `Clone`,
+  `MoveNext`, `Select`, `Where` -- and *no* `GetEnumerator`, because it inherits it from
+  `Iterator`1<!1>` in mscorlib. `rt->ext[row]` only follows a TypeDef row in the same image, so the
+  chain stopped dead and the type "declared 0 methods of that name and arity". The walk now climbs
+  through a `TypeSpec` base into the other image (`open_type_of_token` + `img_switch`), starting at
+  the receiver's **first base** because `dispatch_once` has already searched the type itself.
+- **A body found up the chain is not a declaration.** `constrained.` asks whether a value type
+  *declares* the method: an inherited `CompareTo` means "box and dispatch virtually", which is what
+  reaches this runtime's enum comparison. Letting the chain walk answer that question made every
+  enum comparison run `Enum.CompareTo`'s body, which calls `InternalCompareTo` -- an InternalCall
+  with no IL. A flag now forbids the walk while a declaration is being probed.
+- **An intrinsic outranks a discovered body.** When the chain does find `System.Enum.CompareTo`,
+  the name+arity is one the intrinsic table owns, and the intrinsic's answer is better than the
+  body's; the walk defers to it.
+- **`isinst` answers NO; it does not refuse.** `if (source is Iterator<TSource> iterator)` asks a
+  `List` whether it is an iterator. The name resolves, the base chain and InterfaceImpl rows answer
+  no, and the CLR pushes null and moves on. Refusing there ("cannot resolve") was treating a
+  complete answer as a gap. A cast to `TSource[]` gets the same treatment for the case that needs no
+  element: something that is not an array is not an array of anything.
+- **`Thread.ManagedThreadId` is the same host service as `Environment.CurrentManagedThreadId`**:
+  one thread, id 1 -- which is what LINQ's iterator reuse test compares against.
+
+State of the wall, measured: `Where` resolves, runs, and its `WhereSelectListIterator`2` iterates --
+`MoveNext` dispatches `get_Current` correctly -- and the chain then faults with a null reference
+inside the iterator's own IL. That is the next step, and it is named rather than papered over.
+
+Measured: corpus **50 programs: 49 same, 0 differ, 0 refused, 1 excluded**; probes **98/98**; all
+nine unit suites 0 failed.
