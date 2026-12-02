@@ -3207,3 +3207,89 @@ signature parser writes a generic instantiation as `class#<row>` with no table t
 involving one falls back to the '#' escape. Naming it would make these decisions exact instead of
 nearly-right; it is one spelling change in the parser plus its consumer, and the 545-program corpus
 is the check that it does not move anything it should not.
+
+## An array's element WIDTH is not its element KIND
+
+`new short[4,2] {{0,1},{2,3},{4,5},{6,7}}` read back `0,1,2,3` as `0,2,4,6`. The initializer is a
+FieldRVA blob copied element by element, and a rank-2 array built by `newobj` had no element size at
+all: `InitializeArray` fell back to four bytes per element (the kind is `ILV_I4`), so every short
+took the low half of `0,1` and the next read started one element late.
+
+`wobj.esz` already existed and `newarr` already filled it from `elem_size(token)`. The rank-2 path
+(`typespec_array_kind` -> `obj_new_mdarr`) never set it, and it could not have used the kind: every
+primitive from one to four bytes wide answers `ILV_I4` here. The width now comes from the element
+CODE in the TypeSpec (`0x02/0x04/0x05` -> 1, `0x03/0x06/0x07` -> 2, `0x08/0x09/0x0C` -> 4,
+`0x0A/0x0B/0x0D` -> 8, a reference -> 8), carried on the call as `arr_esz`.
+
+`hosted/progs/mdarray.cs` holds rank 2 and rank 3, `Get`/`Set`, `Length`/`Rank`/`GetLength`, blobs
+of one, two, four and eight bytes, and an initializer whose elements are computed at run time (csc
+emits `newobj` + `Set(i,j)` for those, not a blob).
+
+## Four bytes of FLOAT are not four bytes of integer
+
+`float[] f = { 1.23F, 4.5F, 6.24F }` read `f[0]` as 0. The R8 path in `InitializeArray` decoded its
+eight bytes into the cell's double half; the four-byte path `memcpy`'d into the INTEGER half and then
+labelled the cell `ILV_R8`, so the double that was read back was zero. An `R4` element now decodes as
+a float and widens to the cell's double, which is the same value the CLR has after
+`f[0]` is loaded.
+
+`hosted/progs/floatarr.cs` holds a blob-initialised `float[]`, comparisons against R4 literals,
+arithmetic, a narrowing conversion, and a rank-2 float array written and read back.
+
+## A static's default value belongs to the FIELD's type, not to its owner
+
+`Console.WriteLine(S.hit)` printed `S`. `static_rva_value` answers a field with no FieldRVA blob
+with a default instance of its DECLARING type -- which is right for `Guid.Empty` (`static Guid
+Empty`, sixteen zero bytes, a `.cctor` that is literally `ret`) and wrong for every static whose own
+type is a primitive: `struct S { public static int hit; }` put a value-type object in an int's cell,
+and the cell's `ILV_REF` printed as the name of the type. The check is now on the field's OWN
+signature (`ELEMENT_TYPE_VALUETYPE`), not on the declaring type's `isval`.
+
+`hosted/progs/usingnull.cs` reads the static before and after a `using` over a nullable, and holds
+the explicit-implementation case below.
+
+## An interface call reaches the interface's implementation
+
+`using (s)` on `struct S : IDisposable` threw `ApplicationException` where the CLR incremented a
+counter. S has TWO `Dispose` methods: the explicit `void IDisposable.Dispose()` and a public
+`void Dispose() { throw ... }`. `callvirt IDisposable::Dispose` names the interface's member; the
+resolver marks the call "an interface member, dispatch by name" and the name is `Dispose`, so the
+walk took the public one -- a different function.
+
+The CLR's mapping is the MethodImpl table, and the metadata name of an explicit implementation is
+`<interface full name>.<method>`. That dotted name is the only method name in a TypeDef with a '.'
+in it, so a UNIQUE suffix match of the called name and arity is the implementation; two candidates
+are still left to the ordinary search, because choosing between them would be a guess. `call` is
+marked with `call_t.iface` where the resolution found the member abstract, and `dispatch_method`
+asks for the explicit body first.
+
+The same call reached the wrong body through `constrained.` on a value type: `constrained. S` with
+no interface name in scope (the resolver had dropped the owner), so the qualified-name route could
+not build `System.IDisposable.Dispose`. The suffix search answers that case too.
+
+`hosted/progs/usingnull.cs` pins the nullable case (nothing is disposed), the plain-struct case (the
+explicit body runs) and the counting. Measured on the same run: `gtest-513` (nullable `using`, class
+`using`, `constrained. !!T` in a generic method) prints `ok`.
+
+## Where the 545 stand after this slice
+
+Measured in one run (`WET_CORPUS=hosted/mono WET_GATE_VERBOSE=1 build/gate.exe programs`), before
+and after the four fixes above:
+
+    before: 545 programs, 333 same, 24 differ, 188 refused, 0 clr-fail
+    after:  545 programs, 338 same, 19 differ, 188 refused, 0 clr-fail
+
+`hosted/progs` (WET's own suite): 73 programs, 72 same, 0 differ, 0 refused, 1 excluded (`async.cs`).
+
+The nineteen that still differ, measured and NOT asserted fixed:
+
+- silent, exit 0, and the next program's section marker is read as their output: `gtest-optional-13`,
+  `gtest-variance-8`, `test-283`, `test-49`, `test-644`. Each stops at a different instruction --
+  optional-argument binding through a delegate, a variance `castclass`, a delegate `Invoke` on a
+  value, a DateTime batch, `object.Equals`. A program that stops without saying so is the worst
+  failure this runtime has, so these are the next five.
+- `test-anon-124` runs past the 30 s watchdog.
+- value differences: `gtest-134` (a `Nullable` printed as its type name where the CLR prints
+  `null`), `gtest-150`, `gtest-261`, `gtest-285`, `gtest-439`, `gtest-605`, `test-30`, `test-437`,
+  `test-621`, `test-775`, `test-826`, `test-anon-53`, `gtest-anontype-11` (an anonymous type's
+  `GetHashCode`).
