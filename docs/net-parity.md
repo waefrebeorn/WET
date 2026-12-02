@@ -2600,3 +2600,49 @@ Two boundaries this probe found, both named rather than approximated:
 
 Measured: corpus **53 programs: 52 same, 0 differ, 0 refused, 1 excluded**; probes **98/98**; nine
 unit suites 0 failed.
+
+## Three host services and four wrong values: the everyday surface
+
+`hosted/progs/everyday.cs` is one program that touches List, Array, Dictionary, HashSet, Queue, Stack,
+LINQ, strings, StringBuilder, Math, nullables, conversions and composite formatting. Nineteen lines,
+all identical to the CLR now -- and the four lines that were not identical were **wrong values, not
+refusals**, which is the failure class this runtime exists to forbid.
+
+**A culture is the object most string APIs actually run.** `string.Compare(a, b)` does not compare:
+it asks the current culture for its `CompareInfo` and calls `Compare` on that. `char.ToUpper(c)` asks
+the culture for its `TextInfo`. This runtime's CultureInfo is a host object with one slot -- a name --
+so mscorlib's getters refused at field slot 1 and slot 2. The culture now hands out both objects as
+host services (`CultureInfo.get_CompareInfo`, `CultureInfo.get_TextInfo`) and the comparisons and case
+mappings answer from the code already here, refusing anything above ASCII rather than guessing at
+culture-dependent case.
+
+**`Append(42)` is not `Append((char)42)`.** A StringBuilder argument that is not a reference was
+treated as a code unit, so `sb.Append(42)` put `'*'` in the builder -- value 42 is `'*'`. The declared
+parameter type distinguishes them, and reading it exposed a second fault: `prim_of_name` only knew
+reflection names (`System.Int32`), while a signature spells `int32`, so *every* `Append(int)` fell
+through to the character path. Both names are known now.
+
+**`TrimEnd()` with no arguments passes an EMPTY `params` array, and an empty set means WHITESPACE** --
+not "a set that matches nothing". Treating it as the latter returned the string unchanged, so
+`sb.ToString().TrimEnd()` kept its line break. The same routine now serves `Trim`/`TrimStart`/`TrimEnd`
+with a `char[]` argument as well.
+
+**`"x".Equals("X", StringComparison.OrdinalIgnoreCase)` answered False.** mscorlib's body switches on
+the comparison type and hands the ignore-case case to an internal routine with no IL here, so the
+call silently fell through to a case-SENSITIVE comparison. The comparison type is an enum -- an int --
+and it arrives as the third stack value of an instance call; the same entry now serves the instance
+and static shapes and folds ASCII case. Above ASCII it refuses instead of answering False.
+
+Two smaller ones, both measured: `255.ToString("x4")` printed `00FF` because folding the specifier's
+case to compare it also folded the DIGITS' case -- `x` is `X` with lowercase digits and nothing else
+changes; and `bool.Parse("true")` threw a FormatException because mscorlib's body compares against
+`TrueString` through a trimming helper with no IL here. The grammar is exactly: trim, then
+TrueString or FalseString, case-insensitively.
+
+`System.Math` is internal calls all the way down, and is now modelled as host services: `Abs`, `Min`,
+`Max`, `Sqrt`, `Pow`, `Floor`, `Ceiling`, `Truncate`, `Sign` and `Round`. **`Round` is half-to-EVEN**
+-- `Math.Round(2.5)` is 2 and `Math.Round(3.5)` is 4 -- which `rint()` does and `printf("%.0f")` does
+not.
+
+Measured: corpus **54 programs: 53 same, 0 differ, 0 refused, 1 excluded**; probes **98/98**; nine
+unit suites 0 failed.

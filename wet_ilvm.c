@@ -8,6 +8,7 @@
  * bits and sign-compare -- keeping everything in int64 would make Math.Abs(INT_MIN) and
  * every `blt` on negative numbers wrong.
  */
+#include <math.h>
 #include "wet_ilvm.h"
 
 #include "wet_clilayout.h"
@@ -1334,6 +1335,56 @@ static int i_str_lower(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out
     return i_str_case(vm, rt, a, n, out, 0);
 }
 
+/* Trim/TrimStart/TrimEnd with a char[] argument: the set of code units to strip is the argument
+ * (a WOBJ_ARR of ILV_I4 cells). With no argument the set is whitespace, which is what the plain
+ * `Trim()` entry already does. The three names differ only in which ends they walk. */
+static int trim_chars(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out, int head, int tail) {
+    if (n < 1 || !is_str(&a[0])) { fail(vm, "Trim without a string receiver"); return 0; }
+    const wobj *s = obj_of(&a[0]);
+    wobj *set = (n >= 2 && a[1].kind == ILV_REF) ? obj_of(&a[1]) : NULL;
+    if (set && set->kind != WOBJ_ARR) { fail(vm, "Trim with an argument that is not a char array"); return 0; }
+    /* `TrimEnd()` binds to `TrimEnd(params char[])` with an EMPTY array, and an empty set means
+     * WHITESPACE, not "nothing" -- treating it as a set that matches nothing returned the string
+     * unchanged, so `sb.ToString().TrimEnd()` kept its line break. */
+    if (set && set->n == 0) set = NULL;
+    int32_t b = 0, e = s->n;
+    for (int pass = 0; pass < 2; pass++) {
+        int want = pass == 0 ? tail : head;
+        if (!want) continue;
+        while (e > b) {
+            int64_t c = (pass == 0 ? s->v[e - 1].i : s->v[b].i) & 0xFFFF;
+            int found = 0;
+            if (set) {
+                for (int32_t k = 0; k < set->n; k++)
+                    if ((set->v[k].i & 0xFFFF) == c) { found = 1; break; }
+            } else found = (c <= 0x20 || c == 0x7F);
+            if (!found) break;
+            if (pass == 0) e--; else b++;
+        }
+    }
+    int32_t len = e - b;
+    int64_t small[64];
+    int64_t *u = small;
+    if (len > 64) u = (int64_t *)malloc((size_t)len * sizeof *u);
+    if (!u) { fail(vm, "out of memory"); return 0; }
+    for (int32_t k = 0; k < len; k++) u[k] = s->v[b + k].i & 0xFFFF;
+    wet_ilv r = mk_str(vm, rt, u, len);
+    if (u != small) free(u);
+    if (r.kind != ILV_REF) { fail(vm, "out of memory"); return 0; }
+    *out = r;
+    return 1;
+}
+
+static int i_str_trimend(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    return trim_chars(vm, rt, a, n, out, 0, 1);
+}
+static int i_str_trimstart(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    return trim_chars(vm, rt, a, n, out, 1, 0);
+}
+static int i_str_trim_chars(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    return trim_chars(vm, rt, a, n, out, 1, 1);
+}
+
 static int i_str_trim(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     if (n < 1 || !is_str(&a[0])) { fail(vm, "String.Trim without a string receiver"); return 0; }
     const wobj *s = obj_of(&a[0]);
@@ -1381,10 +1432,69 @@ static int str_eq(const wet_ilv *x, const wet_ilv *y) {
     return 1;
 }
 
+/* `String.Equals(string, StringComparison)`: mscorlib's own body switches on the comparison type and
+ * hands the ordinal-or-ignore-case case to an internal routine this runtime has no body for, so the
+ * call answered FALSE where the CLR answers true -- a wrong value, not a refusal. The comparison
+ * type is an enum, i.e. an int, so the same entry serves the (string, StringComparison) and the
+ * static (string, string, StringComparison) shapes: the LAST argument says which. */
+static int str_eq_ct(wet_ilvm *vm, const wet_ilv *x, const wet_ilv *y, int64_t ct, int *res) {
+    /* CurrentCulture 0, CurrentCultureIgnoreCase 1, InvariantCulture 2, InvariantCultureIgnoreCase 3,
+     * Ordinal 4, OrdinalIgnoreCase 5. */
+    if (res && ct == 0x7FFFFFFF) return 0;
+    int ci = (ct == 1 || ct == 3 || ct == 5);
+    if (!ci) { *res = str_eq(x, y) ? 1 : 0; return 1; }
+    const wobj *p = obj_of(x), *q = obj_of(y);
+    if (!p || !q || !is_str(x) || !is_str(y)) { *res = 0; return 1; }
+    if (p->n != q->n) { *res = 0; return 1; }
+    for (int32_t k = 0; k < p->n; k++) {
+        int64_t u = p->v[k].i & 0xFFFF, v = q->v[k].i & 0xFFFF;
+        if (u > 0x7F || v > 0x7F) {
+            if (u != v) {
+                /* Above ASCII, ignore-case needs the culture's tables: rather than answer False
+                 * (a wrong value) the call refuses. */
+                fail(vm, "Equals with OrdinalIgnoreCase on a non-ASCII code unit: case mapping above "
+                         "ASCII is culture-dependent and this runtime does not guess at it");
+                return 0;
+            }
+            continue;
+        }
+        if (u >= 'A' && u <= 'Z') u += 32;
+        if (v >= 'A' && v <= 'Z') v += 32;
+        if (u != v) { *res = 0; return 1; }
+    }
+    *res = 1;
+    return 1;
+}
+
 static int i_str_equals2(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
-    (void)vm; (void)rt; (void)n;
+    (void)rt;
+    /* `"x".Equals("X", StringComparison.X)`: two declared parameters and a receiver, so the comparison
+     * type arrives as the THIRD stack value -- and comparing the strings with it ignored is what the
+     * call means; ignoring the type answered False for "x" vs "X". */
+    if (n >= 3 && a[2].kind == ILV_I4) {
+        int res = 0;
+        if (!str_eq_ct(vm, &a[0], &a[1], a[2].i, &res)) return 0;
+        out->kind = ILV_I4;
+        out->i = res;
+        return 1;
+    }
     out->kind = ILV_I4;
     out->i = str_eq(&a[0], &a[1]) ? 1 : 0;
+    return 1;
+}
+
+/* The three-argument forms: `string.Equals(a, b, ct)` and `"x".Equals("X", StringComparison.X)`, whose
+ * argument order is (receiver, other, ct) for the instance method the compiler emits for the second. */
+static int i_str_equals3(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)rt;
+    int64_t ct = 4;
+    const wet_ilv *x = &a[0], *y = &a[1];
+    if (n >= 3 && a[2].kind == ILV_I4) ct = a[2].i;
+    else if (n >= 2 && a[1].kind == ILV_I4) { ct = a[1].i; y = &a[2]; }
+    int res = 0;
+    if (!str_eq_ct(vm, x, y, ct, &res)) return 0;
+    out->kind = ILV_I4;
+    out->i = res;
     return 1;
 }
 
@@ -2736,8 +2846,28 @@ static int prim_of_name(const char *nm) {
         {"System.Int64", PRI_I8}, {"System.UInt64", PRI_U8},
         {"System.Single", PRI_R4}, {"System.Double", PRI_R8},
     };
+    static const struct { const char *n; int p; } sh[] = {
+        /* The spellings a SIGNATURE uses (ECMA-335 II.23.1.16), which are not the reflection names:
+         * `Append(int32)` declares its parameter as "int32", and asking only for "System.Int32" made
+         * every StringBuilder.Append(int) fall through to the character path and append '*'. */
+        {"Boolean", PRI_BOOL}, {"bool", PRI_BOOL},
+        {"Char", PRI_CHAR}, {"char", PRI_CHAR},
+        {"SByte", PRI_I1}, {"int8", PRI_I1},
+        {"Byte", PRI_U1}, {"uint8", PRI_U1},
+        {"Int16", PRI_I2}, {"int16", PRI_I2},
+        {"UInt16", PRI_U2}, {"uint16", PRI_U2},
+        {"Int32", PRI_I4}, {"int32", PRI_I4},
+        {"UInt32", PRI_U4}, {"uint32", PRI_U4},
+        {"Int64", PRI_I8}, {"int64", PRI_I8},
+        {"UInt64", PRI_U8}, {"uint64", PRI_U8},
+        {"Single", PRI_R4}, {"float32", PRI_R4},
+        {"Double", PRI_R8}, {"float64", PRI_R8},
+    };
     for (size_t i = 0; i < sizeof t / sizeof t[0]; i++)
         if (!strcmp(t[i].n, nm)) return t[i].p;
+    const char *shortname = (!strncmp(nm, "System.", 7)) ? nm + 7 : nm;
+    for (size_t i = 0; i < sizeof sh / sizeof sh[0]; i++)
+        if (!strcmp(sh[i].n, shortname)) return sh[i].p;
     return PRI_NONE;
 }
 
@@ -6496,6 +6626,264 @@ static int i_datetime_tostring(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_
 /* CultureInfo.InvariantCulture. A real CultureInfo is built by nativeInitCultureData, an
  * InternalCall, so this runtime has exactly one CultureInfo: the invariant one, marked by an empty
  * name in slot 0. Any other culture refuses at the API, by name. */
+/* ---- CompareInfo ---------------------------------------------------------------------------
+ * `String.Compare(a, b)` does not compare: it asks the current culture for its CompareInfo and calls
+ * `Compare` on THAT. This runtime's CultureInfo is a host object with no `m_compareInfo` field, so
+ * mscorlib's getter refused at field slot 1 -- and every culture-aware string API would have
+ * refused behind it. The comparison itself already exists (the same ordinal walk
+ * `String.CompareTo(string)` uses), so the two halves are modelled where they belong: a CompareInfo
+ * object that carries nothing, and `Compare` on it. */
+static int ord_units(const wobj *x, int32_t ix, const wobj *y, int32_t iy, int32_t *res) {
+    int32_t nx = x->n, ny = y->n;
+    if (ix < 0 || iy < 0) return 0;
+    if (ix > nx || iy > ny) return 0;
+    int32_t lx = nx - ix, ly = ny - iy;
+    int32_t lim = lx < ly ? lx : ly;
+    for (int32_t k = 0; k < lim; k++) {
+        int64_t ux = x->v[ix + k].i & 0xFFFF, uy = y->v[iy + k].i & 0xFFFF;
+        if (ux != uy) { *res = ux < uy ? -1 : 1; return 1; }
+    }
+    *res = lx < ly ? -1 : (lx > ly ? 1 : 0);
+    return 1;
+}
+
+static int i_ci_compareinfo(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)a; (void)n;
+    uint32_t row = 0;
+    int img = vm->cur;
+    if (!type_row_by_fullname(vm, "System.Globalization.CompareInfo", &row, &img)) {
+        fail(vm, "this image has no System.Globalization.CompareInfo to name");
+        return 0;
+    }
+    wet_rt *r2 = (img != vm->cur) ? rt_for(vm, img) : rt;
+    if (!r2) r2 = rt;
+    wobj *o = obj_new(vm, r2, WOBJ_OBJ, row, 1, 0);
+    if (!o) { fail(vm, "out of memory"); return 0; }
+    o->img = (uint8_t)img;
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_REF;
+    out->i = (int64_t)(intptr_t)o;
+    return 1;
+}
+
+/* CompareInfo.Compare(string,string[,CompareOptions]) and
+ * CompareInfo.Compare(string,int,string,int[,CompareOptions]). The options are accepted and the
+ * comparison stays ordinal: this runtime's only culture is the one the numbers and dates already
+ * answer from, and an ordinal walk is what `String.CompareTo(string)` has always used here. */
+static int i_cmpinfo_compare(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)rt;
+    if (n < 3 || !is_str(&a[1])) { fail(vm, "CompareInfo.Compare on a null string"); return 0; }
+    int32_t ix = 0, iy = 0;
+    int si = 2;
+    if (n >= 5 && a[2].kind == ILV_I4) { ix = (int32_t)a[2].i; iy = (int32_t)a[4].i; si = 3; }
+    if (!is_str(&a[si])) { fail(vm, "CompareInfo.Compare on a null string"); return 0; }
+    wobj *x = obj_of(&a[1]), *y = obj_of(&a[si]);
+    int32_t res = 0;
+    if (!ord_units(x, ix, y, iy, &res)) { fail(vm, "CompareInfo.Compare with an index outside the string"); return 0; }
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_I4;
+    out->i = res;
+    return 1;
+}
+
+/* TextInfo is the object a culture hands out for case mapping: `char.ToUpper(c)` runs
+ * `CurrentCulture.TextInfo.ToUpper(c)` in mscorlib's own IL, and the host CultureInfo this runtime
+ * builds has no `m_textInfo` field for the getter to read (slot 2). The mapping itself is already
+ * here -- `i_str_case`, ASCII only and refusing anything else -- so the culture's two properties
+ * answer with a synthetic TextInfo and the case methods delegate to it. Character overloads answer
+ * through the same ASCII rule, REFUSING a code unit above 0x7F rather than guessing: case mapping
+ * above ASCII is culture-dependent, and a wrong answer is the one failure this runtime forbids. */
+static int ci_host_obj(wet_ilvm *vm, wet_rt *rt, const char *full, wet_ilv *out) {
+    uint32_t row = 0;
+    int img = vm->cur;
+    if (!type_row_by_fullname(vm, full, &row, &img)) {
+        char w[220];
+        snprintf(w, sizeof w, "this image has no %s to name", full);
+        fail(vm, w);
+        return 0;
+    }
+    wet_rt *r2 = (img != vm->cur) ? rt_for(vm, img) : rt;
+    if (!r2) r2 = rt;
+    wobj *o = obj_new(vm, r2, WOBJ_OBJ, row, 1, 0);
+    if (!o) { fail(vm, "out of memory"); return 0; }
+    o->img = (uint8_t)img;
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_REF;
+    out->i = (int64_t)(intptr_t)o;
+    return 1;
+}
+
+static int i_ci_textinfo(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)a; (void)n;
+    return ci_host_obj(vm, rt, "System.Globalization.TextInfo", out);
+}
+
+static int i_ti_case(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out, int up) {
+    if (n < 2) { fail(vm, "TextInfo.ToUpper/ToLower without an argument"); return 0; }
+    if (a[1].kind == ILV_I4) {                       /* TextInfo.ToUpper(char) */
+        int64_t c = a[1].i & 0xFFFF;
+        if (c > 0x7F) {
+            fail(vm, "case mapping of a non-ASCII character: it is culture-dependent and this "
+                     "runtime does not guess at it");
+            return 0;
+        }
+        if (up && c >= 'a' && c <= 'z') c -= 32;
+        else if (!up && c >= 'A' && c <= 'Z') c += 32;
+        memset(out, 0, sizeof *out);
+        out->kind = ILV_I4;
+        out->i = c;
+        return 1;
+    }
+    wet_ilv one[1] = { a[1] };                        /* TextInfo.ToUpper(string) */
+    return up ? i_str_upper(vm, rt, one, 1, out) : i_str_lower(vm, rt, one, 1, out);
+}
+
+static int i_ti_upper(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    return i_ti_case(vm, rt, a, n, out, 1);
+}
+static int i_ti_lower(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    return i_ti_case(vm, rt, a, n, out, 0);
+}
+
+/* ---- Math -----------------------------------------------------------------------------------
+ * Every `System.Math` arithmetic method is InternalCall: there is no IL to interpret, so each one is
+ * a host service or a refusal. The kind of the ARGUMENT decides the overload -- `Abs(int)` and
+ * `Abs(double)` are the same name and arity -- and the result keeps that kind, which is what makes
+ * `(int)Math.Pow(2,10)` an int32 and `Math.Sqrt(16)` a double. `Round` is half-to-EVEN (the CLR's
+ * default MidpointRounding), not half-away-from-zero: `Math.Round(2.5)` is 2 and `Math.Round(3.5)`
+ * is 4. */
+/* Boolean.Parse: mscorlib's own body trims and then compares against "TrueString"/"FalseString"
+ * with TrimWhiteSpaceHelper, which this runtime does not model, so `bool.Parse("true")` threw a
+ * FormatException where the CLR answers true. The grammar is exactly: leading/trailing whitespace
+ * ignored, then TrueString or FalseString, case-insensitively, and nothing else. */
+static int i_bool_parse(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)rt;
+    if (n < 1 || !is_str(&a[0])) { fail(vm, "Boolean.Parse without a string"); return 0; }
+    const wobj *sobj = obj_of(&a[0]);
+    int32_t b = 0, e = sobj->n;
+    while (b < e && (sobj->v[b].i & 0xFFFF) <= 0x20) b++;
+    while (e > b && (sobj->v[e - 1].i & 0xFFFF) <= 0x20) e--;
+    int64_t w[8];
+    int32_t len = e - b;
+    if (len > 8) { fail(vm, "FormatException (Boolean.Parse of a string that is not True or False)"); return 0; }
+    for (int32_t k = 0; k < len; k++) {
+        int64_t c = sobj->v[b + k].i & 0xFFFF;
+        if (c >= 'A' && c <= 'Z') c += 32;
+        w[k] = c;
+    }
+    w[len] = 0;
+    int val;
+    if (len == 4 && w[0] == 't' && w[1] == 'r' && w[2] == 'u' && w[3] == 'e') val = 1;
+    else if (len == 5 && w[0] == 'f' && w[1] == 'a' && w[2] == 'l' && w[3] == 's' && w[4] == 'e') val = 0;
+    else { fail(vm, "FormatException (Boolean.Parse of a string that is not True or False)"); return 0; }
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_I4;
+    out->i = val;
+    return 1;
+}
+
+static int i_math_abs(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)vm; (void)rt;
+    if (n < 1) { fail(vm, "Math.Abs without an argument"); return 0; }
+    memset(out, 0, sizeof *out);
+    if (a[0].kind == ILV_I4) { int32_t v = (int32_t)a[0].i; out->kind = ILV_I4; out->i = v < 0 ? -(int64_t)v : v; }
+    else if (a[0].kind == ILV_I8) { int64_t v = a[0].i; out->kind = ILV_I8; out->i = v < 0 ? -v : v; }
+    else { double d = as_d(&a[0]); out->kind = ILV_R8; out->d = fabs(d); }
+    return 1;
+}
+
+static int i_math_minmax(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out, int wantmax) {
+    (void)vm; (void)rt;
+    if (n < 2) { fail(vm, "Math.Min/Max without two arguments"); return 0; }
+    memset(out, 0, sizeof *out);
+    if (a[0].kind == ILV_I4 && a[1].kind == ILV_I4) {
+        int64_t x = (int32_t)a[0].i, y = (int32_t)a[1].i;
+        out->kind = ILV_I4;
+        out->i = wantmax ? (x > y ? x : y) : (x < y ? x : y);
+        return 1;
+    }
+    if (a[0].kind == ILV_I8 && a[1].kind == ILV_I8) {
+        int64_t x = a[0].i, y = a[1].i;
+        out->kind = ILV_I8;
+        out->i = wantmax ? (x > y ? x : y) : (x < y ? x : y);
+        return 1;
+    }
+    double x = as_d(&a[0]), y = as_d(&a[1]);
+    out->kind = ILV_R8;
+    out->d = wantmax ? (x > y ? x : y) : (x < y ? x : y);
+    return 1;
+}
+
+static int i_math_min(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    return i_math_minmax(vm, rt, a, n, out, 0);
+}
+static int i_math_max(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    return i_math_minmax(vm, rt, a, n, out, 1);
+}
+
+static int i_math_unary(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out, char which) {
+    (void)vm; (void)rt;
+    if (n < 1) { fail(vm, "Math function without an argument"); return 0; }
+    double d = as_d(&a[0]);
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_R8;
+    switch (which) {
+        case 's': out->d = sqrt(d); break;
+        case 'f': out->d = floor(d); break;
+        case 'c': out->d = ceil(d); break;
+        case 't': out->d = trunc(d); break;
+        default: break;
+    }
+    return 1;
+}
+static int i_math_sqrt(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    return i_math_unary(vm, rt, a, n, out, 's');
+}
+static int i_math_floor(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    return i_math_unary(vm, rt, a, n, out, 'f');
+}
+static int i_math_ceiling(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    return i_math_unary(vm, rt, a, n, out, 'c');
+}
+static int i_math_truncate(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    return i_math_unary(vm, rt, a, n, out, 't');
+}
+
+static int i_math_pow(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)vm; (void)rt;
+    if (n < 2) { fail(vm, "Math.Pow without two arguments"); return 0; }
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_R8;
+    out->d = pow(as_d(&a[0]), as_d(&a[1]));
+    return 1;
+}
+
+/* Round(x) and Round(x, digits): half to EVEN, which is what rint() does in the default rounding
+ * mode -- printf's %.0f would give half away from zero and disagree with the CLR on 2.5. */
+static int i_math_round(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)vm; (void)rt;
+    if (n < 1) { fail(vm, "Math.Round without an argument"); return 0; }
+    double d = as_d(&a[0]);
+    int digits = (n >= 2) ? (int)as_i(&a[1]) : 0;
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_R8;
+    if (digits <= 0) { out->d = rint(d); return 1; }
+    if (digits > 15) { out->d = d; return 1; }
+    double sc = pow(10.0, digits);
+    out->d = rint(d * sc) / sc;
+    return 1;
+}
+
+static int i_math_sign(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)vm; (void)rt;
+    if (n < 1) { fail(vm, "Math.Sign without an argument"); return 0; }
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_I4;
+    if (a[0].kind == ILV_I4 || a[0].kind == ILV_I8) out->i = a[0].i > 0 ? 1 : (a[0].i < 0 ? -1 : 0);
+    else { double d = as_d(&a[0]); out->i = d > 0 ? 1 : (d < 0 ? -1 : 0); }
+    return 1;
+}
+
 static int i_culture_invariant(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     (void)a; (void)n;
     uint32_t row = 0;
@@ -7584,6 +7972,10 @@ static int num_format(wet_ilvm *vm, wet_rt *rt, const wet_ilv *vin, const char *
         if (prec > 99) prec = 99;
     }
     char L = (letter >= 'a' && letter <= 'z') ? (char)(letter - 32) : letter;
+    /* "x" is "X" with LOWERCASE digits, and nothing else about it changes: `255.ToString("x4")` is
+     * "00ff", not "00FF". Folding the case above alone made the two specifiers identical, which is a
+     * wrong value with no refusal. */
+    int lowhex = (letter == 'x');
     /* 512 was not enough for the widest thing .NET will print: `double.MaxValue.ToString("P2")`
      * is three hundred and twelve digits with group separators between them and a percent sign. */
     char buf[1024];
@@ -7637,7 +8029,11 @@ static int num_format(wet_ilvm *vm, wet_rt *rt, const wet_ilv *vin, const char *
         } else {
             char d[32];
             int dl = 0;
-            while (mag) { int r = (int)(mag & 0xF); d[dl++] = (char)(r < 10 ? '0' + r : 'A' + r - 10); mag >>= 4; }
+            while (mag) {
+                int r = (int)(mag & 0xF);
+                d[dl++] = (char)(r < 10 ? '0' + r : (lowhex ? 'a' : 'A') + r - 10);
+                mag >>= 4;
+            }
             if (!dl) d[dl++] = '0';
             int width = prec > 0 ? prec : dl;
             for (int k = width - 1; k >= 0; k--) buf[bl++] = (k < dl) ? d[k] : '0';
@@ -8603,10 +8999,26 @@ static int i_sb_append(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out
         fail(vm, "StringBuilder.Append of a reference this runtime cannot lay out as characters");
         return 0;
     }
-    int64_t ch = as_i(&v) & 0xFFFF;
-    for (int r = 0; r < reps; r++)
-        if (!sb_append_chars(vm, rt, sb, &ch, 1)) return 0;
-    return 1;
+    /* A non-reference argument is not necessarily a CHARACTER: `Append(42)` appends "42", not the
+     * code unit 42 ('*'). Treating every scalar as a char made `sb.Append(42)` put '*' in the
+     * builder -- a wrong value with no refusal, and the same bug would have hit every Append(int),
+     * Append(long) and Append(bool). The declared parameter type says which it is. */
+    {
+        const char *pt = vm->cparam[0];
+        int pri = pt[0] ? prim_of_name(pt) : 0;
+        if (pri == PRI_CHAR || !pri) {
+            int64_t ch = as_i(&v) & 0xFFFF;
+            for (int r = 0; r < reps; r++)
+                if (!sb_append_chars(vm, rt, sb, &ch, 1)) return 0;
+            return 1;
+        }
+        wet_ilv text;
+        if (!fmt_prim(vm, rt, pri, v, &text)) return 0;
+        if (!is_str(&text)) { fail(vm, "StringBuilder.Append of a value that did not format"); return 0; }
+        for (int r = 0; r < reps; r++)
+            if (!sb_append_str(vm, rt, sb, obj_of(&text))) return 0;
+        return 1;
+    }
 }
 
 static int i_sb_tostring(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
@@ -10096,6 +10508,25 @@ static const wet_intrin g_intrin[] = {
     {"System.TimeSpan", "Parse", 1, 1, i_timespan_parse, 1},
     {"System.TimeSpan", "Parse", 2, 1, i_timespan_parse, 1},
     {"System.Globalization.CultureInfo", "get_CurrentCulture", 0, 1, i_ci_currentculture, 1},
+    {"System.Globalization.CultureInfo", "get_CompareInfo", 0, 0, i_ci_compareinfo, 1},
+    {"System.Globalization.CultureInfo", "get_TextInfo", 0, 0, i_ci_textinfo, 1},
+    {"System.Math", "Abs", 1, 0, i_math_abs, 1},
+    {"System.Math", "Min", 2, 0, i_math_min, 1},
+    {"System.Math", "Max", 2, 0, i_math_max, 1},
+    {"System.Math", "Sqrt", 1, 0, i_math_sqrt, 1},
+    {"System.Math", "Pow", 2, 0, i_math_pow, 1},
+    {"System.Math", "Floor", 1, 0, i_math_floor, 1},
+    {"System.Math", "Ceiling", 1, 0, i_math_ceiling, 1},
+    {"System.Math", "Truncate", 1, 0, i_math_truncate, 1},
+    {"System.Math", "Round", 1, 0, i_math_round, 1},
+    {"System.Math", "Round", 2, 0, i_math_round, 1},
+    {"System.Math", "Sign", 1, 0, i_math_sign, 1},
+    {"System.Globalization.TextInfo", "ToUpper", 1, 0, i_ti_upper, 1},
+    {"System.Globalization.TextInfo", "ToLower", 1, 0, i_ti_lower, 1},
+    {"System.Globalization.CompareInfo", "Compare", 2, 0, i_cmpinfo_compare, 1},
+    {"System.Globalization.CompareInfo", "Compare", 3, 0, i_cmpinfo_compare, 1},
+    {"System.Globalization.CompareInfo", "Compare", 4, 0, i_cmpinfo_compare, 1},
+    {"System.Globalization.CompareInfo", "Compare", 5, 0, i_cmpinfo_compare, 1},
     {"System.Globalization.CultureInfo", "get_Name", 0, 1, i_ci_name, 1},
     {"System.Globalization.CultureInfo", "get_NumberFormat", 0, 1, i_ci_numberformat, 1},
     {"System.Globalization.NumberFormatInfo", "get_NumberDecimalSeparator", 0, 1, i_nf_decsep, 1},
@@ -10237,6 +10668,7 @@ static const wet_intrin g_intrin[] = {
     {"System.String", "op_Equality", 2, 0, i_str_equals2, 0},
     {"System.String", "op_Inequality", 2, 0, i_str_nequals2, 0},
     {"System.String", "Equals", 2, 0, i_str_equals2, 0},
+    {"System.String", "Equals", 3, 0, i_str_equals3, 0},
     {"System.String", "Equals", 1, 1, i_str_equals1, 0},
     {"System.String", "GetHashCode", 0, 1, i_str_get_hash, 0},
     {"System.String", "Substring", 1, 1, i_str_substring, 0},
@@ -10260,6 +10692,11 @@ static const wet_intrin g_intrin[] = {
     {"System.String", "ToLower", 0, 1, i_str_lower, 0},
     {"System.String", "ToLowerInvariant", 0, 1, i_str_lower, 0},
     {"System.String", "Trim", 0, 1, i_str_trim, 0},
+    {"System.String", "Trim", 1, 0, i_str_trim_chars, 0},
+    {"System.String", "TrimStart", 0, 1, i_str_trimstart, 0},
+    {"System.String", "TrimStart", 1, 0, i_str_trimstart, 0},
+    {"System.String", "TrimEnd", 0, 1, i_str_trimend, 0},
+    {"System.String", "TrimEnd", 1, 0, i_str_trimend, 0},
     {"System.Object", "ToString", 0, 1, i_obj_tostring, 0},
     {"System.Type", "GetTypeFromHandle", 1, 0, i_type_fromhandle, 0},
     {"System.Type", "op_Equality", 2, 0, i_type_op_eq, 0},
@@ -10387,6 +10824,7 @@ static const wet_intrin g_intrin[] = {
     {"System.Int16", "ToString", 0, 1, i_i16_tostring, 0},
     {"System.UInt16", "ToString", 0, 1, i_u16_tostring, 0},
     {"System.Boolean", "ToString", 0, 1, i_bool_tostring, 0},
+    {"System.Boolean", "Parse", 1, 0, i_bool_parse, 1},
     {"System.Char", "ToString", 0, 1, i_ch_tostring, 0},
     {"System.Console", "WriteLine", 0, 0, i_console_writeline, 0},
     {"System.Console", "WriteLine", 1, 0, i_console_writeline, 0},
