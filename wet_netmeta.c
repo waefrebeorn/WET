@@ -678,6 +678,35 @@ int wet_netmeta_typespec_blob(const uint8_t *buf, size_t len, uint32_t row,
     return wet_netmeta_blob(buf, len, idx, out, outlen);
 }
 
+/* A Param row's NAME (`II.22.20 <flags> <sequence> <name>`). `GetParameters()[0].Name` is
+ * "value", "a", "args" -- and with no accessor every reflection test that asks for a parameter's
+ * name refused at GetMethod before it could ask. */
+int wet_netmeta_param_at(const uint8_t *buf, size_t len, uint32_t row, char *name, size_t cap,
+                         uint32_t *flags, uint32_t *seq) {
+    const netimg *img = NULL;
+    const char *why = "ok";
+    if (name && cap) name[0] = 0;
+    if (!row || !(img = net_load(buf, len, &why))) return 0;
+    const deftables *d = &img->d;
+    if (row > d->nrows[T_PARAM] || !d->rowsize[T_PARAM]) return 0;
+    size_t o = d->off[T_PARAM] + (size_t)(row - 1) * d->rowsize[T_PARAM];
+    uint32_t fl = 0, sq = 0;
+    if (!rd_u16(img->tbl, img->tblsz, o, &fl) || !rd_u16(img->tbl, img->tblsz, o + 2, &sq)) return 0;
+    if (flags) *flags = fl;
+    if (seq) *seq = sq;
+    if (name && cap) {
+        int ok2 = 1;
+        size_t strwid = d->wide_str ? 4u : 2u;
+        /* Flags(2) Sequence(2) Name(str) -- two bytes before the name column. */
+        uint32_t sidx = rd_idx(img->tbl, img->tblsz, o + 4, d->wide_str, &ok2);
+        if (ok2) {
+            const char *n = wet_netmeta_heap_string(buf, len, sidx);
+            if (n) snprintf(name, cap, "%s", n);
+        }
+    }
+    return 1;
+}
+
 int wet_netmeta_param_sequence(const uint8_t *buf, size_t len, uint32_t row, uint32_t *seq) {
     const netimg *img = NULL;
     const char *why = "ok";

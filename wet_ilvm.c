@@ -2390,6 +2390,196 @@ static int i_type_basetype(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv 
  * uses (its ek is 0xFF), so the answer is that token. A handle arrives either as the token itself
  * or wrapped in a one-slot RuntimeTypeHandle struct, depending on how the IL carried it; anything
  * else is refused rather than read as a type. */
+/* ---- MethodInfo and ParameterInfo --------------------------------------------------------
+ * Both are metadata ROWS and nothing else has to be stored: a method's name, flags and parameter
+ * range, and a parameter's name and position, are all in the image. A method token is a WOBJ_BOX
+ * with ek 0xFD (a type token is 0xFF) and a parameter token one with ek 0xFC; the row lives in
+ * type_row and the image in `img`, exactly as for a type. */
+static wobj *mk_row_token(wet_ilvm *vm, wet_rt *rt, uint32_t row, int img, uint8_t ek) {
+    wobj *m = obj_new(vm, rt, WOBJ_BOX, row, 0, ek);
+    if (m) { m->img = (uint8_t)img; m->pri = 0; }
+    return m;
+}
+/* An ASCII view of a string value, for matching a NAME against metadata. Names in metadata are
+ * UTF-8 and an identifier that a program asks for by name is ASCII in every case here. */
+static int str_ascii_of(wet_ilv v, char *buf, size_t cap) {
+    buf[0] = 0;
+    if (!is_str(&v)) return 0;
+    wobj *o = obj_of(&v);
+    if (!o) return 0;
+    size_t k = 0;
+    for (int32_t i = 0; i < o->n && k + 1 < cap; i++) {
+        int64_t u = o->v[i].i;
+        buf[k++] = (u > 0 && u < 0x80) ? (char)u : '?';
+    }
+    buf[k] = 0;
+    return 1;
+}
+static int method_row_of_token(wet_ilv v, wobj **out) {
+    wobj *o = obj_of(&v);
+    if (!o || o->kind != WOBJ_BOX || o->ek != 0xFD) return 0;
+    *out = o;
+    return 1;
+}
+static int i_type_getmethodimpl(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    if (n < 2) { fail(vm, "GetMethodImpl with fewer than two arguments"); return 0; }
+    wobj *tt = type_token(a[0], 0xFF);
+    if (!tt) { fail(vm, "GetMethodImpl on a receiver that is not a type handle"); return 0; }
+    char want[WET_NET_NAME_MAX * 2];
+    if (!str_ascii_of(a[1], want, sizeof want) || !want[0]) {
+        fail(vm, "GetMethodImpl without a name: this runtime resolves methods by NAME only, and a "
+                 "null name selects by binding flags alone");
+        return 0;
+    }
+    uint32_t bf = 0;
+    if (n >= 3) bf = (uint32_t)as_i(&a[2]);
+    int allow_nonpub = (bf & 0x20u) != 0;              /* BindingFlags.NonPublic */
+    int only_static = (bf & 0x08u) != 0 && !(bf & 0x04u);
+    int only_inst = (bf & 0x04u) != 0 && !(bf & 0x08u);
+    uint32_t trow = tt->type_row;
+    int timg = (int)tt->img;
+    wet_rt *trt = rt_for(vm, timg);
+    if (!trt || !trow || trow > (uint32_t)trt->ntypes) {
+        fail(vm, "GetMethodImpl on a type this runtime does not have in a loaded image");
+        return 0;
+    }
+    wet_netmeta_method ms[64];
+    int save = vm->cur, sw = (timg != save);
+    if (sw && !img_switch(vm, timg)) { fail(vm, "GetMethodImpl: cannot switch image"); return 0; }
+    int nm = wet_netmeta_methods(vm->buf, vm->len, &trt->types[trow - 1], ms, 64);
+    int found = -1;
+    for (int i = 0; i < nm && found < 0; i++) {
+        int is_static = (ms[i].flags & 0x0010u) != 0;
+        int is_pub = (ms[i].flags & 0x0007u) == 0x0006u;
+        if (!is_pub && !allow_nonpub) continue;
+        if (only_static && !is_static) continue;
+        if (only_inst && is_static) continue;
+        const char *mn = ms[i].name;
+        size_t wl = strlen(want);
+        if (!strcmp(mn, want)) { found = i; break; }
+        /* `GetMethod ("I.Clear")` names an EXPLICIT interface implementation, whose metadata name
+         * is the fully qualified one. */
+        size_t ml = strlen(mn);
+        if (ml > wl && mn[ml - wl - 1] == '.' && !strcmp(mn + ml - wl, want)) found = i;
+    }
+    if (sw) img_switch(vm, save);
+    if (found < 0) {                                  /* not found: a null reference, as the CLR */
+        memset(out, 0, sizeof *out);
+        out->kind = ILV_I4;
+        return 1;
+    }
+    wobj *m = mk_row_token(vm, rt, ms[found].row, timg, 0xFD);
+    if (!m) { fail(vm, "out of memory"); return 0; }
+    *out = ref_of(m);
+    return 1;
+}
+static int i_method_getparameters(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)n;
+    wobj *m = NULL;
+    if (!method_row_of_token(a[0], &m)) {
+        fail(vm, "GetParameters on a receiver that is not a method this runtime produced");
+        return 0;
+    }
+    /* type_row holds a MethodDef row here, NOT a TypeDef row: comparing it against ntypes asked
+     * a method row of 5 to be a type of an image that declares 3. `wet_netmeta_method_at` below
+     * is the check that matters. */
+    wet_rt *mrt = rt_for(vm, (int)m->img);
+    if (!mrt || !m->type_row) {
+        fail(vm, "GetParameters: the method row is not in a loaded image");
+        return 0;
+    }
+    wet_netmeta_method md;
+    int save = vm->cur, sw = ((int)m->img != save);
+    if (sw && !img_switch(vm, (int)m->img)) { fail(vm, "GetParameters: cannot switch image"); return 0; }
+    int okm = wet_netmeta_method_at(vm->buf, vm->len, m->type_row, &md);
+    if (!okm) { if (sw) img_switch(vm, save); fail(vm, "GetParameters: method row missing"); return 0; }
+    uint32_t first = md.param_first, last = md.param_last;
+    int cnt = 0;
+    uint32_t rows[32];
+    for (uint32_t r = first; first && r <= last && cnt < 32; r++) {
+        char pn[WET_NET_NAME_MAX];
+        uint32_t sq = 0;
+        if (!wet_netmeta_param_at(vm->buf, vm->len, r, pn, sizeof pn, NULL, &sq)) continue;
+        if (sq == 0) continue;                        /* the RETURN parameter has sequence 0 */
+        rows[cnt++] = r;
+    }
+    if (sw) img_switch(vm, save);
+    wobj *arr = obj_new(vm, rt, WOBJ_ARR, 0, (uint8_t)(cnt ? cnt : 1), ILV_REF);
+    if (!arr) { fail(vm, "out of memory"); return 0; }
+    arr->n = (uint32_t)cnt;
+    for (int i = 0; i < cnt; i++) {
+        wobj *p = mk_row_token(vm, rt, rows[i], (int)m->img, 0xFC);
+        if (!p) { fail(vm, "out of memory"); return 0; }
+        arr->v[i] = ref_of(p);
+    }
+    *out = ref_of(arr);
+    return 1;
+}
+static int i_param_name(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)n;
+    wobj *o = obj_of(&a[0]);
+    if (!o || o->ek != 0xFC) { fail(vm, "ParameterInfo.get_Name on something that is not a parameter"); return 0; }
+    char pn[WET_NET_NAME_MAX];
+    pn[0] = 0;
+    int save = vm->cur, sw = ((int)o->img != save);
+    if (sw && !img_switch(vm, (int)o->img)) { fail(vm, "get_Name: cannot switch image"); return 0; }
+    (void)wet_netmeta_param_at(vm->buf, vm->len, o->type_row, pn, sizeof pn, NULL, NULL);
+    if (sw) img_switch(vm, save);
+    int64_t u[WET_NET_NAME_MAX];
+    int len = (int)strlen(pn);
+    for (int i = 0; i < len; i++) u[i] = (unsigned char)pn[i];
+    *out = mk_str(vm, rt, u, len);
+    return 1;
+}
+static int i_param_position(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)rt; (void)n;
+    wobj *o = obj_of(&a[0]);
+    if (!o || o->ek != 0xFC) { fail(vm, "ParameterInfo.get_Position on something that is not a parameter"); return 0; }
+    uint32_t sq = 0;
+    int save = vm->cur, sw = ((int)o->img != save);
+    if (sw && !img_switch(vm, (int)o->img)) { fail(vm, "get_Position: cannot switch image"); return 0; }
+    (void)wet_netmeta_param_at(vm->buf, vm->len, o->type_row, NULL, 0, NULL, &sq);
+    if (sw) img_switch(vm, save);
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_I4;
+    out->i = (int64_t)sq - 1;
+    return 1;
+}
+static int i_method_attributes(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)rt; (void)n;
+    wobj *m = NULL;
+    if (!method_row_of_token(a[0], &m)) {
+        fail(vm, "get_Attributes on a receiver that is not a method this runtime produced");
+        return 0;
+    }
+    wet_netmeta_method md;
+    int save = vm->cur, sw = ((int)m->img != save);
+    if (sw && !img_switch(vm, (int)m->img)) { fail(vm, "get_Attributes: cannot switch image"); return 0; }
+    int okm = wet_netmeta_method_at(vm->buf, vm->len, m->type_row, &md);
+    if (sw) img_switch(vm, save);
+    if (!okm) { fail(vm, "get_Attributes: method row missing"); return 0; }
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_I4;
+    out->i = (int64_t)md.flags;
+    return 1;
+}
+static int i_method_name(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)n;
+    wobj *m = NULL;
+    if (!method_row_of_token(a[0], &m)) return 0;
+    wet_netmeta_method md;
+    int save = vm->cur, sw = ((int)m->img != save);
+    if (sw && !img_switch(vm, (int)m->img)) return 0;
+    int okm = wet_netmeta_method_at(vm->buf, vm->len, m->type_row, &md);
+    if (sw) img_switch(vm, save);
+    if (!okm) { fail(vm, "MemberInfo.get_Name: method row missing"); return 0; }
+    int64_t u[WET_NET_NAME_MAX];
+    int len = (int)strlen(md.name);
+    for (int i = 0; i < len; i++) u[i] = (unsigned char)md.name[i];
+    *out = mk_str(vm, rt, u, len);
+    return 1;
+}
+
 static int i_type_fromhandle(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     (void)rt;
     if (n < 1) { fail(vm, "Type.GetTypeFromHandle with no handle"); return 0; }
@@ -2891,7 +3081,11 @@ static int i_type_op_ne(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *ou
     return 1;
 }
 
+static int i_method_name(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out);
 static int i_type_name(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    wobj *mo0 = obj_of(&a[0]);
+    if (mo0 && mo0->kind == WOBJ_BOX && mo0->ek == 0xFD) return i_method_name(vm, rt, a, n, out);
+    if (mo0 && mo0->kind == WOBJ_BOX && mo0->ek == 0xFC) return i_param_name(vm, rt, a, n, out);
     (void)n;
     wobj *tt = type_token(a[0], 0xFF);
     if (!tt) { fail(vm, "get_Name on a receiver that is not a type token from GetType"); return 0; }
@@ -9981,26 +10175,36 @@ static int enum_tostring(wet_ilvm *vm, wet_rt *rt, uint32_t trow, int64_t val, c
                     }
                 if (exact) goto have_name;
                 uint64_t left = (uint64_t)val;
-                /* Single-bit literals, smallest first; a combined literal (All = 7) is skipped
-                 * here and only used for an exact match, which is the BCL's order too. */
-                for (int bit = 0; bit < 64; bit++) {
-                    uint64_t m = 1ULL << bit;
-                    if (!(left & m)) continue;
-                    int hit = 0;
-                    for (int i = 0; i < nl; i++)
-                        if ((uint64_t)lits[i].val == m) {
-                            int w = snprintf(buf + bl, sizeof buf - (size_t)bl, "%s%s",
-                                             bl ? ", " : "", lits[i].name);
-                            if (w < 0 || bl + w >= (int)sizeof buf) {
-                                fail(vm, "Enum.ToString: the combined name is too long to build");
-                                return 0;
-                            }
-                            bl += w;
-                            left &= ~m;
-                            hit = 1;
-                            break;
-                        }
-                    if (!hit) continue;                 /* no name for this bit: keep it in `left` */
+                /* EVERY literal is a candidate, not only the single-bit ones, and the walk is from
+                 * the largest value down so a composite name wins over its parts: MethodAttributes
+                 * has Public = 6 and FamANDAssem = 2 / Family = 4, and taking only single bits
+                 * printed "FamANDAssem, Family, HideBySig" for Public|HideBySig. The names are
+                 * then emitted in ASCENDING order, which is the order the framework prints. */
+                int ord[WET_ENUM_MAXLITS];
+                for (int i = 0; i < nl; i++) ord[i] = i;
+                for (int i = 1; i < nl; i++) {          /* insertion sort by value, ascending */
+                    int k = ord[i], j = i - 1;
+                    while (j >= 0 && lits[ord[j]].val > lits[k].val) { ord[j + 1] = ord[j]; j--; }
+                    ord[j + 1] = k;
+                }
+                int take[WET_ENUM_MAXLITS];
+                memset(take, 0, sizeof take);
+                for (int k = nl - 1; k >= 0 && left; k--) {
+                    int i = ord[k];
+                    uint64_t lv = (uint64_t)lits[i].val;
+                    if (!lv) continue;
+                    if ((left & lv) == lv) { take[i] = 1; left &= ~lv; }
+                }
+                for (int k = 0; k < nl; k++) {
+                    int i = ord[k];
+                    if (!take[i]) continue;
+                    int w = snprintf(buf + bl, sizeof buf - (size_t)bl, "%s%s", bl ? ", " : "",
+                                     lits[i].name);
+                    if (w < 0 || bl + w >= (int)sizeof buf) {
+                        fail(vm, "Enum.ToString: the combined name is too long to build");
+                        return 0;
+                    }
+                    bl += w;
                 }
                 if (left) {
                     int w = snprintf(buf + bl, sizeof buf - (size_t)bl, "%s%lld", bl ? ", " : "",
@@ -11030,6 +11234,23 @@ static const wet_intrin g_intrin[] = {
     {"System.String", "TrimEnd", 1, 0, i_str_trimend, 0},
     {"System.Object", "ToString", 0, 1, i_obj_tostring, 0},
     {"System.Type", "GetTypeFromHandle", 1, 0, i_type_fromhandle, 0},
+    /* The reflection ROW model: a method is a MethodDef row, a parameter a Param row, and the
+     * metadata answers everything reflection asks about them. mscorlib's Type.GetMethod reaches
+     * GetMethodImpl, which is a runtime-internal method with no IL body. */
+    /* The DECLARING type is what the intrinsic table sees: mscorlib declares GetMethodImpl on
+     * System.Type (RuntimeType only overrides it), and the method/parameter getters on
+     * MemberInfo/MethodBase, so every declaration has to be listed. */
+    {"System.Type", "GetMethodImpl", 6, 0, i_type_getmethodimpl, 1},
+    {"System.RuntimeType", "GetMethodImpl", 6, 0, i_type_getmethodimpl, 1},
+    {"System.Reflection.MethodBase", "GetParameters", 0, 0, i_method_getparameters, 1},
+    {"System.Reflection.MethodInfo", "GetParameters", 0, 0, i_method_getparameters, 1},
+    {"System.Reflection.MemberInfo", "get_Attributes", 0, 0, i_method_attributes, 1},
+    {"System.Reflection.MethodBase", "get_Attributes", 0, 0, i_method_attributes, 1},
+    {"System.Reflection.MethodInfo", "get_Attributes", 0, 0, i_method_attributes, 1},
+    {"System.Reflection.ParameterInfo", "get_Position", 0, 0, i_param_position, 1},
+    {"System.Reflection.ParameterInfo", "get_Name", 0, 0, i_type_name, 1},
+    {"System.Reflection.MethodInfo", "get_Name", 0, 0, i_type_name, 1},
+    {"System.Reflection.MethodBase", "get_Name", 0, 0, i_type_name, 1},
     {"System.Type", "op_Equality", 2, 0, i_type_op_eq, 0},
     {"System.Type", "op_Inequality", 2, 0, i_type_op_ne, 0},
     {"System.Type", "IsAssignableFrom", 1, 1, i_type_isassignable, 1},

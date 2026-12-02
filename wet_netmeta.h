@@ -109,6 +109,9 @@ int wet_netmeta_blob(const uint8_t *buf, size_t len, uint32_t idx, const uint8_t
 /* Param.Sequence for a Param row: 0 means the row describes the RETURN value, 1..n are
  * the parameters in order (II.22). Returns 1 on success. */
 int wet_netmeta_param_sequence(const uint8_t *buf, size_t len, uint32_t row, uint32_t *seq);
+/* A Param row's name and flags. Returns 1 when the row exists. */
+int wet_netmeta_param_at(const uint8_t *buf, size_t len, uint32_t row, char *name, size_t cap,
+                         uint32_t *flags, uint32_t *seq);
 
 /* The signature blob behind a method token: MethodDef (0x06) or MemberRef (0x0A).
  * Returns 1 on success. */

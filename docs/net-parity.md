@@ -3086,3 +3086,34 @@ plus `"" + 0` (still "0"), `"" + 0.0` ("0"), nullable null and nullable 7, and
 | after typing params-form concat | 314 | 38 | 193 |
 
 `gtest-509` was the program that moved: it printed its nulls as "0" through `Concat(object[])`.
+
+## Reflection rows: a MethodInfo is a MethodDef row, a ParameterInfo a Param row
+
+`GetMethod("set_Prop").GetParameters()[0].Name` refused at `GetMethodImpl`, a runtime-internal
+method with no IL body, and there was no representation for a method at all. Both are metadata
+rows, so nothing has to be stored: a method token is a WOBJ_BOX with ek 0xFD (a TYPE token is 0xFF)
+carrying the MethodDef row in `type_row`, a parameter token ek 0xFC carrying the Param row.
+
+- `GetMethodImpl` (6 arguments) searches the type's MethodDefs by NAME, honouring the binding
+  flags, with an exact match first and then the suffix after the last '.' — which is how an
+  explicit interface implementation's metadata name (`Ns.I.Clear`) is asked for as `I.Clear`.
+  Not found answers a null reference, as the CLR does.
+- The DECLARING type is what the intrinsic table matches: mscorlib declares GetMethodImpl on
+  System.Type and the getters on MemberInfo/MethodBase, so every declaration is listed.
+- `wet_netmeta_param_at` reads a Param row's name and flags; `GetParameters` skips sequence 0 (the
+  return parameter), `get_Position` is sequence - 1.
+
+## A combined enum literal wins over its parts
+
+`MethodAttributes.Public | MethodAttributes.HideBySig` printed "FamANDAssem, Family, HideBySig":
+the decomposition walked single BITS only, so a name that covers several bits (Public = 6) was
+never considered. Every literal is now a candidate, taken from the largest value down and emitted
+in ascending order — which matches the framework for `AB = 6`, `All = 7`, `A, C` and the zero
+member. Measured open: mscorlib's own MethodAttributes prints "PrivateScope, Public" for Public
+while this runtime prints "Public"; the zero-valued member is included by the framework for that
+enum and for none of the four user-defined ones measured here, so it stays recorded rather than
+guessed at.
+
+`hosted/progs/reflectionmethod.cs` holds GetMethod by name, parameters and their names and
+positions, binding flags for a static non-public method, a missing method as null, and two
+parameters joined in order.
