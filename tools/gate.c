@@ -292,6 +292,28 @@ static int gate_programs(int keep) {
         fprintf(stderr, "no interpreter runner at %s (run `make build/runmain.exe`)\n", progs);
         return 1;
     }
+    /* A gate run takes minutes. A rebuild in the middle replaces the binary UNDER the run, and every
+     * program that had not started yet reports "no section" -- two runs measured 332 and 294
+     * clr-fail that way, which reads exactly like a catastrophic regression and is not one. Take a
+     * snapshot once, here, and run the snapshot for the rest of the run. */
+    {
+        char snap[MAXNAME];
+        snprintf(snap, sizeof snap, "%s/build/runmain.snap.exe", REPO);
+        FILE *in = fopen(progs, "rb"), *out = in ? fopen(snap, "wb") : NULL;
+        if (!in || !out) {
+            fprintf(stderr, "gate: cannot snapshot the runner to %s (running the live binary; a "
+                            "rebuild during this run will read as clr-fail)\n", snap);
+            if (in) fclose(in);
+        } else {
+            static char buf[65536];
+            size_t n;
+            while ((n = fread(buf, 1, sizeof buf, in)) > 0)
+                if (fwrite(buf, 1, n, out) != n) break;
+            fclose(in);
+            fclose(out);
+            snprintf(progs, sizeof progs, "%s", snap);
+        }
+    }
     char cache[MAXNAME];
     snprintf(cache, sizeof cache, "%s/build/cache", REPO);
     MKDIR(cache);
