@@ -2220,3 +2220,37 @@ one culture this runtime can answer exactly.
 
 Measured: corpus **44 programs: 43 same, 0 differ, 0 refused, 1 excluded**; probes **98/98**; all
 nine unit suites 0 failed.
+
+## Parsing is the inverse of the pattern, and the shape list is measured
+
+`DateTime.Parse` could not run at all -- mscorlib's parser opens with `nativeInitCultureData` -- so
+it is answered as a host service: a **pattern matcher**, with `Parse` trying the shapes the CLR's
+own flexible parser accepts. The shapes are measured, and three of them are not what a person would
+guess:
+
+- **A bare year is a FormatException.** `"2026"` is not a date.
+- **A year and a month is one**: `"2026-12"` is the first of December.
+- **A time by itself is TODAY** at that time: `"1:45 PM"`.
+
+The kind rule is the trap. **A `Z` or an offset does NOT make the result Utc**: `Parse` adjusts the
+value to local time and leaves `Kind=Local`, which is why `"2026-12-01T13:45:30Z"` becomes
+`08:45:30` on this machine -- the exact opposite of what `"R"` and `"u"` do when formatting. And
+RFC1123's zone is the literal word `GMT` inside the pattern, so the *suffix* is what tells the
+parser those digits are UTC.
+
+Two things about `TryParse` that a null would have broken:
+
+- A failed `TryParse` leaves the **DEFAULT DateTime** in the out argument -- `0001-01-01`, a real
+  value. Writing a null reference there made the follow-up `ToString()` refuse with "not a
+  DateTime" instead of printing the date.
+- A pattern that names **neither a date nor a time** (`"dd"`, `"MMM"`) is not a date, and the CLR
+  refuses it; inventing year 1 from nothing would be a wrong answer, not a lenient one.
+
+One more measured fact about format strings themselves: **`"ddd','' 'dd"` is not a valid pattern**
+even though `"ddd, dd"` is. A quoted separator is not the same as an unquoted one -- unquoted `,`
+`-` ` ` `:` `/` are already literals, and quoting them can produce an empty-quoted run that the CLR
+rejects. The parse shapes therefore write their separators unquoted, which is also what the CLR's
+own RFC1123 pattern does.
+
+Measured: corpus **45 programs: 44 same, 0 differ, 0 refused, 1 excluded**; probes **98/98**; all
+nine unit suites 0 failed.

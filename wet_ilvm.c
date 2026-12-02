@@ -723,6 +723,9 @@ static int i_str_format(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *ou
 static int i_sb_append(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out);
 static int i_timespan_tostring(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out);
 static int provider_is_invariant(wet_ilvm *vm, const wet_ilv *p);
+static int dt_make(wet_ilvm *vm, wet_rt *rt, uint64_t dateData, wet_ilv *out);
+static int dt_offset_min(int64_t ticks, int kind);
+static int dt_try_fail(wet_ilvm *vm, wet_rt *rt, wet_ilv *out, wet_ilv *cellarg);
 static void culture_invariant(wet_culture *c);
 static int i_timespan_tostring_c(wet_ilvm *vm, wet_rt *rt, wet_ilv recv, const char *fmt,
                                  wet_ilv *out);
@@ -4651,6 +4654,395 @@ static const char *dt_std_pattern(wet_ilvm *vm, char c, char *tmp, size_t cap) {
     }
 }
 
+/* ---- DateTime.Parse ----------------------------------------------------------------
+ * Parsing is the inverse of the pattern, so it is written as a pattern MATCHER and Parse is a list
+ * of the shapes the CLR's own flexible parser accepts -- the list being measured, not remembered
+ * (a bare "2026" is a FormatException, "2026-12" is the first of December, "1:45 PM" is TODAY at
+ * that time). A Z or an offset in the text does NOT make the result Utc: DateTime.Parse adjusts the
+ * value to local time and leaves Kind=Local, which is why "2026-12-01T13:45:30Z" parses to 08:45. */
+static int64_t dt_day_number(int y, int mo, int d) {
+    int yy = y - (mo <= 2 ? 1 : 0);
+    int64_t era = (yy >= 0 ? yy : yy - 399) / 400;
+    int64_t yoe = yy - era * 400;
+    int64_t doy = (153 * (mo + (mo > 2 ? -3 : 9)) + 2) / 5 + d - 1;
+    int64_t doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    return era * 146097 + doe - 306;              /* days since 0001-01-01, dt_split's inverse */
+}
+
+static uint64_t dt_ticks_of(int y, int mo, int d, int h, int mi, int s2, int frac) {
+    int64_t days = dt_day_number(y, mo, d);
+    return (uint64_t)(days * DT_TICKS_PER_DAY + (int64_t)h * 36000000000LL +
+                      (int64_t)mi * 600000000LL + (int64_t)s2 * 10000000LL + (int64_t)frac);
+}
+
+typedef struct {
+    int y, mo, d, h, mi, s, frac;
+    int have_date, have_time, utc, have_off, off_min, pm, ampm;
+} dt_fields;
+
+static int dt_digits(const char **tp, int maxd, int *out) {
+    const char *t = *tp;
+    int v = 0, k = 0;
+    while (t[k] >= '0' && t[k] <= '9' && k < maxd) { v = v * 10 + (t[k] - '0'); k++; }
+    if (!k) return 0;
+    *tp = t + k;
+    *out = v;
+    return 1;
+}
+
+static int dt_ci_prefix(const char **tp, const char *w) {
+    size_t l = strlen(w);
+    for (size_t i = 0; i < l; i++) {
+        char a = (*tp)[i], b = w[i];
+        if (a >= 'A' && a <= 'Z') a = (char)(a - 'A' + 'a');
+        if (b >= 'A' && b <= 'Z') b = (char)(b - 'A' + 'a');
+        if (!a || a != b) return 0;
+    }
+    *tp += l;
+    return 1;
+}
+
+static int dt_month_name(wet_ilvm *vm, const char **tp, int abbr, int *mo) {
+    wet_culture *k = &vm->cul;
+    for (int i = 1; i <= 12; i++) {
+        const char *w = abbr ? (k->monab[i][0] ? k->monab[i] : k->mon[i]) : k->mon[i];
+        const char *save = *tp;
+        if (dt_ci_prefix(tp, w)) { *mo = i; return 1; }
+        *tp = save;
+    }
+    return 0;
+}
+
+static int dt_day_name(wet_ilvm *vm, const char **tp, int abbr) {
+    wet_culture *k = &vm->cul;
+    for (int i = 0; i < 7; i++) {
+        const char *w = abbr ? (k->dowab[i][0] ? k->dowab[i] : k->dow[i]) : k->dow[i];
+        const char *save = *tp;
+        if (dt_ci_prefix(tp, w)) return 1;
+        *tp = save;
+    }
+    return 0;
+}
+
+/* One pattern against one string. Returns 1 only when the WHOLE string is consumed -- a parser that
+ * stops early is the classic way to turn "2026-12-01junk" into a date. */
+static int dt_match(wet_ilvm *vm, const char *t, const char *pat, dt_fields *f) {
+    wet_culture *k = &vm->cul;
+    memset(f, 0, sizeof *f);
+    switch (k->am[0]) { default: break; }
+    while (*pat) {
+        char c = *pat;
+        if (c == '\'' || c == '"') {
+            char q = c;
+            pat++;
+            while (*pat && *pat != q) {
+                if (*pat != *t) return 0;
+                pat++; t++;
+            }
+            if (*pat == q) pat++;
+            continue;
+        }
+        if (c == '\\' && pat[1]) {
+            if (*t != pat[1]) return 0;
+            pat += 2; t++;
+            continue;
+        }
+        if (c == ' ') {                            /* any run of white in the text */
+            int seen = 0;
+            while (*t == ' ' || *t == '\t') { t++; seen = 1; }
+            while (*pat == ' ') pat++;
+            (void)seen;
+            continue;
+        }
+        int run = 1;
+        while (pat[run] == c) run++;
+        switch (c) {
+        case 'y': {
+            int v;
+            if (run >= 4) { if (!dt_digits(&t, 4, &v) || v < 1) return 0; f->y = v; }
+            else if (run == 2) { if (!dt_digits(&t, 2, &v)) return 0; f->y = v < 30 ? 2000 + v : 1900 + v; }
+            else { if (!dt_digits(&t, 4, &v)) return 0; f->y = v < 100 ? (v < 30 ? 2000 + v : 1900 + v) : v; }
+            f->have_date = 1;
+            break;
+        }
+        case 'M': {
+            int v;
+            if (run >= 4) { if (!dt_month_name(vm, &t, 0, &f->mo)) return 0; }
+            else if (run == 3) { if (!dt_month_name(vm, &t, 1, &f->mo)) return 0; }
+            else { if (!dt_digits(&t, 2, &v) || v < 1 || v > 12) return 0; f->mo = v; }
+            f->have_date = 1;
+            break;
+        }
+        case 'd': {
+            int v;
+            if (run >= 3) { if (!dt_day_name(vm, &t, run == 3)) return 0; }
+            else { if (!dt_digits(&t, 2, &v) || v < 1 || v > 31) return 0; f->d = v; f->have_date = 1; }
+            break;
+        }
+        case 'H': {
+            int v;
+            if (!dt_digits(&t, 2, &v) || v > 23) return 0;
+            f->h = v; f->have_time = 1;
+            break;
+        }
+        case 'h': {
+            int v;
+            if (!dt_digits(&t, 2, &v) || v < 1 || v > 12) return 0;
+            f->h = v; f->have_time = 1; f->ampm = 1;
+            break;
+        }
+        case 'm': {
+            int v;
+            if (!dt_digits(&t, 2, &v) || v > 59) return 0;
+            f->mi = v; f->have_time = 1;
+            break;
+        }
+        case 's': {
+            int v;
+            if (!dt_digits(&t, 2, &v) || v > 59) return 0;
+            f->s = v; f->have_time = 1;
+            break;
+        }
+        case 'f': case 'F': {
+            int n = run > 7 ? 7 : run, v = 0, got = 0;
+            while (got < n && t[got] >= '0' && t[got] <= '9') { v = v * 10 + (t[got] - '0'); got++; }
+            if (c == 'f' && !got) return 0;
+            for (int i = got; i < 7; i++) v *= 10;
+            f->frac = v;
+            t += got;
+            break;
+        }
+        case 't': {
+            const char *save = t;
+            if (dt_ci_prefix(&t, k->am[0] ? k->am : "AM")) { f->pm = 0; f->ampm = 1; }
+            else {
+                t = save;
+                if (dt_ci_prefix(&t, k->pm[0] ? k->pm : "PM")) { f->pm = 1; f->ampm = 1; }
+                else return 0;
+            }
+            break;
+        }
+        case 'K': case 'z': {
+            if (*t == 'Z' || *t == 'z') { f->utc = 1; t++; break; }
+            if (*t == '+' || *t == '-') {
+                int sign = (*t == '-') ? -1 : 1;
+                t++;
+                int oh = 0, om = 0;
+                if (!dt_digits(&t, 2, &oh)) return 0;
+                if (*t == ':') { t++; if (!dt_digits(&t, 2, &om)) return 0; }
+                f->have_off = 1;
+                f->off_min = sign * (oh * 60 + om);
+                break;
+            }
+            if (c == 'K') break;                   /* K may be absent */
+            return 0;
+        }
+        default: {
+            if (*t != c) return 0;
+            t++;
+            break;
+        }
+        }
+        pat += run;
+    }
+    while (*t == ' ' || *t == '\t') t++;
+    return *t == 0;
+}
+
+/* The shapes DateTime.Parse accepts, in the order it prefers them. Measured: a bare year is NOT one
+ * of them, a year and a month is (day 1), and a time by itself is today. */
+static const char *DT_PARSE_SHAPES[] = {
+    /* The separators are written UNQUOTED here on purpose: in a .NET format, ',' and '-' and ' '
+     * outside quotes are already literals, and quoting them ("ddd','") is what the CLR itself
+     * rejects -- an empty-quoted run. */
+    "yyyy-MM-ddTHH:mm:ss.FFFFFFFK",
+    "yyyy-MM-ddTHH:mm:ssK",
+    "yyyy-MM-dd HH:mm:ss.FFFFFFF",
+    "yyyy-MM-dd HH:mm:ss",
+    "yyyy-MM-dd HH:mm",
+    "yyyy-MM-dd",
+    "yyyy-MM",
+    "yyyy/MM/dd HH:mm:ss",
+    "yyyy/MM/dd",
+    "yyyy.MM.dd",
+    "M/d/yyyy h:mm:ss tt",
+    "M/d/yyyy h:mm tt",
+    "M/d/yyyy H:mm:ss",
+    "M/d/yyyy",
+    "M-d-yyyy h:mm tt",
+    "M-d-yyyy",
+    "MMMM d, yyyy h:mm:ss tt",
+    "MMMM d, yyyy h:mm tt",
+    "MMMM d, yyyy",
+    "MMMM d",
+    "MMMM yyyy",
+    "ddd, dd MMM yyyy HH:mm:ss 'GMT'",
+    "ddd, dd MMM yyyy HH:mm:ss",
+    "h:mm:ss tt",
+    "h:mm tt",
+    "H:mm:ss",
+    NULL
+};
+
+static int dt_parse_text(wet_ilvm *vm, const char *text, dt_fields *f) {
+    const char *t = text;
+    while (*t == ' ' || *t == '\t') t++;
+    for (int i = 0; DT_PARSE_SHAPES[i]; i++)
+        if (dt_match(vm, t, DT_PARSE_SHAPES[i], f)) {
+            /* RFC1123 spells its zone as the LITERAL "GMT", which the pattern cannot flag as a
+             * conversion; the suffix is what says the digits are UTC. */
+            size_t L = strlen(t);
+            while (L && (t[L - 1] == ' ' || t[L - 1] == '\t')) L--;
+            if ((L >= 3 && !strncmp(t + L - 3, "GMT", 3)) ||
+                (L >= 3 && !strncmp(t + L - 3, "UTC", 3)) ||
+                (L >= 2 && !strncmp(t + L - 2, "UT", 2)))
+                f->utc = 1;
+            return 1;
+        }
+    if (getenv("WET_TRACE")) fprintf(stderr, "[dtparse] no shape matched [%s]\n", t);
+    return 0;
+}
+
+/* The date and time the text named, with the CLR's kind rule: a Z or an offset is adjusted to LOCAL
+ * time and the result is Kind=Local (unchanged only when the value is already the local one). */
+static int dt_assemble(wet_ilvm *vm, dt_fields *f, uint64_t *dateData) {
+    int64_t ticks;
+    if (f->have_time && f->ampm) {
+        if (f->pm && f->h < 12) f->h += 12;
+        if (!f->pm && f->h == 12) f->h = 0;
+    }
+    if (f->have_date) {
+        if (!f->y) return 0;
+        if (!f->mo) f->mo = 1;
+        if (!f->d) f->d = 1;
+        if (f->y < 1 || f->y > 9999 || f->mo < 1 || f->mo > 12 || f->d < 1 || f->d > 31) return 0;
+        ticks = (int64_t)dt_ticks_of(f->y, f->mo, f->d, f->h, f->mi, f->s, f->frac);
+    } else {
+        /* a time by itself is TODAY at that time */
+        time_t now = time(NULL);
+        struct tm g = *gmtime(&now);
+        struct tm l = g;
+        l.tm_isdst = -1;
+        time_t lt = mktime(&l);
+        int off = lt == (time_t)-1 ? 0 : (int)((double)(now - lt) / 60.0);
+        time_t today = now - (time_t)off * 60;
+        struct tm d0 = *gmtime(&today);
+        ticks = (int64_t)dt_ticks_of(d0.tm_year + 1900, d0.tm_mon + 1, d0.tm_mday, f->h, f->mi,
+                                     f->s, f->frac);
+        *dateData = (uint64_t)ticks | (2ULL << 62);
+        return 1;
+    }
+    int kind = 0;
+    if (f->utc || f->have_off) {
+        int64_t utc = ticks - (int64_t)(f->have_off ? f->off_min : 0) * 600000000LL;
+        int loff = dt_offset_min(utc, 0);
+        ticks = utc + (int64_t)loff * 600000000LL;
+        kind = 2;                                   /* Kind.Local, after the adjustment */
+    }
+    *dateData = (uint64_t)ticks | ((uint64_t)kind << 62);
+    return 1;
+}
+
+/* TryParse answers false and writes the DEFAULT DateTime (0001-01-01, Unspecified) -- measured: a
+ * failed DateTime.TryParse leaves 0001-01-01 in the out argument, not the old value. */
+static int dt_try_fail(wet_ilvm *vm, wet_rt *rt, wet_ilv *out, wet_ilv *cellarg) {
+    if (cellarg) {
+        wet_ilv *cell = cell_of(cellarg);
+        /* the DEFAULT DateTime is a value with zero ticks, not a null reference: a later
+         * ToString on it must print 0001-01-01, and writing a null made it refuse instead. */
+        if (cell && !dt_make(vm, rt, 0, cell)) return 0;
+    }
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_I4;
+    out->i = 0;
+    out->d = 0;
+    (void)vm;
+    return 1;
+}
+
+static int dt_try_ok(wet_ilvm *vm, wet_rt *rt, uint64_t dd, wet_ilv *out, wet_ilv *cellarg) {
+    if (cellarg) {
+        wet_ilv *cell = cell_of(cellarg);
+        if (!cell) { fail(vm, "DateTime.TryParse: the out argument is not a managed pointer"); return 0; }
+        if (!dt_make(vm, rt, dd, cell)) return 0;
+    }
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_I4;
+    out->i = 1;
+    out->d = 0;
+    return 1;
+}
+
+/* ParseExact: one pattern, matched whole. A format ARRAY is not a pattern and refuses by name. */
+static int dt_parseexact_impl(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out, int want) {
+    if (n < 2 || !is_str(&a[0]) || !is_str(&a[1])) {
+        fail(vm, "DateTime.ParseExact without a string and a format");
+        return 0;
+    }
+    wobj *so = obj_of(&a[0]), *fo = obj_of(&a[1]);
+    if (!so) { if (!want) return dt_try_fail(vm, rt, out, &a[n - 1]); return intrin_raise(vm, rt, "System.ArgumentNullException"); }
+    if (!fo) { fail(vm, "DateTime.ParseExact with a null format"); return 0; }
+    char text[256], pat[128];
+    int tl = so->n < (int)sizeof text - 1 ? so->n : (int)sizeof text - 1;
+    for (int i = 0; i < tl; i++) text[i] = (char)(so->v[i].i & 0xFF);
+    text[tl] = 0;
+    int pl = fo->n < (int)sizeof pat - 1 ? fo->n : (int)sizeof pat - 1;
+    for (int i = 0; i < pl; i++) pat[i] = (char)(fo->v[i].i & 0x7F);
+    pat[pl] = 0;
+    wet_culture saved = vm->cul;
+    int prov = -1;
+    for (int i = 2; i < n - (want ? 0 : 1); i++) {
+        if (a[i].kind == ILV_I4) continue;
+        prov = i;
+        break;
+    }
+    if (prov >= 0 && provider_is_invariant(vm, &a[prov])) culture_invariant(&vm->cul);
+    if (!vm->cul.got) wet_culture_from_host(&vm->cul);
+    dt_fields f;
+    memset(&f, 0, sizeof f);
+    uint64_t dd = 0;
+    /* A pattern that names neither a date nor a time ("dd", "MMM") is not a date: the CLR refuses
+     * it, and refusing is the honest answer rather than inventing year 1 from nothing. */
+    int ok = dt_match(vm, text, pat, &f) && (f.have_date || f.have_time) && dt_assemble(vm, &f, &dd);
+    vm->cul = saved;
+    if (!ok) {
+        if (!want) return dt_try_fail(vm, rt, out, &a[n - 1]);
+        return intrin_raise(vm, rt, "System.FormatException");
+    }
+    if (want) return dt_make(vm, rt, dd, out);
+    return dt_try_ok(vm, rt, dd, out, &a[n - 1]);
+}
+
+static int dt_parse_impl(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out, int want) {
+    if (n < 1 || !is_str(&a[0])) { fail(vm, "DateTime.Parse without a string"); return 0; }
+    wobj *so = obj_of(&a[0]);
+    if (!so) { if (!want) return dt_try_fail(vm, rt, out, n < 2 ? NULL : &a[n - 1]); return intrin_raise(vm, rt, "System.ArgumentNullException"); }
+    char text[256];
+    int tl = so->n < (int)sizeof text - 1 ? so->n : (int)sizeof text - 1;
+    for (int i = 0; i < tl; i++) text[i] = (char)(so->v[i].i & 0xFF);
+    text[tl] = 0;
+    wet_culture saved = vm->cul;
+    int prov = -1;
+    for (int i = 1; i < n; i++) {
+        if (a[i].kind == ILV_I4) continue;           /* DateTimeStyles */
+        prov = i;
+        break;
+    }
+    if (prov >= 0 && provider_is_invariant(vm, &a[prov])) culture_invariant(&vm->cul);
+    if (!vm->cul.got) wet_culture_from_host(&vm->cul);
+    dt_fields f;
+    memset(&f, 0, sizeof f);
+    uint64_t dd = 0;
+    int ok = dt_parse_text(vm, text, &f) && dt_assemble(vm, &f, &dd);
+    vm->cul = saved;
+    if (!ok) {
+        if (!want) return dt_try_fail(vm, rt, out, n < 2 ? NULL : &a[n - 1]);
+        return intrin_raise(vm, rt, "System.FormatException");
+    }
+    if (want) return dt_make(vm, rt, dd, out);
+    return dt_try_ok(vm, rt, dd, out, n < 2 ? NULL : &a[n - 1]);
+}
+
 /* A DateTime VALUE, made the way the runtime makes one: a System.DateTime row, one field, the
  * dateData with its kind bits. Used by the conversions, which return a value and cannot borrow the
  * caller's. */
@@ -4682,6 +5074,22 @@ static int dt_make(wet_ilvm *vm, wet_rt *rt, uint64_t dateData, wet_ilv *out) {
  * mscorlib's cached TimeZoneInfo -- whose first act is ReliableEnter, an InternalCall this runtime
  * has no reason to grow. A value already in the target kind is returned unchanged, which is what
  * makes ToUniversalTime idempotent. */
+static int i_datetime_parse(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    return dt_parse_impl(vm, rt, a, n, out, 1);
+}
+
+static int i_datetime_tryparse(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    return dt_parse_impl(vm, rt, a, n, out, 0);
+}
+
+static int i_datetime_parseexact(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    return dt_parseexact_impl(vm, rt, a, n, out, 1);
+}
+
+static int i_datetime_tryparseexact(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    return dt_parseexact_impl(vm, rt, a, n, out, 0);
+}
+
 static int i_datetime_touniversaltime(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     (void)n;
     uint64_t dd;
@@ -8045,6 +8453,15 @@ static const wet_intrin g_intrin[] = {
     {"System.TimeSpan", "ToString", 2, 1, i_timespan_tostring, 1},
     {"System.TimeSpan", "Parse", 1, 1, i_timespan_parse, 1},
     {"System.TimeSpan", "Parse", 2, 1, i_timespan_parse, 1},
+    {"System.DateTime", "Parse", 1, 1, i_datetime_parse, 1},
+    {"System.DateTime", "Parse", 2, 1, i_datetime_parse, 1},
+    {"System.DateTime", "Parse", 3, 1, i_datetime_parse, 1},
+    {"System.DateTime", "ParseExact", 3, 1, i_datetime_parseexact, 1},
+    {"System.DateTime", "ParseExact", 4, 1, i_datetime_parseexact, 1},
+    {"System.DateTime", "TryParse", 2, 0, i_datetime_tryparse, 1},
+    {"System.DateTime", "TryParse", 3, 0, i_datetime_tryparse, 1},
+    {"System.DateTime", "TryParseExact", 4, 0, i_datetime_tryparseexact, 1},
+    {"System.DateTime", "TryParseExact", 5, 0, i_datetime_tryparseexact, 1},
     {"System.DateTime", "ToUniversalTime", 0, 1, i_datetime_touniversaltime, 1},
     {"System.DateTime", "ToLocalTime", 0, 1, i_datetime_tolocaltime, 1},
     {"System.DateTime", "ToString", 0, 1, i_datetime_tostring, 1},
