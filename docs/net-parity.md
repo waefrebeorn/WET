@@ -2570,3 +2570,33 @@ Next boundary, precisely located: `OrderByDescending(x => x).First()` refuses at
 i.e. `Comparer<int>.Compare` calling `constrained. !0; callvirt CompareTo` inside a generic type whose
 own instantiation (`Comparer<int>`) is not in flight -- only the method's `ntarg` is. The missing
 piece is the *type's* instantiation, not the method's.
+
+## `constrained.` with nothing in flight reads the cell
+
+`Comparer<int>.Compare` is a method of a generic TYPE (`Comparer<T>`), so when it runs
+`constrained. !0; callvirt CompareTo`, the type parameter's binding is not in the frame's generic
+arguments -- only the *method's* `ntarg` is. The interpreter refused:
+
+    REFUSED: constrained. !0 holds a value type at runtime and no instantiation is in flight to name
+             its layout (ntarg=4 vtok=0x00000000 cellkind=1 name=CompareTo)
+
+A refused `OrderBy` is a wrong answer where the CLR has one. The missing witness is not the
+metadata, it is the value: the receiver cell holds an **int32** (`cellkind=1` = `ILV_I4`), and a
+primitive's layout is exact, so boxing by the cell's own kind is precisely the call the CLR makes.
+`ILV_I4`/`ILV_I8`/`ILV_R8` name `int32`/`int64`/`double`; anything else still refuses, because a
+struct's field layout is genuinely not recoverable from a cell that cannot say which struct it is.
+
+Measured with `hosted/progs/ordering.cs`: `OrderBy`, `OrderByDescending`, `First` and string-key
+ordering all match the CLR byte for byte.
+
+Two boundaries this probe found, both named rather than approximated:
+
+- `String.Join(string, IEnumerable<T>)` refuses ("neither an array nor a `List<T>`"). The overload
+  that takes any sequence must enumerate `IEnumerator<T>` -- which the boxed-enumerator work above
+  now makes possible, so it is a small addition, not a new mechanism.
+- `ThenBy` refuses in `CreateOrderedEnumerable` (arity 3): `OrderedEnumerable<TElement, TKey>` is a
+  generic type whose method is inherited from `OrderedEnumerable<TElement>`; the chain walk finds the
+  declaration but no body with the substituted signature.
+
+Measured: corpus **53 programs: 52 same, 0 differ, 0 refused, 1 excluded**; probes **98/98**; nine
+unit suites 0 failed.

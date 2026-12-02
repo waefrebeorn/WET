@@ -14386,10 +14386,25 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                                     *rslot = *cell;               /* no binding: the value decides */
                                     crow = 0;
                                 } else {
-                                    fail(vm, "constrained. !0 holds a value type at runtime: a box for "
-                                             "a type parameter has no layout this interpreter can name");
-                                    ok = 0;
-                                    break;
+                                    /* The binding is not in flight, but the CELL says what the value
+                                     * is: `Comparer<int>.Compare` runs `constrained. !0; callvirt
+                                     * CompareTo` with nothing naming `!0`, and the cell holds an
+                                     * int32. A primitive's layout is exact, so boxing by the cell's
+                                     * own kind is the same call the CLR makes -- and refusing here
+                                     * turned every `OrderBy` into a refusal. */
+                                    int pcell = cell->kind == ILV_I4 ? 0x08 :
+                                                cell->kind == ILV_I8 ? 0x0A :
+                                                cell->kind == ILV_R8 ? 0x0C : 0;
+                                    if (pcell) {
+                                        cprim = pri_of_elem((uint8_t)pcell);
+                                        crow = 0;
+                                    } else {
+                                        fail(vm, "constrained. !0 holds a value type at runtime: a "
+                                                 "box for a type parameter has no layout this "
+                                                 "interpreter can name");
+                                        ok = 0;
+                                        break;
+                                    }
                                 }
                             } else if ((vtok >> 24) == 0x02u) {
                                 /* A value type from ANOTHER image: `!0` bound to the program's
@@ -14425,7 +14440,16 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                                 *rslot = *cell;                   /* no instantiation in flight */
                                 crow = 0;
                             } else {
-                                {
+                                /* The instantiation is not in flight, but the CELL says what the
+                                 * value is: `Comparer<int>.Compare` runs `constrained. !0; callvirt
+                                 * CompareTo` with nothing naming `!0`, and its receiver cell holds
+                                 * an int32. A primitive's layout is exact, so boxing by the cell's
+                                 * own kind is the call the CLR makes; refusing here turned every
+                                 * `OrderBy` into a refusal. */
+                                int pcell = cell->kind == ILV_I4 ? 0x08 :
+                                            cell->kind == ILV_I8 ? 0x0A :
+                                            cell->kind == ILV_R8 ? 0x0C : 0;
+                                if (!pcell) {
                                     char w9[220];
                                     snprintf(w9, sizeof w9,
                                              "constrained. !0 holds a value type at runtime and no "
@@ -14433,9 +14457,11 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                                              "(ntarg=%d vtok=0x%08X cellkind=%d name=%s)",
                                              vm->ntarg, vtok, (int)cell->kind, c.name);
                                     fail(vm, w9);
+                                    ok = 0;
+                                    break;
                                 }
-                                ok = 0;
-                                break;
+                                cprim = pri_of_elem((uint8_t)pcell);
+                                crow = 0;
                             }
                             if (getenv("WET_TRACE"))
                                 fprintf(stderr, "[constrained] !%d tok=0x%08X crow=%u cprim=%d "
