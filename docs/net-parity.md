@@ -2808,3 +2808,24 @@ a different machine. Stated once, in one function, with the reason.
 
 Measured: `hosted/progs` **59 programs — 58 same, 0 differ, 0 refused, 1 excluded** (`async.cs`,
 excluded by name); probes **98/98**; nine unit suites **0 failed**.
+
+## What the generic-static slice needs, and why it is not done in halves
+
+`Foo<int>.x` and `Foo<string>.x` are different variables (II.9.5), and this model has one cell per
+FieldDef, so a second instantiation **refuses**. The tempting fix is keyed storage, and it was built:
+a block per `(declaring type, instantiation key)`, where the key is the same number whichever road
+the access took — a MemberRef whose parent is a TypeSpec hashes the TypeSpec *body*, and a FieldDef
+token inside the type's own shared code hashes the binding in flight re-encoded into the same
+canonical bytes, both as FNV(body ++ field name).
+
+It made `Foo<string>.s` read **empty** where the CLR reads `init`, and `Bar<int>.Inc()` twice print
+**0** where the CLR prints 2:
+
+    CLR:  1|2    a|init   2|1   7|9
+    keyed storage only:  1|2    a|      0|0   7|9
+
+Because the second instantiation's **.cctor never runs** — `cinited` is one flag per TypeDef. Half a
+slice here does not get closer to the answer; it turns a refusal into a silent wrong value, which is
+the one failure this project forbids. So the storage half stays in the tree, unused until the .cctor
+half exists beside it, and a second instantiation still refuses — with the reason naming both halves
+now instead of guessing at one.

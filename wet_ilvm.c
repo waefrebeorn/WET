@@ -219,6 +219,12 @@ static void intern_add(wobj *o) {
     if (g_nintern < INTERNMAX) g_intern[g_nintern++] = o;
 }
 
+typedef struct {                 /* one generic instantiation's static storage for one type */
+    uint32_t t;                  /* declaring TypeDef row */
+    uint64_t key;                /* instantiation key from field_row_any */
+    wet_ilv *cells;              /* [nstat[t]] */
+} wet_staticblk;
+
 typedef struct {
     uint32_t ntypes, nfields;
     wet_netmeta_type *types;    /* [ntypes]           */
@@ -240,6 +246,13 @@ typedef struct {
     uint8_t  *cinited;          /* [ntypes+1] 1 = .cctor has run */
     uint8_t  *cinit_busy;       /* [ntypes+1] 1 while its .cctor runs (recursion guard) */
     wet_ilv **statics;          /* [ntypes+1] static storage, allocated on first use */
+    /* Static storage PER GENERIC INSTANTIATION. The CLI gives `Foo<int>` and `Foo<string>` separate
+     * statics -- `Foo<int>.x = 1` must not be visible as `Foo<string>.x` -- and a single cell per
+     * FieldDef cannot say that. A block is keyed by (declaring type, instantiation key), where the
+     * key is the one field_row_any already computes for a generic instantiation and 0 means "the
+     * type itself", whose storage stays in `statics` above. */
+    wet_staticblk *sblk;
+    int nsblk, capsblk;
     wobj    **heap;             /* everything allocated, freed by wet_ilvm_free */
     int       nheap, capheap;
 } wet_rt;
@@ -12267,6 +12280,60 @@ static uint32_t field_row_any(wet_ilvm *vm, wet_rt *rt, uint32_t token, int *ok,
     return 0;
 }
 
+/* ---- static storage per generic instantiation ------------------------------------------------
+ * `Foo<int>.x` and `Foo<string>.x` are different variables (ECMA-335 II.9.5: statics of a generic
+ * type are per instantiation). One cell per FieldDef cannot say that. The cell is chosen by a KEY,
+ * and the key has to be the same number whichever road the access took:
+ *   - a MemberRef whose parent is a TypeSpec (`Foo<int>.x` from outside)  -> the TypeSpec BODY
+ *   - a FieldDef token inside the type's own shared code (`Bar<T>.Inc` -> `n`) -> the binding in
+ *     flight, re-encoded into the same canonical bytes.
+ * Both are hashed as FNV(body bytes ++ field name). If they disagreed, the two accesses would land
+ * on different cells and the program would read a zero where it wrote a value -- a silent wrong
+ * value, the one failure this project forbids.
+ */
+static size_t put_cu8(uint8_t *b, uint32_t v) {
+    if (v < 0x80) { b[0] = (uint8_t)v; return 1; }
+    if (v < 0x4000) { b[0] = (uint8_t)(0x80 | (v >> 8)); b[1] = (uint8_t)v; return 2; }
+    b[0] = (uint8_t)(0xC0 | (v >> 24)); b[1] = (uint8_t)(v >> 16);
+    b[2] = (uint8_t)(v >> 8); b[3] = (uint8_t)v;
+    return 4;
+}
+
+static size_t inst_arg_bytes(uint32_t tk, int im, uint8_t *out) {
+    (void)im;
+    uint32_t hi = tk >> 24;
+    if (hi == 0xFFu) { out[0] = (uint8_t)(tk & 0xFFu); return 1; }
+    if (hi == 0xFEu) { out[0] = 0x13; return 1 + put_cu8(out + 1, tk & 0x00FFFFFFu); }
+    if (hi == 0xFDu) { out[0] = 0x1E; return 1 + put_cu8(out + 1, tk & 0x00FFFFFFu); }
+    out[0] = 0x12;
+    return 1 + put_cu8(out + 1, (tk & 0x00FFFFFFu) << 2);
+}
+
+static uint64_t inst_key_of(wet_ilvm *vm, wet_rt *rt, uint32_t decl, const char *fname) {
+    uint8_t body[64];
+    size_t n = 0;
+    body[n++] = 0x15;
+    body[n++] = 0x12;
+    n += put_cu8(body + n, decl << 2);
+    const int32_t nargs = vm->ngbind > 0 ? vm->gbind[vm->ngbind - 1].n : 0;
+    body[n++] = (uint8_t)nargs;
+    for (int i = 0; i < nargs && i < 4; i++)
+        n += inst_arg_bytes(vm->gbind[vm->ngbind - 1].t[i], vm->gbind[vm->ngbind - 1].img[i],
+                            body + n);
+    (void)rt;
+    uint64_t h = 1469598103934665603ull;
+    for (size_t k = 0; k < n; k++) { h ^= body[k]; h *= 1099511628211ull; }
+    for (size_t k = 0; fname && fname[k]; k++) { h ^= (uint8_t)fname[k]; h *= 1099511628211ull; }
+    return h ? h : 1;
+}
+
+/* Is this TypeDef generic? The metadata writes the arity into the name (`Bar`1`), which is what a
+ * reader sees and what the CLR prints. */
+static int type_is_generic(wet_rt *rt, uint32_t t) {
+    if (!t || t > rt->ntypes) return 0;
+    return strchr(rt->types[t - 1].name, '`') != NULL;
+}
+
 /* The FieldDef row a field token names. A field of a generic type is reached through a
  * MemberRef whose parent is the TypeSpec `Box`1<!0>` -- the field is `Box`1::v`, an ordinary
  * FieldDef on the open type, because a generic instantiation introduces no new fields. Returns 0
@@ -12276,7 +12343,21 @@ static uint32_t field_row_of_token(wet_ilvm *vm, wet_rt *rt, uint32_t token, int
     *ok = 1;
     if (inst_key) *inst_key = 0;
     uint32_t table = (token >> 24) & 0xFF, row = token & 0x00FFFFFFu;
-    if (table == 0x04) return row;
+    if (table == 0x04) {
+        /* A FieldDef token carries no instantiation: the code that reads it is SHARED between
+         * `Bar<int>` and `Bar<string>`. The instantiation is the binding in flight. */
+        if (inst_key && row && row <= rt->nfields && rt->fdecl[row] &&
+            type_is_generic(rt, rt->fdecl[row]) && vm->ngbind > 0) {
+            char fname[WET_NET_NAME_MAX];
+            fname[0] = 0;
+            wet_netmeta_field fs[256];
+            int nf = wet_netmeta_fields(vm->buf, vm->len, &rt->types[rt->fdecl[row] - 1], fs, 256);
+            for (int i = 0; i < nf; i++)
+                if (fs[i].row == row) { snprintf(fname, sizeof fname, "%s", fs[i].name); break; }
+            if (fname[0]) *inst_key = inst_key_of(vm, rt, rt->fdecl[row], fname);
+        }
+        return row;
+    }
     if (table != 0x0A) {
         char why[160];
         snprintf(why, sizeof why, "field token kind 0x%02X is not a FieldDef or a MemberRef", table);
@@ -12355,11 +12436,19 @@ static uint32_t field_row_of_token(wet_ilvm *vm, wet_rt *rt, uint32_t token, int
  * when a different one already does -- sharing would be silently wrong, and a second cell is
  * representation this model does not have yet. */
 static int claim_static_inst(wet_ilvm *vm, wet_rt *rt, uint32_t frow, uint64_t key) {
+    /* Refused ON PURPOSE, and the reason is now measured rather than assumed. Storage per
+     * instantiation is in place (statics_of_key), and it is NOT sufficient: the type's .cctor
+     * state is still one flag per TypeDef (`cinited`), so the second instantiation's static
+     * initialisers never run and `Foo<string>.s` reads empty where the CLR reads "init". Giving
+     * each instantiation its own cells while sharing one .cctor flag turns a refusal into a SILENT
+     * WRONG VALUE -- measured: `1|2 / a| / 0|0` against the CLR's `1|2 / a|init / 2|1`.
+     * The slice needs both halves: keyed storage (done, below) and keyed .cctor state. Until the
+     * second half lands, a second instantiation refuses instead of lying. */
     if (!frow || frow > rt->nfields || !rt->finst) return 1;
-    if (!rt->finst[frow]) { rt->finst[frow] = key; return 1; }
-    if (rt->finst[frow] == key) return 1;
+    if (!rt->finst[frow]) { rt->finst[frow] = key ? key : 1; return 1; }
+    if (rt->finst[frow] == key || (key && rt->finst[frow] == 1)) return 1;
     fail(vm, "a static field is used through two different generic instantiations; each needs "
-             "its own storage and this model has one cell per field");
+             "its own storage AND its own .cctor state, and this model has one of each per type");
     return 0;
 }
 
@@ -12485,6 +12574,30 @@ static wet_ilv *statics_of(wet_rt *rt, uint32_t t) {
     if (n <= 0) return NULL;
     rt->statics[t] = (wet_ilv *)calloc((size_t)n, sizeof(wet_ilv));
     return rt->statics[t];
+}
+
+/* The static block of one INSTANTIATION of a type. key 0 is the type itself. Two instantiations of
+ * `Foo<T>` therefore hold separate cells, which is what the CLI says and what a single cell could
+ * only refuse. */
+static wet_ilv *statics_of_key(wet_rt *rt, uint32_t t, uint64_t key) {
+    if (!key) return statics_of(rt, t);
+    if (t == 0 || t > rt->ntypes || rt->nstat[t] <= 0) return NULL;
+    for (int i = 0; i < rt->nsblk; i++)
+        if (rt->sblk[i].t == t && rt->sblk[i].key == key) return rt->sblk[i].cells;
+    if (rt->nsblk == rt->capsblk) {
+        int nc = rt->capsblk ? rt->capsblk * 2 : 8;
+        wet_staticblk *nb = (wet_staticblk *)realloc(rt->sblk, (size_t)nc * sizeof *nb);
+        if (!nb) return NULL;
+        rt->sblk = nb;
+        rt->capsblk = nc;
+    }
+    wet_ilv *cells = (wet_ilv *)calloc((size_t)rt->nstat[t], sizeof(wet_ilv));
+    if (!cells) return NULL;
+    rt->sblk[rt->nsblk].t = t;
+    rt->sblk[rt->nsblk].key = key;
+    rt->sblk[rt->nsblk].cells = cells;
+    rt->nsblk++;
+    return cells;
 }
 
 /* ---- generic method bindings ----------------------------------------------------- */
@@ -13850,14 +13963,17 @@ static int ensure_type_init(wet_ilvm *vm, wet_rt *rt, uint32_t trow) {
     return 1;
 }
 
-static wet_ilv *static_slot(wet_ilvm *vm, wet_rt *rt, uint32_t frow) {
+static wet_ilv *static_slot_k(wet_ilvm *vm, wet_rt *rt, uint32_t frow, uint64_t key) {
     if (!frow || frow > rt->nfields || !rt->fdecl[frow]) {
         fail(vm, "field token does not resolve to a field of this assembly");
         return NULL;
     }
     if (!rt->fstatic[frow]) { fail(vm, "static access to an instance field"); return NULL; }
     if (!ensure_type_init(vm, rt, rt->fdecl[frow])) return NULL;
-    wet_ilv *st = statics_of(rt, rt->fdecl[frow]);
+    /* Only the instantiation the field has CLAIMED gets a keyed block; anything else would be a
+     * second cell for a type whose .cctor has run once. */
+    uint64_t use = (rt->finst && rt->finst[frow] == key) ? key : 0;
+    wet_ilv *st = statics_of_key(rt, rt->fdecl[frow], use);
     if (!st) { fail(vm, "the declaring type has no static field storage"); return NULL; }
     return &st[rt->fslot[frow]];
 }
@@ -16463,7 +16579,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                         f.st[f.sp++] = swv;
                         break;
                     }
-                    wet_ilv *scell = static_slot(vm, srt, srow);
+                    wet_ilv *scell = static_slot_k(vm, srt, srow, skey);
                     /* A static pre-initialised in the module's data, not by IL. */
                     if (scell && scell->kind == ILV_VOID) {
                         wet_ilv rvv;
@@ -16482,23 +16598,25 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                 }
             }
             case 0x80: {                                                       /* stsfld */
+                int stok = 1;
+                uint64_t skey = 0;
                 {
-                    int stok = 1;
-                    uint64_t skey = 0;
                     uint32_t srow = field_row_of_token(vm, rt, in.token, &stok, &skey);
                     if (!stok) { ok = 0; break; }
                     if (skey && !claim_static_inst(vm, rt, srow, skey)) { ok = 0; break; }
                     in.token = 0x04000000u | srow;
                 }
                 NEED(1);
-                wet_ilv *cell = static_slot(vm, rt, in.token & 0x00FFFFFFu);
+                wet_ilv *cell = static_slot_k(vm, rt, in.token & 0x00FFFFFFu, skey);
                 if (!cell) { ok = 0; break; }
                 *cell = copy_val(vm, rt, f.st[--f.sp]);
                 break;
             }
             case 0x7C: {                                                       /* ldflda */
-                { int fok1 = 1; uint32_t frow1 = field_row_of_token(vm, rt, in.token, &fok1, NULL);
+                uint64_t skey = 0;
+                { int fok1 = 1; uint32_t frow1 = field_row_of_token(vm, rt, in.token, &fok1, &skey);
                   if (!fok1) { ok = 0; break; }
+                  if (skey) claim_static_inst(vm, rt, frow1, skey);
                   if (frow1 != (in.token & 0x00FFFFFFu)) in.token = 0x04000000u | frow1; }
                 NEED(1);
                 int slot = field_slot(vm, rt, in.token & 0x00FFFFFFu);
@@ -16516,15 +16634,15 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                 break;
             }
             case 0x7F: {                                                       /* ldsflda */
+                int stok = 1;
+                uint64_t skey = 0;
                 {
-                    int stok = 1;
-                    uint64_t skey = 0;
                     uint32_t srow = field_row_of_token(vm, rt, in.token, &stok, &skey);
                     if (!stok) { ok = 0; break; }
                     if (skey && !claim_static_inst(vm, rt, srow, skey)) { ok = 0; break; }
                     in.token = 0x04000000u | srow;
                 }
-                wet_ilv *cell = static_slot(vm, rt, in.token & 0x00FFFFFFu);
+                wet_ilv *cell = static_slot_k(vm, rt, in.token & 0x00FFFFFFu, skey);
                 if (!cell) { ok = 0; break; }
                 f.st[f.sp++] = addr_of(cell);
                 break;
@@ -17732,6 +17850,8 @@ void wet_ilvm_free(wet_ilvm *vm) {
         free(rt->statics);
     }
     free(rt->finst);
+    for (int i = 0; i < rt->nsblk; i++) free(rt->sblk[i].cells);
+    free(rt->sblk);
     free(rt->types);
     free(rt->ext);
     free(rt->ninst);
