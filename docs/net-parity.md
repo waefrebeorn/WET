@@ -2881,3 +2881,31 @@ is followed *immediately* by the next marker, so `=== a\n=== b` has its next `\n
 *successor*: the extractor handed back the following program's output as this one's. Eight programs
 "differed" by printing another program's section, or by printing the runner's own path. A section is
 empty when the bytes right after its marker begin with `=== `.
+
+## A boxed nullable is a box of its inner value, and `is` has to know it
+
+II.9.5 says boxing a `Nullable<T>` with a value yields a box of **T**, and one without a value yields
+null. The box path said so and laid the box out correctly; two things did not agree with it:
+
+- the box's `pri` was only set when the nullable's argument happened to be a *generic parameter*
+  token, so `object o = (int?)7` produced a box with `GetType().Name == "Int32"` and `o is int` true,
+  but `o is int?` false;
+- `is` against `Nullable<T>` compared `prim_of_name("System.Nullable`1")` — a generic type has no
+  primitive — instead of asking the TypeSpec for its argument.
+
+Measured before/after on one program (`is int`, `is int?`, `GetType().Name`, value, null case,
+`double?`): `True True Int32 7 True-False True` — byte-identical to the CLR afterwards. The null
+nullable stays False, which is the correct answer and not a special case.
+
+## A string prints its characters whether or not a type row was recorded
+
+Fourteen programs refused `Console.Write of an object with no type row`. The type row exists to find
+an *override* of ToString; for a string, `String.ToString` is the string itself, so the row is never
+needed. A `params object[]` slot hands a string across without one. Printing it is not an
+approximation — reprising the row would only re-derive what is already in hand.
+
+An ARRAY is the opposite case: `Console.WriteLine(new int[3])` must print `System.Int32[]`, and the
+element kind is not enough (ILV_I4 is `int`, `bool`, `char` and every 4-byte enum alike). The array
+now carries the element's TOKEN, and `new T[n]` inside a generic type tries to substitute the
+in-flight binding for it. Where that substitution does not resolve, the refusal stands: an array of
+an unknown element type has no name to print.

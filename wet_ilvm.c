@@ -191,6 +191,8 @@ typedef struct {
     int32_t *dims;      /* rank > 1: the element count per dimension, malloc'd */
     uint8_t  img;       /* which loaded image type_row belongs to */
     uint8_t  esz;       /* array element size in CLR bytes; 0 = not known (see elem_size) */
+    int32_t  etok;      /* array element type TOKEN (0 when the element is a generic variable) */
+    uint8_t  eimg;      /* the image etok belongs to */
     int16_t  gin;       /* 0 = none; else 1 + the index of this object's instantiation */
     wet_ilv  v[1];
 } wobj;
@@ -11143,6 +11145,43 @@ static int write_object_tostring(wet_ilvm *vm, wet_rt *rt, wet_ilv v) {
             put_units(obj_of(&s));
             return 1;
         }
+        /* A STRING prints its characters whether or not anything recorded a type row for it: the
+         * row is only ever used to find an override of ToString, and String.ToString is itself.
+         * A string built by an intrinsic (or one that arrived through a `params object[]` slot)
+         * carries no row, and refusing to print it refused 14 programs that were printing a
+         * string. */
+        if (o->kind == WOBJ_STR) {
+            put_units(o);
+            return 1;
+        }
+        if (o->kind == WOBJ_ARR) {
+            /* An array prints as its TYPE: `Console.WriteLine(new int[3])` is "System.Int32[]".
+             * The element's row is all that is needed, and it is the row the array carries. */
+            char an[2 * WET_NET_NAME_MAX + 2];
+            an[0] = 0;
+            int sv8 = vm->cur;
+            int sw8 = 0;
+            if (o->etok) {
+                int ti8 = (int)o->eimg;
+                if (ti8 != sv8) { vm->img[sv8].rt = vm->rt; if (img_switch(vm, ti8)) sw8 = 1; }
+                if (!type_name_of_token(vm, (uint32_t)o->etok, an, sizeof an)) an[0] = 0;
+                if (sw8) { vm->img[ti8].rt = vm->rt; img_switch(vm, sv8); sw8 = 0; }
+            }
+            if (!an[0] && o->type_row) {
+                if (o->img != sv8) { vm->img[sv8].rt = vm->rt; if (img_switch(vm, (int)o->img)) sw8 = 1; }
+                if (!wet_netmeta_type_full_name(vm->buf, vm->len, o->type_row, an, sizeof an)) an[0] = 0;
+                if (sw8) { vm->img[o->img].rt = vm->rt; img_switch(vm, sv8); sw8 = 0; }
+            }
+            if (an[0]) {
+                char full8[2 * WET_NET_NAME_MAX + 8];
+                snprintf(full8, sizeof full8, "%s[]", an);
+                for (char *q = full8; *q; q++) put_unit((unsigned long)(unsigned char)*q);
+                return 1;
+            }
+        }
+        if (getenv("WET_TRACE"))
+            fprintf(stderr, "[write] kind=%d pri=%u row=%u n=%d img=%u\n", (int)o->kind,
+                    (unsigned)o->pri, o->type_row, o->n, (unsigned)o->img);
         fail(vm, "Console.Write of an object with no type row and no known formatting");
         return 0;
     }
@@ -16884,10 +16923,54 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                          * question is actually about. */
                         char bn[2 * WET_NET_NAME_MAX + 2];
                         if (type_name_of_token(vm, in.token, bn, sizeof bn) && bn[0]) {
+                            /* `is Nullable<T>` asks about T: a box of a nullable IS a box of its
+                             * inner value (II.9.5), so the primitive to compare is the one inside
+                             * the angle brackets, not `Nullable`1` -- which has no primitive and
+                             * answered False for every `o is int?` where the CLR answers True. */
+                            char inner9[WET_NET_NAME_MAX];
+                            inner9[0] = 0;
                             char *lt = strchr(bn, '<');
-                            if (lt) *lt = 0;
+                            if (!lt) lt = strchr(bn, '[');   /* the type-name spelling */
+                            if (lt) {
+                                char close9 = (lt[0] == '<') ? '>' : ']';
+                                char *gt = strrchr(lt, close9);
+                                size_t n9 = gt ? (size_t)(gt - lt - 1) : strlen(lt + 1);
+                                if (n9 >= sizeof inner9) n9 = sizeof inner9 - 1;
+                                memcpy(inner9, lt + 1, n9);
+                                inner9[n9] = 0;
+                                *lt = 0;
+                            }
+                            if (getenv("WET_TRACE"))
+                                fprintf(stderr, "[isinst] tok=0x%08X bn='%s' inner='%s' pri=%u\n",
+                                        (unsigned)in.token, bn, inner9, (unsigned)bo->pri);
                             if (!strcmp(bn, "System.Object")) bfit = 1;
-                            else bfit = (prim_of_name(bn) == (int)bo->pri);
+                            else if (!strcmp(bn, "System.Nullable`1")) {
+                                /* The name of a generic instantiation is the GENERIC's name; its
+                                 * argument lives in the TypeSpec blob, not in the spelling. Ask
+                                 * the same helper `box Nullable<T>` asks, so the two agree. */
+                                uint32_t it9 = 0;
+                                int8_t ii9 = 0;
+                                int nsp9 = nullable_spec(vm, in.token, &it9, &ii9);
+                                if (getenv("WET_TRACE"))
+                                    fprintf(stderr, "[isinst] nullable_spec=%d inner_tok=0x%08X\n",
+                                            nsp9, (unsigned)it9);
+                                if (nsp9 && (it9 >> 24) == 0xFFu) {
+                                    /* the inner argument IS a primitive element type (0xFF000008
+                                     * is ELEMENT_TYPE_I4), not a token naming one */
+                                    bfit = (pri_of_elem((uint8_t)(it9 & 0xFF)) == (int)bo->pri);
+                                } else if (nsp9 && it9) {
+                                    char inn2[2 * WET_NET_NAME_MAX + 2];
+                                    int sv9 = vm->cur;
+                                    int sw9 = (ii9 != sv9);
+                                    if (sw9) { vm->img[sv9].rt = vm->rt; if (!img_switch(vm, ii9)) sw9 = 0; }
+                                    if (type_name_of_token(vm, it9, inn2, sizeof inn2)) {
+                                        char *lt3 = strchr(inn2, '<');
+                                        if (lt3) *lt3 = 0;
+                                        bfit = (prim_of_name(inn2) == (int)bo->pri);
+                                    }
+                                    if (sw9) { vm->img[ii9].rt = vm->rt; img_switch(vm, sv9); }
+                                }
+                            } else bfit = (prim_of_name(bn) == (int)bo->pri);
                         }
                     } else if (!bo && as_i(&bv) == 0) {
                         /* a null reference (ldnull pushes a zero, not an ILV_REF): isinst gives
@@ -17287,8 +17370,25 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                         }
                         wobj *ib = obj_new(vm, rt, WOBJ_BOX, 0, 1, (uint8_t)inner.kind);
                         if (!ib) { fail(vm, "out of memory"); ok = 0; break; }
-                        if ((inner_tok >> 24) == 0xFFu)
+                        /* The boxed value's PRIMITIVE is what `o is int` and `o is int?` read.
+                         * Only a generic-parameter inner token was recognised here, so `int?` --
+                         * whose TypeSpec names Int32 by TypeRef/TypeDef row -- boxed with pri 0,
+                         * and `object o = (int?)0; o is int?` answered False where the CLR answers
+                         * True. A box of a nullable IS a box of its inner value: say which. */
+                        if ((inner_tok >> 24) == 0xFFu) {
                             ib->pri = (uint8_t)pri_of_elem((uint8_t)(inner_tok & 0xFF));
+                        } else if (inner_tok) {
+                            char inm[2 * WET_NET_NAME_MAX + 2];
+                            int save9 = vm->cur;
+                            int sw = (inner_img != save9);
+                            if (sw) { vm->img[save9].rt = vm->rt; if (!img_switch(vm, inner_img)) sw = 0; }
+                            if (type_name_of_token(vm, inner_tok, inm, sizeof inm)) {
+                                char *lt = strchr(inm, '<');
+                                if (lt) *lt = 0;
+                                ib->pri = (uint8_t)prim_of_name(inm);
+                            }
+                            if (sw) { vm->img[inner_img].rt = vm->rt; img_switch(vm, save9); }
+                        }
                         ib->v[0] = inner;
                         f.st[f.sp++] = ref_of(ib);
                         break;
@@ -17306,6 +17406,9 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                  * `IEnumerable<T>` died in `MoveNext` and `Sum` spun forever. */
                 wobj *b = obj_new(vm, rt, WOBJ_BOX, brow, 1, (uint8_t)v.kind);
                 if (!b) { fail(vm, "out of memory"); ok = 0; break; }
+                if (getenv("WET_TRACE"))
+                    fprintf(stderr, "[box] tok=0x%08X brow=%u kind=%d\n", (unsigned)in.token,
+                            brow, (int)v.kind);
                 if (brow) b->img = (uint8_t)bimg;
                 if (tbl != 0x02) {                  /* a CLI primitive: remember which one */
                     char nm[WET_NET_NAME_MAX];
@@ -17392,7 +17495,26 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                 uint8_t ek = elem_kind(vm, in.token);
                 uint8_t esz = elem_size(vm, in.token);
                 wobj *arr = obj_new(vm, rt, WOBJ_ARR, 0, (int32_t)len, ek);
-                if (arr) arr->esz = esz;
+                /* The element's TOKEN is the only thing that knows `int[]` from `bool[]` -- both
+                 * are ek ILV_I4 and esz 4. `Console.WriteLine(new int[3])` answers
+                 * "System.Int32[]", and without the token there is no way to say it. */
+                if (arr) {
+                    arr->esz = esz;
+                    arr->etok = (int32_t)in.token;
+                    arr->eimg = (uint8_t)vm->cur;
+                    /* `new T[n]` inside a generic type: the token names the VARIABLE, and the
+                     * variable is bound by whatever instantiation is running. Substituting here
+                     * means an object returned as `object` still knows it is an int[]. */
+                    if ((in.token >> 24) == 0x13 && vm->ntarg > 0) {
+                        uint32_t vi3 = in.token & 0x00FFFFFFu;
+                        for (int fr3 = 0; fr3 < vm->ntarg; fr3++) {
+                            if (vi3 >= (uint32_t)vm->targ[fr3].n) continue;
+                            uint32_t tk3 = vm->targ[fr3].t[vi3];
+                            uint32_t tb3 = (tk3 >> 24) & 0xFF;
+                            if (tb3 == 0x01 || tb3 == 0x02) { arr->etok = (int32_t)tk3; break; }
+                        }
+                    }
+                }
                 if (!arr) { fail(vm, "out of memory"); ok = 0; break; }
                 for (int64_t i = 0; i < len; i++) {
                     arr->v[i].kind = (ek == ILV_REF) ? ILV_REF : (wet_ilv_kind)ek;
