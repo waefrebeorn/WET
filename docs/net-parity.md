@@ -2851,3 +2851,33 @@ All seven now match the CLR byte for byte (`hosted/progs/unboxany.cs`). The eigh
 special case of its own** (boxing yields a box of `T`, or null when there is no value), and this
 runtime has no nullable branch in `box` yet. It refuses with a name instead of printing a box whose
 type row is `Nullable` and whose ToString does not exist.
+
+## A MethodDef's signature names tokens, so it must be resolved before it is compared
+
+`f (X o)` and `f (Y o)` are two virtual methods: one name, one arity, two parameter types that are
+TypeDefs **of the program's own image**. The parser leaves those as `class type#2` / `class type#3`
+on purpose (turning a row into a name needs the emitting image's tables), while the call site --
+resolved from a MemberRef in the same image -- spells `class MonoVirtuals.Y`.
+
+Dispatch compared the two strings raw. No candidate could ever match: `same=0` for every row of C, B
+and A. It then fell through to name+arity and took the first body it met, so `c.f(y)` on a `C`
+printed **"In A for Y"** where the CLR prints "In C for Y" -- a silent wrong value, twice.
+
+Resolving the def side with `sig_type_name` before comparing fixes every overload whose parameters
+are local types. Measured on `test-780` (override + overload + indexer, four calls through two
+static types): byte-identical to the CLR afterwards. `hosted/progs/overloads.cs` is the fixture:
+`C(Y) A(Y) / C(X) A(X) / 200 200 / 100 100 / A(Y) A(X) 200 100`.
+
+Corpus after both fixes (545 programs): same **257 → 259**, differ 46 → 46, refused 244 → 240.
+Three differs disappeared (`test-780` real, `gtest-590`/`gtest-599` were timeouts that now finish)
+and three appeared, all honestly: two programs now run far enough to loop forever (`gtest-636` gets
+as far as printing "YY" and never returns), and one now reaches Console's own initialiser and refuses
+`GetStdHandle` instead of dying earlier.
+
+## A section ends where the next one starts
+
+The gate split a batch by finding `\n=== ` after the program's marker. A program that prints nothing
+is followed *immediately* by the next marker, so `=== a\n=== b` has its next `\n=== ` at b's
+*successor*: the extractor handed back the following program's output as this one's. Eight programs
+"differed" by printing another program's section, or by printing the runner's own path. A section is
+empty when the bytes right after its marker begin with `=== `.

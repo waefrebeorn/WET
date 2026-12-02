@@ -12786,7 +12786,13 @@ static void sig_type_name(wet_ilvm *vm, int img, const char *in, char *out, size
     wet_rt *srt = vm->rt;
     if (img != save) {
         vm->img[save].rt = vm->rt;
-        if (!img_switch(vm, img)) { snprintf(out, cap, "%s", in); return; }
+        if (!img_switch(vm, img)) {
+            if (getenv("WET_TRACE"))
+                fprintf(stderr, "[sig] cannot switch to img=%d for '%s' (cur=%d nimg=%d)\n", img,
+                        in, save, (int)vm->nimg);
+            snprintf(out, cap, "%s", in);
+            return;
+        }
     }
     char nm[WET_NET_NAME_MAX * 2];
     nm[0] = 0;
@@ -12812,7 +12818,14 @@ static void sig_type_name(wet_ilvm *vm, int img, const char *in, char *out, size
         img_switch(vm, save);
         vm->rt = srt;
     }
-    if (!ok) { snprintf(out, cap, "%s", in); return; }
+    if (!ok) {
+        if (getenv("WET_TRACE"))
+            fprintf(stderr, "[sig] unresolved '%s' table=0x%02X row=%u img=%d cur=%d nrows=%u\n", in,
+                    (unsigned)(table >> 24), (unsigned)row, img, (int)vm->cur,
+                    (unsigned)0);
+        snprintf(out, cap, "%s", in);
+        return;
+    }
     const char *kind = strncmp(in, "valuetype", 9) ? "class" : "valuetype";
     snprintf(out, cap, "%s %s", kind, nm);
 }
@@ -13425,6 +13438,25 @@ static int dispatch_once(wet_ilvm *vm, wet_rt *rt, const call_t *c, uint32_t rty
             wet_sig_method sg;
             if (!wet_netmeta_blob(vm->buf, vm->len, ms[k].sig_idx, &blob, &blen) ||
                 !wet_sig_parse_method(blob, blen, &sg)) continue;
+            /* A MethodDef's parameter types are TOKENS: `sig_type_name` on the parse would need
+             * the emitting image's row tables, so the parse leaves them spelling `class type#2`
+             * and the call site -- resolved from a MemberRef in the program's own image -- spells
+             * `class MonoVirtuals.Y`. Comparing the two without resolving the def side is why
+             * `f (X o)` won every overload race against `f (Y o)`: no candidate could ever match,
+             * so dispatch fell through to name+arity and took the first body it saw. Resolve here,
+             * with the image the method's own row came from, before any comparison. */
+            {
+                char rz[WET_NET_NAME_MAX * 2];
+                sig_type_name(vm, vm->cur, sg.ret, rz, sizeof rz);
+                snprintf(sg.ret, sizeof sg.ret, "%s", rz);
+                uint32_t nq = sg.nparams < 8 ? sg.nparams : 8;
+                for (uint32_t q = 0; q < nq; q++) {
+                    sig_type_name(vm, vm->cur, sg.params[q], rz, sizeof rz);
+                    memcpy(sg.params[q], rz, sizeof rz < sizeof sg.params[q] ? sizeof rz
+                                                                          : sizeof sg.params[q]);
+                    sg.params[q][sizeof sg.params[q] - 1] = 0;
+                }
+            }
             /* A body that RETURNS A VALUE TYPE cannot be the body of a call that declares a
              * reference result. `List<T>` has a public `GetEnumerator()` returning the ENUMERATOR
              * STRUCT; `IEnumerable<T>` is served by an explicit implementation that returns the
@@ -13452,7 +13484,15 @@ static int dispatch_once(wet_ilvm *vm, wet_rt *rt, const call_t *c, uint32_t rty
              * signature spells the type argument (int32) where the MethodDef spells the
              * generic parameter (!0), so the same name and arity is accepted as a second
              * pass -- recorded here because it is a real relaxation, not a formality. */
-            if (!sig_same(&sg, &c->sig)) {
+            int same9 = sig_same(&sg, &c->sig);
+            if (trace) fprintf(stderr, "[dispatch]   row=%u same=%d fallback=%d\n", ms[k].row, same9,
+                               fallback);
+            if (!same9) {
+                if (trace && sg.nparams == c->sig.nparams && sg.nparams <= 2) {
+                    for (uint32_t q = 0; q < sg.nparams; q++)
+                        fprintf(stderr, "[dispatch]   row=%u p%u def='%s' call='%s'\n", ms[k].row, q,
+                                sg.params[q], c->sig.params[q]);
+                }
                 if (!fallback || sg.nparams != c->sig.nparams) continue;
                 if (!sig_generic_ok(&sg, &c->sig)) continue;
             }

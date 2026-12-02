@@ -452,9 +452,18 @@ static int gate_programs(int keep) {
         char *p = batch ? strstr(batch, mark) : NULL;
         if (p) {
             p += strlen(mark);
+            if (*p == '\r') p++;
             if (*p == '\n') p++;
-            char *end = strstr(p, "\n=== ");
-            size_t len = end ? (size_t)(end - p) : strlen(p);
+            /* A program that printed NOTHING is followed immediately by the next marker, so the
+             * bytes are "=== a\n=== b\n". Looking only for "\n=== " then skips past b's own marker
+             * and hands back the NEXT program's output as if it were this one's -- which is how
+             * eight programs "differed" by printing another program's section, or by printing the
+             * runner's own path. A section ends where the next one starts, full stop. */
+            size_t len = 0;
+            if (strncmp(p, "=== ", 4)) {
+                char *end = strstr(p, "\n=== ");
+                len = end ? (size_t)(end - p) : strlen(p);
+            }
             ours = (char *)malloc(len + 1);
             if (ours) { memcpy(ours, p, len); ours[len] = 0; }
         }
