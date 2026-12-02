@@ -3117,3 +3117,25 @@ guessed at.
 `hosted/progs/reflectionmethod.cs` holds GetMethod by name, parameters and their names and
 positions, binding flags for a static non-public method, a missing method as null, and two
 parameters joined in order.
+
+## The zero-valued literal a flags enum answers is decided by the framework's own sort
+
+Measured on the desktop CLR, and none of it is guessable from the declaration:
+
+- `MethodAttributes` declares TWO zero-valued literals (`PrivateScope = 0`, `ReuseSlot = 0`). The
+  framework's flags walk breaks only at the LOWEST one, so the second is taken by every value:
+  `MethodAttributes.Public` answers "PrivateScope, Public", and `(MethodAttributes)0x86` answers
+  "PrivateScope, Public, HideBySig".
+- `(MethodAttributes)0` answers "ReuseSlot", not "PrivateScope" -- the answer is whichever zero the
+  sort puts first, and its comparison is not stable. This runtime sorts by value with `>=`, which
+  reproduces the pair in reverse declaration order.
+- A user enum with ONE zero name shows none of this: `(H)6` is "AB" for `{ Zero, A, B, C, AB = 6,
+  Big }`. The same enum's `AB` still wins over `A|B` because the walk takes the largest literal
+  that fits, so no exact-match shortcut is needed -- and none is taken, which is what makes
+  "PrivateScope, Public" reachable at all.
+- `ToString("X")` is the value in the UNDERLYING type's width: `(G)6` answers "00000006", and a
+  negative int32 enum answers eight hex digits, not sixteen.
+
+`hosted/progs/enumflags.cs` holds all of it, plus D and F on the same value. `test-769` -- two
+`MethodAttributes` lines from the Mono corpus -- is now byte-identical, which is the evidence that
+the two-zero rule is the framework's and not an artifact of one enum.

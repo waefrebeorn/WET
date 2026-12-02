@@ -10036,6 +10036,8 @@ typedef struct {
     int64_t val;
 } enum_lit;
 
+/* Defined far below with the array element-kind helper; the "X" format needs it here. */
+static uint8_t enum_underlying_kind(wet_ilvm *vm, uint32_t trow);
 #define WET_ENUM_MAXLITS 128
 
 /* An enum's literal names and values, from metadata: the FieldDef rows of the type whose
@@ -10133,7 +10135,18 @@ static int enum_tostring(wet_ilvm *vm, wet_rt *rt, uint32_t trow, int64_t val, c
         snprintf(buf, sizeof buf, "%lld", (long long)val);
         bl = (int)strlen(buf);
     } else if (f == 'x') {
-        snprintf(buf, sizeof buf, "%llX", (unsigned long long)val);
+        /* "X" is the value in the UNDERLYING type's width, zero-padded: an int32 enum of 6 prints
+         * "00000006", and a negative one prints eight hex digits, not sixteen. */
+        int digits = 8;
+        uint8_t ek = enum_underlying_kind(vm, trow);
+        if (ek == 0x04u || ek == 0x05u) digits = 2;
+        else if (ek == 0x07u || ek == 0x08u) digits = 4;
+        else if (ek == 0x0Au || ek == 0x0Du) digits = 16;
+        unsigned long long uv = (unsigned long long)val;
+        if (digits == 2) uv &= 0xFFull;
+        else if (digits == 4) uv &= 0xFFFFull;
+        else if (digits == 8) uv &= 0xFFFFFFFFull;
+        snprintf(buf, sizeof buf, "%0*llX", digits, uv);
         bl = (int)strlen(buf);
     } else {
         enum_lit lits[WET_ENUM_MAXLITS];
@@ -10163,17 +10176,10 @@ static int enum_tostring(wet_ilvm *vm, wet_rt *rt, uint32_t trow, int64_t val, c
                     bl = (int)strlen(buf);
                 }
             } else {
-                /* An exact match wins before any decomposition: `All = Read|Write|Exec` is a
-                 * literal of its own, and the framework answers "All", not "Read, Write, Exec". */
-                int exact = 0;
-                for (int i = 0; i < nl; i++)
-                    if (lits[i].val == val) {
-                        snprintf(buf, sizeof buf, "%s", lits[i].name);
-                        bl = (int)strlen(buf);
-                        exact = 1;
-                        break;
-                    }
-                if (exact) goto have_name;
+                /* NO exact-match shortcut here: a literal of its own (`All = 7`, `AB = 3`) still
+                 * wins, because the walk takes the LARGEST literal that fits -- but only after a
+                 * zero-valued member has had its chance, which is what the framework does. Asking
+                 * for MethodAttributes.Public alone answers "PrivateScope, Public". */
                 uint64_t left = (uint64_t)val;
                 /* EVERY literal is a candidate, not only the single-bit ones, and the walk is from
                  * the largest value down so a composite name wins over its parts: MethodAttributes
@@ -10184,15 +10190,25 @@ static int enum_tostring(wet_ilvm *vm, wet_rt *rt, uint32_t trow, int64_t val, c
                 for (int i = 0; i < nl; i++) ord[i] = i;
                 for (int i = 1; i < nl; i++) {          /* insertion sort by value, ascending */
                     int k = ord[i], j = i - 1;
-                    while (j >= 0 && lits[ord[j]].val > lits[k].val) { ord[j + 1] = ord[j]; j--; }
+                    /* `>=` deliberately: two literals with the SAME value come out in REVERSE
+                     * declaration order, which is where the framework's unstable sort puts the
+                     * zero pair of MethodAttributes (ReuseSlot, PrivateScope) -- measured, because
+                     * it decides whether value 0 answers "ReuseSlot" and whether the flags walk
+                     * takes "PrivateScope". */
+                    while (j >= 0 && lits[ord[j]].val >= lits[k].val) { ord[j + 1] = ord[j]; j--; }
                     ord[j + 1] = k;
                 }
                 int take[WET_ENUM_MAXLITS];
                 memset(take, 0, sizeof take);
-                for (int k = nl - 1; k >= 0 && left; k--) {
+                /* The framework's loop breaks only at the LOWEST zero-valued member, so a SECOND
+                 * zero name is taken by every value: MethodAttributes declares both
+                 * PrivateScope = 0 and ReuseSlot = 0, which is why the framework prints
+                 * "PrivateScope, Public" for Public and user enums with one zero name do not.
+                 * Measured with a probe, not inferred. */
+                for (int k = nl - 1; k >= 0; k--) {
                     int i = ord[k];
                     uint64_t lv = (uint64_t)lits[i].val;
-                    if (!lv) continue;
+                    if (!lv && k == 0) break;
                     if ((left & lv) == lv) { take[i] = 1; left &= ~lv; }
                 }
                 for (int k = 0; k < nl; k++) {
@@ -10215,15 +10231,20 @@ static int enum_tostring(wet_ilvm *vm, wet_rt *rt, uint32_t trow, int64_t val, c
                     }
                     bl += w;
                 }
+                if (val == 0 && nl) {
+                    /* The framework's own sort decides which zero-valued name a 0 answers, and it
+                     * puts the LAST-declared one first: MethodAttributes(0) is "ReuseSlot", not
+                     * "PrivateScope". ord[0] is that literal. */
+                    snprintf(buf, sizeof buf, "%s", lits[ord[0]].name);
+                    bl = (int)strlen(buf);
+                }
                 if (!bl) {                              /* value 0 with no zero-named literal */
+                    /* With MORE THAN ONE zero-valued name the framework answers the last one
+                     * (MethodAttributes(0) prints "ReuseSlot", not "PrivateScope"). */
                     int found = 0;
                     for (int i = 0; i < nl; i++)
-                        if (lits[i].val == 0) {
-                            snprintf(buf, sizeof buf, "%s", lits[i].name);
-                            bl = (int)strlen(buf);
-                            found = 1;
-                            break;
-                        }
+                        if (lits[i].val == 0) { snprintf(buf, sizeof buf, "%s", lits[i].name); found = 1; }
+                    bl = (int)strlen(buf);
                     if (!found) { snprintf(buf, sizeof buf, "0"); bl = 1; }
                 }
             }
