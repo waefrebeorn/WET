@@ -2081,3 +2081,39 @@ how the CLR spells PositiveInfinity: one character U+221E, not the word) compare
 
 Measured: corpus **40 programs: 39 same, 0 differ, 0 refused, 1 excluded**; probes **98/98**; all
 nine unit suites 0 failed.
+
+## A formatted number is a digit string, not a value: fifteen digits, then rounding
+
+Every divergence in this slice came from one question -- **which digits are being rounded?** -- and
+the answer is not the binary value:
+
+- **F, E, N and P are built from the 15-digit spelling** (`DoubleToNumber(value, 15)`; seven digits
+  for a Single), and only then rounded, half away from zero. `(1.005).ToString("F2")` is `1.01`
+  because the fifteen-digit spelling IS `1.005`, even though the double is `1.00499999999999989`
+  and rounding it at the third digit gives `1.00`. `2.675` -> `2.68`, `0.125` -> `0.13` and
+  `(1.0/3).ToString("F20")` -> `0.33333333333333300000` (fifteen digits, then zeros) are the same
+  fact seen four ways.
+- **G is built at the FULL width and rounded once.** `(1.0/7).ToString("G16")` is
+  `0.1428571428571429` -- the 17-digit `0.14285714285714285` rounded at the sixteenth place -- and
+  not the `...428` a sixteen-digit conversion produces. `G0` is not a precision of zero either: it
+  asks for the default, which printed `1E+03` when it was read as one digit.
+- **`E` writes a three-digit signed exponent, and the letter takes the specifier's case**: `E3` is
+  `1.000E-007` and `e3` is `1.000e-007`; `E0` has no decimal point at all.
+- **`P` scales the DIGITS, not the value.** .NET adds two to the decimal scale and formats as F,
+  which is why `double.MaxValue.ToString("P2")` prints all three hundred and twelve digits with
+  separators and a percent sign. Multiplying the double by 100 first overflowed to infinity and
+  left the buffer holding garbage -- and the second half of that bug was a 512-byte buffer that
+  could not hold the answer.
+- **`X` is a bit pattern at the value's own width and never signed**: `(-1L).ToString("X")` is
+  `FFFFFFFFFFFFFFFF`, `(-1).ToString("X")` is `FFFFFFFF`.
+- **Decimal rounds half away from zero** on the same principle (`0.125m` -> `0.13`, `1.005m` ->
+  `1.01`, where banker's rounding gave `0.12` and `1.00`), and its precision is EVERY digit of the
+  specifier: `"F10"` was being read as `"F1"`, so `(1m/3m).ToString("F10")` printed `0.3` instead
+  of `0.3333333333`. Decimal's `P` had no implementation at all.
+
+Two smaller ones fell out of the same work: `dbl_digits` fed printf a NEGATIVE ZERO (which is not
+less than zero, so the sign walked straight into the digit string and `(-0.0).ToString("F2")`
+printed `-..0`), and the grouped-number buffers were 256 bytes.
+
+Measured: corpus **41 programs: 40 same, 0 differ, 0 refused, 1 excluded**; probes **98/98**; all
+nine unit suites 0 failed.

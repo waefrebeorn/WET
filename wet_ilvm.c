@@ -3296,10 +3296,28 @@ static int i_dec_tostring(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *
         if (fs && fs->n > 0) {
             spec = (char)fs->v[0].i;
             if (spec >= 'a' && spec <= 'z') spec = (char)(spec - 'a' + 'A');
-            if (fs->n > 1) prec = (int)fs->v[1].i - '0';
+            /* Every digit of the precision, not just the first: "F10" was read as "F1" and
+             * (1m/3m).ToString("F10") printed "0.3". */
+            if (fs->n > 1) {
+                prec = 0;
+                for (int k = 1; k < fs->n && k < 3; k++) {
+                    int c = (int)fs->v[k].i - '0';
+                    if (c < 0 || c > 9) break;
+                    prec = prec * 10 + c;
+                }
+                if (prec > 99) prec = 99;
+            }
         }
     }
-    if (spec == 'C') {
+    int pct = 0;
+    if (spec == 'P') {
+        /* P scales the VALUE by a hundred and appends the percent symbol; it is F/N-shaped
+         * underneath, so the multiplication happens on the coefficient before any rounding. */
+        if (prec < 0) prec = 2;
+        spec = 'N';
+        pct = 1;
+        x.mag *= 100;
+    } else if (spec == 'C') {
         if (prec < 0) prec = vm->cul.curdigits >= 0 ? vm->cul.curdigits : 2;
         spec = 'N';
         if (prec > 2) spec = 'N';
@@ -3314,7 +3332,10 @@ static int i_dec_tostring(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *
         unsigned __int128 q = x.mag / p, r2 = x.mag % p;
         if (r2) {
             unsigned __int128 half = p / 2;
-            if (r2 > half || (r2 == half && (q & 1))) q++;
+            /* Decimal.ToString rounds HALF AWAY FROM ZERO, not half to even: measured,
+             * `(0.125m).ToString("F2")` is "0.13" and `(1.005m).ToString("F2")` is "1.01", while
+             * the banker's rounding that was here gave "0.12" and "1.00". */
+            if (r2 >= half) q++;
         }
         x.mag = q;
         x.scale = prec;
@@ -3360,6 +3381,7 @@ static int i_dec_tostring(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *
             for (int k = nd - intlen2 - 1; k >= 0; k--) body[o++] = digits[k];
         }
     }
+    if (pct) body[o++] = '%';
     body[o] = 0;
     if (spec == 'N' && n >= 2 && is_str(&a[1])) {
         wobj *fs = obj_of(&a[1]);
@@ -5021,7 +5043,9 @@ static int fmt_culture(wet_ilvm *vm, wet_rt *rt, char deco, const char *num, int
     int il = dot < 0 ? nl : dot;
     const char *fr = dot < 0 ? "" : num + dot + 1;
 
-    char grouped[256];
+    /* Wide enough for the widest number .NET prints: double.MaxValue under "P2" is 312 digits
+     * plus a separator every three of them. */
+    char grouped[1024];
     const int *gs = deco == 'C' ? c->curgroups : c->groups;
     int gn = deco == 'C' ? c->ncurgroups : c->ngroups;
     const char *sep = deco == 'C' ? c->curgrp : c->grp;
@@ -5029,7 +5053,7 @@ static int fmt_culture(wet_ilvm *vm, wet_rt *rt, char deco, const char *num, int
         fail(vm, "a formatted number longer than this runtime's buffer");
         return 0;
     }
-    char number[512];
+    char number[1024];
     /* A precision of 0 leaves no decimal separator at all -- "N0" of 1234.5 is "1,235", not
      * "1,235.". */
     {
@@ -5066,9 +5090,21 @@ static int fmt_culture(wet_ilvm *vm, wet_rt *rt, char deco, const char *num, int
 }
 
 /* The decimal digits of |d| to 30 significant digits, and its decimal exponent. */
-static void dbl_digits(double d, char *dig, int *nd, int *e10) {
+/* The digits a width KEEPS: .NET's Formatter builds its digit string with
+ * DoubleToNumber(value, 15) and SingleToNumber(value, 7) -- fifteen (or seven) significant
+ * digits, rounded -- and only THEN applies F/E/G rounding. Reading the binary value's own
+ * expansion instead made `(1.005).ToString("F2")` "1.00": the double IS 1.00499999999999989,
+ * so rounding it at the third digit goes down, while .NET rounds the 15-digit spelling
+ * "1.00500000000000" and gets "1.01". 2.675 -> "2.68" and (1.0/3).ToString("F20") ->
+ * "0.33333333333333300000" are the same fact. */
+static void dbl_digits(double d, int sig, char *dig, int *nd, int *e10) {
     char t[64];
-    snprintf(t, sizeof t, "%.29e", d < 0 ? -d : d);
+    /* fabs, not `d < 0 ? -d : d`: NEGATIVE ZERO is not less than zero, so the ternary handed the
+     * sign straight to printf and the digit string became "-000...", which is where "-..0" came
+     * from for `(-0.0).ToString("F2")`. */
+    double ad = (d < 0) ? -d : d;
+    if (ad == 0) ad = 0;                      /* negative zero is not less than zero */
+    snprintf(t, sizeof t, "%.*e", sig - 1, ad);
     int k = 0;
     dig[k++] = t[0];
     for (int i = 2; t[i] && t[i] != 'e' && k < 48; i++) dig[k++] = t[i];
@@ -5160,13 +5196,16 @@ static int num_format(wet_ilvm *vm, wet_rt *rt, const wet_ilv *vin, const char *
         if (prec > 99) prec = 99;
     }
     char L = (letter >= 'a' && letter <= 'z') ? (char)(letter - 32) : letter;
-    char buf[512];
+    /* 512 was not enough for the widest thing .NET will print: `double.MaxValue.ToString("P2")`
+     * is three hundred and twelve digits with group separators between them and a percent sign. */
+    char buf[1024];
     int bl = 0;
     /* N, P and C are the culture's formats. The host supplies the culture from the OS locale --
      * the same calls the CLR reads -- so these are answered from the same source rather than
      * guessed. With no culture at all they still refuse: an invariant answer would be right for
      * an invariant process and wrong for the en-US one the differential gate compares against. */
     char deco = 0;
+    int pct = 0;
     if (L == 'N' || L == 'P' || L == 'C') {
         if (!vm->cul.got) wet_culture_from_host(&vm->cul);
         if (!vm->cul.got) {
@@ -5175,9 +5214,11 @@ static int num_format(wet_ilvm *vm, wet_rt *rt, const wet_ilv *vin, const char *
         }
         deco = L;
         if (L == 'P') {
-            double x = isdbl ? as_d(&v) : (double)as_i(&v);
-            v.kind = ILV_R8;
-            v.d = x * 100.0;                    /* P scales BEFORE it rounds: 0.257 -> 25.70% */
+            /* P scales the DIGITS, not the value. .NET's FormatPercent adds two to the decimal
+             * scale and formats as F, which is why 0.257 prints "25.70%" and why
+             * double.MaxValue still prints all three hundred digits: multiplying the double by
+             * 100 overflows to infinity and left the buffer holding an "i.f0". */
+            pct = 1;
             isint = 0;
             isdbl = 1;
         }
@@ -5191,8 +5232,12 @@ static int num_format(wet_ilvm *vm, wet_rt *rt, const wet_ilv *vin, const char *
             return 0;
         }
         int64_t x = as_i(&v);
-        int neg = (x < 0);
-        uint64_t mag = neg ? (uint64_t)(-(x + 1)) + 1 : (uint64_t)x;
+        /* X is a BIT pattern: (-1L).ToString("X") is "FFFFFFFFFFFFFFFF" and (-1).ToString("X")
+         * is "FFFFFFFF", so a 64-bit value is read unsigned at its own width and never signed. */
+        int is64 = (v.kind == ILV_I8);
+        int neg = (L == 'D') && (x < 0);
+        uint64_t mag = (L == 'X') ? (is64 ? (uint64_t)x : (uint64_t)(x & 0xFFFFFFFF))
+                                  : (neg ? (uint64_t)(-(x + 1)) + 1 : (uint64_t)x);
         if (L == 'D') {
             char d[32];
             int dl = 0;
@@ -5227,7 +5272,15 @@ static int num_format(wet_ilvm *vm, wet_rt *rt, const wet_ilv *vin, const char *
     int neg = (d < 0);
     char dig[64];
     int nd = 0, e10 = 0;
-    dbl_digits(d, dig, &nd, &e10);
+    /* G asks for as many digits as it will print, up to 17 (or 9 for a Single); every other
+     * format is built from the 15 (or 7) digits .NET's own conversion keeps. */
+    /* G builds its digits at the FULL width (17 for a double, 9 for a Single) and then rounds to
+     * the requested precision -- measured: `(1.0/7).ToString("G16")` is "0.1428571428571429",
+     * which is the 17-digit "0.14285714285714285" rounded once at the sixteenth place, and not
+     * the sixteen-digit rounding "...428" that a 16-digit conversion produces. */
+    int gsig = (L == 'G') ? (flt ? 9 : 17) : (flt ? 7 : 15);
+    dbl_digits(d, gsig, dig, &nd, &e10);
+    if (pct) e10 += 2;
     if (L == 'F') {
         int p = prec < 0 ? 2 : prec;
         int sig = e10 + p + 1;                      /* keep every digit down to 10^-p */
@@ -5264,14 +5317,19 @@ static int num_format(wet_ilvm *vm, wet_rt *rt, const wet_ilv *vin, const char *
             for (int k = 1; k <= p; k++) buf[bl++] = (k < nd) ? dig[k] : '0';
         }
         int ex = e10;
-        bl += snprintf(buf + bl, sizeof buf - (size_t)bl, "E%c%03d", ex < 0 ? '-' : '+',
+        /* The exponent letter follows the SPECIFIER's case: "E3" gives "1.000E-007" and "e3"
+         * gives "1.000e-007", measured -- the letter is not a constant. */
+        bl += snprintf(buf + bl, sizeof buf - (size_t)bl, "%c%c%03d",
+                       (spec[0] >= 'a' && spec[0] <= 'z') ? 'e' : 'E', ex < 0 ? '-' : '+',
                        ex < 0 ? -ex : ex);
         buf[bl] = 0;
         goto sign;
     }
     if (L == 'G') {
-        int p = prec < 0 ? 15 : prec;
-        if (p < 1) p = 1;
+        /* "G0" is not a precision of zero: it asks for the DEFAULT, which is 15 significant
+         * digits for a double and 7 for a Single. Reading it as 1 printed "1E+03" for 1234.5678. */
+        int p = prec < 0 ? (flt ? 7 : 15) : prec;
+        if (p < 1) p = flt ? 7 : 15;
         round_sig(dig, &nd, &e10, p);
         if (e10 < -4 || e10 >= p) {
             int last = nd - 1;
@@ -5282,7 +5340,8 @@ static int num_format(wet_ilvm *vm, wet_rt *rt, const wet_ilv *vin, const char *
                 for (int k = 1; k <= last; k++) buf[bl++] = dig[k];
             }
             int ex = e10;
-            bl += snprintf(buf + bl, sizeof buf - (size_t)bl, "E%c%02d", ex < 0 ? '-' : '+',
+            bl += snprintf(buf + bl, sizeof buf - (size_t)bl, "%c%c%02d",
+                           (spec[0] >= 'a' && spec[0] <= 'z') ? 'e' : 'E', ex < 0 ? '-' : '+',
                            ex < 0 ? -ex : ex);
             buf[bl] = 0;
         } else {
