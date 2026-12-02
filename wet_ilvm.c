@@ -15,6 +15,7 @@
 
 #include <stdio.h>
 #include <stdlib.h>
+#include <time.h>
 #include <string.h>
 
 #define STACKMAX 64
@@ -721,6 +722,8 @@ static int num_tostring_fmt_impl(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, we
 static int i_str_format(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out);
 static int i_sb_append(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out);
 static int i_timespan_tostring(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out);
+static int provider_is_invariant(wet_ilvm *vm, const wet_ilv *p);
+static void culture_invariant(wet_culture *c);
 static int i_timespan_tostring_c(wet_ilvm *vm, wet_rt *rt, wet_ilv recv, const char *fmt,
                                  wet_ilv *out);
 static int i_num_tostring_fmt(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out);
@@ -4605,56 +4608,158 @@ static void dt_split(uint64_t dateData, int *y, int *mo, int *d, int *h, int *mi
     *dow = (int)((days + 1) % 7);                    /* 0001-01-01 was a Monday, and CLR Monday=1 */
 }
 
-static const char *DT_DOW[7] = { "Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday" };
-static const char *DT_MON[13] = { "", "January", "February", "March", "April", "May", "June", "July",
-                                  "August", "September", "October", "November", "December" };
+/* This machine's UTC offset, in minutes, for an instant -- read from the CRT's own view of the
+ * local zone so a daylight-saving boundary is the host's answer and not a remembered number. A
+ * DateTime already marked Utc has none. */
+static int dt_offset_min(int64_t ticks, int kind) {
+    if (kind == 1) return 0;
+    time_t t = (time_t)((ticks - 621355968000000000LL) / 10000000LL);
+    struct tm g;
+    struct tm *gp = gmtime(&t);
+    if (!gp) return 0;
+    g = *gp;
+    g.tm_isdst = -1;
+    time_t lt = mktime(&g);
+    if (lt == (time_t)-1) return 0;
+    /* mktime reads the UTC fields as LOCAL time, so for a zone five hours behind UTC it returns
+     * t + 5h and the offset the caller wants is the NEGATIVE of that difference. */
+    return (int)((double)(t - lt) / 60.0);
+}
 
-/* The custom format, which is what a program with a fixed string actually asks for: the standard
- * one-letter forms that this runtime answers are "s" (sortable) and "o" (round-trip); anything
- * else that is a single letter and unknown refuses, because guessing the culture's pattern is not
- * the same as reading it. */
+/* The standard one-letter formats ARE the culture's patterns, so they are read from the culture --
+ * the same place the number separators come from -- instead of being remembered per letter. The
+ * five that are culture-INVARIANT ("s", "u", "o", "R") are constants by specification. */
+static const char *dt_std_pattern(wet_ilvm *vm, char c, char *tmp, size_t cap) {
+    wet_culture *k = &vm->cul;
+    if (!k->got) wet_culture_from_host(k);
+    switch (c) {
+    case 'd': return k->dshort;
+    case 'D': return k->dlong;
+    case 't': return k->tshort;
+    case 'T': return k->tlong;
+    case 'f': snprintf(tmp, cap, "%s %s", k->dlong, k->tshort); return tmp;
+    case 'F': snprintf(tmp, cap, "%s %s", k->dlong, k->tlong); return tmp;
+    case 'g': snprintf(tmp, cap, "%s %s", k->dshort, k->tshort); return tmp;
+    case 'G': snprintf(tmp, cap, "%s %s", k->dshort, k->tlong); return tmp;
+    case 'M': case 'm': return k->monthday;
+    case 'Y': case 'y': return k->yearmonth;
+    case 's': return "yyyy'-'MM'-'dd'T'HH':'mm':'ss";
+    case 'u': return "yyyy'-'MM'-'dd HH':'mm':'ss'Z'";
+    case 'R': case 'r': return "ddd, dd MMM yyyy HH':'mm':'ss 'GMT'";
+    case 'o': case 'O': return "yyyy'-'MM'-'dd'T'HH':'mm':'ss'.'fffffffK";
+    default: return NULL;
+    }
+}
+
+/* A DateTime VALUE, made the way the runtime makes one: a System.DateTime row, one field, the
+ * dateData with its kind bits. Used by the conversions, which return a value and cannot borrow the
+ * caller's. */
+static int dt_make(wet_ilvm *vm, wet_rt *rt, uint64_t dateData, wet_ilv *out) {
+    uint32_t row = 0;
+    int img = vm->cur;
+    if (!type_row_by_fullname(vm, "System.DateTime", &row, &img)) {
+        fail(vm, "DateTime: this image has no System.DateTime to name");
+        return 0;
+    }
+    wet_rt *r2 = rt;
+    if (img != vm->cur) {
+        wet_rt *rr = rt_for(vm, img);
+        if (rr) r2 = rr;
+    }
+    wobj *o = obj_new(vm, r2, WOBJ_VAL, row, 1, 0);
+    if (!o) { fail(vm, "out of memory"); return 0; }
+    o->img = (uint8_t)img;
+    o->n = 1;
+    o->v[0].kind = ILV_I8;
+    o->v[0].i = (int64_t)dateData;
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_REF;
+    out->i = (int64_t)(intptr_t)o;
+    return 1;
+}
+
+/* ToUniversalTime and ToLocalTime are the host's zone, so they are answered here rather than by
+ * mscorlib's cached TimeZoneInfo -- whose first act is ReliableEnter, an InternalCall this runtime
+ * has no reason to grow. A value already in the target kind is returned unchanged, which is what
+ * makes ToUniversalTime idempotent. */
+static int i_datetime_touniversaltime(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)n;
+    uint64_t dd;
+    if (!dt_read(vm, a[0], &dd)) { fail(vm, "DateTime.ToUniversalTime on a non-DateTime"); return 0; }
+    int kind = (int)((dd >> 62) & 3);
+    int64_t ticks = (int64_t)(dd & 0x3FFFFFFFFFFFFFFFULL);
+    if (kind != 1) ticks -= (int64_t)dt_offset_min(ticks, kind) * 600000000LL;
+    return dt_make(vm, rt, (uint64_t)ticks | (1ULL << 62), out);
+}
+
+static int i_datetime_tolocaltime(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)n;
+    uint64_t dd;
+    if (!dt_read(vm, a[0], &dd)) { fail(vm, "DateTime.ToLocalTime on a non-DateTime"); return 0; }
+    int kind = (int)((dd >> 62) & 3);
+    int64_t ticks = (int64_t)(dd & 0x3FFFFFFFFFFFFFFFULL);
+    if (kind == 1) ticks += (int64_t)dt_offset_min(ticks, 1) * 600000000LL;
+    return dt_make(vm, rt, (uint64_t)ticks | (2ULL << 62), out);
+}
+
+/* The custom format, which is what a program with a fixed string actually asks for. Every letter is
+ * the culture's answer where the culture has one (month and day names, the date and time
+ * separators) and the value's answer where it does not. */
 static int i_datetime_tostring(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     uint64_t dd;
     if (n < 1 || !dt_read(vm, a[0], &dd)) {
         fail(vm, "DateTime.ToString on something that is not a DateTime");
         return 0;
     }
-    const char *fmt = NULL;
-    char spec[128], buf[256];
+    /* A provider picks the culture -- the same decision as in String.Format, and the one place a
+     * DateTime's standard letters can come from somewhere other than the host. */
+    wet_culture saved_cul = vm->cul;
+    int inv = (n >= 3) && provider_is_invariant(vm, &a[2]);
+    if (inv) culture_invariant(&vm->cul);
+    wet_culture *k = &vm->cul;
+    if (!k->got) wet_culture_from_host(k);
+    int kind = (int)((dd >> 62) & 3);
+    int64_t ticks = (int64_t)(dd & 0x3FFFFFFFFFFFFFFFULL);
+    char spec[128], buf[512], ptmp[160];
     int bl = 0;
+    const char *fmt = NULL;
+    int to_utc = 0;
     if (n >= 2 && is_str(&a[1])) {
         wobj *fs = obj_of(&a[1]);
         size_t fl = fs ? (size_t)fs->n : 0;
-        if (fl == 0) { fmt = NULL; }
+        for (size_t i = 0; i < fl && i < sizeof spec - 1; i++) spec[i] = (char)fs->v[i].i;
+        spec[fl < sizeof spec - 1 ? fl : sizeof spec - 1] = 0;
+        if (fl == 0) fmt = NULL;
         else if (fl == 1) {
-            spec[0] = (char)fs->v[0].i;
-            spec[1] = 0;
-            if (spec[0] == 's') fmt = "yyyy'-'MM'-'dd'T'HH':'mm':'ss";
-            else if (spec[0] == 'o' || spec[0] == 'O') fmt = "yyyy'-'MM'-'dd'T'HH':'mm':'ss'.'fffffff";
-            else if (spec[0] == 'u') fmt = "yyyy'-'MM'-'dd HH':'mm':'ss'Z'";
-            else if (spec[0] == 'd') fmt = "MM/dd/yyyy";
-            else if (spec[0] == 't') fmt = "h:mm tt";
-            else if (spec[0] == 'T') fmt = "h:mm:ss tt";
-            else {
-                char why[96];
+            char c = spec[0];
+            /* "R" and "u" are NOT conversions: they write the value's own digits and append the
+             * marker, which is why an unspecified 13:45 prints "13:45:30 GMT" and not 18:45. Only
+             * "U" converts the local value to UTC before formatting. */
+            if (c == 'U') {                                        /* the full form, in UTC */
+                to_utc = 1;
+                fmt = dt_std_pattern(vm, 'F', ptmp, sizeof ptmp);
+            } else {
+                fmt = dt_std_pattern(vm, c, ptmp, sizeof ptmp);
+            }
+            if (!fmt) {
+                char why[128];
                 snprintf(why, sizeof why,
-                         "DateTime.ToString(\"%c\"): the culture's own pattern for this standard "
-                         "format is not in this runtime", spec[0]);
+                         "DateTime.ToString(\"%c\"): no standard pattern for that letter in this "
+                         "runtime", c);
+                vm->cul = saved_cul;
                 fail(vm, why);
                 return 0;
             }
         } else {
-            for (size_t i = 0; i < fl && i < sizeof spec - 1; i++) spec[i] = (char)fs->v[i].i;
-            spec[fl < sizeof spec - 1 ? fl : sizeof spec - 1] = 0;
             fmt = spec;
         }
     }
+    if (to_utc && kind != 1) ticks -= (int64_t)dt_offset_min(ticks, kind) * 600000000LL;
+    if (!fmt) fmt = dt_std_pattern(vm, 'G', ptmp, sizeof ptmp);
     int y, mo, d, h, mi, s2, tick, dow;
-    dt_split(dd, &y, &mo, &d, &h, &mi, &s2, &tick, &dow);
+    dt_split((uint64_t)ticks, &y, &mo, &d, &h, &mi, &s2, &tick, &dow);
     const char *src = fmt;
-    if (!src) src = "yyyy'-'MM'-'dd HH':'mm':'ss";        /* a program with no format and no
-                                                          * culture model gets the sortable form */
-    while (*src && bl < (int)sizeof buf - 8) {
+    while (*src && bl < (int)sizeof buf - 12) {
         char ch = *src;
         if (ch == '\\' && src[1]) { buf[bl++] = src[1]; src += 2; continue; }
         if (ch == '%' && src[1]) { src++; continue; }
@@ -4674,14 +4779,14 @@ static int i_datetime_tostring(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_
             else bl += snprintf(buf + bl, sizeof buf - (size_t)bl, "%d", y);
             break;
         case 'M':
-            if (run >= 4) bl += snprintf(buf + bl, sizeof buf - (size_t)bl, "%s", DT_MON[mo]);
-            else if (run == 3) bl += snprintf(buf + bl, sizeof buf - (size_t)bl, "%.3s", DT_MON[mo]);
+            if (run >= 4) bl += snprintf(buf + bl, sizeof buf - (size_t)bl, "%s", k->mon[mo]);
+            else if (run == 3) bl += snprintf(buf + bl, sizeof buf - (size_t)bl, "%s", k->monab[mo]);
             else if (run == 2) bl += snprintf(buf + bl, sizeof buf - (size_t)bl, "%02d", mo);
             else bl += snprintf(buf + bl, sizeof buf - (size_t)bl, "%d", mo);
             break;
         case 'd':
-            if (run >= 4) bl += snprintf(buf + bl, sizeof buf - (size_t)bl, "%s", DT_DOW[dow]);
-            else if (run == 3) bl += snprintf(buf + bl, sizeof buf - (size_t)bl, "%.3s", DT_DOW[dow]);
+            if (run >= 4) bl += snprintf(buf + bl, sizeof buf - (size_t)bl, "%s", k->dow[dow]);
+            else if (run == 3) bl += snprintf(buf + bl, sizeof buf - (size_t)bl, "%s", k->dowab[dow]);
             else if (run == 2) bl += snprintf(buf + bl, sizeof buf - (size_t)bl, "%02d", d);
             else bl += snprintf(buf + bl, sizeof buf - (size_t)bl, "%d", d);
             break;
@@ -4695,24 +4800,50 @@ static int i_datetime_tostring(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_
         case 'm': bl += snprintf(buf + bl, sizeof buf - (size_t)bl, run >= 2 ? "%02d" : "%d", mi); break;
         case 's': bl += snprintf(buf + bl, sizeof buf - (size_t)bl, run >= 2 ? "%02d" : "%d", s2); break;
         case 't':
-            if (run >= 2) bl += snprintf(buf + bl, sizeof buf - (size_t)bl, "%s", h < 12 ? "AM" : "PM");
-            else bl += snprintf(buf + bl, sizeof buf - (size_t)bl, "%c", h < 12 ? 'A' : 'P');
+            if (run >= 2) bl += snprintf(buf + bl, sizeof buf - (size_t)bl, "%s", h < 12 ? k->am : k->pm);
+            else bl += snprintf(buf + bl, sizeof buf - (size_t)bl, "%c",
+                                h < 12 ? (k->am[0] ? k->am[0] : 'A') : (k->pm[0] ? k->pm[0] : 'P'));
             break;
         case 'f': case 'F': {
             int nd = run > 7 ? 7 : run;
-            int64_t frac = tick;
             char fd[8];
-            snprintf(fd, sizeof fd, "%07lld", (long long)frac);
+            snprintf(fd, sizeof fd, "%07d", tick);
             fd[nd] = 0;
             int keep = nd;
-            if (ch == 'F') {
-                while (keep > 0 && fd[keep - 1] == '0') keep--;
-            }
+            if (ch == 'F') while (keep > 0 && fd[keep - 1] == '0') keep--;
             for (int i = 0; i < keep; i++) buf[bl++] = fd[i];
             break;
         }
-        case ':': case '/': case '-': case '.': case ' ': case 'T': case 'Z':
-            for (int i = 0; i < run; i++) buf[bl++] = ch;
+        case 'z': {
+            int off = dt_offset_min(ticks, kind);
+            int oh = off / 60, om = off % 60;
+            if (om < 0) om = -om;
+            char sign = oh < 0 ? '-' : '+';
+            if (oh < 0) oh = -oh;
+            if (run == 1) bl += snprintf(buf + bl, sizeof buf - (size_t)bl, "%c%d", sign, oh);
+            else if (run == 2) bl += snprintf(buf + bl, sizeof buf - (size_t)bl, "%c%02d", sign, oh);
+            else bl += snprintf(buf + bl, sizeof buf - (size_t)bl, "%c%02d:%02d", sign, oh, om);
+            break;
+        }
+        case 'K': {
+            /* Kind: "Z" for Utc, the offset for Local, nothing for Unspecified -- which is why
+             * the round-trip format of an unspecified value has no suffix at all. */
+            if (kind == 1) buf[bl++] = 'Z';
+            else if (kind == 2) {
+                int off = dt_offset_min(ticks, kind);
+                int oh = off / 60, om = off % 60;
+                if (om < 0) om = -om;
+                char sign = oh < 0 ? '-' : '+';
+                if (oh < 0) oh = -oh;
+                bl += snprintf(buf + bl, sizeof buf - (size_t)bl, "%c%02d:%02d", sign, oh, om);
+            }
+            break;
+        }
+        case '/':
+            for (int i = 0; i < run; i++) bl += snprintf(buf + bl, sizeof buf - (size_t)bl, "%s", k->dsep);
+            break;
+        case ':':
+            for (int i = 0; i < run; i++) bl += snprintf(buf + bl, sizeof buf - (size_t)bl, "%s", k->tsep);
             break;
         default:
             for (int i = 0; i < run; i++) buf[bl++] = ch;
@@ -4721,7 +4852,8 @@ static int i_datetime_tostring(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_
         src += run;
     }
     buf[bl] = 0;
-    int64_t u[256];
+    vm->cul = saved_cul;
+    int64_t u[512];
     for (int i = 0; i < bl; i++) u[i] = (unsigned char)buf[i];
     *out = mk_str(vm, rt, u, bl);
     return 1;
@@ -5219,6 +5351,44 @@ static void wet_culture_from_host(wet_culture *c) {
     c->cpospat = loc_int(LOCALE_ICURRENCY, 0);
     c->cnegpat = loc_int(LOCALE_INEGCURR, 0);
     c->curdigits = loc_int(LOCALE_ICURRDIGITS, 2);
+    /* The date side. Every one of these is a pattern the CLR would also read from the culture;
+     * LOCALE_SABBREVDAYNAME1 is Monday on Windows and .NET's DayNames[0] is Sunday, which is why
+     * the load wraps with i % 7. */
+    loc_str(LOCALE_SSHORTDATE, c->dshort, sizeof c->dshort);
+    loc_str(LOCALE_SLONGDATE, c->dlong, sizeof c->dlong);
+    loc_str(LOCALE_STIMEFORMAT, c->tlong, sizeof c->tlong);
+    loc_str(LOCALE_S1159, c->am, sizeof c->am);
+    loc_str(LOCALE_S2359, c->pm, sizeof c->pm);
+    loc_str(LOCALE_SDATE, c->dsep, sizeof c->dsep);
+    loc_str(LOCALE_STIME, c->tsep, sizeof c->tsep);
+#ifdef LOCALE_SSHORTTIME
+    loc_str(LOCALE_SSHORTTIME, c->tshort, sizeof c->tshort);
+#endif
+#ifdef LOCALE_SMONTHDAY
+    loc_str(LOCALE_SMONTHDAY, c->monthday, sizeof c->monthday);
+#endif
+#ifdef LOCALE_SYEARMONTH
+    loc_str(LOCALE_SYEARMONTH, c->yearmonth, sizeof c->yearmonth);
+#endif
+    for (int i = 1; i <= 12; i++) {
+        loc_str((unsigned)(LOCALE_SMONTHNAME1 + (i - 1)), c->mon[i], sizeof c->mon[i]);
+        loc_str((unsigned)(LOCALE_SABBREVMONTHNAME1 + (i - 1)), c->monab[i], sizeof c->monab[i]);
+    }
+    for (int i = 1; i <= 7; i++) {
+        int k = i % 7;                          /* Windows Monday=1 .. Sunday=7; .NET Sunday=0 */
+        loc_str((unsigned)(LOCALE_SDAYNAME1 + (i - 1)), c->dow[k], sizeof c->dow[k]);
+        loc_str((unsigned)(LOCALE_SABBREVDAYNAME1 + (i - 1)), c->dowab[k], sizeof c->dowab[k]);
+    }
+    if (!c->dshort[0]) snprintf(c->dshort, sizeof c->dshort, "M/d/yyyy");
+    if (!c->dlong[0]) snprintf(c->dlong, sizeof c->dlong, "dddd, MMMM d, yyyy");
+    if (!c->tlong[0]) snprintf(c->tlong, sizeof c->tlong, "h:mm:ss tt");
+    if (!c->tshort[0]) snprintf(c->tshort, sizeof c->tshort, "h:mm tt");
+    if (!c->monthday[0]) snprintf(c->monthday, sizeof c->monthday, "MMMM d");
+    if (!c->yearmonth[0]) snprintf(c->yearmonth, sizeof c->yearmonth, "MMMM yyyy");
+    if (!c->am[0]) snprintf(c->am, sizeof c->am, "AM");
+    if (!c->pm[0]) snprintf(c->pm, sizeof c->pm, "PM");
+    if (!c->dsep[0]) snprintf(c->dsep, sizeof c->dsep, "/");
+    if (!c->tsep[0]) snprintf(c->tsep, sizeof c->tsep, ":");
     if (!c->dec[0]) { snprintf(c->dec, sizeof c->dec, "."); }
     if (!c->curdec[0]) snprintf(c->curdec, sizeof c->curdec, "%s", c->dec);
     if (!c->grp[0]) c->grp[0] = 0;
@@ -6740,6 +6910,33 @@ static void culture_invariant(wet_culture *c) {
     c->cpospat = 0;         /* $n */
     c->cnegpat = 0;         /* ($n) */
     c->curdigits = 2;
+    /* ...and the date side, which is InvariantCulture's own patterns and its ENGLISH names --
+     * "MM/dd/yyyy", not the host's "M/d/yyyy", and "HH:mm", not "h:mm tt". */
+    snprintf(c->dshort, sizeof c->dshort, "MM/dd/yyyy");
+    snprintf(c->dlong, sizeof c->dlong, "dddd, dd MMMM yyyy");
+    snprintf(c->tshort, sizeof c->tshort, "HH:mm");
+    snprintf(c->tlong, sizeof c->tlong, "HH:mm:ss");
+    snprintf(c->monthday, sizeof c->monthday, "MMMM dd");
+    snprintf(c->yearmonth, sizeof c->yearmonth, "yyyy MMMM");
+    snprintf(c->am, sizeof c->am, "AM");
+    snprintf(c->pm, sizeof c->pm, "PM");
+    snprintf(c->dsep, sizeof c->dsep, "/");
+    snprintf(c->tsep, sizeof c->tsep, ":");
+    static const char *imon[13] = {"", "January", "February", "March", "April", "May", "June",
+                                   "July", "August", "September", "October", "November", "December"};
+    static const char *iab[13] = {"", "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug",
+                                  "Sep", "Oct", "Nov", "Dec"};
+    for (int i = 1; i <= 12; i++) {
+        snprintf(c->mon[i], sizeof c->mon[i], "%s", imon[i]);
+        snprintf(c->monab[i], sizeof c->monab[i], "%s", iab[i]);
+    }
+    static const char *idow[7] = {"Sunday", "Monday", "Tuesday", "Wednesday", "Thursday",
+                                  "Friday", "Saturday"};
+    static const char *idowab[7] = {"Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"};
+    for (int i = 0; i < 7; i++) {
+        snprintf(c->dow[i], sizeof c->dow[i], "%s", idow[i]);
+        snprintf(c->dowab[i], sizeof c->dowab[i], "%s", idowab[i]);
+    }
 }
 
 /* ToString(format, provider): the provider picks the culture, the formatter is the same one. */
@@ -7848,6 +8045,8 @@ static const wet_intrin g_intrin[] = {
     {"System.TimeSpan", "ToString", 2, 1, i_timespan_tostring, 1},
     {"System.TimeSpan", "Parse", 1, 1, i_timespan_parse, 1},
     {"System.TimeSpan", "Parse", 2, 1, i_timespan_parse, 1},
+    {"System.DateTime", "ToUniversalTime", 0, 1, i_datetime_touniversaltime, 1},
+    {"System.DateTime", "ToLocalTime", 0, 1, i_datetime_tolocaltime, 1},
     {"System.DateTime", "ToString", 0, 1, i_datetime_tostring, 1},
     {"System.DateTime", "ToString", 1, 1, i_datetime_tostring, 1},
     {"System.DateTime", "ToString", 2, 1, i_datetime_tostring, 1},

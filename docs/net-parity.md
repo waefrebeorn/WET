@@ -2184,3 +2184,39 @@ Two smaller ones, both about receivers and nulls:
 
 Measured: corpus **43 programs: 42 same, 0 differ, 0 refused, 1 excluded**; probes **98/98**; all
 nine unit suites 0 failed.
+
+## A standard date format is the culture's pattern, and "R" does not convert
+
+The standard one-letter DateTime formats were a table of remembered strings, and two of the four
+letters that existed were wrong: `"d"` was hardcoded `MM/dd/yyyy`, which prints `12/01/2026` where
+the host's own pattern `M/d/yyyy` prints `12/1/2026`. They are now **read from the culture** -- the
+same `GetLocaleInfoEx` the number separators come from (`LOCALE_SSHORTDATE`, `LOCALE_SLONGDATE`,
+`LOCALE_STIMEFORMAT`, `LOCALE_SSHORTTIME`, `LOCALE_SMONTHDAY`, `LOCALE_SYEARMONTH`), with the month
+and day names from `LOCALE_SMONTHNAME1..12` and `LOCALE_SDAYNAME1..7`. Windows spells its date
+patterns in the letters .NET uses, so there is no translation layer to get wrong -- only a read
+instead of a guess.
+
+The five culture-INVARIANT ones are constants by specification, and two of them are traps:
+
+- **`"R"` and `"u"` do not convert.** A local 13:45 prints `13:45:30 GMT` and `13:45:30Z`; writing
+  `18:45` because the value "should be UTC by now" is wrong, and it was what this runtime did for
+  one build.
+- **`"U"` is the one that converts**: the full-date-and-time pattern applied to the LOCAL value
+  converted to UTC (`13:45` local, five hours behind, is `6:45:30 PM`).
+- `"o"`/`"O"` end in `K`, which is `Z` for a Utc value, the offset for a Local one, and **nothing at
+  all** for an Unspecified one -- which is why `DateTime.Now.ToString("o")` and a round-trip of an
+  unspecified value look different.
+
+`z`/`zz`/`zzz` and `K` come from the machine's own view of its zone for that instant, not a
+remembered number: the same program prints `-05:00` in January and `-04:00` in July, and the
+differential gate checks both.
+
+`ToUniversalTime`/`ToLocalTime` are answered as host services for the same reason `ToString` is:
+mscorlib's cached `TimeZoneInfo` begins with `ReliableEnter`, an InternalCall, so the conversion
+could not run at all. And a provider is the same decision here as in `String.Format`:
+`ToString("d", CultureInfo.InvariantCulture)` is `12/01/2026` while the host's is `12/1/2026`, and
+`InvariantCulture`'s date side (English names, `MM/dd/yyyy`, `HH:mm`) is part of what makes it the
+one culture this runtime can answer exactly.
+
+Measured: corpus **44 programs: 43 same, 0 differ, 0 refused, 1 excluded**; probes **98/98**; all
+nine unit suites 0 failed.

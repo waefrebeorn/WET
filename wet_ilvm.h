@@ -57,6 +57,24 @@ typedef struct {
     int cpospat;            /* CurrencyPositivePattern 0..3 */
     int cnegpat;            /* CurrencyNegativePattern 0..15 */
     int curdigits;          /* CurrencyDecimalDigits */
+    /* ---- the date side. A DateTime's standard formats ARE the culture's patterns, so they are
+     * read from the same place the number separators are: this host's locale. Windows spells its
+     * date patterns in the letters .NET uses (M/d/yyyy, hh:mm:ss tt), so no translation is needed
+     * -- what is needed is that they are READ rather than guessed. */
+    char dshort[40];        /* LOCALE_SSHORTDATE */
+    char dlong[80];         /* LOCALE_SLONGDATE */
+    char tshort[24];        /* LOCALE_SSHORTTIME */
+    char tlong[24];         /* LOCALE_STIMEFORMAT */
+    char monthday[40];      /* LOCALE_SMONTHDAY */
+    char yearmonth[40];     /* LOCALE_SYEARMONTH */
+    char am[16];            /* LOCALE_S1159 */
+    char pm[16];            /* LOCALE_S2359 */
+    char dsep[8];           /* LOCALE_SDATE */
+    char tsep[8];           /* LOCALE_STIME */
+    char mon[13][28];       /* SMONTHNAME1..12, index 1..12 */
+    char monab[13][20];     /* SABBREVMONTHNAME1..12 */
+    char dow[7][24];        /* SDAYNAME1..7 -> Sunday..Saturday */
+    char dowab[7][16];      /* SABBREVDAYNAME1..7 */
 } wet_culture;
 
 /* One loaded assembly. The interpreter keeps the CURRENT image's buffer, length and runtime
