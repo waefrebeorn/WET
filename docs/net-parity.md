@@ -2522,3 +2522,51 @@ Named boundary, unchanged and now precisely located: the LINQ chain `Where(...).
 its iterator and **runs** it -- `MoveNext`, `get_Current`, `Dispose` all dispatch correctly -- and
 then spins. A hang is not an answer, so `survey` is not a corpus fixture; the loop is the next
 thing to measure.
+
+## A boxed struct is named by a TypeSpec, and an interface call is not a name match
+
+Two facts, each measured by watching LINQ fail in a different way, and each one an instance of the
+same mistake: *a name that matches is not a type that matches*.
+
+**A box needs a type, and the type may be a spec.** `IEnumerable<T>.GetEnumerator` is served by an
+explicit implementation whose whole body is
+
+    ldarg.0; newobj Enumerator; box List`1+Enumerator<!0>; ret
+
+The `box` operand is a **TypeSpec**, because `Enumerator<!0>` is a generic instantiation. The box was
+created with `type_row = 0` -- and row 0 is a *string* in this runtime (`wobj`'s "0 for a string") --
+so `foreach` over an `IEnumerable<T>` received something the dispatcher called a string, `MoveNext`
+found no body, `Sum` spun forever, and `OrderBy` refused before that. `box` now resolves a `0x1B`
+operand with `open_type_of_token`, the same helper `base_slots`, `initobj` and casts already use.
+Only a TypeSpec whose blob starts `GENERICINST` followed by `VALUETYPE`/`CLASS` has a row: a bare
+`!0` answers nothing, which is correct -- a boxed generic *parameter* is typed by its binding.
+
+**`List<T>` has two `GetEnumerator`s with the same name and arity and IL.** The public one returns
+the enumerator STRUCT (`valuetype Enumerator`); the explicit interface implementation returns the
+BOXED `IEnumerator<T>` (`class ...`). Dispatch by name found the struct one first, and `ret` handed
+a *value* to a caller that had asked for an interface -- so every `MoveNext` mutated a copy in a
+local and answered true forever. The return kind is the discriminator, and it is the only one that
+exists: reject a candidate that returns `valuetype X` when the call site declares a **resolved**
+reference (`class ...`, `string`, `object`). An unresolved `class#42<...>` or a `!T` says nothing
+about the kind and must not reject anything -- applying this rule to *unresolved* names refused 40
+of 51 programs, which is how the rule got its guard.
+
+Both fixes together make the LINQ surface run rather than refuse:
+
+    sel=[4-9-16]           Where(...).Select(...).ToList()
+    sum=10 max=4 avg=2.5   Sum, Max, Average
+    any=True all=True      Any(pred), All(pred)
+    count=2                Count(pred)
+    e=7,8, k=...           foreach over IEnumerable<T>
+
+Measured: corpus **52 programs: 51 same, 0 differ, 0 refused, 1 excluded**; probes **98/98**; nine
+unit suites 0 failed. New fixtures `hosted/progs/linq.cs` and `hosted/progs/boxenum.cs`.
+
+Next boundary, precisely located: `OrderByDescending(x => x).First()` refuses at
+
+    REFUSED: constrained. !0 holds a value type at runtime and no instantiation is in flight to name
+             its layout (ntarg=4 vtok=0x00000000 cellkind=1 name=CompareTo)
+
+i.e. `Comparer<int>.Compare` calling `constrained. !0; callvirt CompareTo` inside a generic type whose
+own instantiation (`Comparer<int>`) is not in flight -- only the method's `ntarg` is. The missing
+piece is the *type's* instantiation, not the method's.

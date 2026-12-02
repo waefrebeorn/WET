@@ -12485,6 +12485,22 @@ static int resolve_call(wet_ilvm *vm, wet_rt *rt, uint32_t token, call_t *out) {
 /* Walk a runtime type's chain for the method the caller named. A virtual call resolves to
  * the most-derived body; a method with no IL body (abstract, or an internal call) makes the
  * dispatch fail honestly instead of running an empty body. */
+/* A body that RETURNS A VALUE TYPE cannot be the body of a call that declares a REFERENCE result.
+ * `List<T>` has a public `GetEnumerator()` returning the ENUMERATOR STRUCT; `IEnumerable<T>` is
+ * served by an explicit implementation that returns the boxed `IEnumerator<T>`. Both are named
+ * "GetEnumerator", both are arity 0, both have IL, and the struct one resolved first -- so `foreach`
+ * over an `IEnumerable<T>` received a value whose every `MoveNext` mutated a COPY and answered true
+ * forever. Only a RESOLVED reference on the call side rejects a struct body: an unresolved name
+ * (`class#42<...>`) or a type parameter says nothing about the kind. */
+static int ret_kind_ok(const wet_sig_method *cand, const call_t *c) {
+    if (strncmp(cand->ret, "valuetype", 9)) return 1;      /* the body does not return a struct */
+    if (!strncmp(c->sig.ret, "valuetype", 9)) return 1;    /* the call wants a struct too */
+    if (!strncmp(c->sig.ret, "class", 5)) return 0;        /* a reference is not a struct */
+    if (!strncmp(c->sig.ret, "string", 6)) return 0;
+    if (!strncmp(c->sig.ret, "object", 6)) return 0;
+    return 1;                                             /* anything else says nothing */
+}
+
 static int dispatch_once(wet_ilvm *vm, wet_rt *rt, const call_t *c, uint32_t rtype,
                          uint32_t *row, int *img, int fallback) {
     uint32_t t = rtype, last = 0;
@@ -12510,6 +12526,18 @@ static int dispatch_once(wet_ilvm *vm, wet_rt *rt, const call_t *c, uint32_t rty
             wet_sig_method sg;
             if (!wet_netmeta_blob(vm->buf, vm->len, ms[k].sig_idx, &blob, &blen) ||
                 !wet_sig_parse_method(blob, blen, &sg)) continue;
+            /* A body that RETURNS A VALUE TYPE cannot be the body of a call that declares a
+             * reference result. `List<T>` has a public `GetEnumerator()` returning the ENUMERATOR
+             * STRUCT; `IEnumerable<T>` is served by an explicit implementation that returns the
+             * boxed `IEnumerator<T>`. Both are name "GetEnumerator", arity 0, both have IL, and the
+             * struct one resolved first -- so `foreach` over an `IEnumerable<T>` received a value
+             * whose every `MoveNext` mutated a COPY and answered true forever. */
+            if (!ret_kind_ok(&sg, c)) {
+                if (trace)
+                    fprintf(stderr, "[dispatch]   '%s' row=%u returns a value type where a ref was "
+                            "asked for\n", ms[k].name, ms[k].row);
+                continue;
+            }
             /* The resolver already chose a row for this call -- it is the only place that can,
              * because two overloads of one arity differ by a parameter type whose signature
              * strings are per-image rows. A row the caller named wins over name+arity guessing. */
@@ -16200,6 +16228,12 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                 int bimg = (int)vm->cur;
                 if (tbl == 0x02) { brow = r; }
                 else if (tbl == 0x01) type_row_any(vm, in.token, &brow, &bimg);
+                else if (tbl == 0x1B) open_type_of_token(vm, in.token, &brow, &bimg);
+                /* `box` of a GENERIC INSTANTIATION names the type through a TypeSpec, not a TypeDef:
+                 * `box List<T>+Enumerator<!0>` is how every interface implementation of
+                 * `GetEnumerator` returns its enumerator. Leaving the box untyped (row 0) made it
+                 * read as a STRING -- row 0 is a string in this runtime -- so `foreach` over an
+                 * `IEnumerable<T>` died in `MoveNext` and `Sum` spun forever. */
                 wobj *b = obj_new(vm, rt, WOBJ_BOX, brow, 1, (uint8_t)v.kind);
                 if (!b) { fail(vm, "out of memory"); ok = 0; break; }
                 if (brow) b->img = (uint8_t)bimg;
