@@ -3177,10 +3177,22 @@ static int wetdec_cmp(wetdec a, wetdec b) {
 /* An intrinsic has no frame to raise from, so it sets the exception the way raise_bcl does and
  * answers 2: the call site unwinds with it, and a caller's catch block sees an ordinary exception. */
 static int wetdec_raise(wet_ilvm *vm, wet_rt *rt, const char *name, const char *msg) {
+    /* The same construction as intrin_raise, INCLUDING the type row: an exception this runtime
+     * raised without one could not be caught by type and `e.GetType().Name` on it refused, which
+     * is how a Decimal.Parse("$1,234.56", Currency) failure became "GetType on an object with no
+     * type row" instead of the FormatException it was. */
     wobj *e = obj_new(vm, rt, WOBJ_OBJ, 0, 0, 0);
     if (!e) { fail(vm, "out of memory while raising an exception"); return 0; }
     e->type_row = 0;
     e->img = 255;
+    {
+        uint32_t erow = 0;
+        int eimg = 255;
+        if (type_row_by_fullname(vm, name, &erow, &eimg) && erow) {
+            e->type_row = erow;
+            e->img = (uint8_t)eimg;
+        }
+    }
     set_exc_name(vm, name);
     vm->exc_value = ref_of(e);
     snprintf(vm->exc_msg, sizeof vm->exc_msg, "%s", msg);
@@ -3405,11 +3417,12 @@ static int i_dec_tostring(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *
     if (!vm->cul.got) wet_culture_from_host(&vm->cul);
     const char *dsep = vm->cul.dec[0] ? vm->cul.dec : ".";
     char spec = 0;
-    int prec = -1;
+    int prec = -1, spec_lower = 0;
     if (n >= 2 && is_str(&a[1])) {
         wobj *fs = obj_of(&a[1]);
         if (fs && fs->n > 0) {
             spec = (char)fs->v[0].i;
+            spec_lower = (spec >= 'a' && spec <= 'z');
             if (spec >= 'a' && spec <= 'z') spec = (char)(spec - 'a' + 'A');
             /* Every digit of the precision, not just the first: "F10" was read as "F1" and
              * (1m/3m).ToString("F10") printed "0.3". */
@@ -3424,23 +3437,108 @@ static int i_dec_tostring(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *
             }
         }
     }
-    int pct = 0;
+    /* "G0" (and a G with no digits) asks for the DEFAULT: the value's own scale, no rounding. */
+    if (spec == 'G' && prec <= 0) spec = 0;
+    int pct = 0, cur = 0, grouped = 0;
+    char body[256];
+    int o = 0;
     if (spec == 'P') {
-        /* P scales the VALUE by a hundred and appends the percent symbol; it is F/N-shaped
+        /* P scales the VALUE by a hundred and appends the percent symbol; it is N-shaped
          * underneath, so the multiplication happens on the coefficient before any rounding. */
         if (prec < 0) prec = 2;
-        spec = 'N';
         pct = 1;
+        grouped = 1;
         x.mag *= 100;
     } else if (spec == 'C') {
         if (prec < 0) prec = vm->cul.curdigits >= 0 ? vm->cul.curdigits : 2;
-        spec = 'N';
-        if (prec > 2) spec = 'N';
+        cur = 1;
+        grouped = 1;
     } else if (spec == 'F' || spec == 'N') {
         if (prec < 0) prec = vm->cul.curdigits >= 0 ? vm->cul.curdigits : 2;
-    } else {
-        spec = 0;
+        if (spec == 'N') grouped = 1;
+    } else if (spec == 'E' || spec == 'G') {
+        /* scientific / general, below */
+    } else if (spec) {
+        /* Decimal supports C, E, F, G, N and P. "D" and "X" are INTEGRAL formats: the CLR answers
+         * them with a FormatException, and printing the digits anyway was a silent wrong answer. */
+        return intrin_raise(vm, rt, "System.FormatException");
     }
+
+    if (spec == 'E' || spec == 'G') {
+        /* The digits, most significant first, and the exponent of the leading one. */
+        char dg[64];
+        int nd = 0;
+        unsigned __int128 m2 = x.mag;
+        if (m2 == 0) dg[nd++] = '0';
+        while (m2) { dg[nd++] = (char)('0' + (int)(m2 % 10)); m2 /= 10; }
+        for (int k = 0; k < nd / 2; k++) { char t2 = dg[k]; dg[k] = dg[nd - 1 - k]; dg[nd - 1 - k] = t2; }
+        int scale2 = (int)x.scale;                 /* may go NEGATIVE when rounding a big number */
+        int e10 = nd - scale2 - 1;
+        int sci = 0, keepsig = prec;
+        if (spec == 'E') {
+            if (prec < 0) prec = 6;
+            keepsig = prec + 1;
+            sci = 1;
+        }
+        if (keepsig > 0 && nd > keepsig) {
+            int drop = nd - keepsig;
+            unsigned __int128 p = wetdec_pow10(drop);
+            unsigned __int128 q = x.mag / p, r2 = x.mag % p;
+            if (r2 && r2 >= p / 2) q++;
+            x.mag = q;
+            scale2 -= drop;
+            nd = 0;
+            m2 = x.mag;
+            if (m2 == 0) dg[nd++] = '0';
+            while (m2) { dg[nd++] = (char)('0' + (int)(m2 % 10)); m2 /= 10; }
+            for (int k = 0; k < nd / 2; k++) { char t2 = dg[k]; dg[k] = dg[nd - 1 - k]; dg[nd - 1 - k] = t2; }
+            e10 = nd - scale2 - 1;
+        }
+        if (spec == 'G' && prec > 0) sci = (e10 < -5 || e10 >= prec);
+        if (x.neg) body[o++] = '-';
+        if (sci) {
+            int frac = (spec == 'E') ? prec : (prec > 0 ? prec - 1 : 0);
+            body[o++] = nd > 0 ? dg[0] : '0';
+            int last = 0;                           /* last written fraction digit, for G's trimming */
+            if (frac > 0) {
+                body[o++] = '.';
+                int base = o;
+                for (int k = 1; k <= frac; k++) body[o++] = (k < nd) ? dg[k] : '0';
+                last = o;
+                if (spec == 'G') {
+                    while (o > base && body[o - 1] == '0') o--;
+                    if (o == base) o--;             /* a trimmed-to-nothing fraction keeps no point */
+                }
+                (void)last;
+            }
+            body[o++] = spec_lower ? 'e' : 'E';
+            int ae = e10 < 0 ? -e10 : e10;
+            /* "E" writes a THREE-digit exponent and "G" a two-digit one: measured,
+             * (1234.5678m).ToString("E2") is 1.23E+003 and ToString("G2") is 1.2E+03. */
+            o += snprintf(body + o, sizeof body - (size_t)o, spec == 'E' ? "%c%03d" : "%c%02d",
+                          e10 < 0 ? '-' : '+', ae);
+        } else {
+            /* plain, trailing zeros trimmed: G SHOWS the value's own scale when it was not asked
+             * to round (1.500m.ToString("G") is "1.500"), and trims what the rounding added. */
+            int intlen3 = e10 + 1;
+            if (intlen3 <= 0) body[o++] = '0';
+            else for (int k = 0; k < intlen3; k++) body[o++] = (k < nd) ? dg[k] : '0';
+            int fstart = e10 + 1;
+            int fcount = scale2 + (fstart > 0 ? 0 : -fstart);
+            if (fcount > 0) {
+                int b0 = o;
+                body[o++] = '.';
+                for (int k = 0; k < fcount; k++) {
+                    int idx = fstart + k;
+                    body[o++] = (idx >= 0 && idx < nd) ? dg[idx] : '0';
+                }
+                if (spec == 'G') {
+                    while (o > b0 + 1 && body[o - 1] == '0') o--;
+                    if (o == b0 + 1) o = b0;
+                }
+            }
+        }
+    } else {
     if (spec && x.scale > prec) {
         int drop = x.scale - prec;
         unsigned __int128 p = wetdec_pow10(drop);
@@ -3455,7 +3553,7 @@ static int i_dec_tostring(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *
         x.mag = q;
         x.scale = prec;
         if (x.mag == 0) x.neg = 0;
-    } else if (spec == 'F' || spec == 'N') {
+    } else if (spec == 'F' || spec == 'N' || spec == 'C' || spec == 'P') {
         while (x.scale < prec) { x.mag *= 10; x.scale++; }
     }
     char digits[40];
@@ -3463,11 +3561,8 @@ static int i_dec_tostring(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *
     unsigned __int128 m = x.mag;
     if (m == 0) digits[nd++] = '0';
     while (m) { digits[nd++] = (char)('0' + (int)(m % 10)); m /= 10; }
-    char body[160];
-    int o = 0;
     if (x.neg) body[o++] = '-';
     int intlen2 = nd - x.scale;
-    int grouped = (spec == 'N');
     const char *grp = vm->cul.grp[0] ? vm->cul.grp : ",";
     int gl = (int)strlen(grp);
     int gsz = vm->cul.ngroups > 0 ? vm->cul.groups[0] : 3;
@@ -3498,18 +3593,37 @@ static int i_dec_tostring(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *
     }
     if (pct) body[o++] = '%';
     body[o] = 0;
-    if (spec == 'N' && n >= 2 && is_str(&a[1])) {
-        wobj *fs = obj_of(&a[1]);
-        char c0 = (fs && fs->n > 0) ? (char)fs->v[0].i : 0;
-        if (c0 == 'C' || c0 == 'c') {
-            char withcur[160];
-            snprintf(withcur, sizeof withcur, "%s%s", vm->cul.cur[0] ? vm->cul.cur : "$", body);
-            if (x.neg) snprintf(withcur, sizeof withcur, "%s%s", body + 1, vm->cul.cur[0] ? vm->cul.cur : "$");
-            body[0] = 0;
-            snprintf(body, sizeof body, "%s", withcur);
-            o = (int)strlen(body);
+    if (cur) {
+        /* The currency PATTERNS, not a symbol glued on: CurrencyNegativePattern 0 is "($n)" and
+         * this machine's is 0, so a negative amount is parenthesised with the symbol INSIDE --
+         * appending "$" after the digits printed 1,234.50$ for ($1,234.50). */
+        const char *sym = vm->cul.cur[0] ? vm->cul.cur : "$";
+        int np = x.neg ? vm->cul.cnegpat : vm->cul.cpospat;
+        const char *dig = x.neg ? body + 1 : body;
+        char t2[256];
+        switch (np) {
+        case 0: snprintf(t2, sizeof t2, "%s%s", sym, dig); if (x.neg) snprintf(t2, sizeof t2, "(%s%s)", sym, dig); break;
+        case 1: snprintf(t2, sizeof t2, "%s%s", dig, sym); if (x.neg) snprintf(t2, sizeof t2, "-%s%s", dig, sym); break;
+        case 2: snprintf(t2, sizeof t2, "%s %s", sym, dig); if (x.neg) snprintf(t2, sizeof t2, "%s-%s", sym, dig); break;
+        case 3: snprintf(t2, sizeof t2, "%s%s", dig, sym); if (x.neg) snprintf(t2, sizeof t2, "%s-%s", dig, sym); break;
+        case 4: snprintf(t2, sizeof t2, "%s%s", sym, dig); break;
+        case 5: if (x.neg) snprintf(t2, sizeof t2, "(%s %s)", sym, dig); else snprintf(t2, sizeof t2, "%s %s", sym, dig); break;
+        case 6: snprintf(t2, sizeof t2, "%s%s", dig, sym); break;
+        case 7: if (x.neg) snprintf(t2, sizeof t2, "%s-%s", sym, dig); else snprintf(t2, sizeof t2, "%s%s", sym, dig); break;
+        case 8: if (x.neg) snprintf(t2, sizeof t2, "-%s %s", dig, sym); else snprintf(t2, sizeof t2, "%s %s", dig, sym); break;
+        case 9: if (x.neg) snprintf(t2, sizeof t2, "-%s %s", sym, dig); else snprintf(t2, sizeof t2, "%s %s", sym, dig); break;
+        case 10: if (x.neg) snprintf(t2, sizeof t2, "%s %s-", dig, sym); else snprintf(t2, sizeof t2, "%s %s", dig, sym); break;
+        case 11: if (x.neg) snprintf(t2, sizeof t2, "%s %s-", sym, dig); else snprintf(t2, sizeof t2, "%s %s", sym, dig); break;
+        case 12: if (x.neg) snprintf(t2, sizeof t2, "%s -%s", sym, dig); else snprintf(t2, sizeof t2, "%s %s", sym, dig); break;
+        case 13: if (x.neg) snprintf(t2, sizeof t2, "%s-%s", dig, sym); else snprintf(t2, sizeof t2, "%s%s", dig, sym); break;
+        case 14: if (x.neg) snprintf(t2, sizeof t2, "(%s %s)", dig, sym); else snprintf(t2, sizeof t2, "%s %s", dig, sym); break;
+        default: if (x.neg) snprintf(t2, sizeof t2, "(%s %s)", sym, dig); else snprintf(t2, sizeof t2, "%s %s", sym, dig); break;
         }
+        snprintf(body, sizeof body, "%s", t2);
+        o = (int)strlen(body);
     }
+    }
+
     int64_t u[160];
     for (int i = 0; i < o; i++) u[i] = (unsigned char)body[i];
     *out = mk_str(vm, rt, u, o);
@@ -5400,6 +5514,12 @@ static int dec_parse_impl(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *
     size_t dl = strlen(dsep), gl2 = strlen(gsep);
     unsigned __int128 mag = 0;
     int neg = 0, scale = 0, afterpoint = 0, expn = 0, esign = 1, anydigit = 0, seen_exp = 0;
+    int seen_cur = 0;
+    /* HexNumber is an INTEGRAL style: the CLR answers Decimal.Parse with it by ArgumentException,
+     * not by parsing hex digits into a decimal. */
+    if (styles & 0x200u)
+        return wetdec_raise(vm, rt, "System.ArgumentException",
+                            "Decimal.Parse with NumberStyles.HexNumber.");
     size_t i = 0;
     size_t N = (size_t)s2->n;
 #define DECCH(k) ((int)s2->v[(k)].i)
@@ -5449,6 +5569,18 @@ static int dec_parse_impl(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *
             i--;
         } else if (ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n') {
             if (!(styles & NS_TRAILWHITE)) goto bad;
+        } else if ((styles & 0x100u) && !seen_cur && vm->cul.cur[0] &&
+                   ch == (int)(unsigned char)vm->cul.cur[0]) {
+            /* AllowCurrencySymbol: the ambient culture's symbol, before or after the digits. It is
+             * a SEPARATOR to be skipped, not a character that makes the text unparseable -- "$1,234.56"
+             * under NumberStyles.Currency is 1234.56 in the CLR. */
+            size_t cl = strlen(vm->cul.cur);
+            int same = 1;
+            for (size_t k = 1; k < cl; k++)
+                if (i + k >= N || DECCH(i + k) != (int)(unsigned char)vm->cul.cur[k]) same = 0;
+            if (!same) goto bad;
+            i += cl - 1;
+            seen_cur = 1;
         } else if ((ch == '-' || ch == '+') && (styles & NS_TRAILSIGN)) {
             if (ch == '-') neg = !neg;
         } else if (ch == ')' && (styles & NS_PARENS)) {
@@ -5501,6 +5633,18 @@ static int dec_parse_impl(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *
 bad:
     if (want) return wetdec_raise(vm, rt, "System.FormatException",
                                   "Input string was not in a correct format.");
+    /* A failed TryParse leaves the DEFAULT decimal (0) in the out argument, not an empty cell: a
+     * later ToString on it must print "0", and an unwritten cell refused as "not a decimal". */
+    if (n >= 2) {
+        wet_ilv *cell = cell_of(&a[n == 3 ? 2 : 1]);
+        if (cell) {
+            wetdec zero;
+            zero.mag = 0;
+            zero.scale = 0;
+            zero.neg = 0;
+            if (!dec_make(vm, rt, zero, cell)) return 0;
+        }
+    }
     memset(out, 0, sizeof *out);
     out->kind = ILV_I4;
     out->i = 0;

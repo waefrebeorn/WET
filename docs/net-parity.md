@@ -2254,3 +2254,40 @@ own RFC1123 pattern does.
 
 Measured: corpus **45 programs: 44 same, 0 differ, 0 refused, 1 excluded**; probes **98/98**; all
 nine unit suites 0 failed.
+
+## A decimal counts significant digits, and its currency is a pattern
+
+`Decimal.ToString` had six letters and handled four. Measuring the rest turned up four rules that
+each produce a *plausible* wrong answer when guessed:
+
+- **`"G"` counts SIGNIFICANT digits, not fraction digits.** `(1234.5678m).ToString("G5")` is
+  `1234.6`, not the whole number; and when the exponent no longer fits (`G2`), the result switches
+  to scientific: `1.2E+03`.
+- **`"G0"` is the default, not a precision of zero** -- `(1.500m).ToString("G")` is `1.500`,
+  keeping the value's own scale, exactly as no specifier at all.
+- **`"E"` writes a three-digit exponent and `"G"` a two-digit one.** `"E2"` is `1.23E+003`; `"G2"`
+  is `1.2E+03`. The letter also follows the specifier's case (`"e4"` → `1.2346e+003`).
+- **`"D"` and `"X"` are integral formats.** They do not exist for `decimal`: the CLR answers a
+  `FormatException`, and printing the digits anyway (which this interpreter did) was a silent
+  wrong answer rather than leniency.
+
+The currency symbol was being glued on the front, which is right for the positive pattern and wrong
+for the negative one: `CurrencyNegativePattern` 0 is `($n)`, so a negative amount must be
+**parenthesised with the symbol inside**. `(-1234.5678m).ToString("C1")` is `($1,234.6)`, not
+`1,234.6$`. All sixteen patterns are now spelled out, and the symbol's position comes from the
+culture (`CurrencyPositivePattern`/`CurrencyNegativePattern`).
+
+Two parse facts fell out of the same probe:
+
+- **`AllowCurrencySymbol` makes the symbol a separator to skip, not a parse error**: `"$1,234.56"`
+  under `NumberStyles.Currency` is `1234.56`, and parentheses still mean negative.
+- **`HexNumber` is an `ArgumentException` for `decimal`**, not a hex parse -- the style exists for
+  integral types only.
+
+And one bug the probe forced out that was never about formatting: `wetdec_raise` built its
+exception object **without a type row**, so a `Decimal.Parse` failure surfaced as "GetType on an
+object with no type row" instead of the `FormatException` it was, and `catch (FormatException)`
+could not have matched it. It now resolves the type row exactly as `intrin_raise` does.
+
+Measured: corpus **46 programs: 45 same, 0 differ, 0 refused, 1 excluded**; probes **98/98**; all
+nine unit suites 0 failed.
