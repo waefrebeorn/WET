@@ -430,7 +430,30 @@ static int32_t base_slots(wet_ilvm *vm, wet_rt *rt, int img, uint32_t t) {
                     brow = 0;
                 }
             } else brow = 0;
-        } else brow = 0;                    /* a TypeSpec base (a generic instantiation) */
+        } else if ((tok >> 24) == 0x1Bu) {
+            /* A GENERIC base: `class Derived : Base<string>` extends a TypeSpec, not a TypeDef
+             * row. Treating it as no base gave every derived object ZERO slots for its base's
+             * fields, so `x.a` read the slot of `x.c` and `x.b` read a delegate pointer -- a
+             * silent wrong value, which is the one failure this runtime must never produce. */
+            uint32_t b2 = 0;
+            int i2 = img;
+            if (open_type_of_token(vm, tok, &b2, &i2)) {
+                if (i2 != img) {
+                    wet_rt *brt = rt_for(vm, i2);
+                    if (brt) {
+                        int save2 = vm->cur;
+                        if (img_switch(vm, i2)) {
+                            int32_t own = own_slots(vm, b2);
+                            total = (own > 0 ? own : 0) + base_slots(vm, brt, i2, b2);
+                            img_switch(vm, save2);
+                        }
+                    }
+                } else if (b2 && b2 <= (uint32_t)rt->ntypes) {
+                    total = rt->ninst[b2] + base_slots(vm, rt, img, b2);
+                }
+            }
+            brow = 0;
+        } else brow = 0;
         if (brow && brow <= rt->ntypes) total = rt->ninst[brow] + base_slots(vm, rt, img, brow);
     }
     rt->bslot[t] = total;
@@ -10978,37 +11001,85 @@ static int sig_param_ref(const char *p) {
  * overloads apart -- comparing just ref-ness left both as candidates, so the call site's own
  * substituted signature could not choose and `list.Where(x => ...)` refused. A bare type
  * PARAMETER (`!0`) is a wildcard: it is whatever the caller bound it to. */
-static int sig_shape_same(const char *x, const char *y) {
+static int sig_shape_same_d(const char *x, const char *y, int depth) {
+    if (depth > 4) return 1;
     if (x[0] == '!' && (x[1] >= '0' && x[1] <= '9')) return 1;
     if (y[0] == '!' && (y[1] >= '0' && y[1] <= '9')) return 1;
+    /* The PREFIX is the name up to either its type arguments or the '#' that means "this name did
+     * not resolve". Prefixes are compared with an unresolved prefix as a wildcard, because the two
+     * sides of a call name the same TypeRef by different rows; but an unresolved prefix on only ONE
+     * side is not a licence to ignore the difference between `int32` and `valuetype#110<int32>`,
+     * which is the difference between `Sum(IEnumerable<int32>)` and the Nullable overload. */
     const char *lx = strchr(x, '<'), *ly = strchr(y, '<');
     size_t nx = lx ? (size_t)(lx - x) : strlen(x);
     size_t ny = ly ? (size_t)(ly - y) : strlen(y);
-    /* A name that did not resolve prints as `class#84` -- the token, not the type. The two sides of
-     * a call can disagree there and still mean the same type (`Predicate`1` named by a TypeDef row
-     * on one side and a TypeRef on the other), so an unresolved name is a wildcard rather than a
-     * mismatch: refusing `list.Find(...)` for it is what turned a working call into an error. */
-    int xunk = memchr(x, '#', nx) != NULL;
-    int yunk = memchr(y, '#', ny) != NULL;
-    if (!xunk && !yunk && (nx != ny || strncmp(x, y, nx))) return 0;
+    const char *hx0 = memchr(x, '#', nx), *hy0 = memchr(y, '#', ny);
+    /* The FIRST TOKEN carries the kind: `class`, `valuetype`, or a primitive keyword. It is the one
+     * thing an unresolved name still says, and it is what separates `IEnumerable<int32>` from
+     * `IEnumerable<decimal>` -- whose argument prints as the unresolved `valuetype ref#38` and used
+     * to look like "an unknown name, so accept it", which made Enumerable.Sum ambiguous between the
+     * Int32 and Decimal overloads. */
+    {
+        size_t tx = 0, ty = 0;
+        while (tx < nx && x[tx] != ' ' && x[tx] != '#') tx++;
+        while (ty < ny && y[ty] != ' ' && y[ty] != '#') ty++;
+        if (tx != ty || strncmp(x, y, tx)) return 0;
+    }
+    if (hx0) nx = (size_t)(hx0 - x);
+    if (hy0) ny = (size_t)(hy0 - y);
+    int peq = (nx == ny && strncmp(x, y, nx) == 0);
     if (!lx && !ly) return 1;
-    /* One side may print the instantiation without its arguments (`Predicate`1` against
-     * `Predicate`1<int32>`): the NAME already carries the arity in its backtick, so the names
-     * agreeing is all there is to compare. */
-    if (!lx || !ly) return 1;
-    int cx = 1, cy = 1, dx = 0, dy = 0;
-    for (const char *p = lx + 1; *p && *p != '>'; p++) {
-        if (*p == '<') dx++;
-        else if (*p == '>') dx--;
-        else if (*p == ',' && !dx) cx++;
+    if (!lx || !ly) return peq || hx0 || hy0;
+    if (!peq && !hx0 && !hy0) return 0;
+    /* Split the top-level argument lists and compare them pairwise, by the same rule: the
+     * ARGUMENT is what separates `Sum(IEnumerable<int32>)` from `Sum(IEnumerable<int64>)`, and
+     * those two are the same name, arity and shape otherwise. */
+    char ax[8][2 * WET_NET_NAME_MAX], ay[8][2 * WET_NET_NAME_MAX];
+    int cx = 0, cy = 0;
+    for (int side = 0; side < 2; side++) {
+        const char *p0 = side ? ly : lx;
+        int *cnt = side ? &cy : &cx;
+        if (!p0) continue;
+        const char *p = p0 + 1;
+        int d = 0;
+        const char *st = p;
+        for (; *p; p++) {
+            if (*p == '<') d++;
+            else if (*p == '>') {
+                if (d == 0) break;
+                d--;
+            } else if (*p == ',' && d == 0) {
+                size_t l = (size_t)(p - st);
+                if (l >= sizeof ax[0]) l = sizeof ax[0] - 1;
+                if (*cnt < 8) {
+                    memcpy(side ? ay[*cnt] : ax[*cnt], st, l);
+                    (side ? ay[*cnt] : ax[*cnt])[l] = 0;
+                    (*cnt)++;
+                }
+                st = p + 1;
+            }
+        }
+        size_t l = (size_t)(p - st);
+        if (l >= sizeof ax[0]) l = sizeof ax[0] - 1;
+        if (*cnt < 8 && l) {
+            memcpy(side ? ay[*cnt] : ax[*cnt], st, l);
+            (side ? ay[*cnt] : ax[*cnt])[l] = 0;
+            (*cnt)++;
+        }
     }
-    for (const char *p = ly + 1; *p && *p != '>'; p++) {
-        if (*p == '<') dy++;
-        else if (*p == '>') dy--;
-        else if (*p == ',' && !dy) cy++;
-    }
-    return cx == cy;
+    if (cx != cy) return 0;
+    for (int i = 0; i < cx; i++)
+        if (!sig_shape_same_d(ax[i], ay[i], depth + 1)) return 0;
+    return 1;
 }
+
+/* The SHAPE of a parameter type: its name up to the first '<' (a generic name carries its arity in
+ * the backtick) and the shape of each generic argument, recursively. `Func`2<!0,bool>` and
+ * `Func`3<!0,int32,bool>` differ at the top; `IEnumerable`1<int32>` and `IEnumerable`1<int64>` differ
+ * one level down, which is what chooses between Enumerable.Sum's eleven one-parameter overloads.
+ * A bare type PARAMETER (`!0`) and an unresolved name (`class#84`) are wildcards: one side of a
+ * call is substituted and the other is not, and a name that did not resolve names nothing. */
+static int sig_shape_same(const char *x, const char *y) { return sig_shape_same_d(x, y, 0); }
 
 static int sig_loose_same(const wet_sig_method *a, const wet_sig_method *b) {
     if (a->nparams != b->nparams) return 0;
@@ -12059,12 +12130,27 @@ static int resolve_call_raw(wet_ilvm *vm, wet_rt *rt, uint32_t token, call_t *ou
                  * `IEnumerable<KeyValuePair<string,int32>>` and the other says
                  * `IEnumerable<!0>`. The fallback is name + arity with a UNIQUE candidate, and the
                  * MethodSpec's own arguments bind !0/!1 when the body runs. */
-                for (int k = 0; (out->nmv > 0 || vm->resolving_mspec) && k < vm->nimg; k++) {
+                for (int k = 0; k < vm->nimg; k++) {
                     uint32_t owner = 0, row = 0;
                     char whyg[220];
                     whyg[0] = 0;
                     if (!find_loose_in_image(vm, k, tns, tnm, nm, (int)out->sig.nparams, NULL,
                                              &out->sig, &owner, &row, whyg, sizeof whyg)) continue;
+                    /* Only a row with IL is an answer: `Action..ctor` and friends are bodyless
+                     * InternalCalls whose construction is already modelled by `newobj`, and
+                     * returning one of those here turned a working delegate into "row 572 has no
+                     * body". A name and arity the metadata only declares is not a call target. */
+                    {
+                        int savek = vm->cur;
+                        wet_netmeta_method mm;
+                        int hask = 0;
+                        if (k != savek && img_switch(vm, k)) {
+                            hask = method_by_row(vm, row, &mm) && mm.rva != 0;
+                            vm->img[vm->cur].rt = vm->rt;
+                            img_switch(vm, savek);
+                        } else hask = method_by_row(vm, row, &mm) && mm.rva != 0;
+                        if (!hask) continue;
+                    }
                     out->owner = owner;
                     out->row = row;
                     out->img = k;
@@ -12800,14 +12886,6 @@ static int dispatch_method(wet_ilvm *vm, wet_rt *rt, const call_t *c, uint32_t r
             else snprintf(tm, sizeof tm, "%s", td->name);
             wet_netmeta_method ms2[256];
             int nm2 = wet_netmeta_methods(vm->buf, vm->len, td, ms2, 256);
-            if (getenv("WET_TRACE")) {
-                int anyn = 0;
-                for (int q = 0; q < nm2; q++)
-                    if (!strcmp(ms2[q].name, c->name)) anyn++;
-                fprintf(stderr, "[dispdiag] rtype=%u img=%d cur=%d nmethods=%d anynamed=%d name=%s "
-                        "np=%d\n", (unsigned)rtype, *img, vm->cur, nm2, anyn, c->name,
-                        (int)c->sig.nparams);
-            }
             for (int k2 = 0; k2 < nm2; k2++) {
                 if (strcmp(ms2[k2].name, c->name)) continue;
                 const uint8_t *b2 = NULL;
@@ -15873,27 +15951,11 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                                     ok = 0;
                                     break;
                                 }
-                                if (getenv("WET_TRACE")) {
-                                    const uint8_t *bx = NULL;
-                                    size_t bxlen = 0;
-                                    fprintf(stderr, "[cast] typespec 0x%08X unresolved blob:",
-                                            (unsigned)in.token);
-                                    if (wet_netmeta_typespec_blob(vm->buf, vm->len,
-                                                                  in.token & 0x00FFFFFFu, &bx,
-                                                                  &bxlen))
-                                        for (size_t i = 0; i < bxlen && i < 24; i++)
-                                            fprintf(stderr, " %02X", bx[i]);
-                                    fprintf(stderr, "\n");
-                                }
                             }
                         } else if (!type_name_of_token(vm, in.token, fq2, sizeof fq2)) fq2[0] = 0;
                         if (fq2[0]) {
                             char *lt = strchr(fq2, '<');
                             if (lt) *lt = 0;
-                            if (getenv("WET_TRACE"))
-                                fprintf(stderr, "[cast] tok=0x%08X target='%s' own=%u img=%u cur=%d\n",
-                                        (unsigned)in.token, fq2, bo->type_row, (unsigned)bo->img,
-                                        vm->cur);
                             if (obj_fits_name(vm, bo, fq2)) bfit = 1;
                         }
                         /* The target NAME resolved and the object's own base chain and
@@ -16568,7 +16630,20 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                  * following `constrained.` call found a null where it expected a struct. */
                 uint32_t t = 0;
                 int timg2 = (int)vm->cur;
-                if (type_row_any(vm, in.token, &t, &timg2) && t >= 1) {
+                int got2 = type_row_any(vm, in.token, &t, &timg2);
+                if (!got2 && (in.token >> 24) == 0x1B) {
+                    /* A TYPESPEC destination: `initobj IEnumerator<!1>` clears a generic field
+                     * whose type is only known through a generic instantiation. Resolving the
+                     * spec names the real type, and a reference type's default is null. */
+                    uint32_t t3 = 0;
+                    int i3 = (int)vm->cur;
+                    if (open_type_of_token(vm, in.token, &t3, &i3)) {
+                        t = t3;
+                        timg2 = i3;
+                        got2 = 1;
+                    }
+                }
+                if (got2 && t >= 1) {
                     wet_rt *trt = rt_for(vm, timg2);
                     if (trt && t <= (uint32_t)trt->ntypes && trt->isval[t]) {
                         int32_t n = trt->ninst[t];

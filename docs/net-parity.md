@@ -2486,3 +2486,39 @@ inside the iterator's own IL. That is the next step, and it is named rather than
 
 Measured: corpus **50 programs: 49 same, 0 differ, 0 refused, 1 excluded**; probes **98/98**; all
 nine unit suites 0 failed.
+
+## A generic base owns slots, and its fields are the ones that go wrong silently
+
+`class Derived : Base<string>` printed `f=[3|<pointer>|3|2]`: `x.a` (a `string`) read the slot of
+`x.c` and `x.b` read a delegate pointer. No refusal, no exception -- a **wrong value**, which is the
+failure this runtime exists to never produce. The cause is one line that treated a `TypeSpec` base
+as no base at all:
+
+    } else brow = 0;    /* a TypeSpec base (a generic instantiation) */
+
+`extends` for a generic base is a TypeSpec (`Base<string>`), not a TypeDef row, so `base_slots`
+answered 0 and every derived object was allocated **without slots for its base's fields**; the
+derived type's own fields then started at slot 0 and aliased them. Resolving the spec with
+`open_type_of_token` -- the same helper that makes `(IEnumerator<T>)` casts and generic-base walks
+work -- gives the real base row, in whichever image it lives, and its `ninst` plus its own base's
+slots are the prefix.
+
+The rule, stated once: **an object's layout is the base chain's slots followed by the type's own, in
+declaration order, and a generic base is part of that chain.** Two fields in a generic base and two
+in the derived type are four slots; there is no layout in which the derived type's fields start at
+zero.
+
+Lookup also had to learn the same lesson twice: `Sum` and `Where` are generic methods whose call
+sites are **substituted** while their declarations are **open**, and the parameter comparison now
+walks the generic arguments one level down, comparing the leading kind token (`class`, `valuetype`,
+a primitive keyword) and then the arguments pairwise. Without the kind token,
+`IEnumerable<decimal>`'s argument prints as the unresolved `valuetype ref#38` and looked like "an
+unknown name, so accept it" -- which made `Sum` ambiguous between the Int32 and Decimal overloads.
+
+Measured: corpus **51 programs: 50 same, 0 differ, 0 refused, 1 excluded**; probes **98/98**; all
+nine unit suites 0 failed.
+
+Named boundary, unchanged and now precisely located: the LINQ chain `Where(...).Select(...)` builds
+its iterator and **runs** it -- `MoveNext`, `get_Current`, `Dispose` all dispatch correctly -- and
+then spins. A hang is not an answer, so `survey` is not a corpus fixture; the loop is the next
+thing to measure.
