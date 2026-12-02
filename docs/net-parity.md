@@ -1948,3 +1948,43 @@ Measured: corpus **38 programs: 37 same, 0 differ, 0 refused, 1 excluded**; prob
 nine unit suites 0 failed. With `WET_PREFER_IL=1`, `Convert.ToInt32(string,int)` now resolves and
 runs mscorlib's own body, which stops at `ParseNumbers.StringToInt` -- an InternalCall with no IL,
 named correctly, and the next native to answer.
+
+## A signature means nothing outside its own image, so both sides get spelled out
+
+`int.Parse(s, NumberStyles.HexNumber)` refused with "the method could not be resolved". The
+overload was there; the WIDTH of the search was not the problem this time. A call site names its
+parameter types by TOKEN -- `valuetype ref#12`, a TypeRef in the CALLER's image -- and the candidate
+names the same type by its TypeDef row in ITS OWN image (`valuetype type#986`). Row numbers mean
+nothing across images, so comparing the two as text says they differ, every time, for every
+framework type. `sig_expand_sig` existed for exactly this and was never called on the call site.
+Both sides are now expanded to full names before any comparison, and `System.Globalization.
+NumberStyles` compares with itself again.
+
+That opened mscorlib's own `Number.ParseInt32`, which asked two questions of the host:
+
+`AppDomain.nGetAppXFlags` -- whether this process carries a Windows Store package identity, asked
+while resolving the default culture. This runtime IS a desktop process with no package identity and
+no WinRT activation, which is the zero flag set; the CLR answers the same on an ordinary desktop run
+of the same program, and the differential gate is what keeps that claim honest.
+
+`NumberStyles` itself, which is a flags enum and not one style: leading/trailing white, leading/
+trailing sign, parentheses, decimal point, thousands, exponent, currency, hex. This runtime has
+exactly one culture -- the invariant one -- so a style either says something the invariant culture
+can answer (white, sign, parentheses, hex) or it names a CHARACTER that belongs to a culture
+(thousands separator, decimal point, exponent marker, currency symbol). The second group is REFUSED
+BY NAME. Answering `int.Parse("1,234", NumberStyles.Number)` as 1234 would be right for the
+invariant culture and wrong for the program that asked for a world where it is not -- and it is the
+same refusal the culture work already makes elsewhere.
+
+One rule the BCL keeps and this now keeps too: `HexNumber` reads the digits as UNSIGNED, so
+`int.Parse("ffffffff", NumberStyles.HexNumber)` is **-1**, not an overflow, and
+`long.Parse("ffffffffffffffff", ...)` is -1L.
+
+The last refusal in the slice was not about parsing at all: `catch (FormatException e) {
+e.GetType().Name }` failed with "GetType on an object with no type row". An exception this runtime
+raised was the one object it could not name -- `intrin_raise` left `type_row = 0` and carried only
+the name. The row and its image are stamped when the exception is CONSTRUCTED, because an object's
+type is a fact about the object and not something to discover later.
+
+Measured: corpus **39 programs: 38 same, 0 differ, 0 refused, 1 excluded**; probes **98/98**; all
+nine unit suites 0 failed.

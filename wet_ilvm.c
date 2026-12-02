@@ -671,6 +671,7 @@ static int resolve_obj(wet_ilvm *vm, wet_rt *rt, wet_ilv *v, uint32_t owner, wob
 
 
 static int sig_same(const wet_sig_method *a, const wet_sig_method *b);
+static void sig_expand_sig(wet_ilvm *vm, int img, wet_sig_method *sg);
 static int ret_ok(const char *a, const char *b);
 static int img_switch(wet_ilvm *vm, int idx);
 /* WET_TRACE read ONCE. getenv scans the environment on every call, and a method entry is the
@@ -2514,8 +2515,20 @@ static void set_exc_name(wet_ilvm *vm, const char *name);
 static int intrin_raise(wet_ilvm *vm, wet_rt *rt, const char *name) {
     wobj *e = obj_new(vm, rt, WOBJ_OBJ, 0, 0, 0);
     if (!e) { fail(vm, "out of memory while raising an exception"); return 0; }
+    /* The exception's type row is a FACT ABOUT THE OBJECT, not something to discover later.
+     * Without it `catch (FormatException)` had only the name to match and `e.GetType().Name`
+     * refused outright -- an exception this runtime raised was the one object it could not
+     * name. The row lives in mscorlib's image, so the image is stamped with it. */
     e->type_row = 0;
     e->img = 255;
+    {
+        uint32_t erow = 0;
+        int eimg = 255;
+        if (type_row_by_fullname(vm, name, &erow, &eimg) && erow) {
+            e->type_row = erow;
+            e->img = (uint8_t)eimg;
+        }
+    }
     set_exc_name(vm, name);
     vm->exc_value = ref_of(e);
     return 2;
@@ -4193,6 +4206,21 @@ static int i_conv_parse_radix(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_i
     return 1;
 }
 
+/* AppDomain.nGetAppXFlags (Environment carries the same native) answers whether this process
+ * carries a Windows Store package
+ * identity, and mscorlib consults it while resolving the default culture -- so a plain `int.Parse`
+ * with an explicit NumberStyles reaches it. This runtime IS a desktop process with no package
+ * identity and no WinRT activation, which is the zero flag set; the CLR returns the same on an
+ * ordinary desktop run of the same program, and the differential gate is what keeps that claim
+ * honest rather than this comment. */
+static int i_appx_flags(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)vm; (void)rt; (void)a; (void)n;
+    out->kind = ILV_I4;
+    out->i = 0;
+    out->d = 0;
+    return 1;
+}
+
 /* ParseNumbers.IntToString is the BCL's own integer formatting primitive -- an InternalCall that
  * mscorlib's IL reaches directly, which is why an intrinsic on Int32.ToString never saw it.
  * TimeSpanFormat.IntToString is the immediate caller: `ParseNumbers.IntToString(n, 10, digits,
@@ -5404,6 +5432,136 @@ static int i_i32_parse(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out
     }
     if (x > INT32_MAX || x < INT32_MIN) return intrin_raise(vm, rt, "System.OverflowException");
     out->kind = ILV_I4;
+    out->i = x;
+    out->d = 0;
+    return 1;
+}
+
+/* NumberStyles is a flags enum and this runtime has exactly one culture, so a style either says
+ * something the invariant culture can answer or it says something only a culture can:
+ *   AllowLeadingWhite 0x1  AllowTrailingWhite 0x2  AllowLeadingSign 0x4  AllowTrailingSign 0x8
+ *   AllowParentheses 0x10  AllowDecimalPoint 0x20 AllowThousands 0x40    AllowExponent 0x80
+ *   AllowCurrencySymbol 0x100  AllowHexSpecifier 0x200
+ * Integer = 0x7, HexNumber = 0x203. The four culture-shaped ones (thousands, decimal point,
+ * exponent, currency) are REFUSED BY NAME rather than answered with the invariant guess: the
+ * separator, the decimal character and the symbol belong to the culture, and this runtime has none
+ * other than the invariant one, which is not what the caller asked for. */
+#define NS_WHITE_L 0x1
+#define NS_WHITE_T 0x2
+#define NS_SIGN_L 0x4
+#define NS_SIGN_T 0x8
+#define NS_PAREN 0x10
+#define NS_POINT 0x20
+#define NS_THOUS 0x40
+#define NS_EXP 0x80
+#define NS_CUR 0x100
+#define NS_HEX 0x200
+
+static int parse_style_num(const char *t, int len, int style, int radix, uint64_t *mag,
+                           int *neg, int *why) {
+    *why = 0;
+    *neg = 0;
+    if (style & (NS_POINT | NS_THOUS | NS_EXP | NS_CUR)) { *why = 3; return 0; }
+    int i = 0, j = len;
+    if (style & NS_WHITE_L)
+        while (i < j && (t[i] == ' ' || t[i] == '\t' || t[i] == '\r' || t[i] == '\n')) i++;
+    if (style & NS_PAREN && i < j && t[i] == '(') {
+        int close = j;
+        while (close > i && (t[close - 1] == ' ' || t[close - 1] == '\t')) close--;
+        if (close > i + 1 && t[close - 1] == ')') { *neg = 1; i++; j = close - 1; }
+    }
+    if (style & NS_SIGN_L && i < j && (t[i] == '-' || t[i] == '+')) { if (t[i] == '-') *neg = 1; i++; }
+    if (style & NS_SIGN_T && j > i && (t[j - 1] == '-' || t[j - 1] == '+')) {
+        if (t[j - 1] == '-') *neg = 1;
+        j--;
+    }
+    if (style & NS_WHITE_T)
+        while (j > i && (t[j - 1] == ' ' || t[j - 1] == '\t' || t[j - 1] == '\r' || t[j - 1] == '\n')) j--;
+    if (i >= j) { *why = 0; return 0; }
+    uint64_t acc = 0;
+    int any = 0;
+    for (; i < j; i++) {
+        int c = (unsigned char)t[i], d;
+        if (c >= '0' && c <= '9') d = c - '0';
+        else if (c >= 'a' && c <= 'f') d = c - 'a' + 10;
+        else if (c >= 'A' && c <= 'F') d = c - 'A' + 10;
+        else { *why = 0; return 0; }
+        if (d >= radix) { *why = 0; return 0; }
+        uint64_t before = acc;
+        acc = acc * (unsigned)radix + (unsigned)d;
+        if (acc < before) { *why = 2; return 0; }
+        any = 1;
+    }
+    if (!any) { *why = 0; return 0; }
+    *mag = acc;
+    return 1;
+}
+
+static int i_i32_parse_style(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    char tmp[512];
+    int len = 0;
+    if (n < 2) { fail(vm, "Int32.Parse without its style"); return 0; }
+    if (!parse_arg_str(vm, &a[0], tmp, sizeof tmp, &len)) {
+        if (!obj_of(&a[0]) && as_i(&a[0]) == 0) { out->kind = ILV_VOID; return intrin_raise(vm, rt, "System.ArgumentNullException"); }
+        fail(vm, "Int32.Parse of a value that is not a string");
+        return 0;
+    }
+    int style = (int)as_i(&a[1]);
+    int hex = (style & NS_HEX) != 0;
+    uint64_t mag = 0;
+    int neg = 0, why = 0;
+    if (!parse_style_num(tmp, len, style, hex ? 16 : 10, &mag, &neg, &why)) {
+        if (why == 3) {
+            fail(vm, "Int32.Parse with NumberStyles.AllowThousands/AllowDecimalPoint/AllowExponent/"
+                     "AllowCurrencySymbol: those are the culture's characters, and this runtime "
+                     "has only the invariant culture");
+            return 0;
+        }
+        out->kind = ILV_VOID;
+        if (why == 2) return intrin_raise(vm, rt, "System.OverflowException");
+        return intrin_raise(vm, rt, "System.FormatException");
+    }
+    int64_t x;
+    if (hex) {
+        /* HexNumber reads the digits as UNSIGNED, so "ffffffff" is -1 and not an overflow */
+        if (mag > 0xFFFFFFFFu) { out->kind = ILV_VOID; return intrin_raise(vm, rt, "System.OverflowException"); }
+        x = (int64_t)(int32_t)(uint32_t)mag;
+    } else {
+        x = neg ? -(int64_t)mag : (int64_t)mag;
+        if (x > INT32_MAX || x < INT32_MIN) { out->kind = ILV_VOID; return intrin_raise(vm, rt, "System.OverflowException"); }
+    }
+    out->kind = ILV_I4;
+    out->i = x;
+    out->d = 0;
+    return 1;
+}
+
+static int i_i64_parse_style(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    char tmp[512];
+    int len = 0;
+    if (n < 2) { fail(vm, "Int64.Parse without its style"); return 0; }
+    if (!parse_arg_str(vm, &a[0], tmp, sizeof tmp, &len)) {
+        if (!obj_of(&a[0]) && as_i(&a[0]) == 0) { out->kind = ILV_VOID; return intrin_raise(vm, rt, "System.ArgumentNullException"); }
+        fail(vm, "Int64.Parse of a value that is not a string");
+        return 0;
+    }
+    int style = (int)as_i(&a[1]);
+    int hex = (style & NS_HEX) != 0;
+    uint64_t mag = 0;
+    int neg = 0, why = 0;
+    if (!parse_style_num(tmp, len, style, hex ? 16 : 10, &mag, &neg, &why)) {
+        if (why == 3) {
+            fail(vm, "Int64.Parse with a culture-shaped NumberStyles flag (thousands, decimal "
+                     "point, exponent or currency): this runtime has only the invariant culture");
+            return 0;
+        }
+        out->kind = ILV_VOID;
+        if (why == 2) return intrin_raise(vm, rt, "System.OverflowException");
+        return intrin_raise(vm, rt, "System.FormatException");
+    }
+    int64_t x = hex ? (int64_t)mag : (neg ? -(int64_t)mag : (int64_t)mag);
+    if (!hex && neg && mag > (uint64_t)INT64_MAX + 1) { out->kind = ILV_VOID; return intrin_raise(vm, rt, "System.OverflowException"); }
+    out->kind = ILV_I8;
     out->i = x;
     out->d = 0;
     return 1;
@@ -6943,6 +7101,8 @@ static const wet_intrin g_intrin[] = {
     {"System.Decimal", "TryParse", 3, 0, i_dec_tryparse, 1},
     {"System.Globalization.CultureInfo", "get_InvariantCulture", 0, 0, i_culture_invariant, 1},
     {"System.DateTime", "IsLeapSecondsSupportedSystem", 0, 0, i_datetime_leapseconds, 1},
+    {"System.AppDomain", "nGetAppXFlags", 0, 0, i_appx_flags, 1},
+    {"System.Environment", "nGetAppXFlags", 0, 0, i_appx_flags, 1},
     {"System.ParseNumbers", "IntToString", 5, 0, i_parsenumbers_inttostring, 1},
     {"System.TimeSpan", "Parse", 1, 1, i_timespan_parse, 1},
     {"System.TimeSpan", "Parse", 2, 1, i_timespan_parse, 1},
@@ -7105,6 +7265,10 @@ static const wet_intrin g_intrin[] = {
     {"System.Int32", "ToString", 0, 1, i_i32_tostring, 0},
     {"System.Int32", "ToString", 1, 1, i_num_tostring_fmt, 1},
     {"System.Int32", "Parse", 1, 0, i_i32_parse, 1},
+    {"System.Int32", "Parse", 2, 0, i_i32_parse_style, 1},
+    {"System.Int32", "Parse", 3, 0, i_i32_parse_style, 1},
+    {"System.Int64", "Parse", 2, 0, i_i64_parse_style, 1},
+    {"System.Int64", "Parse", 3, 0, i_i64_parse_style, 1},
     {"System.Int64", "Parse", 1, 0, i_i64_parse, 1},
     {"System.Double", "Parse", 1, 0, i_dbl_parse, 1},
     {"System.Int64", "ToString", 1, 1, i_num_tostring_fmt, 1},
@@ -8240,6 +8404,7 @@ static int method_on_typedef(wet_ilvm *vm, wet_rt *rt, uint32_t tyrow, const cha
         if (!wet_netmeta_blob(vm->buf, vm->len, ms[k].sig_idx, &blob, &blen) ||
             !wet_sig_parse_method(blob, blen, &sg))
             continue;
+        sig_expand_sig(vm, (int)vm->cur, &sg);
         if (!sig_same(&sg, sig)) continue;
         *row_out = ms[k].row;
         return 1;
@@ -8276,6 +8441,7 @@ static int find_in_image(wet_ilvm *vm, int idx, const char *ns, const char *name
                 if (!wet_netmeta_blob(vm->buf, vm->len, ms[k].sig_idx, &blob, &blen) ||
                     !wet_sig_parse_method(blob, blen, &sg))
                     continue;
+                sig_expand_sig(vm, (int)vm->cur, &sg);
                 if (!sig_same(&sg, sig)) {
                     if (getenv("WET_TRACE"))
                         fprintf(stderr,
@@ -8694,6 +8860,12 @@ static int resolve_call_raw(wet_ilvm *vm, wet_rt *rt, uint32_t token, call_t *ou
             fail(vm, "MemberRef signature unreadable");
             return 0;
         }
+        /* A call site names its parameter types by TOKEN -- `valuetype ref#12`, a TypeRef in the
+         * CALLER's image -- and the candidate names the same type by its TypeDef row in ITS OWN
+         * image. The row numbers mean nothing across images, so both sides are spelled out in
+         * full before any comparison: `Int32.Parse(string, NumberStyles)` was unresolvable for
+         * exactly this reason, with the overload sitting in mscorlib. */
+        sig_expand_sig(vm, (int)vm->cur, &out->sig);
         /* A constructor's first instruction is `call instance void <base>::.ctor()`, and the
          * base is System.Object for every root type. ECMA-335 defines that constructor as
          * doing nothing, and it has no IL body anywhere -- so it is the ONE external method
