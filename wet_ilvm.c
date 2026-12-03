@@ -2640,6 +2640,70 @@ static int i_type_getmethodimpl(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet
     *out = ref_of(m);
     return 1;
 }
+/* Type.GetMethods is the plural of GetMethodImpl: the same walk over the receiver's OWN method
+ * table, every match collected into one object array. Each element is the SAME box GetMethodImpl
+ * returns (kind BOX, ek 0xFD, the MethodDef row in type_row, the declaring image in img), so
+ * get_Name and GetParameters already read it -- the consumer side existed before this producer did,
+ * which is why 57 programs failed with "dispatch: 'GetMethods' has no body on the runtime type
+ * chain": the receiver was a type token, the table was empty, and the message named the type the
+ * token pointed at.
+ *
+ * A null name selects every method the flags allow, which is what GetMethods() means; constructors
+ * are not methods and belong to GetConstructors. */
+static int i_type_getmethods(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    if (n < 1) { fail(vm, "GetMethods with no receiver"); return 0; }
+    wobj *tt = type_token(a[0], 0xFF);
+    if (!tt) { fail(vm, "GetMethods on a receiver that is not a type handle"); return 0; }
+    char want[WET_NET_NAME_MAX * 2];
+    want[0] = 0;
+    if (n >= 2 && a[1].kind == ILV_REF && obj_of(&a[1])) {
+        if (!str_ascii_of(a[1], want, sizeof want)) {
+            fail(vm, "GetMethods: the name is not ASCII");
+            return 0;
+        }
+    }
+    uint32_t bf = 0;
+    if (n >= 3) bf = (uint32_t)as_i(&a[2]);
+    int allow_nonpub = (bf & 0x20u) != 0;              /* BindingFlags.NonPublic */
+    int only_static = (bf & 0x08u) != 0 && !(bf & 0x04u);
+    int only_inst = (bf & 0x04u) != 0 && !(bf & 0x08u);
+    uint32_t trow = tt->type_row;
+    int timg = (int)tt->img;
+    wet_rt *trt = rt_for(vm, timg);
+    if (!trt || !trow || trow > (uint32_t)trt->ntypes) {
+        fail(vm, "GetMethods on a type this runtime does not have in a loaded image");
+        return 0;
+    }
+    wet_netmeta_method ms[256];
+    int save = vm->cur, sw = (timg != save);
+    if (sw && !img_switch(vm, timg)) { fail(vm, "GetMethods: cannot switch image"); return 0; }
+    int nm = wet_netmeta_methods(vm->buf, vm->len, &trt->types[trow - 1], ms, 256);
+    if (sw) img_switch(vm, save);
+    wobj *arr = obj_new(vm, rt, WOBJ_ARR, 0, nm, ILV_REF);
+    if (!arr) { fail(vm, "out of memory"); return 0; }
+    int k = 0;
+    for (int i = 0; i < nm; i++) {
+        int is_static = (ms[i].flags & 0x0010u) != 0;
+        int is_pub = (ms[i].flags & 0x0007u) == 0x0006u;
+        if (!is_pub && !allow_nonpub) continue;
+        if (only_static && !is_static) continue;
+        if (only_inst && is_static) continue;
+        if (ms[i].name[0] == '.' && (ms[i].name[1] == 'c')) continue;
+        const char *mn = ms[i].name;
+        if (want[0]) {
+            size_t wl = strlen(want), ml = strlen(mn);
+            int hit = !strcmp(mn, want) ||
+                      (ml > wl && mn[ml - wl - 1] == '.' && !strcmp(mn + ml - wl, want));
+            if (!hit) continue;
+        }
+        wobj *m = mk_row_token(vm, rt, ms[i].row, timg, 0xFD);
+        if (!m) { fail(vm, "out of memory"); return 0; }
+        arr->v[k++] = ref_of(m);
+    }
+    arr->n = k;
+    *out = ref_of(arr);
+    return 1;
+}
 static int i_method_getparameters(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     (void)n;
     wobj *m = NULL;
@@ -11636,6 +11700,8 @@ static const wet_intrin g_intrin[] = {
     {"System.Reflection.MethodBase", "get_Attributes", 0, 0, i_method_attributes, 1},
     {"System.Reflection.MethodInfo", "get_Attributes", 0, 0, i_method_attributes, 1},
     {"System.Reflection.ParameterInfo", "get_Position", 0, 0, i_param_position, 1},
+    {"System.Type", "GetMethods", 0, 1, i_type_getmethods, 0},
+    {"System.Type", "GetMethods", 1, 1, i_type_getmethods, 0},
     {"System.Reflection.ParameterInfo", "get_Name", 0, 0, i_type_name, 1},
     {"System.Reflection.MethodInfo", "get_Name", 0, 0, i_type_name, 1},
     {"System.Reflection.MethodBase", "get_Name", 0, 0, i_type_name, 1},
