@@ -3499,3 +3499,30 @@ So the fix is not another derivation but ONE canonical body: `0x15 0x12 <compres
 path by parsing `tb` into (row, args) and rebuilding it, the binding path from `targ` (falling back
 to `gbind`), and `ensure_type_init` from the same function. Until the three agree, keyed `.cctor`
 state is a null where the refusal was a message.
+
+### Three attempts at keyed `.cctor` state, each measured, none green
+
+`hosted/progs/genstatics.cs` is now the fixture: `Foo<T>` with `static int n`, `static string tag`
+assigned in the .cctor, and `Foo<int>.Bump(); Foo<int>.Bump(); Foo<string>.Bump();`. The CLR prints
+`2|init / 1|init / 2|init`; this model shares one cell and prints `3|init` three times. Every
+attempt below was compiled and run against the suite, and each was reverted:
+
+1. **Keyed flag inside the static block, key from one new function.** 75 same → **69 same, 6
+   refused**; `gtest-collectioninit-01` died of a NullReferenceException. Cause: three key
+   derivations that cannot agree (raw TypeSpec bytes + field name, synthetic `gbind` body + field
+   name, and nothing at all for a FieldDef token).
+2. **One canonical key from ARGUMENT NAMES**, adopted by all three paths, plus removing
+   `static_slot_k`'s "first claimant gets the block, everyone else folds onto block 0". The fixture
+   then matched -- but 6 refusals remained on the suite, and the number moved with unrelated edits
+   because `spec_split` fills only `argc` of the four name slots and the rest was uninitialised
+   stack. `memset` fixed the nondeterminism and exposed the real split: **68 same, 7 refused**.
+3. **Passing the resolved key into `ensure_type_init`** instead of re-deriving it there: **70 same,
+   5 refused**, fixture still `2|` (tag empty).
+
+What the last number says is precise: the .cctor's own `tag = "init"` writes through an open token
+(`Foo`1<!0>::tag`) and resolves its key from a `targ` frame that is NOT in flight while the .cctor
+body runs, so it writes block 0 while the reader reads the keyed block. The remaining requirement is
+therefore not another derivation but **running the .cctor with its instantiation pushed** --
+`ensure_type_init` needs the argument tokens, not just the key, and must push a `targ` frame around
+`run_in_image` exactly as the call path does. Kept out of the tree because a half-keyed state turns
+a loud refusal into a null; the fixture is committed failing, which is the honest record.
