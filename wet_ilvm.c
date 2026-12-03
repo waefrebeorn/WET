@@ -16340,7 +16340,7 @@ static int sig_skip_elem(const uint8_t *b, size_t bn, size_t *at, uint8_t *ek) {
 }
 
 static int ca_arg(wet_ilvm *vm, wet_rt *rt, const uint8_t *b, size_t bn, size_t *at,
-                  uint8_t ek, wet_ilv *out) {
+                  uint8_t ek, uint8_t elem, wet_ilv *out) {
     memset(out, 0, sizeof *out);
     switch (ek) {
     case 0x02: if (*at + 1 > bn) return 0; out->kind = ILV_I4; out->i = b[(*at)++] ? 1 : 0; return 1;
@@ -16360,6 +16360,29 @@ static int ca_arg(wet_ilvm *vm, wet_rt *rt, const uint8_t *b, size_t bn, size_t 
         if (*at + 8 > bn) return 0;
         { double d; memcpy(&d, b + *at, 8); *at += 8; out->kind = ILV_R8; out->d = d; }
         return 1;
+    case 0x1D:                                       /* SZARRAY: int32 count, then elements */
+        {
+            if (*at + 4 > bn) return 0;
+            uint32_t cnt;
+            memcpy(&cnt, b + *at, 4);
+            *at += 4;
+            if (cnt > 4096) return 0;                 /* a count that big is a misread, not data */
+            wobj *ar2 = obj_new(vm, rt, WOBJ_ARR, 0, (int)cnt, 0x1C);
+            if (!ar2) return 0;
+            for (uint32_t q2 = 0; q2 < cnt; q2++) {
+                wet_ilv e2;
+                if (!ca_arg(vm, rt, b, bn, at, elem, 0, &e2)) return 0;
+                ar2->v[q2] = e2;
+            }
+            *out = ref_of(ar2);
+            return 1;
+        }
+    case 0x1C:                                       /* OBJECT: a boxed primitive, by its own tag */
+        {
+            if (*at >= bn) return 0;
+            uint8_t boxek = b[(*at)++];
+            return ca_arg(vm, rt, b, bn, at, boxek, 0, out);
+        }
     case 0x0E: case 0x12: case 0x50:
         { char tmp[1024];
           /* `class` in a signature: the value is a bare SerString (the type's name). System.Type
@@ -16375,6 +16398,11 @@ static int ca_arg(wet_ilvm *vm, wet_rt *rt, const uint8_t *b, size_t bn, size_t 
                * names an argument list the resolver cannot bind, and is refused by name rather
                * than resolved to its open definition -- an open type where an instantiation was
                * asked for is a wrong value. */
+              /* mcs qualifies names inside attribute blobs: "System.Int32, mscorlib, Version=..." is
+               * a simple name plus assembly identity, and the identity names an ASSEMBLY, which is
+               * not part of the type's name. Cut it before anything else looks at the string. */
+              { char *comma = strchr(tmp, ',');
+                if (comma && !strchr(tmp, '[')) *comma = 0; }
               if (strchr(tmp, '[')) {
                   snprintf(g_msg, sizeof g_msg,
                            "GetCustomAttributes: the Type argument '%s' is a generic "
@@ -16510,8 +16538,12 @@ static int attrs_build(wet_ilvm *vm, wet_rt *rt, uint32_t ptag, uint32_t prow, i
         }
         for (int k2 = 0; k2 < npar && !bad && k2 < 15; k2++) {
             uint8_t ek2 = 0;
+            uint8_t elem2 = 0;
+            /* The array's element type sits right after its marker, so it must be read BEFORE the
+             * walker consumes it; reading it afterwards takes whatever follows the element. */
+            if (po < cbn && (cb[po] == 0x1D || cb[po] == 0x14) && po + 1 < cbn) elem2 = cb[po + 1];
             if (!sig_skip_elem(cb, cbn, &po, &ek2)) { bad = 1; argk = ek2; break; }
-            if (!ca_arg(vm, rt, vb, vbn, &vo, ek2, &cargs[k2 + 1])) { bad = 1; argk = ek2; break; }
+          if (!ca_arg(vm, rt, vb, vbn, &vo, ek2, elem2, &cargs[k2 + 1])) { bad = 1; argk = ek2; break; }
         }
         if (bad) {
             if (sw) img_switch(vm, save_cur);
