@@ -18359,7 +18359,8 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                             char dw2[160];
                             snprintf(dw2, sizeof dw2,
                                      "newobj delegate: token 0x%08X (table 0x%02X) is not a MethodDef, "
-                                     "MemberRef or MethodSpec", ftok, (unsigned)((ftok >> 24) & 0xFF));
+                                     "MemberRef or MethodSpec; method row %u, owner '%s'",
+                                     ftok, (unsigned)((ftok >> 24) & 0xFF), vm->mrow, c.owner);
                             fail(vm, dw2);
                         }
                         ok = 0;
