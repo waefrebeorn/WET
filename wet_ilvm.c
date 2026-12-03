@@ -2889,6 +2889,59 @@ static int i_type_getmethods(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_il
     *out = ref_of(arr);
     return 1;
 }
+/* Type::GetFields / GetField("name"). The methods walk had a producer gap; this is the same shape
+ * for fields. The receiver is a type token (0xFF), the answer an array of FieldInfo handles, and
+ * every handle carries the FieldDef row plus the image it came from, so nothing is re-resolved
+ * later. The array length comes from a COUNT pass, then a fill pass -- a walk that grows its own
+ * output reports a length that depends on its own bug.
+ *
+ * A string second argument is a NAME filter: GetField("x") takes one, GetFields takes BindingFlags.
+ */
+static int i_type_getfields(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    if (n < 1) { fail(vm, "GetFields with no receiver"); return 0; }
+    wobj *tt = type_token(a[0], 0xFF);
+    if (!tt) { fail(vm, "GetFields on a receiver that is not a type handle"); return 0; }
+    char want[WET_NET_NAME_MAX];
+    want[0] = 0;
+    int have_name = 0;
+    if (n >= 2 && a[1].kind == ILV_REF && obj_of(&a[1])) {
+        if (!str_ascii_of(a[1], want, sizeof want)) {
+            fail(vm, "GetFields: the name is not ASCII");
+            return 0;
+        }
+        have_name = 1;
+    }
+    uint32_t trow = tt->type_row;
+    int timg = (int)tt->img;
+    wet_rt *trt = rt_for(vm, timg);
+    if (!trt || !trow || trow > (uint32_t)trt->ntypes) {
+        fail(vm, "GetFields on a type this runtime does not have in a loaded image");
+        return 0;
+    }
+    wet_netmeta_field fs[256];
+    int save_cur = (int)vm->cur;
+    int sw = (timg != save_cur);
+    if (sw && !img_switch(vm, timg)) { fail(vm, "GetFields: cannot switch image"); return 0; }
+    int nf = wet_netmeta_fields(vm->buf, vm->len, &trt->types[trow - 1], fs, 256);
+    int k = 0;
+    for (int i2 = 0; i2 < nf; i2++)
+        if (!have_name || !strcmp(fs[i2].name, want)) k++;
+    wobj *arr = obj_new(vm, rt, WOBJ_ARR, 0, k, ILV_REF);
+    if (!arr) { if (sw) img_switch(vm, save_cur); fail(vm, "out of memory"); return 0; }
+    int at = 0;
+    for (int i2 = 0; i2 < nf; i2++) {
+        if (have_name && strcmp(fs[i2].name, want)) continue;
+        wobj *b = obj_new(vm, rt, WOBJ_BOX, fs[i2].row, 1, 0xFB);   /* 0xFB: a FieldInfo handle */
+        if (!b) { if (sw) img_switch(vm, save_cur); fail(vm, "out of memory"); return 0; }
+        b->img = (uint8_t)timg;
+        arr->v[at++] = ref_of(b);
+    }
+    if (sw) img_switch(vm, save_cur);
+    arr->n = k;
+    *out = ref_of(arr);
+    return 1;
+}
+
 static int run_in_image(wet_ilvm *vm, int img, uint32_t row, const wet_ilv *args, int nargs,
                         wet_ilv *result);
 
@@ -11953,6 +12006,10 @@ static const wet_intrin g_intrin[] = {
      * System.Type (RuntimeType only overrides it), and the method/parameter getters on
      * MemberInfo/MethodBase, so every declaration has to be listed. */
     {"System.Type", "GetMethodImpl", 6, 0, i_type_getmethodimpl, 1},
+    {"System.Type", "GetFields", 0, 1, i_type_getfields, 0},
+    {"System.Type", "GetFields", 1, 1, i_type_getfields, 0},
+    {"System.Type", "GetField", 1, 1, i_type_getfields, 0},
+    {"System.Type", "GetField", 2, 1, i_type_getfields, 0},
     /* Type.GetMethod(name), GetMethod(name, flags) and the 3- and 4-argument Binder overloads all
      * resolve by NAME through the same walk; only the 6-argument GetMethodImpl was in this table, so
      * every ordinary GetMethod call refused with "dispatch: 'GetMethod' has no body". */
