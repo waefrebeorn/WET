@@ -3363,6 +3363,24 @@ this slice. The four programs this slice named all moved: `gtest-optional-13` (9
 (delegate equality is target-and-method). Two more arrived from programs whose `try`/`catch` around
 a `castclass` now sees the exception it expects instead of a refusal.
 
+Then, over the two slices below (`mg26`, `mg27`):
+
+    mg24: 545 programs, 345 same, 15 differ, 185 refused, 0 clr-fail
+    mg26: 545 programs, 350 same, 11 differ, 184 refused, 0 clr-fail
+    mg27: 545 programs, 352 same,  9 differ, 184 refused, 0 clr-fail
+
+Every one of the eighteen that differed at `mg24` and no longer does is named in this file with the
+rule that fixed it, except `gtest-605`, `gtest-134`, `gtest-439`, `test-30`, `test-136`, `test-826`
+(the two slices between `mg24` and `mg27`). The nine left, measured and NOT asserted fixed:
+
+- `gtest-anontype-11` (`GetHashCode` of an anonymous type) and `test-437` (two enum members with one
+  value) are **implementation-defined** -- documented above, asserted nowhere.
+- `gtest-150`, `gtest-261` (an overridden `ToString` reached through a generic instantiation),
+  `gtest-285` (`IsAssignableFrom` and array covariance), `test-372` (a reflection-driven runner),
+  `test-621` (an explicit struct layout, where two fields share an offset), `test-anon-53`,
+  `test-anon-124` (anonymous types) are open defects, each with its landing point in
+  `docs/parity-backlog.md`.
+
 `hosted/progs` is 75 programs, 74 same, 0 differ, 1 excluded (`async.cs`, refused by design).
 
 ## An interface is implemented by the nearest type that LISTS it

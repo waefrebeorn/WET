@@ -5,29 +5,23 @@ machine: the CLR's stdout is the expected value, the interpreter's is what it pr
 `return` is the code `Main` handed back (the runner prints it and exits with it, so a program
 that asserts by returning N is not indistinguishable from one that printed nothing).
 
-Gate line: `programs=545 same=345 differ=15 refused=185`.
+Gate line: `programs=545 same=352 differ=9 refused=184`.
 
-## Open differences (15)
+## Open differences (9)
 
 | program | class | landed at | CLR | interpreter |
 |---|---|---|---|---|
-| gtest-605.cs | SILENT-RETURN | `return 1;` | `line 1: True` | `(stopped before printing)` |
-| test-136.cs | SILENT-RETURN | `return 2;` | `line 1: ok` | `(stopped before printing)` |
-| test-30.cs | SILENT-RETURN | `return 3;` | `line 5: All tests pass` | `(stopped before printing)` |
-| test-775.cs | SILENT-RETURN | `return 1;` | `line 4: Setting A Event` | `(stopped before printing)` |
-| test-826.cs | SILENT-RETURN | `return 1;` | `line 1: aa` | `(stopped before printing)` |
+| test-372.cs | SILENT-RETURN | `return 1;` | `line 2: FailingTest -- Passed` | `(stopped before printing)` |
 | test-anon-124.cs | TIMEOUT | the interpreter never finished; it is spinning, not slow | `line 1: OK` | `line 1: <nothing>` |
-| gtest-134.cs | VALUE | the gate said line 1 | `line 1: null` | `line 1: System.Nullable`1` |
 | gtest-150.cs | VALUE | the gate said line 2 | `line 2: 400` | `line 2: 200` |
 | gtest-261.cs | VALUE | the gate said line 1 | `line 1: (3.)` | `line 1: List`1[System.Int32]` |
 | gtest-285.cs | VALUE | the gate said line 1 | `line 1: True` | `line 1: False` |
-| gtest-439.cs | VALUE | the gate said line 1 | `line 1: abc` | `line 1: 0` |
 | gtest-anontype-11.cs | VALUE | the gate said line 1 | `line 1: hash = -2099011756` | `line 1: hash = 1992580592` |
 | test-437.cs | VALUE | the gate said line 1 | `line 1: d` | `line 1: b` |
 | test-621.cs | VALUE | the gate said line 1 | `line 1: b1: 120` | `line 1: b1: 0` |
 | test-anon-53.cs | VALUE | the gate said line 1 | `line 1: 5` | `line 1: 9` |
 
-## Refusals, clustered by reason (170)
+## Refusals, clustered by reason (169)
 
 A cluster is one wall, not one program: fix the top row and re-run before reading the next.
 
@@ -71,7 +65,6 @@ A cluster is one wall, not one program: fix the top row and re-run before readin
 | 1 | generic method instantiation names an argument this interpreter does not model (only concrete va |
 | 1 | GetType on an object with no type row |
 | 1 | Type.get_BaseType |
-| 1 | box Nullable<T> |
 | 1 | Type.GetGenericArguments on an open generic definition |
 | 1 | IFormattable.ToString without a format and a provider |
 | 1 | dispatch: get_IsValueType/0 |
