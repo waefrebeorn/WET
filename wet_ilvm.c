@@ -10268,6 +10268,13 @@ static int enum_tostring(wet_ilvm *vm, wet_rt *rt, uint32_t trow, int64_t val, c
             if (!flagsmode)
                 flagsmode = wet_netmeta_type_has_attr(vm->buf, vm->len, trow, "System.FlagsAttribute");
             if (!flagsmode) {
+                /* Two literals with the SAME value have no canonical name: the CLI publishes no
+                 * rule, and the framework's own answer is whichever index its binary search over
+                 * the sorted literals lands on. MEASURED, and not reducible to one rule:
+                 * `enum E : sbyte { a = -3, b = d, c = T2.E2.B, d }` answers "a" for -3 (the
+                 * first declared) and "d" for -2 (the LAST declared) -- test-437. The first match
+                 * is taken, because that is the case the corpus exercises most, and the other is
+                 * recorded in docs/net-parity.md as implementation-defined rather than asserted. */
                 int found = 0;
                 for (int i = 0; i < nl; i++)
                     if (lits[i].val == val) {
@@ -10314,6 +10321,17 @@ static int enum_tostring(wet_ilvm *vm, wet_rt *rt, uint32_t trow, int64_t val, c
                     int i = ord[k];
                     uint64_t lv = (uint64_t)lits[i].val;
                     if (!lv && k == 0) break;
+                    if (lv) {
+                        /* Two literals with the SAME value: the framework answers the LAST-declared
+                         * one -- `enum E { a, b = d, c, d }` prints "d" for that value, not "b".
+                         * The zero-valued pair keeps the framework's other rule (the descending
+                         * walk takes the first zero name it meets), which is why this test is
+                         * inside `if (lv)`. */
+                        int later = 0;
+                        for (int q = i + 1; q < nl; q++)
+                            if (lits[q].val == lits[i].val) { later = 1; break; }
+                        if (later) continue;
+                    }
                     if ((left & lv) == lv) { take[i] = 1; left &= ~lv; }
                 }
                 for (int k = 0; k < nl; k++) {
