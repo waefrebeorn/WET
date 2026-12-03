@@ -663,6 +663,22 @@ static int typespec_array_kind(wet_ilvm *vm, uint32_t row, uint8_t *ek, int *ran
  * which is what ldlen and a flattened walk read. `dims` is NULL for a one-dimensional array --
  * there is one representation for both, and the rank-1 case is the existing one unchanged.
  */
+/* The element type a box records for a value of this runtime kind (ECMA-335 II.23.1.16).
+ *
+ * A box's ek is an ELEMENT TYPE, not a runtime kind, and the two number spaces overlap: kind 3 is
+ * R8 and element type 3 is Char, kind 4 is REF and element type 4 is I1. Storing the kind there
+ * made every reader of ek answer a different question than the writer meant -- measured as
+ * "ek=0x03 around a double printing U+0003" and "ek=0x04 around a reference". */
+static uint8_t elem_of_kind(uint8_t kind) {
+    switch (kind) {
+    case ILV_I4:  return 0x08;   /* ELEMENT_TYPE_I4 */
+    case ILV_I8:  return 0x0A;   /* ELEMENT_TYPE_I8 */
+    case ILV_R8:  return 0x0D;   /* ELEMENT_TYPE_R8 */
+    case ILV_REF: return 0x0E;   /* ELEMENT_TYPE_STRING, the only reference a box here carries */
+    default:      return 0x08;
+    }
+}
+
 static wobj *obj_new_mdarr(wet_ilvm *vm, wet_rt *rt, uint8_t ek, uint8_t esz, int rank,
                           const int32_t *dims, int64_t total) {
     wobj *o = obj_new(vm, rt, WOBJ_ARR, 0, (int32_t)total, ek);
@@ -19323,7 +19339,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                                 f.st[f.sp++] = in0;
                                 break;
                             }
-                            wobj *ib0 = obj_new(vm, rt, WOBJ_BOX, 0, 1, (uint8_t)in0.kind);
+                            wobj *ib0 = obj_new(vm, rt, WOBJ_BOX, 0, 1, elem_of_kind((uint8_t)in0.kind));
                             if (!ib0) { fail(vm, "out of memory"); ok = 0; break; }
                             uint32_t ot0[4];
                             int8_t oi0[4];
