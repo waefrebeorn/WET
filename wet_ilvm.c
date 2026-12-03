@@ -11920,6 +11920,11 @@ static uint32_t decode_type_arg(wet_ilvm *vm, const uint8_t *tb, size_t tn, size
         /* `EqualityComparer<TKey>.get_Default` is reached with the argument `!0`, so this
          * instantiation's argument IS the one already in flight. Substituting it is what lets
          * `typeof(TKey)` inside Dictionary<int,string> answer Int32. */
+        /* ECMA-335 II.23.2.8: `!0` is a parameter of the TYPE, `!!0` of the METHOD. The two stacks
+         * were the other way round, so `box !0` inside `Foo<T>` asked for the method's arguments,
+         * found none, and left the VARIABLE unresolved -- gtest-134's `int?` boxed as an untyped
+         * struct. The other stack stays as a fallback, because a frame can be entered with only one
+         * of the two recorded. */
         if (e == 0x13 && vm->ntarg > 0 && (int)idx2 < vm->targ[vm->ntarg - 1].n) {
             *img = vm->targ[vm->ntarg - 1].img[idx2];
             return vm->targ[vm->ntarg - 1].t[idx2];
@@ -16380,8 +16385,28 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                                     }
                                 }
                             } else if (cell->kind == ILV_REF || cell->kind == ILV_VOID) {
-                                *rslot = *cell;                   /* no instantiation in flight */
-                                crow = 0;
+                                /* A struct travels as a reference to a WOBJ_VAL, and THAT object
+                                 * knows its row and image -- which is all `constrained.` needs in
+                                 * order to find the called method. The instantiation may only be
+                                 * a generic RECORD (0xF0...) this frame never expanded, as it is
+                                 * for `x.ToString()` on a `T` bound to `int?`: without the object's
+                                 * own row the call went through Object.ToString and printed the
+                                 * type name, which is a wrong value rather than a refusal. */
+                                wobj *so = obj_of(cell);
+                                if (so && so->kind == WOBJ_VAL && so->type_row) {
+                                    crow = so->type_row;
+                                    crow_img = (int)so->img;
+                                    uint32_t xrow = 0;
+                                    int ximg = crow_img;
+                                    if (dispatch_in_image(vm, &c, crow, crow_img, &xrow, &ximg)) {
+                                        c_ximg = ximg;
+                                        c_xrow = xrow;
+                                        crow = 0;
+                                    }
+                                } else {
+                                    *rslot = *cell;               /* no instantiation in flight */
+                                    crow = 0;
+                                }
                             } else {
                                 /* The instantiation is not in flight, but the CELL says what the
                                  * value is: `Comparer<int>.Compare` runs `constrained. !0; callvirt
@@ -18304,7 +18329,59 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                 NEED(1);
                 wet_ilv v = f.st[--f.sp];
                 uint32_t tbl = (in.token >> 24) & 0xFF, r = in.token & 0x00FFFFFFu;
+                /* `box !0` on a binding of `int?` must reach the Nullable path, and the binding is
+                 * the only place the instantiation is written down: the token in the IL names the
+                 * VARIABLE. */
+                uint32_t boxtok = in.token;
                 if (tbl == 0x02 && !rt->isval[r]) { f.st[f.sp++] = v; break; }   /* boxing a ref is identity */
+                {
+                    /* The target may be a TYPE PARAMETER whose binding this frame does not record
+                     * (`box !0` inside a method of `Foo<T>`). Then the VALUE is the only witness,
+                     * and a struct whose type IS System.Nullable`1 boxes by the nullable rule:
+                     * no value is a null reference, a value boxes as the value. Only used when
+                     * the token itself is not a nullable TypeSpec, so nothing that already worked
+                     * changes hands. */
+                    uint32_t nt0 = 0;
+                    int8_t ni0 = 0;
+                    wobj *vst = obj_of(&v);
+                    if (vst && vst->kind == WOBJ_VAL && vst->n >= 2 &&
+                        !nullable_spec(vm, in.token, &nt0, &ni0)) {
+                        char vnm[2 * WET_NET_NAME_MAX + 2];
+                        vnm[0] = 0;
+                        if (type_full_in(vm, (int)vst->img, vst->type_row, vnm, sizeof vnm) &&
+                            strstr(vnm, "Nullable`1")) {
+                            if (!as_i(&vst->v[0])) {
+                                wet_ilv nn0;
+                                memset(&nn0, 0, sizeof nn0);
+                                nn0.kind = ILV_REF;
+                                f.st[f.sp++] = nn0;
+                                break;
+                            }
+                            wet_ilv in0 = copy_val(vm, rt, vst->v[1]);
+                            if (in0.kind == ILV_REF) {
+                                f.st[f.sp++] = in0;
+                                break;
+                            }
+                            wobj *ib0 = obj_new(vm, rt, WOBJ_BOX, 0, 1, (uint8_t)in0.kind);
+                            if (!ib0) { fail(vm, "out of memory"); ok = 0; break; }
+                            uint32_t ot0[4];
+                            int8_t oi0[4];
+                            int on0 = objgen_of(vst, ot0, oi0);
+                            if (on0 > 0) {
+                                if ((ot0[0] >> 24) == 0xFFu)
+                                    ib0->pri = (uint8_t)pri_of_elem((uint8_t)(ot0[0] & 0xFF));
+                                else {
+                                    char inm0[WET_NET_NAME_MAX];
+                                    if (type_name_of_token(vm, ot0[0], inm0, sizeof inm0))
+                                        ib0->pri = (uint8_t)prim_of_name(inm0);
+                                }
+                            }
+                            ib0->v[0] = in0;
+                            f.st[f.sp++] = ref_of(ib0);
+                            break;
+                        }
+                    }
+                }
                 /* `box !!T` on a REFERENCE argument is identity too: the binding names the
                  * instantiation, and a generic parameter bound to string/object must not grow a
                  * box around the reference. Without this `E<string>("alpha","alpha")` compared a
@@ -18317,7 +18394,12 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                     int8_t imx = (int8_t)vm->cur;
                     if (wet_netmeta_typespec_blob(vm->buf, vm->len, r, &tbx, &tbnx) && tbnx > 0) {
                         uint32_t tx = decode_type_arg(vm, tbx, tbnx, &ox, &imx);
-                        if (!tx && (tbx[0] == 0x13 || tbx[0] == 0x1E) && vm->ntarg > 0) {
+                        /* A VAR/MVAR blob decodes to an ELEMENT code (`0xFF000013`), not to zero, so
+                         * the substitution used to be skipped for exactly the case it exists for. */
+                        if ((tbx[0] == 0x13 || tbx[0] == 0x1E) &&
+                            (!tx || ((tx >> 24) == 0xFFu &&
+                                     ((tx & 0xFF) == 0x13 || (tx & 0xFF) == 0x1E))) &&
+                            vm->ntarg > 0) {
                             /* `box !0` inside a generic method: the parameter's binding is the
                              * only thing that says whether a box is needed at all. Without the
                              * substitution `EqualityComparer<int>.Default.Equals(5,5)` boxed the
@@ -18341,6 +18423,11 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                                     }
                                 }
                             }
+                        }
+                        {
+                            uint32_t nt1 = 0;
+                            int8_t ni1 = 0;
+                            if (tx && nullable_spec(vm, tx, &nt1, &ni1)) boxtok = tx;
                         }
                         if ((tx >> 24) == 0xFFu) {
                             uint8_t pe = (uint8_t)(tx & 0xFF);
@@ -18369,13 +18456,21 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                 {
                     uint32_t inner_tok = 0;
                     int8_t inner_img = 0;
-                    if (nullable_spec(vm, in.token, &inner_tok, &inner_img)) {
+                    if (nullable_spec(vm, boxtok, &inner_tok, &inner_img)) {
                         wet_ilv nv = v;
                         if (nv.kind == ILV_ADDR) {
                             wet_ilv *cp = cell_of(&nv);
                             if (cp) nv = *cp;
                         }
                         wobj *st = obj_of(&nv);
+                        if (!st && nv.kind == ILV_REF && as_i(&nv) == 0) {
+                            /* a null reference IS a nullable with no value: it boxes to null */
+                            f.st[f.sp].kind = ILV_REF;
+                            f.st[f.sp].i = 0;
+                            f.st[f.sp].d = 0;
+                            f.sp++;
+                            break;
+                        }
                         if (!st || st->kind != WOBJ_VAL || st->n < 2) {
                             fail(vm, "box Nullable<T>: the value is not a nullable this "
                                      "interpreter laid out");
