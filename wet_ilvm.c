@@ -16377,11 +16377,85 @@ static int ca_arg(wet_ilvm *vm, wet_rt *rt, const uint8_t *b, size_t bn, size_t 
             *out = ref_of(ar2);
             return 1;
         }
-    case 0x1C:                                       /* OBJECT: a boxed primitive, by its own tag */
+    case 0x1C:                                       /* OBJECT: a TAGGED value, tag first */
         {
+            /* The tag is a SerializationTypeCode, and the three that matter are not ECMA element
+             * types: Type = 0x50, TaggedObject = 0x51, Enum = 0x55
+             * (System.Reflection.Metadata.SerializationTypeCode). Measured on test-158, whose
+             * `[My(TypeCode.Empty)]` writes 55 5C "System.TypeCode, mscorlib, ..." 00 00 00 00:
+             * 0x55 enum, 0x5C = 92 the name's length, the name, the int32 value, named count 0.
+             * Reading 0x55 as a string LENGTH is what produced 85 and put the cursor eight bytes
+             * short of the named-argument count. */
             if (*at >= bn) return 0;
-            uint8_t boxek = b[(*at)++];
-            return ca_arg(vm, rt, b, bn, at, boxek, 0, out);
+            uint8_t tag = b[(*at)++];
+            if (tag == 0x55) {                        /* Enum: name, then the underlying value */
+                char nm3[1024];
+                if (!ca_serstring(b, bn, at, nm3, sizeof nm3)) return 0;
+                { int d3 = 0;                         /* assembly identity is not part of the name */
+                  for (char *q6 = nm3; *q6; q6++) {
+                      if (*q6 == '[') d3++;
+                      else if (*q6 == ']') { if (d3 > 0) d3--; }
+                      else if (*q6 == ',' && d3 == 0) { *q6 = 0; break; }
+                  } }
+                char ns3[512], nms3[512];
+                const char *dt3 = strrchr(nm3, '.');
+                if (dt3) {
+                    size_t nl3 = (size_t)(dt3 - nm3);
+                    if (nl3 >= sizeof ns3) return 0;
+                    memcpy(ns3, nm3, nl3); ns3[nl3] = 0;
+                    snprintf(nms3, sizeof nms3, "%s", dt3 + 1);
+                } else { ns3[0] = 0; snprintf(nms3, sizeof nms3, "%s", nm3); }
+                uint32_t er3 = 0;
+                int ei3 = (int)vm->cur;
+                char ew3[256]; ew3[0] = 0;
+                if (!type_row_of_name(vm, ns3, nms3, &er3, &ei3, ew3, sizeof ew3) || !er3) {
+                    snprintf(g_msg, sizeof g_msg,
+                             "GetCustomAttributes: an enum argument names '%s', which resolves to no "
+                             "type in any loaded image (%s)", nm3, ew3);
+                    fail(vm, g_msg);
+                    return 0;
+                }
+                /* The enum may live in ANOTHER image (System.TypeCode is in mscorlib), and
+                 * enum_underlying_et reads vm->buf: without the switch it asks the wrong module for
+                 * a row that is not there. */
+                int su2 = (int)vm->cur;
+                int sw2 = ((int)ei3 != su2);
+                if (sw2 && !img_switch(vm, (int)ei3)) return 0;
+                uint8_t uet = enum_underlying_et(vm, er3);
+                if (sw2) img_switch(vm, su2);
+                if (!uet) {
+                    fail(vm, "GetCustomAttributes: an enum argument's type has no readable "
+                             "underlying type in its image");
+                    return 0;
+                }
+                int64_t iv = 0;
+                switch (uet) {
+                case 0x04: case 0x05: case 0x02:
+                    if (*at + 1 > bn) return 0;
+                    iv = (int64_t)b[(*at)++]; break;
+                case 0x06: case 0x07:
+                    if (*at + 2 > bn) return 0;
+                    { uint16_t u2; memcpy(&u2, b + *at, 2); *at += 2; iv = (int64_t)u2; } break;
+                case 0x08: case 0x09:
+                    if (*at + 4 > bn) return 0;
+                    { uint32_t u4; memcpy(&u4, b + *at, 4); *at += 4; iv = (int64_t)(int32_t)u4; } break;
+                default:
+                    if (*at + 8 > bn) return 0;
+                    { uint64_t u8; memcpy(&u8, b + *at, 8); *at += 8; iv = (int64_t)u8; } break;
+                }
+                wobj *eb3 = obj_new(vm, rt, WOBJ_BOX, er3, 1, uet);
+                if (!eb3) { fail(vm, "out of memory"); return 0; }
+                eb3->img = (uint8_t)ei3;
+                eb3->v[0] = (uet == 0x0A || uet == 0x0B) ? (wet_ilv){ .kind = ILV_I8, .i = iv }
+                                                          : (wet_ilv){ .kind = ILV_I4, .i = iv };
+                wet_ilv ev3 = ref_of(eb3);
+                *out = ev3;
+                return 1;
+            }
+            if (tag == 0x50)                          /* Type: a SerString name, same as 0x50 */
+                return ca_arg(vm, rt, b, bn, at, 0x50, 0, out);
+            if (tag == 0x51) return ca_arg(vm, rt, b, bn, at, 0x1C, 0, out);   /* TaggedObject */
+            return ca_arg(vm, rt, b, bn, at, tag, 0, out);                     /* a plain tag */
         }
     case 0x0E: case 0x12: case 0x50:
         { char tmp[1024];
