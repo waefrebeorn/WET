@@ -2704,6 +2704,81 @@ static int i_type_getmethods(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_il
     *out = ref_of(arr);
     return 1;
 }
+static int run_in_image(wet_ilvm *vm, int img, uint32_t row, const wet_ilv *args, int nargs,
+                        wet_ilv *result);
+
+/* MethodBase.Invoke(target, args): call the method the handle names.
+ *
+ * The box already carries everything needed -- the MethodDef row in type_row and its declaring image
+ * in img -- so this is run_in_image with arguments rebuilt from an object[]: the target fills the
+ * receiver slot for an instance method, and each element is unboxed back to the kind its box names.
+ * That is the INVERSE of the boxing the caller did, and doing it from the box rather than from the
+ * signature keeps it honest when the signature would have to be re-read. The result is boxed again,
+ * because Invoke returns object.
+ *
+ * A null target for an instance method is a null dereference, not an empty receiver: refuse. */
+static int i_method_invoke(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    wobj *m = NULL;
+    if (!method_row_of_token(a[0], &m)) {
+        fail(vm, "Invoke on a receiver this runtime did not produce as a method handle");
+        return 0;
+    }
+    int is_static = 1;
+    {
+        wet_netmeta_method md;
+        int save0 = vm->cur, sw0 = ((int)m->img != save0);
+        if (sw0 && !img_switch(vm, (int)m->img)) { fail(vm, "Invoke: cannot switch image"); return 0; }
+        is_static = wet_netmeta_method_at(vm->buf, vm->len, m->type_row, &md) &&
+                    (md.flags & 0x0010u) != 0;
+        if (sw0) img_switch(vm, save0);
+    }
+    wet_ilv recv;
+    memset(&recv, 0, sizeof recv);
+    recv.kind = ILV_REF;
+    int has_recv = 0;
+    if (n >= 2) {
+        wobj *t = obj_of(&a[1]);
+        if (t) { recv = a[1]; has_recv = 1; }
+    }
+    if (!is_static && !has_recv) {
+        fail(vm, "Invoke of an instance method with a null target: the CLI raises "
+                 "NullReferenceException here, and this runtime refuses rather than guess a receiver");
+        return 0;
+    }
+    wobj *args = (n >= 3) ? obj_of(&a[2]) : NULL;
+    if (n >= 3 && a[2].kind == ILV_REF && !args) {
+        fail(vm, "Invoke: the argument array is null");
+        return 0;
+    }
+    wet_ilv av[16];
+    int np = 0;
+    if (has_recv && !is_static) av[np++] = recv;
+    if (args && args->kind == WOBJ_ARR) {
+        if (args->n > 15 - np) { fail(vm, "Invoke with more arguments than this runtime models"); return 0; }
+        for (int32_t i2 = 0; i2 < args->n; i2++) {
+            wet_ilv e = args->v[i2];
+            wobj *eo = obj_of(&e);
+            if (eo && eo->kind == WOBJ_BOX && eo->n == 1 && eo->ek <= 0x1D) av[np++] = eo->v[0];
+            else av[np++] = e;
+        }
+    }
+    wet_ilv rv;
+    memset(&rv, 0, sizeof rv);
+    int rc = run_in_image(vm, (int)m->img, m->type_row, av, np, &rv);
+    if (rc < 0) { fail(vm, "Invoke: the called method did not finish"); return 0; }
+    if (rc == 0) { memset(out, 0, sizeof *out); out->kind = ILV_REF; return 1; }
+    if (rv.kind == ILV_REF || rv.kind == ILV_VOID) { *out = rv; return 1; }
+    wobj *bx = obj_new(vm, rt, WOBJ_BOX, 0, 1, (uint8_t)rv.kind);
+    if (!bx) { fail(vm, "out of memory"); return 0; }
+    bx->v[0] = rv;
+    {   /* the box's ek names the ELEMENT TYPE, so printing and unboxing agree with the value */
+        uint8_t pk = (rv.kind == ILV_I4) ? 0x08 : (rv.kind == ILV_I8) ? 0x0A
+                   : (rv.kind == ILV_R8) ? 0x0D : 0x08;
+        bx->ek = pk;
+    }
+    *out = ref_of(bx);
+    return 1;
+}
 static int i_method_getparameters(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     (void)n;
     wobj *m = NULL;
@@ -11701,6 +11776,10 @@ static const wet_intrin g_intrin[] = {
     {"System.Reflection.MethodInfo", "get_Attributes", 0, 0, i_method_attributes, 1},
     {"System.Reflection.ParameterInfo", "get_Position", 0, 0, i_param_position, 1},
     {"System.Type", "GetMethods", 0, 1, i_type_getmethods, 0},
+    {"System.Reflection.MethodBase", "Invoke", 2, 1, i_method_invoke, 0},
+    {"System.Reflection.MethodBase", "Invoke", 3, 1, i_method_invoke, 0},
+    {"System.Reflection.MethodInfo", "Invoke", 2, 1, i_method_invoke, 0},
+    {"System.Reflection.MethodInfo", "Invoke", 3, 1, i_method_invoke, 0},
     {"System.Type", "GetMethods", 1, 1, i_type_getmethods, 0},
     {"System.Reflection.ParameterInfo", "get_Name", 0, 0, i_type_name, 1},
     {"System.Reflection.MethodInfo", "get_Name", 0, 0, i_type_name, 1},
