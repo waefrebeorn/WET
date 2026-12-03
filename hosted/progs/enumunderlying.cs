@@ -8,6 +8,9 @@ enum Plain { P, Q }
 
 class P {
     static void Main () {
+        // The STATIC Type.GetTypeCode(Type): an enum's code is its underlying type's, not Object.
+        Console.WriteLine ((int)Type.GetTypeCode (typeof (Bytes)));
+        Console.WriteLine ((int)Type.GetTypeCode (typeof (int)));
         Console.WriteLine (typeof (Bytes).GetEnumUnderlyingType ());
         Console.WriteLine (typeof (Longs).GetEnumUnderlyingType ());
         Console.WriteLine (typeof (Plain).GetEnumUnderlyingType ());

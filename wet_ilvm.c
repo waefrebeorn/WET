@@ -2885,6 +2885,32 @@ static int i_type_gettypecode(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_i
     for (size_t i = 0; i < sizeof map / sizeof map[0]; i++) {
         if (!strcmp(map[i].n, nm)) { code = map[i].code; break; }
     }
+    /* A type handle carries ek 0xFF too (array handles then add pri 2), so the array test is the
+     * one from i_type_isarray_impl -- `ek != 0xFF` excluded every handle and this branch never ran. */
+    if (code < 0 && tt && tt->type_row && !(tt->ek == 0xFF && tt->pri == 2)) {
+        /* An ENUM's TypeCode is its underlying type's: `enum Bytes : byte` is TypeCode.Byte, not
+         * Object. The underlying element comes from the same `value__` signature the storage code
+         * reads, and the TypeDef lives in the token's image -- dtest-005 hands over a type from its
+         * own assembly while mscorlib is current. */
+        int save_img = (int)vm->cur;
+        uint8_t et = 0;
+        if ((int)tt->img != save_img) {
+            vm->img[save_img].rt = vm->rt;
+            if (img_switch(vm, tt->img)) {
+                et = enum_underlying_et(vm, tt->type_row);
+                vm->img[tt->img].rt = vm->rt;
+                img_switch(vm, save_img);
+            }
+        } else {
+            et = enum_underlying_et(vm, tt->type_row);
+        }
+        switch (et) {
+        case 0x02: code = 3; break;  case 0x03: code = 4; break;  case 0x04: code = 5; break;
+        case 0x05: code = 6; break;  case 0x06: code = 7; break;  case 0x07: code = 8; break;
+        case 0x08: code = 9; break;  case 0x09: code = 10; break; case 0x0A: code = 11; break;
+        case 0x0B: code = 12; break; default: break;
+        }
+    }
     if (code < 0) code = 1;                 /* TypeCode.Object: everything else really is Object */
     out->kind = ILV_I4;
     out->i = code;
@@ -11660,6 +11686,7 @@ static const wet_intrin g_intrin[] = {
     {"System.Security.SecurityContext", "GetImpersonationFlowMode", 0, 0, i_impersonation_mode, 1},
     {"System.RuntimeType", "get_IsEnum", 0, 1, i_type_isenum, 1},
     {"System.Type", "GetTypeCode", 0, 1, i_type_gettypecode, 1},
+    {"System.Type", "GetTypeCode", 1, 0, i_type_gettypecode, 1},
     {"System.RuntimeType", "GetTypeCode", 0, 1, i_type_gettypecode, 1},
     /* GetTypeCode is the public face and GetTypeCodeImpl the runtime half; both answer a TypeCode
      * from the same table, and mscorlib's public one calls the other. */
