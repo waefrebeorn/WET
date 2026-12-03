@@ -12704,8 +12704,14 @@ static int elem_kind_of(wet_ilvm *vm, uint32_t et) {
  * was skipped. Two images giving DIFFERENT names for one row is ambiguity, and a wrong name is a
  * forbidden failure, so that refuses instead of picking one. */
 static int name_across_images(wet_ilvm *vm, uint32_t tok, char *out, size_t cap) {
+    /* The RUNNING image answers first: a row number means nothing outside the table it was written
+     * in, and mscorlib row 880 is `UrlMembershipCondition` while System.Core row 880 is
+     * `Iterator`1`. Searching every image and refusing on disagreement made that ambiguity fatal
+     * when the answer was simply "the image the code is standing in". */
+    if (wet_netmeta_token_name(vm->buf, vm->len, tok, out, cap)) return 1;
     int hits = 0;
     for (int k = 0; k < vm->nimg; k++) {
+        if (k == (int)vm->cur) continue;
         const uint8_t *bb = (k == vm->cur) ? vm->buf : vm->img[k].buf;
         size_t bl = (k == vm->cur) ? vm->len : vm->img[k].len;
         if (!bb) continue;
@@ -12741,6 +12747,30 @@ static int typespec_blob_any(wet_ilvm *vm, uint32_t row, const uint8_t **out, si
         *outlen = sl;
     }
     return hit >= 0;
+}
+
+/* Interface (1) or class (0) for the type a TypeDef token names -- read from the RUNNING image
+ * first, for the same reason names are: mscorlib row 880 and System.Core row 880 are different
+ * types. `anon` is set when more than one image has the row and they disagree, which answers -1. */
+static int type_kind_across_images(wet_ilvm *vm, uint32_t tok, int *anon) {
+    if (anon) *anon = 0;
+    if ((tok >> 24) != 0x02u) return -1;
+    uint32_t row = tok & 0x00FFFFFFu;
+    wet_netmeta_type t;
+    if (wet_netmeta_type_row(vm->buf, vm->len, row, &t)) return (t.flags & 0x20u) ? 1 : 0;
+    int seen = -1;
+    for (int k = 0; k < vm->nimg; k++) {
+        if (k == (int)vm->cur) continue;
+        const uint8_t *bb = vm->img[k].buf;
+        size_t bl = vm->img[k].len;
+        if (!bb) continue;
+        wet_netmeta_type t2;
+        if (!wet_netmeta_type_row(bb, bl, row, &t2)) continue;
+        int isif = (t2.flags & 0x20u) ? 1 : 0;
+        if (seen >= 0 && seen != isif) { if (anon) *anon = 1; return -1; }
+        seen = isif;
+    }
+    return seen;
 }
 
 static int array_fits_iface(wet_ilvm *vm, const char *iname, uint32_t arg, int have_arg,
@@ -18615,12 +18645,27 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                             int varidx4 = (og + 1 < sl4 && (sb4[og] == 0x13 || sb4[og] == 0x1E))
                                               ? sb4[og + 1] : -1;    /* VAR or MVAR */
                             uint32_t ar4 = decode_type_arg(vm, sb4, sl4, &og, &form4);
+                            /* `IEnumerable<T>` writes its argument as a type VARIABLE, and a
+                             * variable has no token: decode_type_arg answers 0, have_arg became
+                             * false, and the cast refused as though the element were unknown. The
+                             * marker array_fits_iface already understands says "a variable, look up
+                             * the binding in flight"; the index travels in varidx4. */
+                            if (!ar4 && varidx4 >= 0) ar4 = 0xFF00001Eu;
                             char cn4[2 * WET_NET_NAME_MAX + 2];
                             if (cl4 && name_across_images(vm, cl4, cn4, sizeof cn4)) {
                                 int fit = array_fits_iface(vm, cn4, ar4, ar4 != 0, bo->ek, varidx4);
                                 if (fit < 0 && !strncmp(cn4, "System.Collections.", 18) &&
                                     !strstr(cn4, "Generic"))
                                     fit = 1;                    /* the erased interfaces */
+                                if (fit < 0 && strcmp(cn4, "System.Array") &&
+                                    strcmp(cn4, "System.Object")) {
+                                    /* A CLASS target settles it: an array is an instance of its
+                                     * interfaces plus System.Array/System.Object and of nothing else,
+                                     * so `arr is Iterator`1<int>` is null and `(Iterator`1<int>)arr`
+                                     * fails -- without comparing element kinds at all. */
+                                    int an4 = 0;
+                                    if (type_kind_across_images(vm, cl4, &an4) == 0) fit = 0;
+                                }
                                 if (fit > 0) { aok = 1; }
                                 else if (fit == 0) ano4 = 1;    /* a comparison was made, and it fails */
                             }
