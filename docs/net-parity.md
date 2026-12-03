@@ -3590,3 +3590,20 @@ Two mistakes were made and both are recorded rather than shipped:
 Reverted whole; `dtest-011` refuses again and the tree is at `508ba8d`. The next attempt starts by
 tracing which call site the `String::GetEnumerator` row actually matches, not by building the
 enumerator.
+
+### The array-to-generic-interface cast refuses before `array_fits_iface` is consulted
+
+`gtest-linq-02`/`03`/`lambda-31` (6 programs) refuse the same way:
+
+```
+castclass/isinst of an array to 'System.Collections.Generic.IEnumerable`1[System.Int32]'
+(token 0x1B0000D1): an array here records only its element kind (ek=0x01) ... [blob0=0x15
+etok=0x01000008 eimg=0 et4=0x00000000]
+```
+
+`array_fits_iface` already accepts those five generic interfaces and already holds the arg->slot
+ladder; two attempts to widen it changed nothing, and the reason is in the message: `et4=0x00000000`
+means the TypeSpec branch that sets `et4` never ran, so the generic-instantiation branch is being
+skipped before it can ask -- most likely `cl4` (the interface token) is empty and the whole
+`if (cl4 && type_name_of_token (...))` block is dead. The next attempt traces `cl4` there instead of
+editing the comparison. Both edits reverted; nothing unverified shipped.
