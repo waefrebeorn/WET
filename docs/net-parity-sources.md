@@ -46,3 +46,19 @@ because `Main` returned 5 is not the same failure as one that printed nothing be
 `[main returned 5]` on stderr names the exact `return 5;` in the source, and the runner now exits
 with that code. Nine of the eighteen open differences are of this shape — before the runner reported
 it, all nine were one row in the log, "empty output".
+
+### Statics of an instantiated generic type
+
+- **Claim**: `static` fields of a generic type belong to the INSTANTIATION, and its `.cctor` runs
+  once per instantiation; `Foo<int>.n` and `Foo<string>.n` are different variables.
+- **Evidence**: measured against the reference, not quoted from a document. Fixture
+  `hosted/progs/genstatics.cs` (`static int n`, `static string tag` assigned in the .cctor) run on
+  `C:/Windows/Microsoft.NET/Framework64/v4.0.30319` prints `2|init / 1|init / 2|init`; the
+  interpreter printed `3|init` three times before the fix and prints the reference's answer after.
+  `tools/gate.exe` closes the loop line by line.
+- **Not claimed**: no clause number and no quotation from ECMA-335 or from CoreCLR/Mono sources is
+  asserted here. The implementation analogues were consulted (CoreCLR carries a dynamic-statics
+  table indexed per instantiation; Mono keeps static data per vtable), but their file contents were
+  not retrieved cleanly enough to quote, and an unverified citation is worse than a measured one.
+- **Consequence in code**: `static_slot_k` treats the instantiation's own block as the run-once
+  state, so no separate flag can fall out of step with the cells.
