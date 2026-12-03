@@ -3762,3 +3762,27 @@ So the fix belongs at **array allocation**: resolve a VAR/MVAR element through t
 slot kind is fixed, exactly as `decode_type_arg` already does for `typeof(TKey)`. Then `TKey[]` is built with
 I4, `keys is TKey[]` answers yes, and the two halves of the cast work (use the computed NO, and stop
 computing NO from an unsubstituted element) land without the suite paying.
+
+### Boxing on store into a reference array: measured, and why it is not the whole rule
+
+`dict.cs` prints `keys=3,5,9` only because a value stored into a reference-slotted array has to be
+boxed, the way the reference's `Array.SetValue` boxes it. Implemented at `stelem` for `ILV_I4/I8/R8`
+values into an `ILV_REF` array:
+
+```
+dict.cs        keys=\u0003,\u0005,\t   ->   keys=3,5,9     (correct)
+suite          78 same / 0 differ        ->   76 same / 2 differ
+                boxnullable.cs  line 4: CLR "True []"     interpreter "True [0]"
+                genericnull.cs  line 1: CLR "True True"   interpreter "False False"
+```
+
+Boxing only where the element is genuinely a reference type (`System.Object`, `System.String`,
+`System.Array`, or the `OBJECT`/`STRING` primitive markers) narrowed it and changed neither answer,
+so the two failures are not about which arrays box: they are about what an **unwritten** `ILV_REF` slot
+means. `boxnullable.cs` expects an empty element where this model has a zero-valued I4, so the slot's
+`ILV_VOID` (never written) and a stored zero are being conflated in exactly the place boxing makes
+visible. Reverted.
+
+The rule that would land: a reference-slotted array's slots start as **null**, a value written into one
+becomes a **box**, and a slot that was never written must never render as a zero. Those three are one
+change, and `boxnullable.cs` / `genericnull.cs` are its acceptance tests in the negative direction.
