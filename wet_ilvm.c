@@ -16435,7 +16435,18 @@ static int attrs_build(wet_ilvm *vm, wet_rt *rt, uint32_t ptag, uint32_t prow, i
         int npar = (int)cb[1];
         wet_netmeta_field fs[128];
         int nf2 = wet_netmeta_fields(vm->buf, vm->len, &trt->types[decl - 1], fs, 128);
-        wobj *inst = obj_new(vm, rt, WOBJ_OBJ, decl, nf2 > 0 ? nf2 : 1, 0);
+        /* The instance must have room for the WHOLE chain, not just the declared type's own
+         * fields: `My2Attribute : MyAttribute` runs MyAttribute's ctor first, and that ctor writes
+         * the BASE's field through a slot index that field_slot computes as base_slots + own. Sizing
+         * by the declared type alone put a real write outside the object. */
+        int need = base_slots(vm, trt, (int)cc.img, decl);
+        for (int k3 = 0; k3 < nf2; k3++) {
+            uint32_t fr3 = fs[k3].row;
+            if (!fr3 || fr3 > (uint32_t)trt->nfields || trt->fstatic[fr3]) continue;
+            int top3 = base_slots(vm, trt, (int)cc.img, decl) + rt->fslot[fr3] + 1;
+            if (top3 > need) need = top3;
+        }
+        wobj *inst = obj_new(vm, rt, WOBJ_OBJ, decl, need > 0 ? need : 1, 0);
         if (!inst) { if (sw) img_switch(vm, save_cur); fail(vm, "out of memory"); return 0; }
         inst->img = (uint8_t)cc.img;
         wet_ilv cargs[16];
