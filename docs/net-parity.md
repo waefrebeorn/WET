@@ -3661,3 +3661,28 @@ Two facts, both decisive for the next attempt:
 Both are measurable in isolation (print the blob bytes beside `cl4` and the row's TypeDef name in
 each image), and neither is a rule that can be written blind -- four blind rules have already been
 reverted on this path.
+
+### Correction, with the IL: it is the `castclass` at il_0025, not the `isinst` at il_001D
+
+The frame-provenance trace says `method_row=2861 method_img=2 pc=43`, and `System.Linq.Enumerable.Select`
+row 2861 reads:
+
+```
+il_001C  ldarg.0
+il_001D  isinst        0x1B0001DD    -> Iterator`1<MVAR 0>
+il_0022  brfalse.s     -> il_0031
+il_0024  ldarg.0
+il_0025  castclass     0x1B0001DD    <- this SUCCEEDED on a string
+il_002A  ldarg.1
+il_002B  callvirt      0x2B0001A6    <- pc 43 = 0x2B, the refusal site
+```
+
+pc 43 is `0x2B`, so the instruction that went wrong is the **`castclass` one earlier**: a string passed
+`castclass Iterator`1<TSource>`. The `isinst` at il_001D answers from the same comparison, so both said
+yes; the earlier claim that only the `isinst` was at fault was wrong and is corrected here.
+
+The rule: **a string is an instance of `System.String` and of its interfaces and of nothing else**, so a
+TypeSpec naming a CLASS that is not `System.String` must answer null. The machinery exists
+(`typespec_blob_any`, `name_across_images`, `type_kind_across_images`); it has to run for a string
+receiver in the `castclass`/`isinst` branch, where only a boxed primitive and an array get a definite
+answer today.
