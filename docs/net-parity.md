@@ -3423,3 +3423,15 @@ framework answers "a" for the first and "d" for the second (test-437). No rule i
 between them; the answer is whichever index the framework's search over the sorted literals lands on.
 This runtime answers the FIRST declared match, which is the case the corpus exercises, and the other
 is recorded here as implementation-defined -- asserted nowhere, fixture `test-437` marked as such.
+
+### `gtest-150`: the interface map is keyed on a row, and two instantiations are one row
+
+`Op : IOp<ushort>, IOp<uint>` with both implementations explicit prints `200` twice here; the CLR
+prints `200, 400`. The metadata names ARE distinct -- `Op::Test1.IOp<System.UInt16>.Func` and
+`Op::Test1.IOp<System.UInt32>.Func` -- so the question is not how the callee is named. The
+interface map is keyed on the interface's TypeDef ROW, and both instantiations are that one row:
+the first mapping answers for both, and the by-name lookup never runs because the map already
+reported a hit. Measured, not asserted: teaching `explicit_iface_impl` to spell `<args>` from
+`tparam_name` (the same binding `ldtoken !T` reads) changed nothing, and was reverted rather than
+kept as a plausible-looking near-miss. Closing this needs the interface's TypeSpec TOKEN and its
+argument carried through the map.
