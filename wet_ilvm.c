@@ -12155,6 +12155,16 @@ static int write_object_tostring(wet_ilvm *vm, wet_rt *rt, wet_ilv v) {
                  * that: framework prints an empty line, this runtime printed 0. */
                 return 1;
             }
+            /* pri is the PRIMITIVE IDENTITY recorded when the box was made, from the IL token or
+             * from the generic binding -- it is the declared type, not an inference. An R4 boxed
+             * from `float` carries PRI_R4 even though the value inside is a widened R8, which is
+             * the only way 3.1415 prints as 3.1415 instead of 3.1414999961853 (test-anon-115). */
+            if (o->pri != 0) {
+                wet_ilv sp9;
+                if (!fmt_prim(vm, rt, o->pri, o->v[0], &sp9)) return 0;
+                if (obj_of(&sp9)) put_units(obj_of(&sp9));
+                return 1;
+            }
             /* The SLOT's kind decides which formatter runs; ek only refines the render of an
              * integer slot. Measured twice: test-anon-115 has ek=0x03 (Char) around an R8 and
              * printed U+0003 for 3.1415, and test-anon-140 has ek=0x02 (Boolean) around 500 and
@@ -19518,7 +19528,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                  * `GetEnumerator` returns its enumerator. Leaving the box untyped (row 0) made it
                  * read as a STRING -- row 0 is a string in this runtime -- so `foreach` over an
                  * `IEnumerable<T>` died in `MoveNext` and `Sum` spun forever. */
-                wobj *b = obj_new(vm, rt, WOBJ_BOX, brow, 1, (uint8_t)v.kind);
+                wobj *b = obj_new(vm, rt, WOBJ_BOX, brow, 1, elem_of_kind((uint8_t)v.kind));
                 if (!b) { fail(vm, "out of memory"); ok = 0; break; }
                 if (getenv("WET_TRACE"))
                     fprintf(stderr, "[box] tok=0x%08X brow=%u kind=%d\n", (unsigned)in.token,
