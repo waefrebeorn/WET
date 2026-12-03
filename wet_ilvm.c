@@ -16369,10 +16369,48 @@ static int ca_arg(wet_ilvm *vm, wet_rt *rt, const uint8_t *b, size_t bn, size_t 
           if (ek == 0x50 && *at < bn && b[*at] == 0x80) (*at)++;
           if (!ca_serstring(b, bn, at, tmp, sizeof tmp)) return 0;
           if (ek == 0x12 || ek == 0x50) {
-              fail(vm, "GetCustomAttributes: a System.Type argument is a NAME in the blob and this "
-                       "runtime has no name-to-type-handle resolver, so the instance is not built "
-                       "with a string where a Type belongs");
-              return 0;
+              /* A Type argument is a NAME in the blob and a HANDLE in the constructor. The
+               * resolver this runtime already has takes namespace and simple name separately, so
+               * the name is split at its last dot. A generic instantiation (`C`1[System.String]`)
+               * names an argument list the resolver cannot bind, and is refused by name rather
+               * than resolved to its open definition -- an open type where an instantiation was
+               * asked for is a wrong value. */
+              if (strchr(tmp, '[')) {
+                  snprintf(g_msg, sizeof g_msg,
+                           "GetCustomAttributes: the Type argument '%s' is a generic "
+                           "instantiation; binding its argument list is not built", tmp);
+                  fail(vm, g_msg);
+                  return 0;
+              }
+              char nsx[512], nmx[512];
+              const char *dot = strrchr(tmp, '.');
+              if (dot) {
+                  size_t nl = (size_t)(dot - tmp);
+                  if (nl >= sizeof nsx) return 0;
+                  memcpy(nsx, tmp, nl);
+                  nsx[nl] = 0;
+                  snprintf(nmx, sizeof nmx, "%s", dot + 1);
+              } else {
+                  nsx[0] = 0;
+                  snprintf(nmx, sizeof nmx, "%s", tmp);
+              }
+              uint32_t rr4 = 0;
+              int ri4 = 0;
+              char why4[256];
+              why4[0] = 0;
+              if (!type_row_of_name(vm, nsx, nmx, &rr4, &ri4, why4, sizeof why4) || !rr4) {
+                  snprintf(g_msg, sizeof g_msg,
+                           "GetCustomAttributes: the Type argument '%s' resolves to no type in any "
+                           "loaded image (%s)", tmp, why4);
+                  fail(vm, g_msg);
+                  return 0;
+              }
+              wobj *tb4 = obj_new(vm, rt, WOBJ_BOX, rr4, 0, 0xFF);
+              if (!tb4) { fail(vm, "out of memory"); return 0; }
+              tb4->img = (uint8_t)ri4;
+              wet_ilv rv6 = ref_of(tb4);
+              *out = rv6;
+              return 1;
           }
           return mk_str_u8(vm, rt, tmp, out); }
     default: return 0;
