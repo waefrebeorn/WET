@@ -1940,6 +1940,10 @@ static int i_arr_get(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int nargs, wet_ilv *o
     int64_t k = mdarr_index(vm, arr, &a[1], rank);
     if (k < 0) return intrin_raise(vm, rt, "System.IndexOutOfRangeException");
     *out = arr->v[k];
+    if (getenv("WET_TRACE"))
+        fprintf(stderr, "[arrget] ek=0x%02X rank=%d k=%lld slotkind=%d slotrow=%u\n",
+                (unsigned)arr->ek, rank, (long long)k, (int)out->kind,
+                obj_of(out) ? obj_of(out)->type_row : 0);
     return 1;
 }
 
@@ -1952,6 +1956,11 @@ static int i_arr_set(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int nargs, wet_ilv *o
     int64_t k = mdarr_index(vm, arr, &a[1], rank);
     if (k < 0) return intrin_raise(vm, rt, "System.IndexOutOfRangeException");
     arr->v[k] = a[nargs - 1];
+    if (getenv("WET_TRACE"))
+        fprintf(stderr, "[arrset] ek=0x%02X rank=%d k=%lld valkind=%d valrow=%u valn=%d\n",
+                (unsigned)arr->ek, rank, (long long)k, (int)arr->v[k].kind,
+                obj_of(&arr->v[k]) ? obj_of(&arr->v[k])->type_row : 0,
+                obj_of(&arr->v[k]) ? obj_of(&arr->v[k])->n : 0);
     return 1;
 }
 
@@ -14540,11 +14549,23 @@ static int resolve_call_raw(wet_ilvm *vm, wet_rt *rt, uint32_t token, call_t *ou
              * cannot settle an element size the way that one can. Two failures, one boundary. */
             if (wet_netmeta_typespec_blob(vm->buf, vm->len, class_tok & 0x00FFFFFFu, &tb, &tn) &&
                 tn >= 3 && (tb[0] == 0x14 || tb[0] == 0x1D)) {
+                /* The element type is read HERE, from the blob, not through decode_type_arg:
+                 * that helper answers 0x02000003 ("CLASS row 3") for the bytes `13 00`, i.e. it
+                 * does not know ELEMENT_TYPE_VAR, and its answer made this branch look at a class
+                 * that does not exist. Measured, not assumed -- the trace printed etok=0x02000003
+                 * for a blob whose second byte is plainly 0x13. */
                 size_t ao2 = 1;
-                int8_t eimg2 = 0;
-                uint32_t etok = decode_type_arg(vm, tb, tn, &ao2, &eimg2);
-                uint32_t eform = etok >> 24;
-                if (eform == 0x13u || eform == 0x1Eu) {          /* VAR / MVAR: a generic parameter */
+                uint8_t eform = tb[1];
+                int is_gp = (eform == 0x13u || eform == 0x1Eu);   /* VAR / MVAR */
+                ao2 = 2;                                         /* past the compressed index */
+                {
+                    uint32_t dummy_gp = 0;
+                    if (!rd_cu(tb, tn, &ao2, &dummy_gp)) ao2 = 2;
+                }
+                if (getenv("WET_TRACE"))
+                    fprintf(stderr, "[resolve]   array parent: tb0=0x%02X tn=%zu eform=0x%02X nm='%s'\n",
+                            (unsigned)tb[0], tn, (unsigned)eform, nm);
+                if (is_gp) {
                     if (!strcmp(nm, ".ctor")) {
                         uint32_t rk = 1;
                         if (tb[0] == 0x14) {
@@ -16129,6 +16150,12 @@ static int do_call(wet_ilvm *vm, frame *f, uint32_t token, wet_ilv *out) {
             return 1;
         }
     }
+    if (getenv("WET_TRACE") && c.name[0] &&
+        (!strcmp(c.name, "Set") || !strcmp(c.name, "Get") || !strcmp(c.name, "get_Item") ||
+         !strcmp(c.name, "set_Item") || !strcmp(c.name, "ToString")))
+        fprintf(stderr, "[call] %s row=%u owner=%u intrin=%d np=%d recvkind=%d arr=%d\n",
+                c.name, row, c.owner, c.intrin, np, (int)argv[0].kind,
+                obj_of(&argv[0]) ? (int)obj_of(&argv[0])->kind : -1);
     if (getenv("WET_TRACE") && c.prim)
         fprintf(stderr, "[call] prim=%d row=%u intrin=%d np=%d recvkind=%d obj=%p name=%s\n",
                 (int)c.prim, row, c.intrin, np, (int)argv[0].kind, (void *)obj_of(&argv[0]), c.name);
