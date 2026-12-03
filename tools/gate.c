@@ -353,13 +353,30 @@ static int gate_programs(int keep) {
      * parse is paid per process, and it is ~1 s of the ~1.1 s a program costs. */
     char listpath[MAXNAME];
     snprintf(listpath, sizeof listpath, "%s/build/cache/progs.list", REPO);
+    {
+        char refdir[MAXNAME];
+        snprintf(refdir, sizeof refdir, "%s/build/cache/ref", REPO);
+        MKDIR(refdir);
+    }
     FILE *listf = fopen(listpath, "w");
     if (!listf) { fprintf(stderr, "cannot write %s\n", listpath); return 1; }
     char **exes = (char **)calloc((size_t)n, sizeof *exes);
     int compiled = 0, reused = 0;
+    /* WET_GATE_ONLY=<substr> runs just the programs whose file name contains it: a 25-minute
+     * corpus sweep is the wrong instrument for one fix, and asking the CLR for 545 references to
+     * learn one answer is what made the loop slow. The count printed below is then the FILTERED
+     * count, not 545 -- a tally that lied about its scope would be worse than no tally. */
+    const char *only = getenv("WET_GATE_ONLY");
+    int filtered = 0;
+    if (only && only[0])
+        for (int i = 0; i < n; i++)
+            if (names[i] && !strstr(names[i], only)) { names[i] = NULL; filtered++; }
+    if (filtered) fprintf(stderr, "[gate] WET_GATE_ONLY=%s skips %d program(s)\n", only, filtered);
+
     for (int i = 0; i < n; i++) {
         const char *name = names[i];
         char why[400];
+        if (!name) continue;
         if (is_excluded(dir, name, why, sizeof why)) {
             note_add(excluded, &nexcluded, name, "%s", why);
             continue;
@@ -528,14 +545,33 @@ static int gate_programs(int keep) {
 
         char cmd[MAXLINE * 2];
         snprintf(cmd, sizeof cmd, "\"%s\"", nexe2);
+        /* The reference answer is the CLR's, and it is asked afresh unless a CACHE of it is newer
+         * than the .exe it belongs to. The cache is keyed on nothing else -- same binary, same
+         * answer -- so it cannot go stale, and WET_GATE_NO_REF_CACHE=1 bypasses it entirely.
+         * Asking the CLR 545 times per sweep was most of the sweep. */
+        char refpath[MAXNAME], refstem[MAXNAME];
+        snprintf(refstem, sizeof refstem, "%s", name);
+        if (strlen(refstem) > 3) refstem[strlen(refstem) - 3] = 0;   /* drop ".cs" */
+        snprintf(refpath, sizeof refpath, "%s/build/cache/ref/%s.txt", REPO, refstem);
         char *ref = NULL;
-        run_capture(cmd, &ref);
+        int cacheable = !getenv("WET_GATE_NO_REF_CACHE");
+        if (cacheable && mtime_of(refpath) >= mtime_of(nexe2) && (ref = slurp_text(refpath)) != NULL) {
+            /* hit */
+        } else {
+            free(ref);
+            ref = NULL;
+            run_capture(cmd, &ref);
+        }
         if (!ref) {
             note_add(clrfail, &nclrfail, name, "could not run the CLR side");
             free(ours);
             continue;
         }
         strip_cr(ref);
+        if (cacheable) {
+            FILE *rf = fopen(refpath, "w");
+            if (rf) { fputs(ref, rf); fclose(rf); }
+        }
         /* runmain prints "REFUSED: ..." (or "UNHANDLED: ...") and exits non-zero; the text names
          * the obstacle, so the text is what gets reported. */
         if (strstr(ours, "REFUSED:") || strstr(ours, "UNHANDLED:")) {
