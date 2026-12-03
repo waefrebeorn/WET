@@ -12118,8 +12118,44 @@ static int write_object_tostring(wet_ilvm *vm, wet_rt *rt, wet_ilv v) {
             }
         }
         if (getenv("WET_TRACE"))
-            fprintf(stderr, "[write] kind=%d pri=%u row=%u n=%d img=%u\n", (int)o->kind,
-                    (unsigned)o->pri, o->type_row, o->n, (unsigned)o->img);
+            fprintf(stderr, "[write] kind=%d pri=%u row=%u n=%d img=%u ek=0x%02X vkind=%d vref=%d\n",
+                    (int)o->kind, (unsigned)o->pri, o->type_row, o->n, (unsigned)o->img,
+                    (unsigned)o->ek, (int)o->v[0].kind, obj_of(&o->v[0]) ? 1 : 0);
+        if (o->kind == WOBJ_BOX && o->n == 1) {
+            /* A box with no type row still knows what it carries: its ek names the ELEMENT TYPE
+             * (ECMA-335 II.23.1.16), so the value inside is what the framework prints. gtest-205
+             * boxes a generic argument whose row is not bound and writes it; refusing here called a
+             * printable integer unprintable. Anything whose ek this switch does not name still
+             * refuses -- an honest refusal beats a plausible wrong rendering. */
+            /* A box whose ONE slot holds a reference is a box around an OBJECT: the reference is
+             * the value, whatever ek says. Measured: gtest-205 arrives with ek=0x04 (I1) and an
+             * ILV_REF inside, so trusting ek here would have read a pointer as a small integer --
+             * the "wrong value is worse than a refusal" case exactly. */
+            if (o->v[0].kind == ILV_REF && obj_of(&o->v[0]))
+                return write_object_tostring(vm, rt, o->v[0]);
+            int pri9 = PRI_NONE;
+            switch (o->ek) {
+            case 0x02: pri9 = PRI_BOOL; break;
+            case 0x03: pri9 = PRI_CHAR; break;
+            case 0x04: pri9 = PRI_I1;   break;
+            case 0x05: pri9 = PRI_U1;   break;
+            case 0x06: pri9 = PRI_I2;   break;
+            case 0x07: pri9 = PRI_U2;   break;
+            case 0x08: pri9 = PRI_I4;   break;
+            case 0x09: pri9 = PRI_U4;   break;
+            case 0x0A: pri9 = PRI_I8;   break;
+            case 0x0B: pri9 = PRI_U8;   break;
+            case 0x0C: pri9 = PRI_R4;   break;
+            case 0x0D: pri9 = PRI_R8;   break;
+            default: break;
+            }
+            if (pri9 != PRI_NONE) {
+                wet_ilv s9;
+                if (!fmt_prim(vm, rt, pri9, o->v[0], &s9)) return 0;
+                if (obj_of(&s9)) put_units(obj_of(&s9));
+                return 1;
+            }
+        }
         fail(vm, "Console.Write of an object with no type row and no known formatting");
         return 0;
     }
