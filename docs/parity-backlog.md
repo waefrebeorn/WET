@@ -5,23 +5,20 @@ machine: the CLR's stdout is the expected value, the interpreter's is what it pr
 `return` is the code `Main` handed back (the runner prints it and exits with it, so a program
 that asserts by returning N is not indistinguishable from one that printed nothing).
 
-Gate line: `programs=545 same=352 differ=9 refused=184`.
+Gate line: `programs=545 same=356 differ=6 refused=183`.
 
-## Open differences (9)
+## Open differences (6)
 
 | program | class | landed at | CLR | interpreter |
 |---|---|---|---|---|
 | test-372.cs | SILENT-RETURN | `return 1;` | `line 2: FailingTest -- Passed` | `(stopped before printing)` |
 | test-anon-124.cs | TIMEOUT | the interpreter never finished; it is spinning, not slow | `line 1: OK` | `line 1: <nothing>` |
 | gtest-150.cs | VALUE | the gate said line 2 | `line 2: 400` | `line 2: 200` |
-| gtest-261.cs | VALUE | the gate said line 1 | `line 1: (3.)` | `line 1: List`1[System.Int32]` |
-| gtest-285.cs | VALUE | the gate said line 1 | `line 1: True` | `line 1: False` |
 | gtest-anontype-11.cs | VALUE | the gate said line 1 | `line 1: hash = -2099011756` | `line 1: hash = 1992580592` |
 | test-437.cs | VALUE | the gate said line 1 | `line 1: d` | `line 1: b` |
 | test-621.cs | VALUE | the gate said line 1 | `line 1: b1: 120` | `line 1: b1: 0` |
-| test-anon-53.cs | VALUE | the gate said line 1 | `line 1: 5` | `line 1: 9` |
 
-## Refusals, clustered by reason (169)
+## Refusals, clustered by reason (168)
 
 A cluster is one wall, not one program: fix the top row and re-run before reading the next.
 
@@ -41,7 +38,7 @@ A cluster is one wall, not one program: fix the top row and re-run before readin
 | 4 | dispatch: GetCustomAttributes/2 |
 | 4 | dispatch: StartNew/1 |
 | 4 | method row 342 (RoGetActivationFactory) has no body |
-| 3 | ToString on an object whose type row is not in any loaded image's metadata |
+| 3 | ToString on an object whose type row is not in any loaded image's metadata (kind=4 row=0 img=0 e |
 | 3 | dispatch: get_HasElementType/0 |
 | 3 | method row 1571 (GetSystemTimeAsFileTime) has no body |
 | 3 | method row 15754 (GetFastDomainInternal) has no body |
@@ -74,23 +71,22 @@ A cluster is one wall, not one program: fix the top row and re-run before readin
 | 1 | call to member 'Get' names a type token kind 0x1B (a generic instantiation is 0x1B) that this in |
 | 1 | method row 23950 (GetHashCode) has no body |
 | 1 | castclass/isinst of an array to 'System.Linq.Enumerable+Iterator`1[System.Int32]' (token 0x1B000 |
-| 1 | dispatch: CreateOrderedEnumerable/3 |
+| 1 | dispatch: CompareTo/1 |
 | 1 | dispatch: get_DefaultValue/0 |
 | 1 | Convert.ToInt32 of something that is not a string |
 | 1 | stind on a value that is not a managed pointer |
+| 1 | ToString on an object whose type row is not in any loaded image's metadata (kind=6 row=0 img=0 e |
 | 1 | dispatch: Add/2 |
 | 1 | method row 8 (Invoke) has no body |
 | 1 | call to member 'AddABunchOfInts' names a type token kind 0x06 (a generic instantiation is 0x1B)  |
 | 1 | new array with fewer arguments than dimensions |
 | 1 | dispatch: GetProperties/0 |
-| 1 | unsupported prefixed opcode FE05 at il offset 15 |
 | 1 | ldobj on a value that is not a managed pointer |
 | 1 | dispatch: GetFields/0 |
 | 1 | method row 15762 (BeginCriticalRegion) has no body |
 | 1 | dispatch: get_CallingConvention/0 |
 | 1 | dispatch: GetMethodImplementationFlags/0 |
 | 1 | newobj on a type outside this assembly |
-| 1 | unsupported prefixed opcode FE05 at il offset 28 |
 | 1 | System.Math.Acos is declared native (InternalCall/abstract) in image 1 |
 | 1 | typed references (mkrefany) are not modelled |
 | 1 | method row 4683 (_GetCurrentMethod) has no body |
