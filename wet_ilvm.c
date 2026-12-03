@@ -2362,6 +2362,82 @@ static int i_type_isarray_impl(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_
 /* HasElementType is true for arrays, byrefs and pointers. This runtime makes a handle only for an
  * array (ek 0xFF, pri 2 -- see i_type_isarray_impl); it never makes a byref or a pointer handle, so
  * the array test IS the whole answer here rather than a guess about markers it cannot produce. */
+static uint8_t enum_underlying_kind(wet_ilvm *vm, uint32_t trow);
+/* The raw ELEMENT TYPE of the enum's `value__` signature (0x06 Int32, 0x08 ... ). The storage
+ * helper above answers an ILV_* class, which loses the distinction between Int16 and Int32 -- and
+ * GetEnumUnderlyingType has to hand back the exact primitive. */
+static uint8_t enum_underlying_et(wet_ilvm *vm, uint32_t trow) {
+    wet_netmeta_type t;
+    if (!wet_netmeta_type_row(vm->buf, vm->len, trow, &t)) return 0;
+    wet_netmeta_field flds[64];
+    int nf = wet_netmeta_fields(vm->buf, vm->len, &t, flds, 64);
+    for (int i = 0; i < nf; i++) {
+        if (strcmp(flds[i].name, "value__")) continue;
+        const uint8_t *b = NULL;
+        size_t n = 0;
+        if (!wet_netmeta_blob(vm->buf, vm->len, flds[i].sig_idx, &b, &n) || n < 2) return 0;
+        if (b[0] != 0x06) return 0;          /* FIELD */
+        return b[1];                          /* the element type, exactly as written */
+    }
+    return 0;
+}
+
+
+/* Type.GetEnumUnderlyingType(): the type of the enum's `value__` field, which this runtime already
+ * reads to size an enum's storage (enum_underlying_kind). The CLR's answer is a Type, so the
+ * element kind is turned back into the boxed primitive's TypeDef and handed out as a handle. */
+static int i_type_getenumunderlying(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    wobj *tt = (n >= 1) ? obj_of(&a[0]) : NULL;
+    if (!tt || !tt->type_row) {
+        fail(vm, "GetEnumUnderlyingType on a receiver that is not a type token");
+        return 0;
+    }
+    static const struct { uint8_t e; const char *full; } prim[] = {
+        {0x04, "System.SByte"}, {0x05, "System.Byte"}, {0x06, "System.Int16"},
+        {0x07, "System.UInt16"}, {0x08, "System.Int32"}, {0x09, "System.UInt32"},
+        {0x0A, "System.Int64"}, {0x0B, "System.UInt64"}, {0x03, "System.Char"},
+        {0x02, "System.Boolean"},
+    };
+    /* The enum's TypeDef lives in the TOKEN's image, not necessarily the running one: dtest-005
+     * hands `typeof(T)` a type from its own assembly while mscorlib is current, and reading row 153
+     * of the wrong image answered kind 0x00 -- a refusal with the wrong reason. */
+    int save_img = (int)vm->cur;
+    uint8_t ek = 0;
+    if ((int)tt->img != save_img) {
+        vm->img[save_img].rt = vm->rt;
+        if (img_switch(vm, tt->img)) {
+            ek = enum_underlying_et(vm, tt->type_row);
+            vm->img[tt->img].rt = vm->rt;
+            img_switch(vm, save_img);
+        }
+    } else {
+        ek = enum_underlying_et(vm, tt->type_row);
+    }
+    const char *full = NULL;
+    for (size_t i = 0; i < sizeof prim / sizeof prim[0]; i++)
+        if (prim[i].e == ek) full = prim[i].full;
+    if (!full) {
+        char why[128];
+        snprintf(why, sizeof why, "GetEnumUnderlyingType: element kind 0x%02X has no primitive here "
+                 "(row=%u img=%d cur=%d)", (unsigned)ek, (unsigned)tt->type_row, (int)tt->img,
+                 (int)vm->cur);
+        fail(vm, why);
+        return 0;
+    }
+    uint32_t row = 0;
+    int img = (int)vm->cur;                 /* the primitive is mscorlib's */
+    char why2[160];
+    why2[0] = 0;
+    if (!type_row_of_name(vm, "System", full + 7, &row, &img, why2, sizeof why2)) {
+        fail(vm, why2[0] ? why2 : "GetEnumUnderlyingType: the primitive has no TypeDef here");
+        return 0;
+    }
+    wobj *t = mk_type_token(vm, rt, row, img);
+    if (!t) { fail(vm, "out of memory"); return 0; }
+    *out = ref_of(t);
+    return 1;
+}
+
 static int i_type_haselement(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     return i_type_isarray_impl(vm, rt, a, n, out);
 }
@@ -11540,6 +11616,8 @@ static const wet_intrin g_intrin[] = {
     {"System.Type", "IsArrayImpl", 0, 0, i_type_isarray_impl, 1},
     {"System.Type", "get_IsArray", 0, 1, i_type_isarray_impl, 1},
     {"System.Type", "get_HasElementType", 0, 1, i_type_haselement, 1},
+    {"System.Type", "GetEnumUnderlyingType", 0, 1, i_type_getenumunderlying, 1},
+    {"System.RuntimeType", "GetEnumUnderlyingType", 0, 1, i_type_getenumunderlying, 1},
     {"System.RuntimeType", "get_HasElementType", 0, 1, i_type_haselement, 1},
     {"System.Type", "get_IsSealed", 0, 1, i_type_issealed, 1},
     {"System.Type", "get_IsClass", 0, 1, i_type_isclass, 1},
@@ -11583,6 +11661,10 @@ static const wet_intrin g_intrin[] = {
     {"System.RuntimeType", "get_IsEnum", 0, 1, i_type_isenum, 1},
     {"System.Type", "GetTypeCode", 0, 1, i_type_gettypecode, 1},
     {"System.RuntimeType", "GetTypeCode", 0, 1, i_type_gettypecode, 1},
+    /* GetTypeCode is the public face and GetTypeCodeImpl the runtime half; both answer a TypeCode
+     * from the same table, and mscorlib's public one calls the other. */
+    {"System.RuntimeType", "GetTypeCodeImpl", 0, 1, i_type_gettypecode, 1},
+    {"System.Type", "GetTypeCodeImpl", 0, 1, i_type_gettypecode, 1},
     {"System.Type", "MakeGenericType", 1, 1, i_type_makegeneric, 1},
     {"System.RuntimeType", "MakeGenericType", 1, 1, i_type_makegeneric, 1},
     {"System.Type", "get_IsGenericType", 0, 1, i_type_isgeneric, 1},
@@ -19210,6 +19292,24 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                                     ok = 0;
                                     break;
                                 }
+                            } else if ((tk2 >> 24) == 0xF0u) {
+                                /* The binding is a whole INSTANTIATION -- `Foo<Bar<int>>` binds a
+                                 * generic record (0xF0|index into g_grec), which has no token of
+                                 * its own. `typeof(T)` still has to answer with that closed type,
+                                 * and mk_type_token_inst is the maker for a handle that carries
+                                 * its arguments. */
+                                int gi2 = (int)(tk2 & 0x00FFFFFFu);
+                                if (gi2 < 0 || gi2 >= g_ngrec) {
+                                    fail(vm, "ldtoken !T: a generic record index past the table");
+                                    ok = 0;
+                                    break;
+                                }
+                                wobj *ttg = mk_type_token_inst(vm, rt, g_grec[gi2].klass,
+                                                               g_grec[gi2].kimg, g_grec[gi2].a,
+                                                               g_grec[gi2].aimg, g_grec[gi2].n);
+                                if (!ttg) { fail(vm, "out of memory"); ok = 0; break; }
+                                f.st[f.sp++] = ref_of(ttg);
+                                break;
                             } else {
                                 snprintf(why2, sizeof why2, "ldtoken !T: the bound argument is not a "
                                          "type this runtime can name (encoding 0x%02X)",
