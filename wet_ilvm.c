@@ -17562,6 +17562,51 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                         f.st[f.sp++] = o->v[k2];
                         break;
                     }
+                    if ((an == 1 || an == 2) && !strcmp(c.name, "GetValue")) {
+                        /* Array.GetValue is InternalCall and takes the slot as an OBJECT: a
+                         * value-type element is boxed on the way out, exactly as stelem boxes it on
+                         * the way in. Without this the call fell past every array case into the
+                         * String fallback, which then reported "callvirt on a string" for a call
+                         * whose receiver was an array -- collections2.cs and everyday.cs. */
+                        wet_ilv idxs[2];
+                        for (int i2 = 0; i2 < an; i2++) idxs[i2] = f.st[f.sp - an + i2];
+                        f.sp -= an;
+                        int64_t k2 = (an == 1) ? as_i(&idxs[0]) : mdarr_index(vm, o, idxs, an);
+                        if (k2 < 0 || k2 >= o->n) {
+                            fail(vm, "an array index outside its bounds");
+                            ok = 0;
+                            break;
+                        }
+                        wet_ilv gv = o->v[k2];
+                        if (o->ek == ILV_REF && gv.kind != ILV_REF) {
+                            uint8_t pt = (gv.kind == ILV_I4) ? 0x08 : (gv.kind == ILV_I8) ? 0x0A
+                                       : (gv.kind == ILV_R8) ? 0x0D : 0;
+                            if (pt) {
+                                wobj *bx2 = obj_new(vm, rt, WOBJ_BOX, 0, 1, (uint8_t)gv.kind);
+                                if (!bx2) { fail(vm, "out of memory"); ok = 0; break; }
+                                bx2->v[0] = gv;
+                                bx2->pri = (uint8_t)pri_of_elem(pt);
+                                gv = ref_of(bx2);
+                            }
+                        }
+                        f.st[f.sp++] = gv;
+                        break;
+                    }
+                    if ((an == 2 || an == 3) && !strcmp(c.name, "SetValue")) {
+                        wet_ilv val = f.st[f.sp - 1];
+                        int ni2 = an - 1;
+                        wet_ilv idxs[2];
+                        for (int i2 = 0; i2 < ni2; i2++) idxs[i2] = f.st[f.sp - 1 - ni2 + i2];
+                        f.sp -= an;
+                        int64_t k2 = (ni2 == 1) ? as_i(&idxs[0]) : mdarr_index(vm, o, idxs, ni2);
+                        if (k2 < 0 || k2 >= o->n) {
+                            fail(vm, "an array index outside its bounds");
+                            ok = 0;
+                            break;
+                        }
+                        o->v[k2] = val;
+                        break;
+                    }
                     if (an == 2 && !strcmp(c.name, "CopyTo")) {
                         wet_ilv dstv = f.st[f.sp - 2], offv = f.st[f.sp - 1];
                         f.sp -= 2;
