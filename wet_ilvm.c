@@ -11855,6 +11855,15 @@ static const wet_intrin g_intrin[] = {
      * System.Type (RuntimeType only overrides it), and the method/parameter getters on
      * MemberInfo/MethodBase, so every declaration has to be listed. */
     {"System.Type", "GetMethodImpl", 6, 0, i_type_getmethodimpl, 1},
+    /* Type.GetMethod(name), GetMethod(name, flags) and the 3- and 4-argument Binder overloads all
+     * resolve by NAME through the same walk; only the 6-argument GetMethodImpl was in this table, so
+     * every ordinary GetMethod call refused with "dispatch: 'GetMethod' has no body". */
+    /* The table's arity counts DECLARED arguments (the intrinsic receives the receiver as a[0]),
+     * which is why the first attempt at 2..5 matched nothing: GetMethod("Func") declares one. */
+    {"System.Type", "GetMethod", 1, 1, i_type_getmethodimpl, 0},
+    {"System.Type", "GetMethod", 2, 1, i_type_getmethodimpl, 0},
+    {"System.Type", "GetMethod", 3, 1, i_type_getmethodimpl, 0},
+    {"System.Type", "GetMethod", 4, 1, i_type_getmethodimpl, 0},
     {"System.RuntimeType", "GetMethodImpl", 6, 0, i_type_getmethodimpl, 1},
     {"System.Reflection.MethodBase", "GetParameters", 0, 0, i_method_getparameters, 1},
     {"System.Reflection.MethodInfo", "GetParameters", 0, 0, i_method_getparameters, 1},
