@@ -3544,3 +3544,24 @@ The next attempt must not start with the key. It must start by instrumenting whi
 gating `type_key_of` on "this frame's owner IS the declaring type AND the declaring type is generic
 AND the access came through a token whose parent names that type" -- the last clause is the one no
 attempt has had.
+
+### A refusal traded for a wrong value: `test-xml-037`
+
+`mg33` (per-instantiation statics): 545 programs, **358 same, 5 differ, 182 refused** -- one more
+difference and one fewer refusal than `mg32`. The fifth difference is new and it is a debt, not a
+win:
+
+    test-xml-037.cs  CLR "System.Reflection.RuntimeEventInfo"   interpreter "\u0002"
+
+Measured cause, not guessed: with `wet_ilvm.c` from before the statics commit the program REFUSED
+("a static field is used through two different generic instantiations"); with it, the program runs
+further and `AppDomain.FindMembers` dispatches into mscorlib's own reflection IL (151 rows,
+258 methods), whose result cannot be modelled here -- `mi.GetType()` yields something whose
+`ToString` emits a single control byte. The statics change is not wrong: it removed a refusal that
+was standing in front of an unmodelled path. The wrong value is the unmodelled path's, and by this
+repo's rule a refusal is required until it can answer.
+
+The fix belongs at the reflection boundary, not in the statics code: either model `FindMembers`
+(and the `MemberInfo` types it returns) or refuse by name at dispatch so the program stops with a
+reason instead of printing a byte. Recorded here because shipping the statics change while this is
+open means one program's output is wrong -- which is exactly the trade this repository forbids.
