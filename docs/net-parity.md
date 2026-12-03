@@ -4099,3 +4099,36 @@ The next attempt must be per-program, not per-rule: for one dtest, print `(eleme
 the module's verdict beside the reference's observable behaviour (`null` vs an exception vs a
 value), then find the single verdict that differs. A rule implemented from the reference algorithm
 and then measured only in aggregate is what produced four reverts.
+
+### The `etok=0` array is not Enum[] -- it is `Enumerable.Where`'s `TSource[]` fast path
+
+The refusal `castclass/isinst of an array to '' (token 0x1B0001DE)` was chased to its owner. The
+image map first: `[images] 2 assembly reference(s): 'mscorlib' 'System.Core'`, so img 0 is the test
+exe, img 1 mscorlib, img 2 System.Core -- and row 2858 of the reference desktop
+`C:/Windows/Microsoft.NET/Framework64/v4.0.30319/System.Core.dll` is:
+
+```
+System.Linq.Enumerable::Where  row=2858
+  il_001C  ldarg.0
+  il_001D  isinst   token=0x1B0001DD     ; IEnumerable<TSource>
+  il_0022  brfalse.s -> il_0031
+  il_0024  ldarg.0
+  il_0025  castclass token=0x1B0001DD
+  il_002A  ldarg.1
+  il_002B  callvirt  token=0x0A0005D3
+  il_0031  ldarg.0
+  il_0032  isinst   token=0x1B0001DE     ; TSource[]  <-- the type that refused
+```
+
+So `0x1B0001DE` is `TSource[]` -- a SZARRAY over an **MVAR**, not `System.Enum[]` as the empty name
+suggested. Two consequences:
+
+1. the target's element type is not in any metadata row: it is bound per call, in the frame's
+   generic binding (`gbind`), and a name-based handle builder cannot see it;
+2. `Where` asks this before it ever looks at the element contents, so answering it does not require
+   the source array's `etok` -- it requires the *target's* element, which is a bound MVAR.
+
+That reorders step 1 of the plan: the missing piece for `test-async-16/17/20` and `dtest-007` is not
+"stamp more array sites", it is **resolving a SZARRAY-over-MVAR target through the frame's generic
+binding** before the cast is attempted. An MVAR that is not bound must still refuse by name -- a
+`TSource[]` answered with the wrong element is exactly the wrong-value failure this project forbids.
