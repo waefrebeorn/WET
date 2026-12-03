@@ -2871,7 +2871,7 @@ static int i_method_invoke(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv 
     if (rc < 0) { fail(vm, "Invoke: the called method did not finish"); return 0; }
     if (rc == 0) { memset(out, 0, sizeof *out); out->kind = ILV_REF; return 1; }
     if (rv.kind == ILV_REF || rv.kind == ILV_VOID) { *out = rv; return 1; }
-    wobj *bx = obj_new(vm, rt, WOBJ_BOX, 0, 1, (uint8_t)rv.kind);
+    wobj *bx = obj_new(vm, rt, WOBJ_BOX, 0, 1, elem_of_kind((uint8_t)rv.kind));
     if (!bx) { fail(vm, "out of memory"); return 0; }
     bx->v[0] = rv;
     {   /* the box's ek names the ELEMENT TYPE, so printing and unboxing agree with the value */
@@ -17902,7 +17902,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                             uint8_t pt = (gv.kind == ILV_I4) ? 0x08 : (gv.kind == ILV_I8) ? 0x0A
                                        : (gv.kind == ILV_R8) ? 0x0D : 0;
                             if (pt) {
-                                wobj *bx2 = obj_new(vm, rt, WOBJ_BOX, 0, 1, (uint8_t)gv.kind);
+                                wobj *bx2 = obj_new(vm, rt, WOBJ_BOX, 0, 1, pt);   /* pt is the ELEMENT TYPE, computed above */
                                 if (!bx2) { fail(vm, "out of memory"); ok = 0; break; }
                                 bx2->v[0] = gv;
                                 bx2->pri = (uint8_t)pri_of_elem(pt);
@@ -19471,7 +19471,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                             f.st[f.sp++] = inner;
                             break;
                         }
-                        wobj *ib = obj_new(vm, rt, WOBJ_BOX, 0, 1, (uint8_t)inner.kind);
+                        wobj *ib = obj_new(vm, rt, WOBJ_BOX, 0, 1, elem_of_kind((uint8_t)inner.kind));
                         if (!ib) { fail(vm, "out of memory"); ok = 0; break; }
                         /* The boxed value's PRIMITIVE is what `o is int` and `o is int?` read.
                          * Only a generic-parameter inner token was recognised here, so `int?` --
