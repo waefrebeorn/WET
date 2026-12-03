@@ -17607,6 +17607,23 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                         o->v[k2] = val;
                         break;
                     }
+                    if ((an == 1 || an == 2) && !strcmp(c.name, "GetValue")) {
+                        wet_ilv idxs[2];
+                        for (int i2 = 0; i2 < an; i2++) idxs[i2] = f.st[f.sp - an + i2];
+                        if (getenv("WET_TRACE"))
+                            fprintf(stderr, "[getvalue] an=%d n=%d a0=%lld a1=%lld sp=%d\n", an, o->n,
+                                    (long long)as_i(&idxs[0]), an > 1 ? (long long)as_i(&idxs[1]) : 0,
+                                    f.sp);
+                        f.sp -= an;
+                        int64_t k2 = (an == 1) ? as_i(&idxs[0]) : mdarr_index(vm, o, idxs, an);
+                        if (k2 < 0 || k2 >= o->n) {
+                            fail(vm, "an array index outside its bounds");
+                            ok = 0;
+                            break;
+                        }
+                        f.st[f.sp++] = o->v[k2];
+                        break;
+                    }
                     if (an == 2 && !strcmp(c.name, "CopyTo")) {
                         wet_ilv dstv = f.st[f.sp - 2], offv = f.st[f.sp - 1];
                         f.sp -= 2;
