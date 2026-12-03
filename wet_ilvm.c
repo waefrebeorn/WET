@@ -315,7 +315,12 @@ static int rt_build(wet_ilvm *vm, wet_rt *rt) {
 
     for (int i = 0; i < got; i++) {
         uint32_t row = rt->types[i].row;
+        /* A base written as a GENERIC INSTANTIATION (`class List<A> : Cons<A, List<A>>`) names a
+         * TypeSpec, which the plain reader answers 0 for -- the chain then stops at the first
+         * generic type and an overridden ToString above it is never found. The OPEN base is what a
+         * name walk needs. */
         rt->ext[row] = wet_netmeta_type_extends(vm->buf, vm->len, row);
+        if (!rt->ext[row]) rt->ext[row] = wet_netmeta_type_extends_open(vm->buf, vm->len, row);
         int inst = 0, stat = 0;
         /* read the type's field range in chunks: wet_netmeta_fields starts at fields_first,
          * so advancing a copy of the type walks the range without an extra API */
@@ -10703,7 +10708,12 @@ static int i_obj_tostring(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *
      * wrong type (or reported one that does not exist). An object of an instantiation also
      * carries its arguments, and the name is the CLOSED one. */
     if (!obj_full_name(vm, o, full, sizeof full)) {
-        fail(vm, "ToString on an object whose type row is not in any loaded image's metadata");
+        char why2[192];
+        snprintf(why2, sizeof why2,
+                 "ToString on an object whose type row is not in any loaded image's metadata "
+                 "(kind=%d row=%u img=%d ek=%02X n=%d)", (int)o->kind, (unsigned)o->type_row,
+                 (int)o->img, (unsigned)o->ek, (int)o->n);
+        fail(vm, why2);
         return 0;
     }
     int len = (int)strlen(full);

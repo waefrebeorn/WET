@@ -1607,6 +1607,51 @@ uint32_t wet_netmeta_type_extends(const uint8_t *buf, size_t len, uint32_t typed
 }
 
 
+/* The base type's TypeDef row when the base is written as a GENERIC INSTANTIATION
+ * (`class List<A> : Cons<A, List<A>>` -- the Extends column names a TypeSpec, so the plain
+ * reader above answers 0 and the chain walk stops dead). The OPEN type is what a name-based
+ * search along the chain needs, and it is inside the TypeSpec blob: [0x15][kind][coded][argc]. */
+uint32_t wet_netmeta_type_extends_open(const uint8_t *buf, size_t len, uint32_t typedef_row) {
+    const netimg *img = NULL;
+    const char *why = "ok";
+    if (!(img = net_load(buf, len, &why))) return 0;
+    const deftables *d = &img->d;
+    if (!typedef_row || typedef_row > d->nrows[T_TYPEDEF] || !d->rowsize[T_TYPEDEF]) return 0;
+    size_t rs = d->rowsize[T_TYPEDEF];
+    size_t strwid = d->wide_str ? 4u : 2u;
+    size_t codewid = codedsz(d, &CODED_TYPEREF_OR_DEF);
+    size_t o = d->off[T_TYPEDEF] + (size_t)(typedef_row - 1) * rs + 4 + 2 * strwid;
+    int ok = 1;
+    uint32_t raw = rd_idx(img->tbl, img->tblsz, o, codewid == 4, &ok);
+    if (!ok) return 0;
+    uint32_t tag = raw & 3u;
+    if (tag == 0u) return raw >> 2;
+    if (tag != 2u) return 0;                       /* a TypeRef base lives in another image */
+    uint32_t tsrow = raw >> 2;
+    if (!tsrow || tsrow > d->nrows[T_TYPESPEC] || !d->rowsize[T_TYPESPEC]) return 0;
+    size_t bsz = d->rowsize[T_TYPESPEC];
+    size_t bo = d->off[T_TYPESPEC] + (size_t)(tsrow - 1) * bsz;
+    uint32_t blobidx = rd_idx(img->tbl, img->tblsz, bo, d->wide_blob, &ok);
+    if (!ok) return 0;
+    const uint8_t *blobp = NULL;
+    size_t blen = 0;
+    if (!wet_netmeta_blob(buf, len, blobidx, &blobp, &blen) || blen < 3 || blobp[0] != 0x15)
+        return 0;
+    /* [0x15][CUSTOM/CLASS/VALUETYPE][compressed TypeDefOrRef][count][args...] */
+    size_t q = 1;
+    uint8_t e = blobp[q++];
+    if (e != 0x11 && e != 0x12) return 0;
+    uint32_t cen = 0;
+    if (q >= blen) return 0;
+    uint8_t b0 = blobp[q];
+    if ((b0 & 0x80) == 0) { cen = b0; q += 1; }
+    else if ((b0 & 0xC0) == 0x80 && q + 1 < blen) {
+        cen = ((uint32_t)(b0 & 0x3F) << 8) | blobp[q + 1];
+    } else return 0;
+    if ((cen & 3u) != 0u) return 0;                /* the open generic is a TypeRef */
+    return cen >> 2;
+}
+
 /* ---- layout tables (II.22.8 ClassLayout, II.22.16 FieldLayout) -------------------
  * A sequential struct's offsets are declaration order, so no table is needed -- but an
  * EXPLICIT struct's offsets exist nowhere else, and a union is meaningless without them.

@@ -181,6 +181,7 @@ int wet_netmeta_fields(const uint8_t *buf, size_t len, const wet_netmeta_type *t
 /* The TypeDef row a type extends, or 0 when it extends nothing or a type outside this
  * image. Only the TypeDef tag resolves: an external base would need another assembly. */
 uint32_t wet_netmeta_type_extends(const uint8_t *buf, size_t len, uint32_t typedef_row);
+uint32_t wet_netmeta_type_extends_open(const uint8_t *buf, size_t len, uint32_t typedef_row);
 
 /* One TypeDef row by number (the list form reads every row; an enum's literal table needs one). */
 int wet_netmeta_type_row(const uint8_t *buf, size_t len, uint32_t row, wet_netmeta_type *out);
