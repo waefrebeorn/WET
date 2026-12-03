@@ -5,20 +5,17 @@ machine: the CLR's stdout is the expected value, the interpreter's is what it pr
 `return` is the code `Main` handed back (the runner prints it and exits with it, so a program
 that asserts by returning N is not indistinguishable from one that printed nothing).
 
-Gate line: `programs=545 same=339 differ=18 refused=188`.
+Gate line: `programs=545 same=345 differ=15 refused=185`.
 
-## Open differences (18)
+## Open differences (15)
 
 | program | class | landed at | CLR | interpreter |
 |---|---|---|---|---|
 | gtest-605.cs | SILENT-RETURN | `return 1;` | `line 1: True` | `(stopped before printing)` |
-| gtest-optional-13.cs | SILENT-RETURN | `return 5;` | `line 1: ok` | `(stopped before printing)` |
-| gtest-variance-8.cs | SILENT-RETURN | `return 2;` | `line 1: OK` | `(stopped before printing)` |
-| test-283.cs | SILENT-RETURN | `return 1;` | `line 1: good` | `(stopped before printing)` |
+| test-136.cs | SILENT-RETURN | `return 2;` | `line 1: ok` | `(stopped before printing)` |
 | test-30.cs | SILENT-RETURN | `return 3;` | `line 5: All tests pass` | `(stopped before printing)` |
-| test-644.cs | SILENT-RETURN | `return 2;` | `line 1: OK` | `(stopped before printing)` |
 | test-775.cs | SILENT-RETURN | `return 1;` | `line 4: Setting A Event` | `(stopped before printing)` |
-| test-826.cs | SILENT-RETURN | `return 2;` | `line 2: a` | `(stopped before printing)` |
+| test-826.cs | SILENT-RETURN | `return 1;` | `line 1: aa` | `(stopped before printing)` |
 | test-anon-124.cs | TIMEOUT | the interpreter never finished; it is spinning, not slow | `line 1: OK` | `line 1: <nothing>` |
 | gtest-134.cs | VALUE | the gate said line 1 | `line 1: null` | `line 1: System.Nullable`1` |
 | gtest-150.cs | VALUE | the gate said line 2 | `line 2: 400` | `line 2: 200` |
@@ -30,14 +27,13 @@ Gate line: `programs=545 same=339 differ=18 refused=188`.
 | test-621.cs | VALUE | the gate said line 1 | `line 1: b1: 120` | `line 1: b1: 0` |
 | test-anon-53.cs | VALUE | the gate said line 1 | `line 1: 5` | `line 1: 9` |
 
-## Refusals, clustered by reason (181)
+## Refusals, clustered by reason (170)
 
 A cluster is one wall, not one program: fix the top row and re-run before reading the next.
 
 | programs | reason |
 |---|---|
 | 11 | a static field is used through two different generic instantiations |
-| 9 | InvalidCastException (castclass to an unrelated type) |
 | 8 | dispatch: GetMethods/1 |
 | 7 | ldtoken !T |
 | 7 | dispatch: GetCustomAttributes/1 |
@@ -76,7 +72,6 @@ A cluster is one wall, not one program: fix the top row and re-run before readin
 | 1 | GetType on an object with no type row |
 | 1 | Type.get_BaseType |
 | 1 | box Nullable<T> |
-| 1 | stack underflow |
 | 1 | Type.GetGenericArguments on an open generic definition |
 | 1 | IFormattable.ToString without a format and a provider |
 | 1 | dispatch: get_IsValueType/0 |
@@ -88,7 +83,6 @@ A cluster is one wall, not one program: fix the top row and re-run before readin
 | 1 | castclass/isinst of an array to 'System.Linq.Enumerable+Iterator`1[System.Int32]' (token 0x1B000 |
 | 1 | dispatch: CreateOrderedEnumerable/3 |
 | 1 | dispatch: get_DefaultValue/0 |
-| 1 | call depth exceeded |
 | 1 | Convert.ToInt32 of something that is not a string |
 | 1 | stind on a value that is not a managed pointer |
 | 1 | dispatch: Add/2 |

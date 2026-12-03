@@ -3357,6 +3357,10 @@ value. `unbox.any` already worked this way, and the two now agree.
 
 ## Where the 545 stand after this slice
 
-Not re-measured yet at the time of writing: the three fixes above touched dispatch, delegate
-identity and instantiation checks, which are on every program's path. The suite is 75 programs,
-74 same, 0 differ, 1 excluded; the corpus number for this slice is `mg24`.
+`mg24`: **545 programs, 345 same, 15 differ, 185 refused, 0 clr-fail** -- from 339/18/188 before
+this slice. The four programs this slice named all moved: `gtest-optional-13` (99 at the call site),
+`gtest-variance-8` (the direction of `in`/`out`), `test-283` (`ldftn` names a slot), `test-644`
+(delegate equality is target-and-method). Two more arrived from programs whose `try`/`catch` around
+a `castclass` now sees the exception it expects instead of a refusal.
+
+`hosted/progs` is 75 programs, 74 same, 0 differ, 1 excluded (`async.cs`, refused by design).
