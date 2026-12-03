@@ -3686,3 +3686,29 @@ TypeSpec naming a CLASS that is not `System.String` must answer null. The machin
 (`typespec_blob_any`, `name_across_images`, `type_kind_across_images`); it has to run for a string
 receiver in the `castclass`/`isinst` branch, where only a boxed primitive and an array get a definite
 answer today.
+
+### The array-cast answer, measured and reverted: it converts LINQ and breaks the suite
+
+`if (!aok && ano4)` in the array branch computed a definite NO and then fell through to the refusal, so
+the answer was thrown away. Turning it into the answer (`isinst` pushes null, `castclass` raises
+`InvalidCastException`) measured:
+
+```
+gtest-linq-03   REFUSED Iterator`1::Where/1        ->  OK
+gtest-linq-02   REFUSED Iterator`1::Select/1       ->  runs (0|1|19|...)
+gtest-lambda-31 REFUSED Iterator`1::Select/1       ->  REFUSED call: method not resolved
+suite           78 same / 0 differ                 ->  77 same / 1 differ
+                                   dict.cs: CLR "keys=3,5,9"  interpreter "keys=\t,\u0003,\u0005"
+```
+
+The corpus gained three programs in the LINQ cluster and the suite lost one, so the patch was reverted
+(rule: never ship a regressing change). What it proves is worth more than the patch: **the answer was
+already being computed and thrown away**, and one program (`gtest-linq-03`) closes completely the moment
+it is used.
+
+`dict.cs` prints the dictionary's keys as control characters -- `3` as `\u0003`, `5` as `\u0005`, `9` as
+`\t` -- which is an `int` being printed as a `char`, i.e. some cast in the dictionary path now answers
+NO where the value needs YES. That is the one question left before this lands: which cast in
+`dict.cs` reaches the array branch with `ano4` set. It is not `Iterator`1` and it is not the LINQ
+source, so the class rule is too wide -- it needs to be restricted to a class the receiver type
+chain can be shown to miss, not to any class target.
