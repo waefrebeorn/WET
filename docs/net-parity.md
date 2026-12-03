@@ -3526,3 +3526,21 @@ therefore not another derivation but **running the .cctor with its instantiation
 `ensure_type_init` needs the argument tokens, not just the key, and must push a `targ` frame around
 `run_in_image` exactly as the call path does. Kept out of the tree because a half-keyed state turns
 a loud refusal into a null; the fixture is committed failing, which is the honest record.
+
+### A fourth attempt, and what it rules out
+
+Re-applied the whole slice with the `.cctor` run wrapped in its own `targ` frame (the previous
+section's stated requirement) and the canonical name key. Result: **69 same, 6 refused** -- the same
+number as attempt 1, with the fixture still printing `2|` for the `tag` the `.cctor` assigns.
+
+That reproduces attempt 1 exactly, which rules out "the `.cctor` had no instantiation in flight" as
+the cause. The split blocks are being created for statics that must be SHARED, not the other way
+round: a `targ` frame outlives the call that pushed it while the callee's body runs, so any static
+access reached from inside a generic frame -- including one on a type that is not the bound type --
+gets a key and therefore its own block. Six programs read a static through a block the writer never
+touched, which is a null or a zero where the CLR has a value.
+
+The next attempt must not start with the key. It must start by instrumenting which six, and by
+gating `type_key_of` on "this frame's owner IS the declaring type AND the declaring type is generic
+AND the access came through a token whose parent names that type" -- the last clause is the one no
+attempt has had.
