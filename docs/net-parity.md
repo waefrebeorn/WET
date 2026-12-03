@@ -3567,3 +3567,26 @@ The fix belongs at the reflection boundary, not in the statics code: either mode
 (and the `MemberInfo` types it returns) or refuse by name at dispatch so the program stops with a
 reason instead of printing a byte. Recorded here because shipping the statics change while this is
 open means one program's output is wrong -- which is exactly the trade this repository forbids.
+
+### `String::GetEnumerator` is not reachable from the name the table matches
+
+`mg35` (every reflection/`ldtoken` fix of this pass in one binary): **545 programs, 358 same, 4
+differ, 183 refused** -- unchanged from `mg34`. That is the measurement worth writing down: the fixes
+advanced individual programs past several walls (`ldtoken !T` -> `GetEnumUnderlyingType` ->
+`GetTypeCodeImpl` -> the DLR binder) without converting a single refusal into a `same`, because each
+program is a CHAIN of walls and the corpus counts only the last one.
+
+Attempted next: `foreach (char c in s)` refuses with "no intrinsic covers String::GetEnumerator/0".
+Two mistakes were made and both are recorded rather than shipped:
+
+- **nargs does not count the receiver.** An intrinsic row with `1` for an instance method taking no
+  arguments never matches; `GetType` is `0`, and so is `GetEnumerator`.
+- **The receiver at that call site is not a string.** With the intrinsic correctly reached, the
+  argument traced as `kind=2` (an ARRAY of 2 cells, `ek=4`) whose element 0 is a `kind=4` box --
+  not a `WOBJ_STR`, and not a box that `unbox_val` unwraps. So the call the table matched is not
+  the call the source wrote, and a CharEnumerator built from that argument would have been a wrong
+  value wearing a correct name.
+
+Reverted whole; `dtest-011` refuses again and the tree is at `508ba8d`. The next attempt starts by
+tracing which call site the `String::GetEnumerator` row actually matches, not by building the
+enumerator.
