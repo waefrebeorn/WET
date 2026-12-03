@@ -13608,13 +13608,29 @@ static int find_in_image(wet_ilvm *vm, int idx, const char *ns, const char *name
 /* Run a method that lives in image `idx`, leaving the caller's image current afterwards. */
 static int run_in_image(wet_ilvm *vm, int idx, uint32_t row, const wet_ilv *argv, int np,
                         wet_ilv *rv) {
-    if (idx == vm->cur) return run(vm, row, argv, np, rv);
+    uint32_t save_row = vm->mrow;
+    int8_t save_img = vm->mimg;
+    vm->mrow = row;
+    vm->mimg = (int8_t)idx;
+    if (idx == vm->cur) {
+        int rr0 = run(vm, row, argv, np, rv);
+        vm->mrow = save_row;
+        vm->mimg = save_img;
+        return rr0;
+    }
     int save = vm->cur;
     vm->img[save].rt = vm->rt;
-    if (!img_switch(vm, idx)) { fail(vm, "no such image"); return 0; }
+    if (!img_switch(vm, idx)) {
+        fail(vm, "no such image");
+        vm->mrow = save_row;
+        vm->mimg = save_img;
+        return 0;
+    }
     int rr = run(vm, row, argv, np, rv);
     vm->img[idx].rt = vm->rt;
     img_switch(vm, save);
+    vm->mrow = save_row;
+    vm->mimg = save_img;
     return rr;
 }
 
@@ -17589,6 +17605,11 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                                 if (ob) wet_netmeta_token_name(ob, ol, (0x02u << 24) | c.owner,
                                                               own2, sizeof own2);
                             }
+                            if (getenv("WET_TRACE"))
+                                fprintf(stderr, "[where] method_row=%u method_img=%d cur=%d pc=%u "
+                                        "np=%u recv_kind=%d recv_i=%lld\n", (unsigned)vm->mrow,
+                                        (int)vm->mimg, (int)vm->cur, (unsigned)pc, (unsigned)np,
+                                        (int)self.kind, (long long)self.i);
                             snprintf(why2, sizeof why2,
                                      "callvirt on a string: no intrinsic covers %s::%s/%u",
                                      own2[0] ? own2 : "System.String", c.name,

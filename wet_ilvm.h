@@ -155,6 +155,12 @@ typedef struct {
      * before wet_ilvm_call and `Main(string[] args)` receives that array instead of nothing at all
      * (which underflows the frame); a `Main()` is unaffected. */
     int entry_args;
+    /* WHICH method body is executing, and its image. A trace could print a pc but not say which
+     * method the pc belonged to, so a wrong value on the stack could not be traced back to the
+     * instruction that left it -- and reading the surrounding IL is what turns "a string is here"
+     * into "this opcode put it there". Set on every frame entry, restored on exit. */
+    uint32_t mrow;
+    int8_t   mimg;
 } wet_ilvm;
 
 /* Register another assembly whose types and methods calls may resolve into. Image 0 is the
