@@ -19180,6 +19180,19 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                     break;
                 }
             }
+            case 0x76: {                                                      /* conv.r.un */
+                /* III.1.5: the integer on the stack is read as UNSIGNED and becomes F. A
+                 * positive value converts the same either way; a "negative" int32 -- the
+                 * top bit set, which C# writes as `(uint)x` -- is 4294967295, not -1. */
+                NEED(1);
+                wet_ilv v = f.st[--f.sp];
+                double d;
+                if (v.kind == ILV_I8) d = (double)(uint64_t)as_i(&v);
+                else if (v.kind == ILV_I4) d = (double)(uint32_t)(uint64_t)as_i(&v);
+                else d = as_d(&v);                  /* already floating: identity */
+                f.st[f.sp++] = (wet_ilv){ILV_R8, 0, d};
+                break;
+            }
             case 0xC6:                                                        /* mkrefany */
                 fail(vm, "typed references (mkrefany) are not modelled");
                 ok = 0;
@@ -19192,7 +19205,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
             }
         } else {
             switch (op) {
-            case 0x01: case 0x02: case 0x03: case 0x04: {                      /* ceq cgt clt */
+            case 0x01: case 0x02: case 0x03: case 0x04: case 0x05: {           /* ceq cgt cgt.un clt clt.un */
                 NEED(2);
                 wet_ilv b = f.st[--f.sp], a = f.st[--f.sp];
                 int take;
@@ -19215,6 +19228,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
             }
             case 0x09: f.st[f.sp++] = copy_val(vm, rt, f.arg[(int)in.imm]); break;   /* ldarg  */
             case 0x0A: f.st[f.sp++] = addr_of(&f.arg[(int)in.imm]); break;     /* ldarga */
+            case 0x0B: NEED(1); f.arg[(int)in.imm] = copy_val(vm, rt, f.st[--f.sp]); break; /* starg */
             case 0x0C: f.st[f.sp++] = copy_val(vm, rt, f.loc[(int)in.imm]); break;   /* ldloc  */
             case 0x0D: f.st[f.sp++] = addr_of(&f.loc[(int)in.imm]); break;     /* ldloca */
             case 0x0E: NEED(1); f.loc[(int)in.imm] = copy_val(vm, rt, f.st[--f.sp]); break; /* stloc */
