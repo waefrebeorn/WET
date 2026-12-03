@@ -17573,10 +17573,26 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                     int sid = intrin_find("System.String", c.name, (int)c.sig.nparams);
                     if (!sid) {
                         {
-                            char why2[192];
+                            /* The message used to say "String::%s" no matter what the callee was,
+                             * and the failing call was `Iterator`1::Select` -- a name that is not
+                             * String's is a wrong name, which is a forbidden failure even inside an
+                             * error message. The REAL declaring type is named here; String remains
+                             * the fallback only for a caller whose owner row is unknown. */
+                            char why2[320];
+                            char own2[256];
+                            own2[0] = 0;
+                            if (c.owner) {
+                                const uint8_t *ob = (c.img == (int)vm->cur) ? vm->buf
+                                                   : (c.img >= 0 && c.img < vm->nimg) ? vm->img[c.img].buf : NULL;
+                                size_t ol = (c.img == (int)vm->cur) ? vm->len
+                                          : (c.img >= 0 && c.img < vm->nimg) ? vm->img[c.img].len : 0;
+                                if (ob) wet_netmeta_token_name(ob, ol, (0x02u << 24) | c.owner,
+                                                              own2, sizeof own2);
+                            }
                             snprintf(why2, sizeof why2,
-                                     "callvirt on a string: no intrinsic covers String::%s/%u",
-                                     c.name, (unsigned)c.sig.nparams);
+                                     "callvirt on a string: no intrinsic covers %s::%s/%u",
+                                     own2[0] ? own2 : "System.String", c.name,
+                                     (unsigned)c.sig.nparams);
                             fail(vm, why2);
                         }
                         ok = 0;
