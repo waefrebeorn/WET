@@ -18992,6 +18992,54 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                         break;
                     }
                 }
+                if (o->kind == WOBJ_ARR && !strcmp(c.name, "GetEnumerator") && !c.sig.nparams) {
+                    /* `IEnumerable<T>.GetEnumerator` on a SZARRAY is SZArrayHelper's
+                     * SZGenericArrayEnumerator<T>: an object that starts BEFORE the first element and
+                     * whose Current throws there. The contract is measured, not assumed --
+                     * tools/probe-array-enumerator.cs, run on the reference CLR:
+                     *     Current before MoveNext = InvalidOperationException
+                     *     MoveNext x3 = true,Current 10/20/30 ; MoveNext = false ; Current = throws
+                     *     Reset = ok, then Current throws again ; empty = false immediately.
+                     * The enumerator carries (array, index) and is a WOBJ_BOX with the marker 0xE1 so
+                     * that `GetType()`-style questions and the dispatch below can recognise it. */
+                    wobj *en = obj_new(vm, rt, WOBJ_BOX, 0, 2, 0xE1u);
+                    if (!en) { fail(vm, "out of memory"); ok = 0; break; }
+                    en->v[0] = ref_of(o);
+                    en->v[1] = (wet_ilv){ .kind = ILV_I4, .i = -1 };
+                    f.st[f.sp - 1] = ref_of(en);
+                    break;
+                }
+                if (o->kind == WOBJ_BOX && o->ek == 0xE1u && o->n >= 2) {
+                    wobj *src = obj_of(&o->v[0]);
+                    int64_t ix = as_i(&o->v[1]);
+                    if (!strcmp(c.name, "MoveNext") && !c.sig.nparams) {
+                        ix++;
+                        o->v[1].i = ix;
+                        int more = (src && ix >= 0 && ix < (int64_t)src->n) ? 1 : 0;
+                        f.st[f.sp - 1] = (wet_ilv){ .kind = ILV_I4, .i = more };
+                        break;
+                    }
+                    if (!strcmp(c.name, "get_Current") && !c.sig.nparams) {
+                        if (!src || ix < 0 || ix >= (int64_t)src->n) {
+                            int rz = raise_bcl(vm, rt, &f, "System.InvalidOperationException", "",
+                                               &pc, &esc);
+                            if (rz < 0) { ok = 0; break; }
+                            if (rz == 0) { ok = 3; break; }
+                            continue;
+                        }
+                        f.st[f.sp - 1] = src->v[ix];
+                        break;
+                    }
+                    if (!strcmp(c.name, "Reset") && !c.sig.nparams) {
+                        o->v[1].i = -1;
+                        f.sp--;                       /* void: the receiver goes away */
+                        break;
+                    }
+                    if (!strcmp(c.name, "Dispose") && !c.sig.nparams) {
+                        f.sp--;
+                        break;
+                    }
+                }
                 if (o->kind == WOBJ_STR || !o->type_row) {
                     /* A string's runtime type is String, so its overrides are what `callvirt` on a
                      * String virtual reaches -- `a.GetHashCode()` compiles to
