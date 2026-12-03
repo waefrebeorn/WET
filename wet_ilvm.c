@@ -12306,6 +12306,7 @@ static int sig_loose_same(const wet_sig_method *a, const wet_sig_method *b) {
  * the marker records the element type, not the internal PRI_* index. */
 static const char *elem_full_name(unsigned e) {
     switch (e) {
+    case 0x01: return "System.Void";
     case 0x02: return "System.Boolean";
     case 0x03: return "System.Char";
     case 0x04: return "System.SByte";
@@ -12319,6 +12320,8 @@ static const char *elem_full_name(unsigned e) {
     case 0x0C: return "System.Single";
     case 0x0D: return "System.Double";
     case 0x0E: return "System.String";
+    case 0x18: return "System.IntPtr";
+    case 0x19: return "System.UIntPtr";
     case 0x1C: return "System.Object";
     default: return NULL;
     }
@@ -12495,6 +12498,190 @@ static int array_fits_iface(wet_ilvm *vm, const char *iname, uint32_t arg, int h
     return k == (int)ek;
 }
 
+
+static void sig_type_name(wet_ilvm *vm, int img, const char *in, char *out, size_t cap);
+
+/* ---- variance of an instantiation ----------------------------------------------------
+ *
+ * `IIn<in T>` says an IIn<object> can be used where an IIn<string> is wanted -- the arguments
+ * map the OTHER way from the declaration. So `a_string is IIn<object>` is FALSE while
+ * `a_object is IIn<string>` is TRUE, and `IOut<out T>` maps them with the declaration. A test
+ * that compares only the open name answers TRUE to both questions and the program takes the
+ * wrong branch (gtest-variance-8 returned 2 with nothing printed).
+ *
+ * The direction lives in the type parameter (`GenericParam.Flags`, II.22.20): 1 Covariant,
+ * 2 Contravariant, 0 invariant. The arguments are compared as signature texts; "is this type
+ * assignable to that one" is answered for equality and for System.Object, and NOT guessed
+ * beyond that -- an arg this runtime cannot place gives no answer rather than a convenient one.
+ */
+
+/* A TypeSpec naming a generic INSTANTIATION (`15 <class|valuetype> <coded> <argc> <arg>*`).
+ * Fills the open type's full name and its argument texts; returns argc, or -1 when the token is
+ * not one. `orow`/`okind` are the open type's coded token (0 TypeDef, 1 TypeRef). */
+static int spec_split(wet_ilvm *vm, uint32_t token, char *open, size_t ocap,
+                      char args[][WET_SIG_NAME_MAX], int maxargs, uint32_t *orow, int *okind) {
+    if ((token >> 24) != 0x1Bu) return -1;
+    const uint8_t *sb = NULL;
+    size_t sl = 0;
+    if (!wet_netmeta_typespec_blob(vm->buf, vm->len, token & 0x00FFFFFFu, &sb, &sl)) return -1;
+    if (sl < 3 || sb[0] != 0x15) return -1;
+    wet_sig r;
+    memset(&r, 0, sizeof r);
+    r.p = sb; r.n = sl; r.i = 1;
+    uint8_t kind = 0;
+    if (r.i >= r.n) return -1;
+    kind = r.p[r.i++];
+    if (kind != 0x12 && kind != 0x11) return -1;
+    uint32_t coded = 0;
+    if (!wet_sig_compressed(&r, &coded)) return -1;
+    uint32_t ck = coded & 3u, cr = coded >> 2;
+    if (orow) *orow = cr;
+    if (okind) *okind = (int)ck;
+    if (open && ocap) {
+        open[0] = 0;
+        if (ck == 0) wet_netmeta_token_name(vm->buf, vm->len, 0x02000000u | cr, open, ocap);
+        else if (ck == 1) {
+            char ns[WET_NET_NAME_MAX], nm[WET_NET_NAME_MAX];
+            if (wet_netmeta_typeref_name(vm->buf, vm->len, cr, ns, sizeof ns, nm, sizeof nm))
+                snprintf(open, ocap, "%s%s%s", ns, ns[0] ? "." : "", nm);
+        }
+    }
+    uint32_t argc = 0;
+    if (!wet_sig_compressed(&r, &argc)) return -1;
+    if (argc > 32) return -1;
+    for (uint32_t i = 0; i < argc; i++) {
+        char one[WET_SIG_NAME_MAX];
+        if (!wet_sig_type(&r, one, sizeof one, 0)) return -1;
+        if ((int)i < maxargs) snprintf(args[i], WET_SIG_NAME_MAX, "%s", one);
+    }
+    return (int)argc;
+}
+
+/* The full name of ONE argument of an instantiation. `!0` in the implementing type's own
+ * InterfaceImpl row stands for the object's first type argument (a wobj records its instantiation
+ * in gin/objgen), which is exactly what makes `class Cell<T> : IIn<T>` an `IIn<string>` when the
+ * cell was built as `Cell<string>`. Without that substitution every comparison is `!0` against a
+ * real type, and a variance test answers "no" to the questions whose answer is yes. */
+/* A signature's primitive spelling, and a CLI element code, name the same System type: `object`
+ * in a TypeSpec is System.Object, and the token an instantiation records for `string` is
+ * ELEMENT_TYPE_STRING. Comparing the SPELLING instead ("object" vs "System.Object") says two
+ * identical types are different, so both sides go through this. */
+static const char *prim_full_name(const char *t) {
+    static const struct { const char *n, *f; } m[] = {
+        {"void", "System.Void"}, {"bool", "System.Boolean"}, {"char", "System.Char"},
+        {"int8", "System.SByte"}, {"uint8", "System.Byte"}, {"int16", "System.Int16"},
+        {"uint16", "System.UInt16"}, {"int32", "System.Int32"}, {"uint32", "System.UInt32"},
+        {"int64", "System.Int64"}, {"uint64", "System.UInt64"}, {"float32", "System.Single"},
+        {"float64", "System.Double"}, {"string", "System.String"}, {"object", "System.Object"},
+        {"intptr", "System.IntPtr"}, {"uintptr", "System.UIntPtr"},
+    };
+    for (size_t i = 0; i < sizeof m / sizeof m[0]; i++)
+        if (!strcmp(m[i].n, t)) return m[i].f;
+    return NULL;
+}
+
+static int arg_full_name(wet_ilvm *vm, int img, const char *text, wobj *bo, char *out, size_t cap) {
+    out[0] = 0;
+    if (text[0] == '!') {
+        int idx = atoi(text + 1);
+        uint32_t t[4];
+        int8_t ti[4];
+        int ng = objgen_of(bo, t, ti);
+        if (idx < 0 || idx >= ng) return 0;
+        if ((t[idx] >> 24) == 0xFFu) {          /* an element code, not a token */
+            const char *f = elem_full_name((uint8_t)(t[idx] & 0xFF));
+            if (!f) return 0;
+            snprintf(out, cap, "%s", f);
+            return 1;
+        }
+        return type_name_of_token(vm, t[idx], out, cap);
+    }
+    sig_type_name(vm, img, text, out, cap);
+    char *sp = strchr(out, ' ');           /* "class System.Object" -> "System.Object" */
+    if (sp) memmove(out, sp + 1, strlen(sp + 1) + 1);
+    const char *pf = prim_full_name(out);
+    if (pf) snprintf(out, cap, "%s", pf);
+    return out[0] != 0;
+}
+
+/* Does `bo` implement the instantiation `token` names, honouring variance?
+ * 1 = yes, 0 = no, -1 = the question is not a generic instantiation (the caller's name-based
+ * walk answers it unchanged). */
+static int variance_fits(wet_ilvm *vm, wobj *bo, uint32_t token) {
+    char want_open[2 * WET_NET_NAME_MAX + 2];
+    char wargs[8][WET_SIG_NAME_MAX];
+    uint32_t orow = 0;
+    int okind = -1;
+    int nw = spec_split(vm, token, want_open, sizeof want_open, wargs, 8, &orow, &okind);
+    if (nw <= 0 || !want_open[0]) return -1;
+    int save = vm->cur;
+    int bimg = (int)bo->img;
+    if (bimg != save && (bimg < 0 || bimg >= vm->nimg || !img_switch(vm, bimg))) return -1;
+    /* The open type's row in the image that DECLARES it: variance is a property of that row. */
+    uint32_t vrow = 0;
+    int vimg = vm->cur;
+    char ns[WET_NET_NAME_MAX] = "", nm[WET_NET_NAME_MAX] = "?";
+    {
+        const char *dot = strrchr(want_open, '.');
+        if (dot) {
+            size_t nl = (size_t)(dot - want_open);
+            if (nl >= sizeof ns) nl = sizeof ns - 1;
+            memcpy(ns, want_open, nl);
+            ns[nl] = 0;
+            snprintf(nm, sizeof nm, "%s", dot + 1);
+        } else snprintf(nm, sizeof nm, "%s", want_open);
+    }
+    uint32_t vrow_t = 0;
+    int vimg_t = vm->cur;
+    if (okind == 0) { vrow_t = orow; vimg_t = vm->cur; }
+    else if (!type_row_of_name(vm, ns, nm, &vrow_t, &vimg_t, NULL, 0)) vrow_t = 0;
+    vrow = vrow_t;
+    vimg = vimg_t;
+    int answer = -1;
+    uint32_t toks[64];
+    int ni = wet_netmeta_interfaces(vm->buf, vm->len, bo->type_row, toks, 64);
+    for (int i = 0; i < ni && answer < 0; i++) {
+        char have_open[2 * WET_NET_NAME_MAX + 2];
+        char hargs[8][WET_SIG_NAME_MAX];
+        int nh = spec_split(vm, toks[i], have_open, sizeof have_open, hargs, 8, NULL, NULL);
+        if (nh < 0 || strcmp(have_open, want_open)) continue;
+        answer = 1;
+        if (getenv("WET_TRACE"))
+            fprintf(stderr, "[var] have '%s'<%s> want '%s'<%s> nh=%d nw=%d vrow=%u\n", have_open,
+                    nh > 0 ? hargs[0] : "", want_open, nw > 0 ? wargs[0] : "", nh, nw, vrow);
+        int n = nh < nw ? nh : nw;
+        for (int k = 0; k < n; k++) {
+            char hn[2 * WET_NET_NAME_MAX + 2], wn[2 * WET_NET_NAME_MAX + 2];
+            if (!arg_full_name(vm, bimg, hargs[k], bo, hn, sizeof hn) ||
+                !arg_full_name(vm, bimg, wargs[k], bo, wn, sizeof wn)) {
+                answer = -1;      /* an argument this runtime cannot place: no answer, no guess */
+                break;
+            }
+            int flags = -1;
+            int sv2 = vm->cur;
+            if (vrow && vimg >= 0 && vimg < vm->nimg && img_switch(vm, vimg))
+                flags = wet_netmeta_type_param_flags(vm->buf, vm->len, vrow, k);
+            if (sv2 != vm->cur) img_switch(vm, sv2);
+            int var = (flags >= 0) ? (flags & 3) : 0;
+            /* "x is assignable to y" is answered for equality and for Object -- this runtime has
+             * no general hierarchy query here, and a guess would be the wrong value. */
+            int h2w = !strcmp(hn, wn) || !strcmp(wn, "System.Object");   /* have -> want */
+            int w2h = !strcmp(hn, wn) || !strcmp(hn, "System.Object");   /* want -> have */
+            int fits;
+            if (!strcmp(hn, wn)) fits = 1;
+            else if (var == 1) fits = h2w;      /* out T: with the declaration */
+            else if (var == 2) fits = w2h;      /* in T:  against it */
+            else fits = 0;                      /* invariant: only the same argument */
+            if (getenv("WET_TRACE"))
+                fprintf(stderr, "[var]   arg%d '%s' vs '%s' flags=%d var=%d fits=%d\n", k, hn, wn,
+                        flags, var, fits);
+            if (!fits) { answer = 0; break; }
+        }
+        if (nh != nw) answer = 0;
+    }
+    if (save != vm->cur) img_switch(vm, save);
+    return answer;
+}
 
 /* Does the type at (img,row) list `fq` among its interfaces? An interface is matched by its open
  * name, and the walk follows the base chain -- `List<string>` is an ICollection<string> because
@@ -17756,6 +17943,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                             break;
                         }
                     } else if (bo && bo->type_row) {
+                        int vf = -1;
                         /* An ordinary object cast to a framework type: ask the metadata. The
                          * object's own type row names it, its base chain names what it extends,
                          * and its InterfaceImpl rows name what it implements -- so
@@ -17802,10 +17990,16 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                                 }
                             }
                         } else if (!type_name_of_token(vm, in.token, fq2, sizeof fq2)) fq2[0] = 0;
+                        vf = -1;
                         if (fq2[0]) {
                             char *lt = strchr(fq2, '<');
                             if (lt) *lt = 0;
-                            if (obj_fits_name(vm, bo, fq2)) bfit = 1;
+                            /* A generic instantiation is not answered by its open name: its
+                             * arguments and their variance decide. -1 means this is not such a
+                             * question, and the name walk answers it as it always did. */
+                            vf = variance_fits(vm, bo, in.token);
+                            if (vf >= 0) bfit = vf;
+                            else if (obj_fits_name(vm, bo, fq2)) bfit = 1;
                         }
                         /* The target NAME resolved and the object's own base chain and
                          * InterfaceImpl rows answered NO. That is not an approximation, it is the
@@ -17821,6 +18015,15 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                             break;
                         }
                         if (!bfit) {
+                            /* A definite NO from the variance rule is an InvalidCastException,
+                             * catchable like the reference's; only an ANSWERLESS case refuses. */
+                            if (vf == 0 && op == 0x74) {
+                                int rzc = raise_bcl(vm, rt, &f, "System.InvalidCastException", "",
+                                                    &pc, &esc);
+                                if (rzc < 0) { ok = 0; break; }
+                                if (rzc == 0) { ok = 3; break; }
+                                continue;
+                            }
                             char dw3[400];
                             char own3[128] = "?";
                             if (bo->type_row && bo->img == (uint8_t)vm->cur)
@@ -17976,7 +18179,16 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                 }
                 if (op == 0x74) {
                     if (!o && v.kind != ILV_REF) { fail(vm, "castclass of a non-reference value"); ok = 0; break; }
-                    if (o && !fits) { fail(vm, "InvalidCastException (castclass to an unrelated type)"); ok = 0; break; }
+                    if (o && !fits) {
+                        /* The CLR raises this CATCHABLY: `try { (IIn<object>)aString; }` must see
+                         * an InvalidCastException, and a refusal is not one. The same call the
+                         * unbox.any path makes. */
+                        int rz = raise_bcl(vm, rt, &f, "System.InvalidCastException", "", &pc,
+                                           &esc);
+                        if (rz < 0) { ok = 0; break; }
+                        if (rz == 0) { ok = 3; break; }
+                        continue;
+                    }
                     f.st[f.sp - 1] = v;                                        /* null stays null */
                 } else {
                     if (fits) f.st[f.sp - 1] = v;

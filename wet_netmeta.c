@@ -694,6 +694,29 @@ int wet_netmeta_open_type_args(const uint8_t *buf, size_t len, uint32_t typedef_
     return total;
 }
 
+int wet_netmeta_type_param_flags(const uint8_t *buf, size_t len, uint32_t typedef_row, int index) {
+    const netimg *img = NULL;
+    const char *why = "ok";
+    if (!typedef_row || index < 0 || !(img = net_load(buf, len, &why))) return -1;
+    const deftables *d = &img->d;
+    if (!d->nrows[T_GENERICPARAM] || !d->rowsize[T_GENERICPARAM]) return -1;
+    size_t rowsz = d->rowsize[T_GENERICPARAM];
+    int wown = codedsz(d, &CODED_TYPEORMETHODDEF) == 4;
+    for (uint32_t r = 1; r <= d->nrows[T_GENERICPARAM]; r++) {
+        size_t o = d->off[T_GENERICPARAM] + (size_t)(r - 1) * rowsz;
+        int ok = 1;
+        uint32_t own = rd_idx(img->tbl, img->tblsz, o + 4, wown, &ok);
+        if (!ok) return -1;
+        if ((own & 1u) || (own >> 1) != typedef_row) continue;   /* tag 1 is a MethodDef's list */
+        if (o + 4 > img->tblsz) return -1;
+        uint32_t number = (uint32_t)img->tbl[o] | ((uint32_t)img->tbl[o + 1] << 8);
+        if ((int)number != index) continue;
+        /* Number(2) Flags(2) Owner(coded) Name(string) -- II.22.20. */
+        return (int)((uint32_t)img->tbl[o + 2] | ((uint32_t)img->tbl[o + 3] << 8));
+    }
+    return -1;
+}
+
 int wet_netmeta_interfaces(const uint8_t *buf, size_t len, uint32_t class_row,
                            uint32_t *toks, int cap) {
     const netimg *img = NULL;

@@ -158,6 +158,12 @@ int wet_netmeta_interfaces(const uint8_t *buf, size_t len, uint32_t class_row,
 int wet_netmeta_open_type_args(const uint8_t *buf, size_t len, uint32_t typedef_row,
                                char *out, size_t cap);
 
+/* The FLAGS of one type parameter, by its Number (`GenericParam`, II.22.20): the variance is
+ * `flags & 3` -- 1 Covariant (`out`), 2 Contravariant (`in`) -- and the special constraints are
+ * 0x1C. -1 when the type declares no such parameter. An instantiation test that ignores this
+ * reads `IIn<in T>` and `IOut<out T>` as the same question and answers both `true`. */
+int wet_netmeta_type_param_flags(const uint8_t *buf, size_t len, uint32_t typedef_row, int index);
+
 /* The signature blob of a TypeSpec row (0x1B). `constrained. !!T` names its type through one:
  * the blob begins with ELEMENT_TYPE_MVAR, not with a TypeDef handle. */
 int wet_netmeta_typespec_blob(const uint8_t *buf, size_t len, uint32_t row,
