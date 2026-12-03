@@ -3482,3 +3482,20 @@ So the real slice is not "add keyed cinit" but "one key derivation, adopted by e
 path" -- `ldsfld`, `stsfld`, `ldsflda`, and the field tokens those share, with an instrumented
 count of key sites before and after. Half of that is a regression, and it is recorded here rather
 than left in the tree: `git checkout -- wet_ilvm.c`, suite back to 75 same, `gtest-150` still 200/400.
+
+### Why a second key function regressed: there are THREE derivations of the same key in one function
+
+`field_row_any` / `field_row_of_token` compute the instantiation key in three different ways, and
+they cannot agree with each other:
+
+- **From a TypeSpec token**: the raw TypeSpec body bytes plus the field name
+  (`h ^= tb[k]` over `tn` bytes, then `nm`) -- a hash of the encoding, not of the instantiation.
+- **From the binding in flight** (`inst_key_of`): a synthetic body `0x15 0x12 <coded TypeDef> <count>
+  <args>` built from `vm->gbind` -- the MethodSpec binding -- plus the field name.
+- **A new one keyed on `vm->targ`** -- what the type actually needs -- which matches neither.
+
+So the fix is not another derivation but ONE canonical body: `0x15 0x12 <compressed coded TypeDef>
+<count> <argument bytes>`, hashed with no field name, produced by all three paths -- the TypeSpec
+path by parsing `tb` into (row, args) and rebuilding it, the binding path from `targ` (falling back
+to `gbind`), and `ensure_type_init` from the same function. Until the three agree, keyed `.cctor`
+state is a null where the refusal was a message.
