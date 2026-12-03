@@ -16157,6 +16157,27 @@ static int do_call(wet_ilvm *vm, frame *f, uint32_t token, wet_ilv *out) {
         wet_ilv *cell = (np > 0) ? cell_of(&argv[0]) : NULL;
         wet_ilv recv = cell ? *cell : (np > 0 ? argv[0] : (wet_ilv){0});
         wobj *ro = obj_of(&recv);
+        /* An ARRAY object names no type row -- the CLI gives arrays no TypeDef -- so an unresolved
+         * call on one used to stop here with "the receiver names no type", which is true of the
+         * object and useless about the call. The receiver's KIND is the identity that matters: ask
+         * the <array> intrinsic table for the member by name and declared arity, and run it through
+         * the same path the resolved intrinsics use. This is why `T[,]::Set` -- a TypeSpec member
+         * that cannot resolve to a MethodDef -- reached the store and stopped one frame short. */
+        if (ro && ro->kind == WOBJ_ARR) {
+            int aid = intrin_find("<array>", c.name, np - 1);
+            if (aid >= 2) {
+                const wet_intrin *it2 = &g_intrin[aid - 2];
+                set_cparams(vm, &sg);
+                if (getenv("WET_TRACE"))
+                    fprintf(stderr, "[call] <array> %s by receiver kind, arity %d\n", c.name, np - 1);
+                int ir2 = it2->fn(vm, rt, argv, np, &rv);
+                if (ir2 == 2) return 2;
+                if (ir2 != 1) return 0;
+                if (!strcmp(sg.ret, "void")) { memset(out, 0, sizeof *out); return 1; }
+                *out = rv;
+                return 1;
+            }
+        }
         if (!ro || !ro->type_row) {
             fail(vm, "call: the method could not be resolved and the receiver names no type");
             return 0;
