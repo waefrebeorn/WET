@@ -16360,10 +16360,20 @@ static int ca_arg(wet_ilvm *vm, wet_rt *rt, const uint8_t *b, size_t bn, size_t 
         if (*at + 8 > bn) return 0;
         { double d; memcpy(&d, b + *at, 8); *at += 8; out->kind = ILV_R8; out->d = d; }
         return 1;
-    case 0x0E: case 0x50: case 0x12:
+    case 0x0E: case 0x12: case 0x50:
         { char tmp[1024];
-          if (ek == 0x12) { if (*at >= bn || b[*at] != 0x80) return 0; (*at)++; }
+          /* `class` in a signature: the value is a bare SerString (the type's name). System.Type
+           * (0x50) is written by some compilers with the 0x80 marker and by mcs without, so the
+           * marker is optional rather than required -- requiring it refused every mcs-emitted
+           * attribute in the corpus. */
+          if (ek == 0x50 && *at < bn && b[*at] == 0x80) (*at)++;
           if (!ca_serstring(b, bn, at, tmp, sizeof tmp)) return 0;
+          if (ek == 0x12 || ek == 0x50) {
+              fail(vm, "GetCustomAttributes: a System.Type argument is a NAME in the blob and this "
+                       "runtime has no name-to-type-handle resolver, so the instance is not built "
+                       "with a string where a Type belongs");
+              return 0;
+          }
           return mk_str_u8(vm, rt, tmp, out); }
     default: return 0;
     }
@@ -16434,6 +16444,12 @@ static int attrs_build(wet_ilvm *vm, wet_rt *rt, uint32_t ptag, uint32_t prow, i
         size_t po = 2;
         int bad = 0;
         uint8_t argk = 0;
+        {   /* A method signature is convention, count, RETURN TYPE, then the parameters. Reading
+             * the return type as parameter 0 is what made a one-argument ctor report
+             * "element type 0x01" -- 0x01 is VOID, and it is the return type, not an argument. */
+            uint8_t retk = 0;
+            if (!sig_skip_elem(cb, cbn, &po, &retk)) { bad = 1; argk = retk; }
+        }
         if (getenv("WET_TRACE"))
             fprintf(stderr, "[ca] row=%u ctor=0x%08X sig(%u)=", cas[i2].row, (unsigned)cas[i2].ctor_tok,
                     (unsigned)cbn);
@@ -16443,7 +16459,7 @@ static int attrs_build(wet_ilvm *vm, wet_rt *rt, uint32_t ptag, uint32_t prow, i
             for (size_t q = 0; q < vbn && q < 8; q++) fprintf(stderr, " %02X", vb[q]);
             fprintf(stderr, "\n");
         }
-        for (int k2 = 0; k2 < npar && k2 < 15; k2++) {
+        for (int k2 = 0; k2 < npar && !bad && k2 < 15; k2++) {
             uint8_t ek2 = 0;
             if (!sig_skip_elem(cb, cbn, &po, &ek2)) { bad = 1; argk = ek2; break; }
             if (!ca_arg(vm, rt, vb, vbn, &vo, ek2, &cargs[k2 + 1])) { bad = 1; argk = ek2; break; }
