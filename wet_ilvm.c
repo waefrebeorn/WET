@@ -705,6 +705,24 @@ static int64_t mdarr_index(wet_ilvm *vm, const wobj *a, const wet_ilv *idx, int 
     return flat;
 }
 
+/* wet_arr_index -- the index a call actually passed (docs/wet-modules.md, wet_arr.c).
+ *
+ * A rank-1 array is indexed by its one argument, and that case must not go through the rank walk:
+ * the walk asks the array for `dims[i]`, and a one-dimensional array answers `a->n`, so any index the
+ * caller passes is checked twice against two different things. Centralising it is what stops "an array
+ * index outside its bounds" from a call whose index was valid. A rank-2 array is row-major:
+ * flat = i * dims[1] + j.
+ */
+static int64_t wet_arr_index(wet_ilvm *vm, const wobj *a, const wet_ilv *idx, int nidx) {
+    if (!a || a->kind != WOBJ_ARR) return -1;
+    if (nidx == 1) {
+        int64_t k = as_i(&idx[0]);
+        if (k < 0 || k >= a->n) return -1;
+        return k;
+    }
+    return mdarr_index(vm, a, idx, nidx);
+}
+
 static wet_ilv ref_of(const wobj *o) {
     wet_ilv v;
     v.kind = ILV_REF;
@@ -17571,7 +17589,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                         wet_ilv idxs[2];
                         for (int i2 = 0; i2 < an; i2++) idxs[i2] = f.st[f.sp - an + i2];
                         f.sp -= an;
-                        int64_t k2 = (an == 1) ? as_i(&idxs[0]) : mdarr_index(vm, o, idxs, an);
+                        int64_t k2 = wet_arr_index(vm, o, idxs, an);
                         if (k2 < 0 || k2 >= o->n) {
                             fail(vm, "an array index outside its bounds");
                             ok = 0;
