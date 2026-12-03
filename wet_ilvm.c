@@ -2656,14 +2656,30 @@ static int i_type_getmethods(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_il
     if (!tt) { fail(vm, "GetMethods on a receiver that is not a type handle"); return 0; }
     char want[WET_NET_NAME_MAX * 2];
     want[0] = 0;
-    if (n >= 2 && a[1].kind == ILV_REF && obj_of(&a[1])) {
-        if (!str_ascii_of(a[1], want, sizeof want)) {
-            fail(vm, "GetMethods: the name is not ASCII");
-            return 0;
+    /* GetMethods has NO name parameter in the BCL: the call is either GetMethods() or
+     * GetMethods(BindingFlags). Reading the flags as a name meant the flags were never consulted,
+     * so BindingFlags.NonPublic had no effect and test-739's Finalize -- protected, and the member
+     * that makes the program's first line -- was filtered out: the program printed Foo where the
+     * framework prints Finalize. A STRING argument is still a name filter, because GetMember(s)
+     * takes one. */
+    uint32_t bf = 0;
+    if (n >= 2) {
+        if (a[1].kind == ILV_REF && obj_of(&a[1])) {
+            if (!str_ascii_of(a[1], want, sizeof want)) {
+                fail(vm, "GetMethods: the name is not ASCII");
+                return 0;
+            }
+        } else {
+            bf = (uint32_t)as_i(&a[1]);
         }
     }
-    uint32_t bf = 0;
     if (n >= 3) bf = (uint32_t)as_i(&a[2]);
+    /* Public and NonPublic are a MASK, not an additive filter: with NonPublic alone the framework
+     * excludes every public member. Measured -- test-739 passes Instance|NonPublic|DeclaredOnly and
+     * the framework answers ONE method (Finalize), while treating NonPublic as additive answered
+     * two and printed Foo, which the framework never prints. No flags at all means
+     * Public|Instance|Static, which is what GetMethods() asks for. */
+    int want_pub = (bf & 0x10u) != 0 || bf == 0;       /* BindingFlags.Public, the default */
     int allow_nonpub = (bf & 0x20u) != 0;              /* BindingFlags.NonPublic */
     int only_static = (bf & 0x08u) != 0 && !(bf & 0x04u);
     int only_inst = (bf & 0x04u) != 0 && !(bf & 0x08u);
@@ -2685,7 +2701,7 @@ static int i_type_getmethods(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_il
     for (int i = 0; i < nm; i++) {
         int is_static = (ms[i].flags & 0x0010u) != 0;
         int is_pub = (ms[i].flags & 0x0007u) == 0x0006u;
-        if (!is_pub && !allow_nonpub) continue;
+        if (is_pub ? !want_pub : !allow_nonpub) continue;
         if (only_static && !is_static) continue;
         if (only_inst && is_static) continue;
         if (ms[i].name[0] == '.' && (ms[i].name[1] == 'c')) continue;
