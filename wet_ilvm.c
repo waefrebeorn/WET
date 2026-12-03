@@ -14529,20 +14529,59 @@ static int resolve_call_raw(wet_ilvm *vm, wet_rt *rt, uint32_t token, call_t *ou
              * framework generic (List<int>) names a TypeRef, which is not this case. */
             const uint8_t *tb = NULL;
             size_t tn = 0;
+            /* A GENERIC-PARAMETER ARRAY TypeSpec as a MemberRef parent: `new T[,](1,1)` and the
+             * `T[,]::Set` that follows it. ildump #typespec 2 on gtest-202 prints
+             * `14 13 00 02 00 02 00 00` -- form 0x14, element VAR 0 (!0), rank 2.
+             *
+             * The guard is deliberately narrow: only an array whose ELEMENT is a generic
+             * parameter is taken here. A normal array TypeSpec has its own path further down
+             * (typespec_array_kind), and intercepting those made mdarray.cs refuse with
+             * "InitializeArray: only primitive element kinds are modelled" because this branch
+             * cannot settle an element size the way that one can. Two failures, one boundary. */
             if (wet_netmeta_typespec_blob(vm->buf, vm->len, class_tok & 0x00FFFFFFu, &tb, &tn) &&
-                tn >= 3 && tb[0] == 0x15) {
-                /* GENERICINST := 0x15 Type argc arg* -- and `Type` is a FULL type encoding, so
-                 * the generic type comes as 0x11 VALUETYPE / 0x12 CLASS followed by a compressed
-                 * TypeDefOrRefOrSpec token. Reading the token straight after 0x15 gave 0x12 as
-                 * if it were the low bits of the token, which is why this looked like a TypeRef
-                 * and fell through to "a type outside this assembly" for `Box<int>`.
-                 *
-                 * The coded token is read ONCE: the first version read it in the TypeDef test and
-                 * again in the TypeRef test, so the second read started one byte late and
-                 * reported row 0 -- a trace, not a guess, is how that was found. */
+                tn >= 3 && (tb[0] == 0x14 || tb[0] == 0x1D)) {
+                size_t ao2 = 1;
+                int8_t eimg2 = 0;
+                uint32_t etok = decode_type_arg(vm, tb, tn, &ao2, &eimg2);
+                uint32_t eform = etok >> 24;
+                if (eform == 0x13u || eform == 0x1Eu) {          /* VAR / MVAR: a generic parameter */
+                    if (!strcmp(nm, ".ctor")) {
+                        uint32_t rk = 1;
+                        if (tb[0] == 0x14) {
+                            uint32_t rr = 0;
+                            if (!rd_cu(tb, tn, &ao2, &rr) || !rr) rr = 1;
+                            rk = rr;
+                        }
+                        out->intrin = 0;
+                        out->owner = 0;
+                        out->row = 0;
+                        out->img = vm->cur;
+                        out->arr = 1;
+                        out->arr_rank = (uint8_t)rk;
+                        out->arr_ek = 0;          /* a generic parameter names no CLI primitive */
+                        out->arr_esz = 0;
+                        if (trace)
+                            fprintf(stderr, "[resolve]   generic-parameter array .ctor: rank=%u\n",
+                                    (unsigned)rk);
+                        return 1;
+                    }
+                    if (!strcmp(nm, "Set") || !strcmp(nm, "Get") || !strcmp(nm, "Address") ||
+                        !strcmp(nm, "get_Item") || !strcmp(nm, "set_Item")) {
+                        if (trace)
+                            fprintf(stderr, "[resolve]   generic-parameter array member '%s' left "
+                                    "to the array receiver block\n", nm);
+                        return 1;
+                    }
+                }
+            }
                 size_t to = 1;
                 uint8_t form = tb[to++];
                 uint32_t coded = 0;
+                if (trace)
+                    fprintf(stderr, "[resolve]   typespec parent decoded: form=0x%02X nm='%s' "
+                            "len=%zu bytes=%02X %02X %02X %02X\n", (unsigned)form, nm, tn,
+                            tn > 0 ? tb[0] : 0, tn > 1 ? tb[1] : 0,
+                            tn > 2 ? tb[2] : 0, tn > 3 ? tb[3] : 0);
                 if ((form == 0x12 || form == 0x11) && rd_cu(tb, tn, &to, &coded)) {
                     uint32_t kind = coded & 3, grow = coded >> 2;
                     /* The instantiation's ARGUMENTS, carried with the resolution: `!0` inside
@@ -14732,6 +14771,10 @@ static int resolve_call_raw(wet_ilvm *vm, wet_rt *rt, uint32_t token, call_t *ou
                     }
                 }
             }
+            {
+                uint8_t aek = 0;
+                int arank = 0;
+                uint8_t aesz = 0;
             if (typespec_array_kind(vm, class_tok & 0x00FFFFFFu, &aek, &arank, &aesz)) {
                 int id = intrin_find("<array>", nm, (int)out->sig.nparams);
                 if (id && !getenv("WET_PREFER_IL")) {
