@@ -14539,8 +14539,83 @@ static int dispatch_method(wet_ilvm *vm, wet_rt *rt, const call_t *c, uint32_t r
      * CLR increments. The dotted name is the only method name with a '.' in it, so a unique
      * suffix match of this arity is the implementation; two are left to the ordinary search,
      * because choosing between them would be a guess. */
-    if (c->iface && c->name[0]) {
-        uint32_t ifx = explicit_any_impl(vm, (int)vm->cur, rtype, c->name, (int)c->sig.nparams);
+    /* The resolver marks a call `iface` when the member was UNRESOLVED and abstract; a resolved
+     * abstract member leaves the flag clear. Both are calls through an interface, and the owner's
+     * flags say so without a second resolution. */
+    int iface_call = c->iface;
+    if (!iface_call && c->owner) {
+        wet_netmeta_type tw;
+        if (wet_netmeta_type_row(vm->buf, vm->len, c->owner, &tw) && (tw.flags & 0x0020u))
+            iface_call = 1;
+    }
+    /* The CLR's IMPLICIT mapping, which the explicit routes must not pre-empt: a class that lists
+     * an interface is implemented by its own public method of that name and shape. `class AA : A, I`
+     * re-lists the interface its base already implements and declares `public int Foo()`, so
+     * `((I)new AA()).Foo()` is AA's body, while a plain `class B : A` keeps the base's EXPLICIT
+     * `I.Foo` -- test-826 asserts both from one interface. Nearest type first. */
+    if (iface_call && c->owner && c->name[0]) {
+        char iname[2 * WET_NET_NAME_MAX + 2];
+        if (wet_netmeta_token_name(vm->buf, vm->len, (0x02u << 24) | c->owner, iname,
+                                   sizeof iname)) {
+            uint32_t t = rtype;
+            for (int depth = 0; depth < 16 && t && t <= rt->ntypes; depth++) {
+                uint32_t toks[64];
+                int n = wet_netmeta_interfaces(vm->buf, vm->len, t, toks, 64);
+                int lists = 0;
+                for (int i = 0; i < n && !lists; i++) {
+                    char nm[2 * WET_NET_NAME_MAX + 2];
+                    if (!type_name_of_token(vm, toks[i], nm, sizeof nm)) continue;
+                    char *lt = strchr(nm, '<');
+                    if (lt) *lt = 0;
+                    if (!strcmp(nm, iname)) lists = 1;
+                }
+                if (lists) {
+                    wet_netmeta_method ms_small[256];
+                    wet_netmeta_method *ms = NULL;
+                    int nms = methods_of(vm, &rt->types[t - 1], ms_small, &ms);
+                    char wantfull[4 * WET_NET_NAME_MAX + 4];
+                    snprintf(wantfull, sizeof wantfull, "%s.%s", iname, c->name);
+                    /* Pass 0 is the EXPLICIT body (`IAutomobile.Stop`), which beats the public
+                     * method at the same level -- without that, `public void Stop()` whose body
+                     * calls `((IAutomobile)this).Stop()` maps the interface call onto itself and
+                     * the run dies of depth. Pass 1 is the implicit one. */
+                    for (int pass = 0; pass < 2 && ms; pass++) {
+                        for (int k = 0; k < nms; k++) {
+                            if (strcmp(ms[k].name, pass ? c->name : wantfull)) continue;
+                            if (pass && (!(ms[k].flags & 0x0006u) || (ms[k].flags & 0x0010u)))
+                                continue;
+                            const uint8_t *blob = NULL;
+                            size_t blen = 0;
+                            wet_sig_method sg;
+                            if (!wet_netmeta_blob(vm->buf, vm->len, ms[k].sig_idx, &blob, &blen) ||
+                                !wet_sig_parse_method(blob, blen, &sg)) continue;
+                            if (sg.nparams != c->sig.nparams || !ms[k].rva) continue;
+                            if (getenv("WET_TRACE"))
+                                fprintf(stderr,
+                                        "[impl] %s: type %u lists '%s' -> %s row %u\n",
+                                        pass ? "implicit" : "explicit", (unsigned)t, iname,
+                                        ms[k].name, ms[k].row);
+                            *row = ms[k].row;
+                            *img = vm->cur;
+                            vm->error = NULL;
+                            return 1;
+                        }
+                    }
+                }
+                uint32_t etok = wet_netmeta_type_extends_token(vm->buf, vm->len, t);
+                if ((etok >> 24) != 0x02u) break;
+                t = etok & 0x00FFFFFFu;
+            }
+        }
+    }
+    if (iface_call && c->name[0]) {
+        /* The interface the call NAMES decides which explicit implementation is the body. Two
+         * interfaces with the same method signature (`IA.Draw`, `IB.Draw`) both look like
+         * "<something>.Draw", and a shape match took the first of them -- test-30 ran IA's body
+         * for a call through IB and left ib_called false. `<interface full name>.<method>` is
+         * exact; the shape match remains the fallback for a loose call that carries no owner. */
+        uint32_t ifx = explicit_iface_impl(vm, (int)vm->cur, rtype, c);
+        if (!ifx) ifx = explicit_any_impl(vm, (int)vm->cur, rtype, c->name, (int)c->sig.nparams);
         if (ifx) {
             *row = ifx;
             if (img) *img = (int)vm->cur;
@@ -18048,6 +18123,12 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                         const uint8_t *sb4 = NULL;
                         size_t sl4 = 0;
                         int aok = 0;
+                        /* aok says the array DOES fit; ano4 says a comparison was made and it
+                         * does NOT. The difference matters: an answerless cast must refuse, and
+                         * a definite no is the CLR's own answer (null for isinst, an
+                         * InvalidCastException for castclass). */
+                        int ano4 = 0;
+                        uint32_t et4 = 0;                 /* the target's element token, for the message */
                         if (tbl4 == 0x1B && bo->rank <= 1 &&
                             wet_netmeta_typespec_blob(vm->buf, vm->len, r4, &sb4, &sl4) &&
                             sl4 >= 3 && sb4[0] == 0x15) {
@@ -18073,31 +18154,51 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                             sl4 >= 2 && sb4[0] == 0x1D) {
                             size_t o4 = 1;
                             int8_t ei4 = 0;
-                            uint32_t et4 = decode_type_arg(vm, sb4, sl4, &o4, &ei4);
+                            et4 = decode_type_arg(vm, sb4, sl4, &o4, &ei4);
                             char en4[2 * WET_NET_NAME_MAX + 2];
+                            /* `arr is T[]` inside a generic method: the element is a type
+                             * VARIABLE, so no name can be compared. The array RECORDED the element
+                             * token it was built with, and two identical element tokens are the
+                             * same array type whatever the binding turns out to be. Comparing
+                             * names alone refused this cast, which is what mscorlib's
+                             * `ICollection<T>.CopyTo` asks of its own array. */
+                            if (et4 && bo->etok > 0 && (uint32_t)bo->etok == et4 &&
+                                bo->eimg == (uint8_t)vm->cur)
+                                aok = 1;
+                            /* The element the TARGET names fixes the kind of slot the array
+                             * must have been built with: references hold REF, everything
+                             * narrower than 8 bytes is widened into I4, Int64/UInt64 into I8,
+                             * Single/Double into R8. (Single is stored widened, so it is R8
+                             * here and not I4 -- an array of Single and an array of Int32 are
+                             * different answers.) */
+                            int want4 = -1;
                             if (et4 && (et4 >> 24) == 0xFFu) {
-                                /* an element type nobody named: OBJECT and STRING are
-                                 * references, the rest are the primitives whose layout an
-                                 * array slot already records */
                                 uint8_t pe4 = (uint8_t)(et4 & 0xFF);
-                                if (pe4 == 0x0E || pe4 == 0x1C) aok = (bo->ek == ILV_REF);
-                                else if (pe4 == 0x08 || pe4 == 0x04 || pe4 == 0x02 ||
-                                         pe4 == 0x05 || pe4 == 0x06 || pe4 == 0x07)
-                                    aok = (bo->ek == ILV_I4);
-                                else if (pe4 == 0x0A || pe4 == 0x0B) aok = (bo->ek == ILV_R8);
-                                else if (pe4 == 0x09 || pe4 == 0x0C) aok = (bo->ek == ILV_I8);
+                                if (pe4 == 0x0E || pe4 == 0x1C) want4 = ILV_REF;
+                                else if (pe4 == 0x0A || pe4 == 0x0B) want4 = ILV_I8;
+                                else if (pe4 == 0x0C || pe4 == 0x0D) want4 = ILV_R8;
+                                else if (pe4 == 0x02 || pe4 == 0x03 || pe4 == 0x04 ||
+                                         pe4 == 0x05 || pe4 == 0x06 || pe4 == 0x07 ||
+                                         pe4 == 0x08 || pe4 == 0x09 || pe4 == 0x18 ||
+                                         pe4 == 0x19) want4 = ILV_I4;
                             } else if (et4 && type_name_of_token(vm, et4, en4, sizeof en4)) {
-                                if (!strcmp(en4, "System.Object")) aok = (bo->ek == ILV_REF);
-                                else if (!strcmp(en4, "System.String"))
-                                    aok = (bo->ek == ILV_REF);
-                                else if (!strcmp(en4, "System.Int32")) aok = (bo->ek == ILV_I4);
-                                else if (!strcmp(en4, "System.Int64")) aok = (bo->ek == ILV_I8);
-                                else if (!strcmp(en4, "System.Double")) aok = (bo->ek == ILV_R8);
-                                else if (!strcmp(en4, "System.Boolean"))
-                                    aok = (bo->ek == ILV_I4);
-                                else if (!strcmp(en4, "System.Char")) aok = (bo->ek == ILV_I4);
+                                if (!strcmp(en4, "System.Object") || !strcmp(en4, "System.String"))
+                                    want4 = ILV_REF;
+                                else if (!strcmp(en4, "System.Int32") ||
+                                         !strcmp(en4, "System.Boolean") ||
+                                         !strcmp(en4, "System.Char"))
+                                    want4 = ILV_I4;
+                                else if (!strcmp(en4, "System.Int64")) want4 = ILV_I8;
+                                else if (!strcmp(en4, "System.Double") ||
+                                         !strcmp(en4, "System.Single"))
+                                    want4 = ILV_R8;
+                            }
+                            if (want4 >= 0) {
+                                if ((int)bo->ek == want4) aok = 1;
+                                else ano4 = 1;      /* a comparison was made, and it fails */
                             }
                         }
+                        if (!aok && ano4) break;    /* the comparison said no: that IS the answer */
                         if (aok) {
                             bfit = 1;
                             break;
@@ -18109,8 +18210,11 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                             snprintf(d4, sizeof d4,
                                      "castclass/isinst of an array to '%s' (token 0x%08X): an "
                                      "array here records only its element kind (ek=0x%02X), and "
-                                     "that kind is not the one this target names",
-                                     own4, (unsigned)in.token, (unsigned)bo->ek);
+                                     "that kind is not the one this target names [blob0=0x%02X "
+                                     "etok=0x%08X eimg=%u et4=0x%08X]",
+                                     own4, (unsigned)in.token, (unsigned)bo->ek,
+                                     (unsigned)(sb4 ? sb4[0] : 0), (unsigned)bo->etok,
+                                     (unsigned)bo->eimg, (unsigned)et4);
                             fail(vm, d4);
                             }                     ok = 0;
                         break;
@@ -18387,6 +18491,64 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                  * and on a REFERENCE type (II.9.4 -- it is what `(T)o` compiles to for a generic T)
                  * it is `castclass`. Treating it as "must be a box" refused every `(T)o` where T
                  * turned out to be a class, which is most of them. */
+                {
+                    /* ECMA-335 III.4.33: `unbox.any Nullable<T>` takes a box of T (the result has
+                     * HasValue true and that value) or a null (HasValue false). It is a special
+                     * case in the CLI, not a cast. Without it `(bool?)boxedTrue` came out as a
+                     * bare bool, and every lifted operator then read the missing hasValue slot
+                     * as garbage -- gtest-605's `(Boolean?)l & (Boolean?)r` answered null. */
+                    uint32_t ntok = 0;
+                    int8_t nimg = 0;
+                    if (nullable_spec(vm, in.token, &ntok, &nimg)) {
+                        if (b && b->kind == WOBJ_VAL) break;      /* already the struct */
+                        uint32_t nrow = 0;
+                        int nri = -1;
+                        char nwhy[160];
+                        if (!type_row_of_name(vm, "System", "Nullable`1", &nrow, &nri, nwhy,
+                                              sizeof nwhy)) {
+                            fail(vm, nwhy);
+                            ok = 0;
+                            break;
+                        }
+                        int save11 = (int)vm->cur;
+                        vm->img[save11].rt = vm->rt;
+                        int sw11 = (nri != save11);
+                        if (sw11 && !img_switch(vm, nri)) {
+                            fail(vm, "unbox.any: cannot switch to the image that defines "
+                                     "Nullable`1");
+                            ok = 0;
+                            break;
+                        }
+                        wet_rt *rt11 = rt_get(vm);
+                        if (!rt11) rt11 = rt;
+                        wobj *nv = obj_new(vm, rt11, WOBJ_VAL, nrow, 2, 0);
+                        if (!nv) {
+                            if (sw11) { vm->img[nri].rt = vm->rt; img_switch(vm, save11); }
+                            fail(vm, "out of memory");
+                            ok = 0;
+                            break;
+                        }
+                        nv->gin = (int16_t)objgen_record(&ntok, &nimg, 1);
+                        nv->v[0].kind = ILV_I4;
+                        nv->v[0].i = b ? 1 : 0;
+                        nv->v[0].d = 0;
+                        if (b) {
+                            nv->v[1] = (b->kind == WOBJ_BOX && b->n > 0)
+                                           ? copy_val(vm, rt11, b->v[0])
+                                           : ref_of(b);
+                        } else {
+                            nv->v[1].kind = ILV_I4;
+                            nv->v[1].i = 0;
+                            nv->v[1].d = 0;
+                        }
+                        if (sw11) {
+                            vm->img[nri].rt = vm->rt;
+                            img_switch(vm, save11);
+                        }
+                        f.st[f.sp - 1] = ref_of(nv);
+                        break;
+                    }
+                }
                 char tn[2 * WET_NET_NAME_MAX + 2];
                 tn[0] = 0;
                 int named = type_name_of_token(vm, in.token, tn, sizeof tn) && tn[0];
