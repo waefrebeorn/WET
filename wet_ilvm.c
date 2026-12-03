@@ -3067,6 +3067,80 @@ static int assignable_walk(wet_ilvm *vm, wobj *to, uint32_t row, int img, int de
     return rc;
 }
 
+/* C# spec 17.2.3: a single-dimensional array `S[]` IMPLEMENTS `IList<T>` and its base
+ * interfaces whenever an implicit reference conversion exists from `S` to `T`. So
+ * `typeof(IList<A>).IsAssignableFrom(typeof(B[]))` is TRUE for `class B : A`, while the same
+ * question about `IList<string>` is false. The array's type handle records its ELEMENT row and
+ * marks itself with pri 2; the interface handle is the ordinary instantiation (pri 1).
+ * Returns 1 true, 0 false, -1 "cannot answer". */
+static int type_name_of_token(wet_ilvm *vm, uint32_t tok, char *out, size_t cap);
+static const char *elem_full_name(unsigned e);
+static wobj *mk_type_token(wet_ilvm *vm, wet_rt *rt, uint32_t row, int img);
+static int assignable_walk(wet_ilvm *vm, wobj *to, uint32_t row, int img, int depth,
+                           const uint32_t *targs, const int8_t *taimgs, int nt);
+static int array_assign_to_iface(wet_ilvm *vm, wet_rt *rt, wobj *to, wobj *from) {
+    static const char *arr_ifaces[] = {
+        "System.Collections.Generic.IList`1",
+        "System.Collections.Generic.ICollection`1",
+        "System.Collections.Generic.IEnumerable`1",
+        "System.Collections.Generic.IReadOnlyList`1",
+        "System.Collections.Generic.IReadOnlyCollection`1",
+    };
+    if (!to || !from || from->pri != 2 || to->pri != 1 || to->n < 2) return -1;
+    int save = (int)vm->cur;
+    int timg = (int)to->img;
+    if (timg != save) {
+        vm->img[save].rt = vm->rt;
+        if (!img_switch(vm, timg)) return -1;
+    }
+    char open[2 * WET_NET_NAME_MAX + 2];
+    open[0] = 0;
+    int named = type_name_of_token(vm, (0x02u << 24) | to->type_row, open, sizeof open);
+    int match = 0;
+    for (size_t i = 0; i < sizeof arr_ifaces / sizeof arr_ifaces[0]; i++)
+        if (!strcmp(open, arr_ifaces[i])) match = 1;
+    if (!named) match = -1;
+    if (!match) {
+        if (timg != save) { vm->img[timg].rt = vm->rt; img_switch(vm, save); }
+        return named ? 0 : -1;
+    }
+    uint32_t atok = (uint32_t)to->v[0].i;
+    int8_t aimg = (int8_t)to->v[1].i;
+    uint32_t arow = 0;
+    int aim = aimg;
+    char why[160];
+    why[0] = 0;
+    int got = 0;
+    if ((atok >> 24) == 0xFFu) {
+        const char *fn = elem_full_name(atok & 0xFFu);
+        const char *dot = fn ? strrchr(fn, '.') : NULL;
+        if (dot) {
+            char ns[64];
+            snprintf(ns, sizeof ns, "%.*s", (int)(dot - fn), fn);
+            got = type_row_of_name(vm, ns, dot + 1, &arow, &aim, why, sizeof why);
+        }
+    } else if ((atok >> 24) == 0x02u) {
+        arow = atok & 0x00FFFFFFu;
+        aim = aimg;
+        got = 1;
+    } else if ((atok >> 24) == 0x01u) {
+        got = type_row_of_typeref(vm, atok & 0x00FFFFFFu, &arow, &aim, why, sizeof why);
+    }
+    if (timg != save) { vm->img[timg].rt = vm->rt; img_switch(vm, save); }
+    if (!got || !arow) {
+        if (getenv("WET_TRACE"))
+            fprintf(stderr, "[assign] an array against '%s': the argument cannot be named (%s)\n",
+                    arr_ifaces[0], why);
+        return -1;
+    }
+    wobj *argh = mk_type_token(vm, rt, arow, aim);
+    if (!argh) return -1;
+    int rc = assignable_walk(vm, argh, from->type_row, (int)from->img, 0, NULL, NULL, 0);
+    if (getenv("WET_TRACE"))
+        fprintf(stderr, "[assign] %s[] against '%s' -> %d\n", "S", open, rc);
+    return rc;
+}
+
 /* Type.IsAssignableFrom(Type): `to.IsAssignableFrom(from)`. This is what mscorlib's
  * EqualityComparer.CreateComparer asks -- `typeof(IEquatable<TKey>).IsAssignableFrom(typeof(TKey))`
  * -- and answering it wrongly would pick the wrong comparer, so an edge this runtime cannot name
@@ -3096,6 +3170,10 @@ static int i_type_isassignable(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_
             }
         }
         rc = assignable_walk(vm, to, from->type_row, (int)from->img, 0, fargs, faimgs, fna);
+        if (rc == 0 || rc < 0) {
+            int arc = array_assign_to_iface(vm, rt, to, from);
+            if (arc >= 0) rc = arc;
+        }
     }
     if (rc < 0) {
         fail(vm, "Type.IsAssignableFrom: this type's graph names a type this runtime cannot "
