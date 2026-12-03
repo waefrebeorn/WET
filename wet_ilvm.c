@@ -16269,6 +16269,76 @@ static int ca_serstring(const uint8_t *b, size_t bn, size_t *at, char *out, size
     return 1;
 }
 
+static int cmod_read_uint(const uint8_t *b, size_t bn, size_t *at, uint32_t *out) {
+    if (*at >= bn) return 0;
+    uint8_t b0 = b[(*at)++];
+    if ((b0 & 0x80u) == 0) { *out = b0; return 1; }
+    if ((b0 & 0xC0u) == 0x80u) { if (*at >= bn) return 0; *out = ((uint32_t)(b0 & 0x3Fu) << 8) | b[(*at)++]; return 1; }
+    if ((b0 & 0xE0u) == 0xC0u) {
+        if (*at + 2 > bn) return 0;
+        *out = ((uint32_t)(b0 & 0x1Fu) << 16) | ((uint32_t)b[*at] << 8) | b[*at + 1];
+        *at += 2;
+        return 1;
+    }
+    return 0;
+}
+
+/* Walk ONE element type in a SIGNATURE blob, returning its element kind and leaving *at past every
+ * byte that belongs to it. This is not the same grammar as a CA VALUE blob: in a signature a class
+ * carries a TypeDefOrRef coded index and an array carries its element, while in the value blob the
+ * same argument is a SerString. Reading the signature as if it were value-only drifted by a byte per
+ * class argument, and the drift showed up as "argument 3 has element type 0x01" for a one-argument
+ * constructor -- a byte count presented as an argument index.
+ */
+static int sig_skip_elem(const uint8_t *b, size_t bn, size_t *at, uint8_t *ek) {
+    uint32_t v;
+    for (int guard = 0; guard < 8; guard++) {
+        if (*at >= bn) return 0;
+        uint8_t k = b[(*at)++];
+        if (k == 0x1F || k == 0x20) {                 /* CMOD_REQD / CMOD_OPT */
+            if (!cmod_read_uint(b, bn, at, &v)) return 0;
+            continue;
+        }
+        *ek = k;
+        switch (k) {
+        case 0x11: case 0x12:                          /* GENERICINST / CLASS */
+            if (k == 0x11) {
+                if (!cmod_read_uint(b, bn, at, &v)) return 0;      /* the generic type */
+                if (*at >= bn) return 0;
+                uint32_t na2;
+                if (!cmod_read_uint(b, bn, at, &na2)) return 0;
+                for (uint32_t q = 0; q < na2; q++) {
+                    uint8_t e2;
+                    if (!sig_skip_elem(b, bn, at, &e2)) return 0;
+                }
+                return 1;
+            }
+            if (!cmod_read_uint(b, bn, at, &v)) return 0;
+            return 1;
+        case 0x13: case 0x1E:                          /* VAR / MVAR */
+            if (!cmod_read_uint(b, bn, at, &v)) return 0;
+            return 1;
+        case 0x1D: {                                    /* SZARRAY */
+            uint8_t e2;
+            return sig_skip_elem(b, bn, at, &e2);
+        }
+        case 0x14:                                      /* ARRAY: type, rank, sizes, bounds */
+            { uint8_t e2;
+              if (!sig_skip_elem(b, bn, at, &e2)) return 0;
+              uint32_t rank, nb, ns;
+              if (!cmod_read_uint(b, bn, at, &rank)) return 0;
+              if (!cmod_read_uint(b, bn, at, &nb)) return 0;
+              for (uint32_t q = 0; q < nb; q++) { uint32_t z; if (!cmod_read_uint(b, bn, at, &z)) return 0; }
+              if (!cmod_read_uint(b, bn, at, &ns)) return 0;
+              for (uint32_t q = 0; q < ns; q++) { uint32_t z; if (!cmod_read_uint(b, bn, at, &z)) return 0; }
+              return 1; }
+        default:
+            return 1;                                   /* primitives carry nothing */
+        }
+    }
+    return 0;
+}
+
 static int ca_arg(wet_ilvm *vm, wet_rt *rt, const uint8_t *b, size_t bn, size_t *at,
                   uint8_t ek, wet_ilv *out) {
     memset(out, 0, sizeof *out);
@@ -16290,7 +16360,7 @@ static int ca_arg(wet_ilvm *vm, wet_rt *rt, const uint8_t *b, size_t bn, size_t 
         if (*at + 8 > bn) return 0;
         { double d; memcpy(&d, b + *at, 8); *at += 8; out->kind = ILV_R8; out->d = d; }
         return 1;
-    case 0x0E: case 0x12:
+    case 0x0E: case 0x50: case 0x12:
         { char tmp[1024];
           if (ek == 0x12) { if (*at >= bn || b[*at] != 0x80) return 0; (*at)++; }
           if (!ca_serstring(b, bn, at, tmp, sizeof tmp)) return 0;
@@ -16363,15 +16433,29 @@ static int attrs_build(wet_ilvm *vm, wet_rt *rt, uint32_t ptag, uint32_t prow, i
         cargs[0] = ref_of(inst);
         size_t po = 2;
         int bad = 0;
+        uint8_t argk = 0;
+        if (getenv("WET_TRACE"))
+            fprintf(stderr, "[ca] row=%u ctor=0x%08X sig(%u)=", cas[i2].row, (unsigned)cas[i2].ctor_tok,
+                    (unsigned)cbn);
+        if (getenv("WET_TRACE")) {
+            for (size_t q = 0; q < cbn && q < 6; q++) fprintf(stderr, " %02X", cb[q]);
+            fprintf(stderr, " | blob(%u)=", (unsigned)vbn);
+            for (size_t q = 0; q < vbn && q < 8; q++) fprintf(stderr, " %02X", vb[q]);
+            fprintf(stderr, "\n");
+        }
         for (int k2 = 0; k2 < npar && k2 < 15; k2++) {
-            if (po >= cbn) { bad = 1; break; }
-            uint8_t ek2 = cb[po++];
-            if (!ca_arg(vm, rt, vb, vbn, &vo, ek2, &cargs[k2 + 1])) { bad = 1; break; }
+            uint8_t ek2 = 0;
+            if (!sig_skip_elem(cb, cbn, &po, &ek2)) { bad = 1; argk = ek2; break; }
+            if (!ca_arg(vm, rt, vb, vbn, &vo, ek2, &cargs[k2 + 1])) { bad = 1; argk = ek2; break; }
         }
         if (bad) {
             if (sw) img_switch(vm, save_cur);
-            fail(vm, "GetCustomAttributes: this attribute's arguments use a type the CA decoder does "
-                     "not read, so no instance is invented for it");
+            { char m5[192];
+              snprintf(m5, sizeof m5,
+                       "GetCustomAttributes: attribute row %u has an argument whose element type is "
+                       "0x%02X, which the CA decoder does not read; no instance is invented for it",
+                       cas[i2].row, (unsigned)argk);
+              fail(vm, m5); }
             return 0;
         }
         if (vo + 2 <= vbn) {
@@ -16401,14 +16485,18 @@ static int attrs_build(wet_ilvm *vm, wet_rt *rt, uint32_t ptag, uint32_t prow, i
 }
 
 static int i_field_getattrs(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
-    if (n < 1) { fail(vm, "FieldInfo.GetCustomAttributes with no receiver"); return 0; }
+    if (n < 1) { fail(vm, "GetCustomAttributes with no receiver"); return 0; }
     wobj *b = obj_of(&a[0]);
-    if (!b || b->kind != WOBJ_BOX || b->ek != 0xFB || !b->type_row) {
-        fail(vm, "FieldInfo.GetCustomAttributes on a receiver this runtime did not produce as a "
-                 "field handle");
+    if (!b || b->kind != WOBJ_BOX || !b->type_row || (b->ek != 0xFB && b->ek != 0xFD)) {
+        fail(vm, "GetCustomAttributes on a receiver this runtime did not produce as a member "
+                 "handle");
         return 0;
     }
-    if (!attrs_build(vm, rt, 1u, b->type_row, (int)b->img, out)) return 0;
+    /* The handle's ek says WHICH table its row belongs to: 0xFB FieldInfo -> FieldDef (tag 1),
+     * 0xFD MethodInfo -> MethodDef (tag 0). Same walk, different parent. */
+    const uint32_t ptag0 = (b->ek == 0xFB) ? 1u : 0u;
+    (void)ptag0;
+    if (!attrs_build(vm, rt, ptag0, b->type_row, (int)b->img, out)) return 0;
     /* `GetCustomAttributes(typeof(A), ...)` is documented to return an A[], and the caller proves it
      * with `as A[]`. The array must therefore RECORD the element type it was built for: an array
      * that only knows "references" cannot answer a cast to a class array, and the cast is exactly
@@ -16425,19 +16513,6 @@ static int i_field_getattrs(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv
     return 1;
 }
 
-static int cmod_read_uint(const uint8_t *b, size_t bn, size_t *at, uint32_t *out) {
-    if (*at >= bn) return 0;
-    uint8_t b0 = b[(*at)++];
-    if ((b0 & 0x80u) == 0) { *out = b0; return 1; }
-    if ((b0 & 0xC0u) == 0x80u) { if (*at >= bn) return 0; *out = ((uint32_t)(b0 & 0x3Fu) << 8) | b[(*at)++]; return 1; }
-    if ((b0 & 0xE0u) == 0xC0u) {
-        if (*at + 2 > bn) return 0;
-        *out = ((uint32_t)(b0 & 0x1Fu) << 16) | ((uint32_t)b[*at] << 8) | b[*at + 1];
-        *at += 2;
-        return 1;
-    }
-    return 0;
-}
 
 /* `fi.GetRequiredCustomModifiers()` / `GetOptionalCustomModifiers()`.
  *
@@ -18345,7 +18420,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                     f.st[f.sp++] = sv6;
                     break;
                 }
-                if (o && o->kind == WOBJ_BOX && o->ek == 0xFB &&
+                if (o && o->kind == WOBJ_BOX && (o->ek == 0xFB || o->ek == 0xFD) &&
                     (!strcmp(c.name, "GetCustomAttributes") ||
                      !strcmp(c.name, "GetRequiredCustomModifiers") ||
                      !strcmp(c.name, "GetOptionalCustomModifiers"))) {
