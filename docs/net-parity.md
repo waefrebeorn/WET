@@ -3369,6 +3369,7 @@ Then, over the two slices below (`mg26`, `mg27`):
     mg26: 545 programs, 350 same, 11 differ, 184 refused, 0 clr-fail
     mg27: 545 programs, 352 same,  9 differ, 184 refused, 0 clr-fail
     mg30: 545 programs, 356 same,  6 differ, 183 refused, 0 clr-fail
+    mg32: 545 programs, 358 same,  4 differ, 183 refused, 0 clr-fail
 
 Every one of the eighteen that differed at `mg24` and no longer does is named in this file with the
 rule that fixed it, except `gtest-605`, `gtest-134`, `gtest-439`, `test-30`, `test-136`, `test-826`

@@ -5,15 +5,13 @@ machine: the CLR's stdout is the expected value, the interpreter's is what it pr
 `return` is the code `Main` handed back (the runner prints it and exits with it, so a program
 that asserts by returning N is not indistinguishable from one that printed nothing).
 
-Gate line: `programs=545 same=356 differ=6 refused=183`.
+Gate line: `programs=545 same=358 differ=4 refused=183`.
 
-## Open differences (6)
+## Open differences (4)
 
 | program | class | landed at | CLR | interpreter |
 |---|---|---|---|---|
-| test-372.cs | SILENT-RETURN | `return 1;` | `line 2: FailingTest -- Passed` | `(stopped before printing)` |
 | test-anon-124.cs | TIMEOUT | the interpreter never finished; it is spinning, not slow | `line 1: OK` | `line 1: <nothing>` |
-| gtest-150.cs | VALUE | the gate said line 2 | `line 2: 400` | `line 2: 200` |
 | gtest-anontype-11.cs | VALUE | the gate said line 1 | `line 1: hash = -2099011756` | `line 1: hash = 1992580592` |
 | test-437.cs | VALUE | the gate said line 1 | `line 1: d` | `line 1: b` |
 | test-621.cs | VALUE | the gate said line 1 | `line 1: b1: 120` | `line 1: b1: 0` |
