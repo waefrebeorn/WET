@@ -16408,7 +16408,21 @@ static int i_field_getattrs(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv
                  "field handle");
         return 0;
     }
-    return attrs_build(vm, rt, 1u, b->type_row, (int)b->img, out);
+    if (!attrs_build(vm, rt, 1u, b->type_row, (int)b->img, out)) return 0;
+    /* `GetCustomAttributes(typeof(A), ...)` is documented to return an A[], and the caller proves it
+     * with `as A[]`. The array must therefore RECORD the element type it was built for: an array
+     * that only knows "references" cannot answer a cast to a class array, and the cast is exactly
+     * how the BCL idiom asks. */
+    if (n >= 2) {
+        wobj *ft = obj_of(&a[1]);
+        wobj *ar = obj_of(out);
+        if (ft && ar && ar->kind == WOBJ_ARR && ft->ek == 0xFF && ft->type_row) {
+            ar->etok = (int32_t)(0x02000000u | ft->type_row);   /* TypeDef form: the filter names a
+                                                                 * type in the filtering image */
+            ar->eimg = ft->img;
+        }
+    }
+    return 1;
 }
 
 static int cmod_read_uint(const uint8_t *b, size_t bn, size_t *at, uint32_t *out) {
