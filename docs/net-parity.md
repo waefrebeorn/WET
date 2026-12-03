@@ -3312,3 +3312,51 @@ mode is a refusal instead of a wild read.
 all 256 answers.
 
 Measured: `test-49` prints `Batch 2 / value: 1 / ...` byte-identically to the CLR.
+
+## A call that named a slot keeps it: only an override may stand in
+
+`b.Foo2()` in `gtest-optional-13` compiles to `ldc.i4.s 99; callvirt A::Foo2(int)` -- C# inserts
+the base method's optional argument at the CALL SITE, and the signature it calls is the base's.
+`B.Foo2` is `public new int Foo2(int)`, so it is a different slot and none of the call's business.
+Dispatch matched it by name and arity and answered 77 where the reference answers 99; the program
+returned 5 and printed nothing.
+
+The rule, now explicit in `dispatch_once`: when the call site named a **MethodDef of this image**,
+a candidate may stand in for that row only if it is a real OVERRIDE -- virtual (0x0040) and reusing
+the base slot (0x0100 clear). Two things had to be measured rather than assumed:
+
+- `public new int Foo2(int)` is **not virtual at all** (flags 0x0086, `Public|HideBySig`), so a test
+  for `NewSlot` alone never fires. The absence of virtual is what makes it a non-override.
+- the rule has to be restricted to MethodDef call sites in the same image. A MemberRef (an interface
+  member, a framework generic) resolves to a row in another image, and an explicit implementation of
+  it is *always* a fresh slot -- applying the rule there broke `Dictionary` and LINQ enumeration,
+  which print `keys=` followed by garbage.
+
+## Variance is a property of the type parameter
+
+`IIn<in T>` maps its arguments the OTHER way from its declaration, `IOut<out T>` with it, and
+`IInv<T>` not at all. So, measured against the reference and pinned in `hosted/progs/variance.cs`:
+
+- `a_string is IIn<object>` -- **false**; `a_object is IIn<string>` -- **true**
+- `a_string is IOut<object>` -- **true**; `a_object is IOut<string>` -- **false**
+- `a_string is IInv<object>` -- **false**
+
+The direction is in `GenericParam.Flags` (II.22.20: 1 Covariant, 2 Contravariant, 0 invariant), read
+by the new `wet_netmeta_type_param_flags`. Comparing the open type's NAME answers true to all six
+questions and the program takes the wrong branch in half of them.
+
+Two facts make the argument comparison possible at all. The implementing type lists its interface
+generically (`class Cell<T> : IIn<T>` is `IIn<!0>`), so the argument has to be substituted from the
+**object's** recorded instantiation (`wobj.gin`/`objgen_of`), not from the method in flight. And a
+signature's primitive spelling (`object`) and the element code an instantiation records
+(`0xFF00001C`) are the same type, so both sides are normalised to a full name before comparing.
+
+`castclass` on a definite NO now raises `InvalidCastException` catchably (`raise_bcl`), because that
+is what the reference does; an **answerless** case still refuses, since a guess would be the wrong
+value. `unbox.any` already worked this way, and the two now agree.
+
+## Where the 545 stand after this slice
+
+Not re-measured yet at the time of writing: the three fixes above touched dispatch, delegate
+identity and instantiation checks, which are on every program's path. The suite is 75 programs,
+74 same, 0 differ, 1 excluded; the corpus number for this slice is `mg24`.
