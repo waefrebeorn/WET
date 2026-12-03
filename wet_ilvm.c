@@ -17413,6 +17413,19 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                     f.st[f.sp++] = ref_of(a);
                     break;
                 }
+                /* A type's .cctor runs before its first INSTANCE is created, not only before its
+                 * first static field access. test-anon-53 (Mono) proves it: Test's static
+                 * constructor prints "5" before Main builds one, and this runtime printed only
+                 * the instance's "9". Only a type of THIS image can be run here -- a constructor
+                 * inherited from mscorlib names a row that means something else in this table. */
+                if (c.owner && c.img == (int)vm->cur && c.owner <= (uint32_t)rt->ntypes) {
+                    const wet_netmeta_type *ty = &rt->types[c.owner - 1];
+                    if (!(ty->flags & 0x0080) && !(ty->flags & 0x0020) &&
+                        !ensure_type_init(vm, rt, c.owner)) {
+                        ok = 0;
+                        break;
+                    }
+                }
                 if (c.intrin) {
                     /* An intrinsic constructor is this runtime's implementation of the type, so
                      * newobj allocates the object the way it always would and hands the receiver
