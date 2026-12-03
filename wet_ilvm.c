@@ -10404,17 +10404,6 @@ static int enum_tostring(wet_ilvm *vm, wet_rt *rt, uint32_t trow, int64_t val, c
                     int i = ord[k];
                     uint64_t lv = (uint64_t)lits[i].val;
                     if (!lv && k == 0) break;
-                    if (lv) {
-                        /* Two literals with the SAME value: the framework answers the LAST-declared
-                         * one -- `enum E { a, b = d, c, d }` prints "d" for that value, not "b".
-                         * The zero-valued pair keeps the framework's other rule (the descending
-                         * walk takes the first zero name it meets), which is why this test is
-                         * inside `if (lv)`. */
-                        int later = 0;
-                        for (int q = i + 1; q < nl; q++)
-                            if (lits[q].val == lits[i].val) { later = 1; break; }
-                        if (later) continue;
-                    }
                     if ((left & lv) == lv) { take[i] = 1; left &= ~lv; }
                 }
                 for (int k = 0; k < nl; k++) {
