@@ -12697,6 +12697,27 @@ static int elem_kind_of(wet_ilvm *vm, uint32_t et) {
 /* A single-dimension zero-based array implements the generic collection interfaces OF ITS ELEMENT
  * TYPE (ECMA I.8.7.1) and the non-generic ones erased. `Array.Reverse` and `List<T>.AddRange`
  * both ask for that; answering by element type is the whole rule, and a mismatch is a refusal. */
+/* The name a TypeDef token carries in WHICHEVER image defines it. A TypeSpec blob written in one
+ * assembly names its interface class by a bare TypeDef token (0x02xxxxxx) that belongs to another
+ * assembly's table: the cast to `IEnumerable`1[System.Int32]` in gtest-linq-02 carried row 0x4D3,
+ * which this image does not have, so naming it here answered nothing and the whole generic branch
+ * was skipped. Two images giving DIFFERENT names for one row is ambiguity, and a wrong name is a
+ * forbidden failure, so that refuses instead of picking one. */
+static int name_across_images(wet_ilvm *vm, uint32_t tok, char *out, size_t cap) {
+    int hits = 0;
+    for (int k = 0; k < vm->nimg; k++) {
+        const uint8_t *bb = (k == vm->cur) ? vm->buf : vm->img[k].buf;
+        size_t bl = (k == vm->cur) ? vm->len : vm->img[k].len;
+        if (!bb) continue;
+        char tmp[2 * WET_NET_NAME_MAX + 2];
+        if (!wet_netmeta_token_name(bb, bl, tok, tmp, sizeof tmp)) continue;
+        if (hits == 0) snprintf(out, cap, "%s", tmp);
+        else if (strcmp(tmp, out)) return 0;
+        hits++;
+    }
+    return hits > 0;
+}
+
 static int array_fits_iface(wet_ilvm *vm, const char *iname, uint32_t arg, int have_arg,
                             wet_ilv_kind ek, int varidx) {
     if (!strcmp(iname, "System.Collections.IList") || !strcmp(iname, "System.Collections.ICollection") ||
@@ -12710,7 +12731,10 @@ static int array_fits_iface(wet_ilvm *vm, const char *iname, uint32_t arg, int h
     int known = 0;
     for (size_t i = 0; i < sizeof gen / sizeof gen[0]; i++)
         if (!strcmp(iname, gen[i])) known = 1;
-    if (!known) return 0;
+    /* Three answers, and they are different things: -1 no answer (a type this table does not
+     * know), 0 a DEFINITE no (known interface, wrong element), 1 fits. Collapsing "unknown" and
+     * "no" into 0 is what made `arr as Iterator`1<int>` refuse instead of answering null. */
+    if (!known) return -1;
     if (!have_arg) {
         /* The argument is a generic parameter with no binding in flight. Inside a generic type,
          * `T[]` is cast to `ICollection<T>` where T is the array's OWN element type, so a
@@ -18557,15 +18581,23 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                             int8_t form4 = 0;
                             /* decode_type_arg takes the 0x11/0x12 form byte itself. */
                             uint32_t cl4 = decode_type_arg(vm, sb4, sl4, &og, &form4);
-                            int varidx4 = (og < sl4 && sb4[og] == 0x13 && og + 1 < sl4) ? sb4[og + 1] : -1;
+                            /* GENERICINST writes the ARGUMENT COUNT before the arguments, and this
+                             * blob is `15 12 80A9 01 1E 00`: class, count=1, then `1E 00` (MVAR 0).
+                             * Reading at the count byte decoded the count itself as the argument and
+                             * answered 0, so every `T[] as IEnumerable<T>` refused as if the element
+                             * type were unknown. */
+                            if (og < sl4) og++;
+                            int varidx4 = (og + 1 < sl4 && (sb4[og] == 0x13 || sb4[og] == 0x1E))
+                                              ? sb4[og + 1] : -1;    /* VAR or MVAR */
                             uint32_t ar4 = decode_type_arg(vm, sb4, sl4, &og, &form4);
                             char cn4[2 * WET_NET_NAME_MAX + 2];
-                            if (cl4 && type_name_of_token(vm, cl4, cn4, sizeof cn4)) {
+                            if (cl4 && name_across_images(vm, cl4, cn4, sizeof cn4)) {
                                 int fit = array_fits_iface(vm, cn4, ar4, ar4 != 0, bo->ek, varidx4);
                                 if (fit < 0 && !strncmp(cn4, "System.Collections.", 18) &&
                                     !strstr(cn4, "Generic"))
                                     fit = 1;                    /* the erased interfaces */
                                 if (fit > 0) { aok = 1; }
+                                else if (fit == 0) ano4 = 1;    /* a comparison was made, and it fails */
                             }
                         } else if (tbl4 == 0x1B && bo->rank <= 1 &&
                             wet_netmeta_typespec_blob(vm->buf, vm->len, r4, &sb4, &sl4) &&
