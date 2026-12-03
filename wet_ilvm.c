@@ -14602,6 +14602,16 @@ static uint32_t explicit_any_impl(wet_ilvm *vm, int timg, uint32_t trow, const c
 
 static int dispatch_in_image(wet_ilvm *vm, const call_t *c, uint32_t rtype, int img,
                              uint32_t *row, int *target_img) {
+    /* `Type.FindMembers` walks a type's member table through mscorlib's own reflection IL, which
+     * this model cannot run faithfully: it returned an element whose ToString printed a single
+     * control byte where the CLR prints `System.Reflection.RuntimeEventInfo` (test-xml-037). A named
+     * refusal is the honest answer until the member objects exist. */
+    if (c->name && !strcmp(c->name, "FindMembers")) {
+        fail(vm, "Type.FindMembers: reflection over member lists is not modelled, and a wrong "
+                 "value is worse than none");
+        return 0;
+    }
+
     *target_img = img;
     if (img < 0 || img >= vm->nimg || img == vm->cur) {
         wet_rt *rt = rt_get(vm);
