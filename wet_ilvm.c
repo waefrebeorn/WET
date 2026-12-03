@@ -12131,8 +12131,14 @@ static int write_object_tostring(wet_ilvm *vm, wet_rt *rt, wet_ilv v) {
              * the value, whatever ek says. Measured: gtest-205 arrives with ek=0x04 (I1) and an
              * ILV_REF inside, so trusting ek here would have read a pointer as a small integer --
              * the "wrong value is worse than a refusal" case exactly. */
-            if (o->v[0].kind == ILV_REF && obj_of(&o->v[0]))
-                return write_object_tostring(vm, rt, o->v[0]);
+            if (o->v[0].kind == ILV_REF) {
+                if (obj_of(&o->v[0])) return write_object_tostring(vm, rt, o->v[0]);
+                /* A slot of kind REFERENCE holding null is a NULL OBJECT, and the framework prints
+                 * nothing for it. Falling through to the element-type byte printed "0", because
+                 * ek said Int8 and the null slot reads as zero -- test-anon-155 measured exactly
+                 * that: framework prints an empty line, this runtime printed 0. */
+                return 1;
+            }
             int pri9 = PRI_NONE;
             switch (o->ek) {
             case 0x02: pri9 = PRI_BOOL; break;
