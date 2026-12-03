@@ -3424,14 +3424,26 @@ between them; the answer is whichever index the framework's search over the sort
 This runtime answers the FIRST declared match, which is the case the corpus exercises, and the other
 is recorded here as implementation-defined -- asserted nowhere, fixture `test-437` marked as such.
 
-### `gtest-150`: the interface map is keyed on a row, and two instantiations are one row
+### `gtest-150`: an explicit implementation is named by its instantiation, not its row
 
-`Op : IOp<ushort>, IOp<uint>` with both implementations explicit prints `200` twice here; the CLR
-prints `200, 400`. The metadata names ARE distinct -- `Op::Test1.IOp<System.UInt16>.Func` and
-`Op::Test1.IOp<System.UInt32>.Func` -- so the question is not how the callee is named. The
-interface map is keyed on the interface's TypeDef ROW, and both instantiations are that one row:
-the first mapping answers for both, and the by-name lookup never runs because the map already
-reported a hit. Measured, not asserted: teaching `explicit_iface_impl` to spell `<args>` from
-`tparam_name` (the same binding `ldtoken !T` reads) changed nothing, and was reverted rather than
-kept as a plausible-looking near-miss. Closing this needs the interface's TypeSpec TOKEN and its
-argument carried through the map.
+`Op : IOp<ushort>, IOp<uint>` with both implementations explicit printed `200` twice here; the CLR
+prints `200, 400`. The two bodies are metadata-distinct by name -- `Op::Test1.IOp<System.UInt16>.Func`
+and `Op::Test1.IOp<System.UInt32>.Func` (`ildump #method 4`, `#method 5`) -- but every lookup the
+interpreter made used the interface's TypeDef ROW, whose name (`Test1.IOp`1`) carries no argument.
+A shape match then answered the first implementation for both calls.
+
+Three facts had to be read off the trace rather than guessed:
+
+- **The arity in the name is the interface's own.** Asking for four type arguments took the method's
+  second parameter (`OP`) as one and built `IOp<System.UInt16, Test1+Op>`, which names nothing. The
+  backtick states one: `IOp`1`.
+- **The metadata name spells the nested-type separator as `.`** where the type's full name uses `+`:
+  `Test1.IOp<System.UInt16>.Func`, not `Test1+IOp<...>`.
+- **The argument is not in the call.** At the call site the interface argument is the generic
+  method's own `!0`, so `tparam_name` -- the binding `ldtoken !T` and `constrained.` already read --
+  is the only place the concrete type exists in flight.
+
+With those three, `explicit_iface_impl` finds `IOp<ushort>.Func` for the first call and
+`IOp<uint>.Func` for the second, and the output is the CLR's `200, 400`. The earlier claim in this
+file that the interface MAP's key was the blocker was wrong: the map was never consulted, because
+the constrained path goes through `explicit_iface_impl` first -- the trace showed it.

@@ -14465,7 +14465,42 @@ static uint32_t explicit_iface_impl(wet_ilvm *vm, int timg, uint32_t trow, const
     uint32_t r = 0;
     char why[WET_NET_NAME_MAX * 2];
     why[0] = 0;
-    return method_on_row_in_image(vm, timg, trow, want, (int)c->sig.nparams, &r, why, sizeof why) ? r : 0;
+    int hit = method_on_row_in_image(vm, timg, trow, want, (int)c->sig.nparams, &r, why, sizeof why);
+    if (getenv("WET_TRACE"))
+        fprintf(stderr, "[exp] iname='%s' name='%s' nta=%d want='%s' hit=%d why='%s'\n",
+                iname, c->name, (int)c->nta, want, hit, why);
+    if (hit) return r;
+    if (!strchr(iname, '`')) return 0;
+    {   /* arguments of an INSTANTIATED generic interface, from the binding in flight */
+        char base[WET_NET_NAME_MAX];
+        snprintf(base, sizeof base, "%s", iname);
+        char *tick = strrchr(base, '`');
+        if (!tick) return 0;
+        /* The arity the backtick states is the interface's OWN: `IOp`1` takes one argument, and
+         * asking for four read the method's second parameter (`OP`) as a type argument and built
+         * `IOp<System.UInt16, Test1+Op>`, which names nothing. The metadata name ALSO spells the
+         * nested-type separator as `.` where the type's full name uses `+`:
+         * `Test1.IOp<System.UInt16>.Func`. */
+        int ar = atoi(tick + 1);
+        *tick = 0;
+        if (ar < 1 || ar > 4) ar = 1;
+        for (char *q = base; *q; q++) if (*q == '+') *q = '.';
+        char ga[4 * WET_NET_NAME_MAX];
+        size_t at = 0;
+        ga[0] = 0;
+        for (int i = 0; i < ar; i++) {
+            char a1[WET_NET_NAME_MAX];
+            if (!tparam_name(vm, (uint32_t)i, a1, sizeof a1) || !a1[0]) break;
+            at += (size_t)snprintf(ga + at, sizeof ga - at, "%s%s", i ? ", " : "", a1);
+            if (at >= sizeof ga - 1) break;
+        }
+        if (!at) return 0;
+        snprintf(want, sizeof want, "%s<%s>.%s", base, ga, c->name);
+        if (getenv("WET_TRACE")) fprintf(stderr, "[exp] instantiated want='%s'\n", want);
+        if (method_on_row_in_image(vm, timg, trow, want, (int)c->sig.nparams, &r, why, sizeof why))
+            return r;
+    }
+    return 0;
 }
 
 /* When nothing names the interface -- the resolver reached the member "loosely", so the call
@@ -14684,14 +14719,46 @@ static int dispatch_method(wet_ilvm *vm, wet_rt *rt, const call_t *c, uint32_t r
                     int nms = methods_of(vm, &rt->types[t - 1], ms_small, &ms);
                     char wantfull[4 * WET_NET_NAME_MAX + 4];
                     snprintf(wantfull, sizeof wantfull, "%s.%s", iname, c->name);
-                    /* Pass 0 is the EXPLICIT body (`IAutomobile.Stop`), which beats the public
-                     * method at the same level -- without that, `public void Stop()` whose body
-                     * calls `((IAutomobile)this).Stop()` maps the interface call onto itself and
-                     * the run dies of depth. Pass 1 is the implicit one. */
-                    for (int pass = 0; pass < 2 && ms; pass++) {
+                    /* An explicit implementation of an INSTANTIATED generic interface spells its
+                     * arguments in its own metadata name -- `Test1.IOp<System.UInt16>.Func`. The
+                     * name built from the interface ROW (`Test1.IOp`1.Func`) matches neither of two
+                     * implementations that differ only by argument, so the FIRST one answered for
+                     * both (gtest-150: 200 where the CLR prints 400). The argument is not in the
+                     * call -- it is the method's `!0`, bound in flight -- so tparam_name reads it
+                     * from exactly the binding `ldtoken !T` and `constrained.` read. */
+                    char wantinst[6 * WET_NET_NAME_MAX + 8];
+                    wantinst[0] = 0;
+                    {
+                        char b0[2 * WET_NET_NAME_MAX + 2];
+                        snprintf(b0, sizeof b0, "%s", iname);
+                        char *tick = strrchr(b0, '`');
+                        if (tick) {
+                            *tick = 0;                          /* `IOp`1` -> `IOp` */
+                            char ga[4 * WET_NET_NAME_MAX];
+                            size_t at = 0;
+                            ga[0] = 0;
+                            for (int i = 0; i < 4; i++) {
+                                char a1[WET_NET_NAME_MAX];
+                                if (!tparam_name(vm, (uint32_t)i, a1, sizeof a1) || !a1[0]) break;
+                                at += (size_t)snprintf(ga + at, sizeof ga - at, "%s%s",
+                                                       i ? ", " : "", a1);
+                                if (at >= sizeof ga - 1) break;
+                            }
+                            if (at) snprintf(wantinst, sizeof wantinst, "%s<%s>.%s", b0, ga, c->name);
+                        }
+                    }
+                    /* Pass 0 is the EXPLICIT body of THIS instantiation (`IOp<ushort>.Func`) when
+                     * the arguments could be named, then the EXPLICIT body by open name
+                     * (`IAutomobile.Stop`), which beats the public method at the same level --
+                     * without that, `public void Stop()` whose body calls
+                     * `((IAutomobile)this).Stop()` maps the interface call onto itself and the run
+                     * dies of depth. The last pass is the implicit one. */
+                    for (int pass = 0; pass < 3 && ms; pass++) {
+                        const char *wn = pass == 0 ? wantinst : pass == 1 ? wantfull : c->name;
+                        if (!wn || !wn[0]) continue;
                         for (int k = 0; k < nms; k++) {
-                            if (strcmp(ms[k].name, pass ? c->name : wantfull)) continue;
-                            if (pass && (!(ms[k].flags & 0x0006u) || (ms[k].flags & 0x0010u)))
+                            if (strcmp(ms[k].name, wn)) continue;
+                            if (pass == 2 && (!(ms[k].flags & 0x0006u) || (ms[k].flags & 0x0010u)))
                                 continue;
                             const uint8_t *blob = NULL;
                             size_t blen = 0;
@@ -14702,7 +14769,7 @@ static int dispatch_method(wet_ilvm *vm, wet_rt *rt, const call_t *c, uint32_t r
                             if (getenv("WET_TRACE"))
                                 fprintf(stderr,
                                         "[impl] %s: type %u lists '%s' -> %s row %u\n",
-                                        pass ? "implicit" : "explicit", (unsigned)t, iname,
+                                        pass == 2 ? "implicit" : "explicit", (unsigned)t, wn,
                                         ms[k].name, ms[k].row);
                             *row = ms[k].row;
                             *img = vm->cur;
