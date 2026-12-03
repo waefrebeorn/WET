@@ -19235,6 +19235,14 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                 if (len < 0) { fail(vm, "newarr with a negative length"); ok = 0; break; }
                 if (len > 1000000) { fail(vm, "newarr with an implausible length"); ok = 0; break; }
                 uint8_t ek = elem_kind(vm, in.token);
+                if (getenv("WET_TRACE"))
+                    fprintf(stderr, "[newarr] tok=0x%08X ek=%d esz=%d len=%ld ntarg=%d ngbind=%d "
+                            "targ0n=%d targ0=0x%08X method=%u pc=%u\n", (unsigned)in.token, (int)ek,
+                            (int)elem_size(vm, in.token), (long)len, vm->ntarg, vm->ngbind,
+                            vm->ntarg > 0 ? vm->targ[vm->ntarg - 1].n : -1,
+                            vm->ntarg > 0 && vm->targ[vm->ntarg - 1].n > 0
+                                ? (unsigned)vm->targ[vm->ntarg - 1].t[0] : 0u,
+                            (unsigned)vm->mrow, (unsigned)pc);
                 uint8_t esz = elem_size(vm, in.token);
                 wobj *arr = obj_new(vm, rt, WOBJ_ARR, 0, (int32_t)len, ek);
                 /* The element's TOKEN is the only thing that knows `int[]` from `bool[]` -- both
@@ -19253,7 +19261,21 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                             if (vi3 >= (uint32_t)vm->targ[fr3].n) continue;
                             uint32_t tk3 = vm->targ[fr3].t[vi3];
                             uint32_t tb3 = (tk3 >> 24) & 0xFF;
-                            if (tb3 == 0x01 || tb3 == 0x02) { arr->etok = (int32_t)tk3; break; }
+                            if (tb3 == 0x01 || tb3 == 0x02) {
+                                arr->etok = (int32_t)tk3;
+                                /* The SLOT KIND has to follow the same binding, or `new T[n]`
+                                 * allocates REFERENCE slots for an int[]: `keys is TKey[]` inside
+                                 * Dictionary then compares ILV_REF with ILV_I4 and answers no, and
+                                 * printing a key reads an int as a pointer -- dict.cs's control
+                                 * characters. The token was substituted; the kind was not. */
+                                uint8_t ek3 = elem_kind(vm, tk3);
+                                if (ek3 != ek) {
+                                    ek = ek3;
+                                    arr->ek = ek3;
+                                    arr->esz = elem_size(vm, tk3);
+                                }
+                                break;
+                            }
                         }
                     }
                 }
