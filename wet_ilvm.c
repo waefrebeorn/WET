@@ -17611,12 +17611,17 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                         break;
                     }
                     if ((an == 2 || an == 3) && !strcmp(c.name, "SetValue")) {
-                        wet_ilv val = f.st[f.sp - 1];
+                        /* SetValue(object value, int index): the VALUE is the first argument and
+                         * the indices are the rest. Taking the last argument as the value and the
+                         * first as the index swapped them, so the array was indexed with an object
+                         * and the slot received an index -- "an array index outside its bounds" from
+                         * a call that passed a valid one. */
+                        wet_ilv val = f.st[f.sp - an];
                         int ni2 = an - 1;
                         wet_ilv idxs[2];
-                        for (int i2 = 0; i2 < ni2; i2++) idxs[i2] = f.st[f.sp - 1 - ni2 + i2];
+                        for (int i2 = 0; i2 < ni2; i2++) idxs[i2] = f.st[f.sp - ni2 + i2];
                         f.sp -= an;
-                        int64_t k2 = (ni2 == 1) ? as_i(&idxs[0]) : mdarr_index(vm, o, idxs, ni2);
+                        int64_t k2 = wet_arr_index(vm, o, idxs, ni2);
                         if (k2 < 0 || k2 >= o->n) {
                             fail(vm, "an array index outside its bounds");
                             ok = 0;
@@ -18855,7 +18860,24 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                                     (unsigned)bo->img, (int)bo->ek,
                                     (unsigned)(sb4 && sl4 ? sb4[0] : 0), (unsigned)sl4, (int)ano4,
                                     (int)aok);
-                        if (!aok && ano4) break;    /* the comparison said no: that IS the answer */
+                        if (!aok && ano4) {
+                            /* A definite NO is an ANSWER: `isinst` pushes null, `castclass` raises
+                             * InvalidCastException. Discarding it made `int[] is Iterator`1<int>` --
+                             * Enumerable.Select's fast-path test -- refuse instead of answering
+                             * false. */
+                            if (op == 0x75) {
+                                wet_ilv nv;
+                                memset(&nv, 0, sizeof nv);
+                                nv.kind = ILV_REF;
+                                f.st[f.sp - 1] = nv;
+                                break;
+                            }
+                            int rzc2 = raise_bcl(vm, rt, &f, "System.InvalidCastException", "",
+                                                 &pc, &esc);
+                            if (rzc2 < 0) { ok = 0; break; }
+                            if (rzc2 == 0) { ok = 3; break; }
+                            continue;
+                        }
                         if (aok) {
                             bfit = 1;
                             break;
