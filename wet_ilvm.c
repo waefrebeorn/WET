@@ -14039,6 +14039,25 @@ static int dispatch_once(wet_ilvm *vm, wet_rt *rt, const call_t *c, uint32_t rty
                 *row = ms[k].row;
                 return 1;
             }
+            /* A `new` method is a DIFFERENT SLOT, so it can never be the body of a call that named
+             * another row. `b.Foo2()` compiles to `callvirt A::Foo2(int)` with the base's
+             * optional 99 inserted at the call site, and B.Foo2 is `new` -- accepting it by
+             * name+arity answered 77 where the reference answers 99 (gtest-optional-13, which
+             * then returned 5 with nothing printed). */
+            /* The rule needs the call to have NAMED a MethodDef of this image: only then does
+             * "this row's slot" mean anything. A MemberRef (interface members, framework
+             * generics) resolves to a row in another image and an explicit implementation of it
+             * is always a fresh slot -- skipping those broke Dictionary and LINQ enumeration. */
+            /* Only an OVERRIDE can stand in for the named row: virtual (0x0040) and reusing the
+             * base slot (NewSlot 0x0100 clear). `public new int Foo2(int)` is not virtual at all
+             * (flags 0x0086: Public|HideBySig), which is why testing 0x0100 alone never fired. */
+            if (c->row && (c->ctok >> 24) == 0x06u && c->img == vm->cur && t != c->owner &&
+                (!(ms[k].flags & 0x0040u) || (ms[k].flags & 0x0100u))) {
+                if (trace)
+                    fprintf(stderr, "[dispatch]   row=%u is `new` (NewSlot): not this call's "
+                            "body\n", ms[k].row);
+                continue;
+            }
             /* An exact signature match first. A generic type's instantiated call-site
              * signature spells the type argument (int32) where the MethodDef spells the
              * generic parameter (!0), so the same name and arity is accepted as a second
