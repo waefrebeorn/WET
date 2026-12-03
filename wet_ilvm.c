@@ -16339,6 +16339,145 @@ static int sig_skip_elem(const uint8_t *b, size_t bn, size_t *at, uint8_t *ek) {
     return 0;
 }
 
+/* A type HANDLE from a full type NAME as it appears in an attribute blob.
+ *
+ * The grammar has two shapes beyond a plain name, and both are minted the way `ldtoken` mints them:
+ *   X[]              the ELEMENT's handle marked pri 2 (SZARRAY)
+ *   X`1[[A],[B]]     the generic definition's handle marked pri 1 carrying each argument's token
+ * Assembly identities ("..., mscorlib, Version=...") are cut at the first comma at bracket depth 0:
+ * a comma inside [[...]] belongs to that argument's own identity.
+ * A NESTED instantiation is refused by name rather than flattened -- one wrong level is a wrong type.
+ */
+static int name_split_ident(const char *in, char *out, size_t outn) {
+    size_t k = 0;
+    int depth = 0;
+    for (const char *q = in; *q && k + 1 < outn; q++) {
+        if (*q == '[') depth++;
+        else if (*q == ']') { if (depth > 0) depth--; }
+        else if (*q == ',' && depth == 0) break;
+        out[k++] = *q;
+    }
+    out[k] = 0;
+    return 1;
+}
+
+static int resolve_name_to_row(wet_ilvm *vm, const char *nm, uint32_t *row, int *img) {
+    char ns[512], simple[512];
+    const char *dot = strrchr(nm, '.');
+    if (dot) {
+        size_t nl = (size_t)(dot - nm);
+        if (nl >= sizeof ns) return 0;
+        memcpy(ns, nm, nl);
+        ns[nl] = 0;
+        snprintf(simple, sizeof simple, "%s", dot + 1);
+    } else {
+        ns[0] = 0;
+        snprintf(simple, sizeof simple, "%s", nm);
+    }
+    char why[256];
+    why[0] = 0;
+    int i2 = (int)vm->cur;
+    if (!type_row_of_name(vm, ns, simple, row, &i2, why, sizeof why) || !*row) return 0;
+    *img = i2;
+    return 1;
+}
+
+static int mk_type_handle_from_name(wet_ilvm *vm, wet_rt *rt, const char *name, wet_ilv *out) {
+    char full[2048];
+    if (!name_split_ident(name, full, sizeof full)) return 0;
+    char rest[2048];
+    snprintf(rest, sizeof rest, "%s", full);
+    size_t ln = strlen(rest);
+    int is_arr = 0;
+    if (ln > 2 && rest[ln - 2] == '[' && rest[ln - 1] == ']') { rest[ln - 2] = 0; is_arr = 1; }
+    char *br = strchr(rest, '[');
+    if (br) {                                         /* a generic instantiation */
+        *br = 0;
+        const char *args = br + 1;
+        char defn[1024];
+        snprintf(defn, sizeof defn, "%s", rest);
+        uint32_t drow = 0;
+        int dimg = (int)vm->cur;
+        if (!resolve_name_to_row(vm, defn, &drow, &dimg)) {
+            snprintf(g_msg, sizeof g_msg,
+                     "an attribute argument names the generic type '%s', which resolves to no type "
+                     "in any loaded image", defn);
+            fail(vm, g_msg);
+            return 0;
+        }
+        uint32_t targs[8];
+        int8_t timgs[8];
+        int na = 0;
+        const char *q = args;
+        while (*q && na < 8) {
+            if (*q == '[') {
+                int depth = 1;
+                const char *st = q + 1;
+                while (*st == '[') { depth++; st++; }
+                const char *en = st;
+                int d2 = 1;
+                while (*en && d2 > 0) {
+                    if (*en == '[') d2++;
+                    else if (*en == ']') { d2--; if (d2 == 0) break; }
+                    en++;
+                }
+                if (d2 != 0) break;
+                char one[1024];
+                size_t ol = (size_t)(en - st);
+                if (ol >= sizeof one) return 0;
+                memcpy(one, st, ol);
+                one[ol] = 0;
+                if (strchr(one, '[')) {
+                    snprintf(g_msg, sizeof g_msg,
+                             "an attribute argument names the nested generic type '%s'; binding "
+                             "nested instantiations is not built", one);
+                    fail(vm, g_msg);
+                    return 0;
+                }
+                char plain[1024];
+                if (!name_split_ident(one, plain, sizeof plain)) return 0;
+                uint32_t arow = 0;
+                int aimg = (int)vm->cur;
+                if (!resolve_name_to_row(vm, plain, &arow, &aimg)) {
+                    snprintf(g_msg, sizeof g_msg,
+                             "the generic argument '%s' resolves to no type in any loaded image",
+                             plain);
+                    fail(vm, g_msg);
+                    return 0;
+                }
+                targs[na] = 0x02000000u | arow;
+                timgs[na] = (int8_t)aimg;
+                na++;
+                q = en + 1;
+                while (*q == ']' || *q == ',') q++;
+            } else {
+                q++;
+            }
+        }
+        wobj *tt = na > 0 ? mk_type_token_inst(vm, rt, drow, dimg, targs, timgs, na)
+                          : mk_type_token(vm, rt, drow, dimg);
+        if (!tt) { fail(vm, "out of memory"); return 0; }
+        if (is_arr) tt->pri = 2;
+        wet_ilv rv = ref_of(tt);
+        *out = rv;
+        return 1;
+    }
+    uint32_t row = 0;
+    int img = (int)vm->cur;
+    if (!resolve_name_to_row(vm, rest, &row, &img)) {
+        snprintf(g_msg, sizeof g_msg,
+                 "the type name '%s' resolves to no type in any loaded image", rest);
+        fail(vm, g_msg);
+        return 0;
+    }
+    wobj *tb = mk_type_token(vm, rt, row, img);
+    if (!tb) { fail(vm, "out of memory"); return 0; }
+    if (is_arr) tb->pri = 2;
+    wet_ilv rv2 = ref_of(tb);
+    *out = rv2;
+    return 1;
+}
+
 static int ca_arg(wet_ilvm *vm, wet_rt *rt, const uint8_t *b, size_t bn, size_t *at,
                   uint8_t ek, uint8_t elem, wet_ilv *out) {
     memset(out, 0, sizeof *out);
@@ -16475,56 +16614,7 @@ static int ca_arg(wet_ilvm *vm, wet_rt *rt, const uint8_t *b, size_t bn, size_t 
               /* mcs qualifies names inside attribute blobs: "System.Int32, mscorlib, Version=..." is
                * a simple name plus assembly identity, and the identity names an ASSEMBLY, which is
                * not part of the type's name. Cut it before anything else looks at the string. */
-              { /* cut the assembly identity: the first comma at bracket depth 0. A comma inside
-                 * `[[...]]` belongs to a generic argument's own identity, not to this name. */
-                int depth4 = 0;
-                for (char *q4 = tmp; *q4; q4++) {
-                    if (*q4 == '[') depth4++;
-                    else if (*q4 == ']') { if (depth4 > 0) depth4--; }
-                    else if (*q4 == ',' && depth4 == 0) { *q4 = 0; break; }
-                } }
-              if (strchr(tmp, '[') && !(strlen(tmp) > 2 && tmp[strlen(tmp)-2] == '[' &&
-                                         tmp[strlen(tmp)-1] == ']')) {
-                  snprintf(g_msg, sizeof g_msg,
-                           "GetCustomAttributes: the Type argument '%s' is a generic "
-                           "instantiation; binding its argument list is not built", tmp);
-                  fail(vm, g_msg);
-                  return 0;
-              }
-              /* An SZARRAY name ("X[]") is not a lookup: it is the element's handle marked pri 2,
-               * which is exactly what `ldtoken X[]` mints. Resolving the name to its element and
-               * answering with that would be a wrong value. */
-              int is_arr = (strlen(tmp) > 2 && tmp[strlen(tmp)-2] == '[' && tmp[strlen(tmp)-1] == ']');
-              if (is_arr) tmp[strlen(tmp) - 2] = 0;
-              char nsx[512], nmx[512];
-              const char *dot = strrchr(tmp, '.');
-              if (dot) {
-                  size_t nl = (size_t)(dot - tmp);
-                  if (nl >= sizeof nsx) return 0;
-                  memcpy(nsx, tmp, nl);
-                  nsx[nl] = 0;
-                  snprintf(nmx, sizeof nmx, "%s", dot + 1);
-              } else {
-                  nsx[0] = 0;
-                  snprintf(nmx, sizeof nmx, "%s", tmp);
-              }
-              uint32_t rr4 = 0;
-              int ri4 = (int)vm->cur;
-              char why4[256];
-              why4[0] = 0;
-              if (!type_row_of_name(vm, nsx, nmx, &rr4, &ri4, why4, sizeof why4) || !rr4) {
-                  snprintf(g_msg, sizeof g_msg,
-                           "GetCustomAttributes: the Type argument '%s' resolves to no type in any "
-                           "loaded image (%s)", tmp, why4);
-                  fail(vm, g_msg);
-                  return 0;
-              }
-              wobj *tb4 = mk_type_token(vm, rt, rr4, ri4);
-              if (!tb4) { fail(vm, "out of memory"); return 0; }
-              if (is_arr) tb4->pri = 2;                    /* SZARRAY of the element type */
-              wet_ilv rv6 = ref_of(tb4);
-              *out = rv6;
-              return 1;
+              return mk_type_handle_from_name(vm, rt, tmp, out);
           }
           return mk_str_u8(vm, rt, tmp, out); }
     default: return 0;
