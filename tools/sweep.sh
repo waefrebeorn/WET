@@ -3,7 +3,7 @@
 # Two sweeps in a row priced a binary one commit stale because the number was read without
 # the commit beside it; a measurement without its provenance is a rumour.
 set -e
-cd "$(dirname "$0")/../.." 2>/dev/null || true
+cd "$(dirname "$0")/.."
 mkdir -p build/cache
 out="$HOME/AppData/Local/hermes/cache/scratch/mg$(date +%H%M%S).txt"
 {
