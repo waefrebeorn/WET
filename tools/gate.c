@@ -617,8 +617,11 @@ static int gate_programs(int keep) {
     for (int i = 0; i < nclrfail; i++)
         printf("  clr-fail %s  %s\n", clrfail[i].name, clrfail[i].why);
 
+    /* The first number is what was MEASURED, not the size of the corpus: under WET_GATE_ONLY a
+     * "programs=545 same=1" would claim a corpus result it never ran. */
+    int measured = n - (filtered > 0 ? filtered : 0);
     printf("programs=%d same=%d differ=%d refused=%d excluded=%d clr-fail=%d  (compiled=%d "
-           "reused=%d)\n", n, nsame, ndiffer, nrefused, nexcluded, nclrfail, compiled, reused);
+           "reused=%d, of %d)\n", measured, nsame, ndiffer, nrefused, nexcluded, nclrfail, compiled, reused, n);
     if (verbose) printf("cache %s\n", cache);
     return ndiffer;
 }
