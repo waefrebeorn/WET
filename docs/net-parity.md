@@ -3642,3 +3642,22 @@ System.Core both have a TypeSpec at their own row 209 with different bytes, and 
 What the fix needs is the image of the EXECUTING method -- the frame's own image -- not a search.
 That value is not threaded into this cast path yet, and inventing it from `vm->cur` is what produced
 both the skipped branch and the stale-blob evidence in the first place.
+
+### Which block the `Iterator`1` refusal comes out of, measured
+
+`[gen] cl4=0x020004D3 named=1 'System.Collections.Generic.IEnumerable`1' og=7 sl=7 arg0=00` and
+`[gen] cl4=0x02000370 named=0 '' og=7 sl=7 arg0=00`.
+
+Two facts, both decisive for the next attempt:
+
+- The refusal is reached because **the class token cannot be named in any image** (`cl4=0x02000370`
+  = TypeDef row 880, `named=0`), not because `array_fits_iface` said no. With no name there is no
+  interface question to ask, so the branch is skipped and the fallthrough refusal is what prints.
+- `og == sl4` at that point means the class decode **consumed the whole 7-byte blob**, so `og++`
+  (the argument count) and the argument decode run past the end and answer 0. That is why `ar4` has
+  read 0 in every previous attempt: the class token is not at the position the code assumes for this
+  TypeSpec, or the blob being read is not this token's.
+
+Both are measurable in isolation (print the blob bytes beside `cl4` and the row's TypeDef name in
+each image), and neither is a rule that can be written blind -- four blind rules have already been
+reverted on this path.
