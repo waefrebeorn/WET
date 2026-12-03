@@ -101,3 +101,23 @@ reused cache reports the previous interpreter's answers — that cost two measur
   `[where]`, `[ano]`, `[want]`, `[newarr]` exist because a message without them is a guess.
 - A comment that says "a null reference" above a store of `ILV_I4 0` is a bug report, not documentation:
   two of those were found today and both printed as `0` where the CLR prints nothing.
+
+## The target: refusals go to zero, and what is left is `differ`
+
+`same` is not the progress signal and never was: a program is a CHAIN of walls, and the corpus counts
+only the last one, which is why four consecutive sweeps sat at 358 while dozens of walls fell. The
+signal that moves is **refused**, and the target is **refused = 0**:
+
+```
+545 programs
+  refused  183  ->  0        every one of these is a missing model, not an unanswerable question
+  differ     4  ->  4        real behaviour differences, and these are what "left" means
+  same     358  ->  541      follows from the above; never chase it directly
+```
+
+An honest refusal survives only where the CLR's own answer is implementation-defined
+(`gtest-anontype-11`'s `GetHashCode`, `test-437`'s duplicate enum values) -- those stay recorded, not
+asserted, and they are `differ`, not `refused`.
+
+So the module list below is ordered by refusal count, and a module is done when its class's refusals are
+zero -- not when some `same` number improves.
