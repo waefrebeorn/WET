@@ -94,6 +94,9 @@ int wet_netmeta_field_rva(const uint8_t *buf, size_t len, uint32_t field_row, ui
 /* The field's Signature blob: where its type, and any modreq/modopt, actually live. */
 int wet_netmeta_field_sig_blob(const uint8_t *buf, size_t len, uint32_t field_row,
                                const uint8_t **out, size_t *outn);
+/* The field's own name, straight from its FieldDef row. */
+int wet_netmeta_field_name(const uint8_t *buf, size_t len, uint32_t field_row,
+                           char *out, size_t outn);
 
 /* Map an RVA to a file offset through the section table. Returns 1 on success. */
 int wet_netmeta_rva_to_off(const uint8_t *buf, size_t len, uint32_t rva, size_t *out);

@@ -18311,6 +18311,26 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                  * handle carries a FieldDef row, which is NOT a TypeDef row, so walking "the runtime
                  * type chain" from it names the DECLARING TYPE and truthfully reports that GTest`1
                  * declares no GetCustomAttributes -- a true sentence about the wrong type. */
+                if (o && o->kind == WOBJ_BOX && o->ek == 0xFB && !strcmp(c.name, "get_Name")) {
+                    char fnm[256];
+                    int save_c2 = (int)vm->cur;
+                    int sw2 = ((int)o->img != save_c2);
+                    if (sw2 && !img_switch(vm, (int)o->img)) { fail(vm, "get_Name: cannot switch image"); ok = 0; break; }
+                    int got2 = wet_netmeta_field_name(vm->buf, vm->len, o->type_row, fnm, sizeof fnm);
+                    if (sw2) img_switch(vm, save_c2);
+                    if (!got2) {
+                        if (getenv("WET_TRACE"))
+                            fprintf(stderr, "[fname] row=%u img=%d cur=%d kind=%d ek=0x%02X\n",
+                                    o->type_row, (int)o->img, (int)vm->cur, (int)o->kind, (unsigned)o->ek);
+                        fail(vm, "get_Name on a field handle whose FieldDef row names no string"); ok = 0; break;
+                    }
+                    wet_ilv sv6;
+                    memset(&sv6, 0, sizeof sv6);
+                    if (!mk_str_u8(vm, rt, fnm, &sv6)) { ok = 0; break; }
+                    f.sp -= np + 1;
+                    f.st[f.sp++] = sv6;
+                    break;
+                }
                 if (o && o->kind == WOBJ_BOX && o->ek == 0xFB &&
                     (!strcmp(c.name, "GetCustomAttributes") ||
                      !strcmp(c.name, "GetRequiredCustomModifiers") ||

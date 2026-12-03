@@ -845,6 +845,27 @@ int wet_netmeta_field_rva(const uint8_t *buf, size_t len, uint32_t field_row, ui
  * FieldInfo can learn that it carries a modifier at all.
  * Field row: Flags (2 bytes), Name (string index), Signature (blob index).
  */
+/* The NAME of one FieldDef row. Same table, different column: Flags (2), Name (string), Sig.
+ * A FieldInfo that cannot answer its own name is not a FieldInfo, it is a row number. */
+int wet_netmeta_field_name(const uint8_t *buf, size_t len, uint32_t field_row,
+                           char *out, size_t outn) {
+    const netimg *img = net_load(buf, len, NULL);
+    if (!img || !field_row || !out || outn < 2) return 0;
+    const deftables *d = &img->d;
+    if (!d->nrows[T_FIELD] || !d->rowsize[T_FIELD] || field_row > d->nrows[T_FIELD]) return 0;
+    size_t rs = d->rowsize[T_FIELD];
+    size_t o = d->off[T_FIELD] + (size_t)(field_row - 1) * rs;
+    int ok = 1;
+    uint32_t si = rd_idx(img->tbl, img->tblsz, o + 2, d->wide_str, &ok);
+    if (!ok || !si || si >= d->strsz) return 0;
+    const char *nm = (const char *)(d->str + si);
+    size_t n = strnlen(nm, (size_t)(d->strsz - si));
+    if (n + 1 > outn) return 0;
+    memcpy(out, nm, n);
+    out[n] = 0;
+    return 1;
+}
+
 int wet_netmeta_field_sig_blob(const uint8_t *buf, size_t len, uint32_t field_row,
                                const uint8_t **out, size_t *outn) {
     const netimg *img = net_load(buf, len, NULL);
@@ -854,7 +875,7 @@ int wet_netmeta_field_sig_blob(const uint8_t *buf, size_t len, uint32_t field_ro
     if (field_row > d->nrows[T_FIELD]) return 0;
     size_t rs = d->rowsize[T_FIELD];
     size_t o = d->off[T_FIELD] + (size_t)(field_row - 1) * rs;
-    size_t so = o + 2 + (d->wide_str ? 4u : 2u);
+    size_t so = o + 2 + (d->wide_str ? 4u : 2u);   /* column OFFSET, not a width flag */
     int bw = d->wide_blob ? 4 : 2;
     int ok = 1;
     uint32_t bi = rd_idx(img->tbl, img->tblsz, so, bw == 4, &ok);
