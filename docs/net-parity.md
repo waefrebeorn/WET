@@ -4132,3 +4132,51 @@ That reorders step 1 of the plan: the missing piece for `test-async-16/17/20` an
 "stamp more array sites", it is **resolving a SZARRAY-over-MVAR target through the frame's generic
 binding** before the cast is attempted. An MVAR that is not bound must still refuse by name -- a
 `TSource[]` answered with the wrong element is exactly the wrong-value failure this project forbids.
+
+### `x is T[]` over a bound type variable, and the MethodSpec that names a generic overload
+
+Two rules landed together, each measured before it was written.
+
+**Identity, not kind.** `Enumerable.Where` asks `source is TSource[]` (System.Core row 2858,
+`isinst 0x1B0001DE`, TypeSpec `1D 1E 00`). The element is a type VARIABLE, so `want4` -- the slot
+kind table (REF/I4/I8/R8) -- answers -1 and the whole comparison was skipped, which is why the cast
+refused instead of being decided. A reference element names no slot kind; the question the CLR asks
+is identity: is the array's recorded element the same `(TypeDefRid, module)` as the one the target
+names? `MethodInfo[]` is `TSource[]` when `TSource` binds to `System.Reflection.MethodInfo`, through
+mscorlib's TypeDef row, whatever TypeRef spelled it. Measured: `[ident] bo=0x02000608/1
+target=0x02000608/1` -> same -> the array fast path. The TypeRef must be resolved in ITS OWN image
+(`ei4`), not the running one -- requiring `vm->cur` refused every element that lives in another
+assembly.
+
+**A MethodSpec's arity picks the overload.** `call 0x2B000003` is `StartNew<int>(Func<int>)`, and
+the MethodSpec's own instantiation count is the only thing that separates
+`TaskFactory.StartNew(Action)` from `StartNew<TResult>(Func<TResult>)` -- both arity 1, both
+body-bearing. `resolve_call` parsed the instantiation but the count was never read: `resolving_mspec`
+was set and never consulted, so the generic-method fallback demanded a UNIQUE name+arity candidate,
+found two, and left the call with no body ("2 methods of that name and arity"). ECMA-335 II.22.29:
+a MethodSpec's Method column names a generic method definition, so a candidate of another generic
+arity cannot be the target. `vm->mspec_arity` now carries that count and `find_loose_in_image`
+filters on it. (The instantiation blob starts with Roslyn's 0x0A GENERICINST convention byte --
+reading it as a count gave arity 10 and rejected every candidate.)
+
+**InternalCalls reached from mscorlib's own IL.** The intrinsic table was consulted only on the
+cross-image MemberRef road, so `Debugger.get_IsAttached` resolved while
+`SecurityContext.IsDefaultThreadSecurityInfo` refused -- a MethodDef in the SAME image never passed
+the table. `run_body` now asks the table by declaring type + name + arity before refusing a bodyless
+method. Added with the reference's own answers: `Debugger.get_IsAttached` = false (nothing can attach
+here), `SecurityContext.IsDefaultThreadSecurityInfo` = true (no impersonation exists),
+`Interlocked.ExchangeAdd` = pre-add value (one thread, so read-add-write is the atomic op),
+`Thread.MemoryBarrier` = void (no other instruction stream to order against),
+`Thread.GetFastDomainInternal` = the implicit domain as a marker object.
+
+**The async wall, named.** `MethodInfo.Invoke` of an async method returned NULL where the reference
+returns the builder's `Task`; that null reached `Task.WaitAll(new[]{t})` and mscorlib threw
+`ArgumentException` from its own validation -- a wrong value with a plausible face, which is what
+turned test-async-16/17/20 from refused into DIFFER. They are REFUSED again, by name:
+`MethodInfo.Invoke of an async method` (`tools/probe-invoke-async.cs` measures the reference's
+answer). The refusal keys on `AsyncStateMachineAttribute`, and finding it required the right
+HasCustomAttribute tag: MethodDef is tag 0, not the table id 6 -- passing 6 found no attribute and
+the async method looked synchronous.
+
+Corpus: 381/5/159 -> **384/5/156**, differ unchanged, gained gtest-lambda-15, gtest-linq-21,
+test-anon-133. Suite 80/79/0/0/1.

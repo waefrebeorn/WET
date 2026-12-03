@@ -1887,10 +1887,58 @@ static void arr_elem_type(wet_ilvm *vm, wobj *a, const char *ns, const char *nm)
     int img = (int)vm->cur;
     char why[64];
     why[0] = 0;
-    if (type_row_of_name(vm, ns, nm, &row, &img, why, sizeof why) && row) {
+    int got = type_row_of_name(vm, ns, nm, &row, &img, why, sizeof why);
+    if (got && row) {
         a->etok = (int32_t)(0x02000000u | row);
         a->eimg = (uint8_t)img;
     }
+    if (getenv("WET_TRACE_ARR") && !(got && row))
+        fprintf(stderr, "[stamp] %s.%s unresolved: '%s'\n", ns, nm, why);
+}
+
+static int type_name_of_token(wet_ilvm *vm, uint32_t tok, char *out, size_t cap);
+
+static int type_name_of_token(wet_ilvm *vm, uint32_t tok, char *out, size_t cap);
+static int name_in_image9(wet_ilvm *vm, uint32_t tok, int img, char *out, size_t cap);
+
+/* A type TOKEN's identity: (TypeDefRid, module). A TypeRef is resolved through its name --
+ * `MethodTable::CanCastTo` compares `GetTypeDefRid() == pTargetMT->GetTypeDefRid() &&
+ * GetModule() == pTargetMT->GetModule()`, and a TypeRef that resolves to the same definition in
+ * another assembly IS that type. */
+static int type_identity9(wet_ilvm *vm, uint32_t tok, int img, uint32_t *row, int *rimg) {
+    uint8_t tbl = (uint8_t)(tok >> 24);
+    if (tbl == 0x02u) { *row = tok & 0x00FFFFFFu; *rimg = img; return 1; }
+    if (tbl == 0x01u) {
+        char nm[2 * WET_NET_NAME_MAX + 2], ns[WET_NET_NAME_MAX], simple[WET_NET_NAME_MAX];
+        if (!name_in_image9(vm, tok, img, nm, sizeof nm) || !nm[0]) return 0;
+        const char *dot = strrchr(nm, '.');
+        if (dot) {
+            size_t nl = (size_t)(dot - nm);
+            if (nl >= sizeof ns) return 0;
+            memcpy(ns, nm, nl); ns[nl] = 0;
+            snprintf(simple, sizeof simple, "%s", dot + 1);
+        } else { ns[0] = 0; snprintf(simple, sizeof simple, "%s", nm); }
+        uint32_t r2 = 0;
+        int i2 = img;
+        char why[128]; why[0] = 0;
+        if (!type_row_of_name(vm, ns, simple, &r2, &i2, why, sizeof why) || !r2) return 0;
+        *row = r2; *rimg = i2;
+        return 1;
+    }
+    if (tbl == 0xFFu) { *row = tok; *rimg = 0; return 1; }
+    return 0;
+}
+
+static int name_in_image9(wet_ilvm *vm, uint32_t tok, int img, char *out, size_t cap) {
+    out[0] = 0;
+    int save = (int)vm->cur;
+    if (img >= 0 && img < vm->nimg && img != save) {
+        if (img_switch(vm, img)) type_name_of_token(vm, tok, out, cap);
+        if (save >= 0 && save < vm->nimg) img_switch(vm, save);
+    } else {
+        type_name_of_token(vm, tok, out, cap);
+    }
+    return out[0] != 0;
 }
 
 static int i_str_split(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
@@ -3051,6 +3099,47 @@ static int i_method_invoke(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv 
             wobj *eo = obj_of(&e);
             if (eo && eo->kind == WOBJ_BOX && eo->n == 1 && eo->ek <= 0x1D) av[np++] = eo->v[0];
             else av[np++] = e;
+        }
+    }
+    /* An async method's IL hands back the Task its builder holds. This runtime implements no
+     * state machine, so that Task comes back NULL -- and a null reaching `Task.WaitAll(new[]{t})`
+     * becomes an ArgumentException thrown from mscorlib, which is a plausible-looking WRONG
+     * answer (test-async-16/17/20 all failed exactly there). Refuse by name instead:
+     * `AsyncStateMachineAttribute` is the metadata's own statement that the body is a builder
+     * call rather than the method the caller believes it invoked. */
+    {
+        wet_netmeta_ca cas9[16];
+        int save9 = (int)vm->cur, sw9 = ((int)m->img != save9);
+        if (sw9 && !img_switch(vm, (int)m->img)) {
+            fail(vm, "Invoke: cannot switch to the method's image");
+            return 0;
+        }
+        /* HasCustomAttribute's coded tag for MethodDef is 0 (TypeDef's is 3, the value the
+         * GetCustomAttributes path passes): passing the TABLE id 6 asked the wrong table and
+         * found no attribute, so the async method looked synchronous. */
+        int nca9 = wet_netmeta_customattrs_of(vm->buf, vm->len, 0u, m->type_row, cas9, 16);
+        int isasync9 = 0;
+        for (int i9 = 0; i9 < nca9 && !isasync9; i9++) {
+            uint32_t cls9 = 0, sig9 = 0;
+            char ctor9[WET_NET_NAME_MAX];
+            if (!wet_netmeta_memberref(vm->buf, vm->len, cas9[i9].ctor_tok & 0x00FFFFFFu, &cls9,
+                                       ctor9, sizeof ctor9, &sig9))
+                continue;
+            if ((cls9 >> 24) != 0x01u) continue;
+            char ns9[WET_NET_NAME_MAX], tn9[WET_NET_NAME_MAX];
+            if (!wet_netmeta_typeref_name(vm->buf, vm->len, cls9 & 0x00FFFFFFu, ns9, sizeof ns9,
+                                          tn9, sizeof tn9))
+                continue;
+            if (!strcmp(ns9, "System.Runtime.CompilerServices") &&
+                !strcmp(tn9, "AsyncStateMachineAttribute"))
+                isasync9 = 1;
+        }
+        if (sw9) img_switch(vm, save9);
+        if (isasync9) {
+            fail(vm, "MethodInfo.Invoke of an async method: the CLI runs the state machine and "
+                     "answers the builder's Task, this runtime implements neither, and a null Task "
+                     "here turns into an ArgumentException inside Task.WaitAll -- so it refuses");
+            return 0;
         }
     }
     wet_ilv rv;
@@ -10348,6 +10437,62 @@ static int i_sb_clear(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out)
     return 1;
 }
 
+/* `Thread.GetFastDomainInternal` returns the AppDomain the current thread belongs to. This runtime
+ * runs everything in one implicit domain, so the answer is a single marker object (a BOX with
+ * ek=0xE2) whose members answer the questions mscorlib actually asks of a domain: whether it is the
+ * default one (yes -- there is no other) and its id. Anything else it is asked is traced by name
+ * and refuses, because a domain the CLR would hand over with real state cannot be invented. */
+static int i_get_domain(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)a; (void)n;
+    wobj *d = obj_new(vm, rt, WOBJ_BOX, 0, 1, 0xE2u);
+    if (!d) { fail(vm, "out of memory"); return 0; }
+    *out = ref_of(d);
+    return 1;
+}
+
+/* `SecurityContext.IsDefaultThreadSecurityInfo` is InternalCall: it answers whether the current thread
+ * still carries the process's default security context, i.e. whether nobody impersonated on it.
+ * This runtime has no impersonation at all, so every thread it runs is the default one -- TRUE is
+ * the reference's answer here, not a placeholder. */
+static int i_default_secinfo(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)vm; (void)rt; (void)a; (void)n;
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_I4;
+    out->i = 1;
+    return 1;
+}
+
+/* `Interlocked.ExchangeAdd(ref T, T)`: add and answer what the location held BEFORE the add.
+ * One thread runs here, so the read-add-write IS the atomic operation the CLR's lock performs.
+ * The width comes from the cell (int or long); the result is the pre-add value, as the reference
+ * returns, and the stored value keeps whichever kind the cell already had. */
+static int i_interlocked_add(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)rt;
+    if (n < 2) { fail(vm, "Interlocked.ExchangeAdd without two arguments"); return 0; }
+    wet_ilv *loc = cell_of(&a[0]);
+    if (!loc) {
+        fail(vm, "Interlocked.ExchangeAdd on something that is not a location");
+        return 0;
+    }
+    wet_ilv old = *loc;
+    if (!old.kind) { memset(&old, 0, sizeof old); old.kind = ILV_I4; }
+    wet_ilv nv = old;
+    nv.i = as_i(&old) + as_i(&a[1]);
+    *loc = nv;
+    *out = old;
+    return 1;
+}
+
+/* `Thread.MemoryBarrier` is a full fence. One thread, so there is no other instruction stream to
+ * order against this one: the fence has nothing to do, and answering void is the truth here, not
+ * a stub. */
+static int i_memory_barrier(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)vm; (void)rt; (void)a; (void)n;
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_VOID;
+    return 1;
+}
+
 /* `Interlocked.CompareExchange<T>(ref T loc, T value, T comparand)`: a compare-and-swap on a
  * location the caller hands over as a managed pointer. This runtime runs ONE thread, so the
  * operation is exactly the read-compare-write the CLR's lock makes atomic -- the answer is the
@@ -11788,7 +11933,20 @@ static int i_array_getlength(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_il
 static int i_field_getattrs(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out);
 static int i_type_getattrs(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out);
 
+/* `Debugger.get_IsAttached` has no IL anywhere: it is an InternalCall that answers whether a
+ * managed debugger is attached to the process. No debugger can attach to this interpreter, so the
+ * reference answer for an undebugged run is FALSE -- and that is what `TaskFactory.StartNew` reads
+ * before it schedules anything (mscorlib method row 16664, il_005B). */
+static int i_dbg_isattached(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)vm; (void)rt; (void)a; (void)n;
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_I4;
+    out->i = 0;
+    return 1;
+}
+
 static const wet_intrin g_intrin[] = {
+    {"System.Diagnostics.Debugger", "get_IsAttached", 0, 1, i_dbg_isattached, 0},
     {"<array>", "Get", 2, 1, i_arr_get, 0},
     {"<array>", "Get", 3, 1, i_arr_get, 0},
     {"<array>", "Set", 3, 1, i_arr_set, 0},
@@ -11999,6 +12157,10 @@ static const wet_intrin g_intrin[] = {
     {"System.RuntimeTypeHandle", "CreateInstanceForAnotherGenericParameter", 2, 0,
      i_create_for_generic_param, 1},
     {"System.Threading.Interlocked", "CompareExchange", 3, 0, i_interlocked_cas, 1},
+    {"System.Threading.Interlocked", "ExchangeAdd", 2, 0, i_interlocked_add, 1},
+    {"System.Threading.Thread", "MemoryBarrier", 0, 0, i_memory_barrier, 1},
+    {"System.Security.SecurityContext", "IsDefaultThreadSecurityInfo", 0, 0, i_default_secinfo, 1},
+    {"System.Threading.Thread", "GetFastDomainInternal", 0, 0, i_get_domain, 1},
     {"System.Threading.Monitor", "Enter", 1, 0, i_mon_void, 1},
     {"System.Threading.Monitor", "Enter", 2, 0, i_mon_enter2, 1},
     {"System.Threading.Monitor", "ReliableEnter", 2, 0, i_mon_enter2, 1},
@@ -13713,6 +13875,17 @@ static int find_loose_in_image(wet_ilvm *vm, int idx, const char *ns, const char
                     !wet_sig_parse_method(blob, blen, &sg))
                     continue;
                 if ((int)sg.nparams != nparams) continue;
+                /* Resolving a MethodSpec: its Method column names a GENERIC definition, so a
+                 * candidate of another generic arity is not the target. Without this the search
+                 * reported "2 methods of that name and arity" and the call had no body, which is
+                 * how every `TaskFactory.StartNew(...)` in an async method failed. */
+                if (vm->resolving_mspec && (int)sg.generic_arity != vm->mspec_arity) {
+                    if (getenv("WET_TRACE"))
+                        fprintf(stderr, "[mspec] skip row=%u '%s' arity=%u want=%d\n",
+                                (unsigned)ms[k].row, mname, (unsigned)sg.generic_arity,
+                                vm->mspec_arity);
+                    continue;
+                }
                 if (csig && !sig_loose_same(csig, &sg)) continue;
                 /* One parameter, two overloads: the parameter TYPE decides, when the call site
                  * states it. `List<T>.Sort(IComparer<T>)` and `Sort(Comparison<T>)` are the case
@@ -15100,8 +15273,18 @@ static int resolve_call_raw(wet_ilvm *vm, wet_rt *rt, uint32_t token, call_t *ou
         }
         if (trace) fprintf(stderr, "[resolve] MethodSpec -> method token 0x%08X\n", (unsigned)mtok);
         vm->resolving_mspec = 1;
+        vm->mspec_arity = 0;
+        {
+            /* The instantiation's own count, read before the method is resolved: it is what
+             * separates `TaskFactory.StartNew(Action)` from `StartNew<TResult>(Func<TResult>)`
+             * -- both arity 1, and only one of them can be what this MethodSpec means. */
+            uint32_t tmv9[4];
+            int tnmv9 = 0;
+            vm->mspec_arity = parse_geninst(vm, inst, ilen, tmv9, &tnmv9) ? tnmv9 : 0;
+        }
         int msok = resolve_call(vm, rt, mtok, out);
         vm->resolving_mspec = 0;
+        vm->mspec_arity = -1;
         if (!msok) return 0;
         if (!parse_geninst(vm, inst, ilen, out->mv, &out->nmv)) {
             fail(vm, "generic method instantiation names an argument this interpreter does not model "
@@ -15151,6 +15334,8 @@ static int resolve_call_raw(wet_ilvm *vm, wet_rt *rt, uint32_t token, call_t *ou
 
 /* The caller's signature is spelled in the caller's image -- and that image is the current one
  * right now, which is the only moment its row numbers can be turned into names. */
+static int parse_geninst(wet_ilvm *vm, const uint8_t *b, size_t n, uint32_t *out, int *nout);
+
 static int resolve_call(wet_ilvm *vm, wet_rt *rt, uint32_t token, call_t *out) {
     if (!resolve_call_raw(vm, rt, token, out)) return 0;
     sig_expand_sig(vm, vm->cur, &out->sig);
@@ -17197,6 +17382,32 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
 /* Every frame owns whatever `localloc` handed it, and nothing else: the wrapper marks the arena
  * on entry and releases back to the mark on every exit path -- normal return, refusal and
  * escape alike -- so a stackalloc inside a loop cannot grow without bound. */
+/* The full name of the type DECLARING a MethodDef row, in the image being run. An InternalCall has
+ * no IL, and the intrinsic table is keyed by exactly this name: mscorlib's own IL reaches its
+ * InternalCalls through MethodDefs in the SAME image, a road that never passes the cross-image
+ * MemberRef resolve where the table is normally consulted -- so `Debugger.get_IsAttached`
+ * resolved while `Thread.IsDefaultThreadSecurityInfo` refused, for no difference the metadata
+ * justifies. */
+static int decl_type_full_name(wet_ilvm *vm, uint32_t row, char *fq, size_t cap) {
+    wet_netmeta m;
+    if (!wet_netmeta_parse(vm->buf, vm->len, &m)) return 0;
+    int cap2 = (int)m.nrows_typedef + 4;
+    if (cap2 < 1) return 0;
+    wet_netmeta_type *ts = (wet_netmeta_type *)calloc((size_t)cap2, sizeof *ts);
+    if (!ts) return 0;
+    int nt = wet_netmeta_types(vm->buf, vm->len, ts, cap2);
+    int ok = 0;
+    for (int i = 0; i < nt; i++) {
+        if (row < ts[i].methods_first || row > ts[i].methods_last) continue;
+        if (ts[i].ns[0]) snprintf(fq, cap, "%s.%s", ts[i].ns, ts[i].name);
+        else snprintf(fq, cap, "%s", ts[i].name);
+        ok = 1;
+        break;
+    }
+    free(ts);
+    return ok;
+}
+
 static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_ilv *result) {
     int mark = vm->nraw;
     int r = run_body(vm, row, args, nargs, result);
@@ -17218,6 +17429,28 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
     if (!method_by_row(vm, row, &m)) { fail(vm, "method row not found"); vm->depth--; return 0; }
     wet_cil_body body;
     if (!wet_cil_body_info(vm->buf, vm->len, m.rva, &body)) {
+        /* No IL. An InternalCall may still be one this runtime implements: ask the intrinsic
+         * table by declaring type + name + arity before refusing, so a MethodDef reached inside
+         * mscorlib gets the same answer a cross-image MemberRef to it would. */
+        char fq9[2 * WET_NET_NAME_MAX];
+        fq9[0] = 0;
+        if (decl_type_full_name(vm, row, fq9, sizeof fq9) && fq9[0]) {
+            int sid9 = intrin_find(fq9, m.name, nargs);
+            if (getenv("WET_TRACE"))
+                fprintf(stderr, "[nobody] row=%u fq='%s' name='%s' nargs=%d sid=%d\n", (unsigned)row,
+                        fq9, m.name, nargs, sid9);
+            if (sid9 >= 2) {
+                wet_ilv rv9;
+                memset(&rv9, 0, sizeof rv9);
+                int rs9 = g_intrin[sid9 - 2].fn(vm, rt, (wet_ilv *)(uintptr_t)args, nargs, &rv9);
+                if (rs9 == 1) {
+                    *result = rv9;
+                    vm->depth--;
+                    return 1;
+                }
+                if (rs9 == 0) { vm->depth--; return 0; }
+            }
+        }
         /* Name it: "method has no body (abstract or native)" made the reader go back to the
          * caller to guess which call it was. */
         char why[320];
@@ -19009,6 +19242,21 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                     f.st[f.sp - 1] = ref_of(en);
                     break;
                 }
+                /* The implicit domain this runtime runs in (i_get_domain) and the DomainManager
+                 * mscorlib asks it for. Both are markers; what mscorlib asks NEXT is traced by
+                 * name instead of guessed, because a DomainManager carries real per-domain state
+                 * that cannot be invented. */
+                if (o->kind == WOBJ_BOX && (o->ek == 0xE2u || o->ek == 0xE3u)) {
+                    if (o->ek == 0xE2u && !strcmp(c.name, "get_DomainManager") && !c.sig.nparams) {
+                        wobj *dm = obj_new(vm, rt, WOBJ_BOX, 0, 1, 0xE3u);
+                        if (!dm) { fail(vm, "out of memory"); ok = 0; break; }
+                        f.st[f.sp - 1] = ref_of(dm);
+                        break;
+                    }
+                    if (getenv("WET_TRACE"))
+                        fprintf(stderr, "[domain] asked '%s'/%d on ek=0x%02X\n", c.name,
+                                (int)c.sig.nparams, (unsigned)o->ek);
+                }
                 if (o->kind == WOBJ_BOX && o->ek == 0xE1u && o->n >= 2) {
                     wobj *src = obj_of(&o->v[0]);
                     int64_t ix = as_i(&o->v[1]);
@@ -20272,6 +20520,31 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                             size_t o4 = 1;
                             int8_t ei4 = 0;
                             et4 = decode_type_arg(vm, sb4, sl4, &o4, &ei4);
+                            /* `x is T[]` / `x is !!T[]`: the element is a type VARIABLE, and
+                             * `decode_type_arg` answers 0 for one that is not currently bound --
+                             * which left `want4` at -1 and the whole comparison skipped, so
+                             * Enumerable.Where's `source is TSource[]` refused instead of being
+                             * decided. The binding in flight is the same one `typeof(T)` reads:
+                             * gbind for `!!T` (the METHOD's parameter), targ for `!T` (the
+                             * TYPE's). An unbound variable still answers 0 and still refuses --
+                             * guessing `TSource[]` would change which fast path a query takes. */
+                            if (!et4 && sl4 >= 3 && sb4[0] == 0x1D &&
+                                (sb4[1] == 0x13 || sb4[1] == 0x1E)) {
+                                uint32_t ti4 = sb4[2];
+                                if (sb4[1] == 0x1E && vm->ngbind > 0 &&
+                                    (int)ti4 < vm->gbind[vm->ngbind - 1].n) {
+                                    et4 = vm->gbind[vm->ngbind - 1].t[ti4];
+                                    ei4 = vm->gbind[vm->ngbind - 1].img[ti4];
+                                } else if (sb4[1] == 0x13 && vm->ntarg > 0 &&
+                                           (int)ti4 < vm->targ[vm->ntarg - 1].n) {
+                                    et4 = vm->targ[vm->ntarg - 1].t[ti4];
+                                    ei4 = vm->targ[vm->ntarg - 1].img[ti4];
+                                }
+                                if (getenv("WET_TRACE"))
+                                    fprintf(stderr, "[tvar] %s[%u] -> 0x%08X img=%d\n",
+                                            sb4[1] == 0x1E ? "!!" : "!", (unsigned)ti4,
+                                            (unsigned)et4, (int)ei4);
+                            }
                             char en4[2 * WET_NET_NAME_MAX + 2];
                             /* `arr is T[]` inside a generic method: the element is a type
                              * VARIABLE, so no name can be compared. The array RECORDED the element
@@ -20280,7 +20553,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                              * names alone refused this cast, which is what mscorlib's
                              * `ICollection<T>.CopyTo` asks of its own array. */
                             if (et4 && bo->etok > 0 && (uint32_t)bo->etok == et4 &&
-                                bo->eimg == (uint8_t)vm->cur)
+                                bo->eimg == (uint8_t)ei4)
                                 aok = 1;
                             /* The element the TARGET names fixes the kind of slot the array
                              * must have been built with: references hold REF, everything
@@ -20298,7 +20571,12 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                                          pe4 == 0x05 || pe4 == 0x06 || pe4 == 0x07 ||
                                          pe4 == 0x08 || pe4 == 0x09 || pe4 == 0x18 ||
                                          pe4 == 0x19) want4 = ILV_I4;
-                            } else if (et4 && type_name_of_token(vm, et4, en4, sizeof en4)) {
+                            } else {
+                                int gotn4 = et4 ? name_in_image9(vm, et4, ei4, en4, sizeof en4) : 0;
+                                if (getenv("WET_TRACE"))
+                                    fprintf(stderr, "[elem] et4=0x%08X ei4=%d got=%d name='%s'\n",
+                                            (unsigned)et4, (int)ei4, gotn4, en4);
+                                if (gotn4) {
                                 if (!strcmp(en4, "System.Object") || !strcmp(en4, "System.String"))
                                     want4 = ILV_REF;
                                 else if (!strcmp(en4, "System.Int32") ||
@@ -20309,6 +20587,28 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                                 else if (!strcmp(en4, "System.Double") ||
                                          !strcmp(en4, "System.Single"))
                                     want4 = ILV_R8;
+                                }
+                            }
+                            /* A reference ELEMENT names no slot kind, so the kind table above
+                             * cannot answer. The question the CLR asks is identity: is this
+                             * array's recorded element the same (TypeDefRid, module) as the one
+                             * the target names? `MethodInfo[]` is `TSource[]` when TSource binds
+                             * to System.Reflection.MethodInfo -- through mscorlib's TypeDef row,
+                             * whatever TypeRef spelled it. */
+                            if (want4 < 0 && et4 && bo->etok > 0) {
+                                uint32_t br4 = 0;
+                                int bi4 = -1;
+                                if (type_identity9(vm, et4, ei4, &br4, &bi4)) {
+                                    if (getenv("WET_TRACE"))
+                                        fprintf(stderr, "[ident] bo=0x%08X/%d target=0x%08X/%d\n",
+                                                (unsigned)bo->etok, (int)bo->eimg,
+                                                (unsigned)(0x02000000u | br4), bi4);
+                                    if ((uint32_t)bo->etok == (0x02000000u | br4) &&
+                                        (int)bo->eimg == bi4)
+                                        aok = 1;
+                                    else
+                                        ano4 = 1;
+                                }
                             }
                             if (want4 >= 0) {
                                 /* WHICH element fixed the expectation: a VAR that was never
@@ -20316,10 +20616,50 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                                  * "no" on that basis is what dict.cs paid for. */
                                 if (getenv("WET_TRACE"))
                                     fprintf(stderr, "[want] et4=0x%08X want4=%d ek=%d etok=%ld "
-                                            "method=%u pc=%u\n", (unsigned)et4, want4, (int)bo->ek,
-                                            (long)bo->etok, (unsigned)vm->mrow, (unsigned)pc);
-                                if ((int)bo->ek == want4) aok = 1;
-                                else ano4 = 1;      /* a comparison was made, and it fails */
+                                            "eimg=%d ei4=%d name='%s' method=%u pc=%u\n",
+                                            (unsigned)et4, want4, (int)bo->ek, (long)bo->etok,
+                                            (int)bo->eimg, (int)ei4, en4, (unsigned)vm->mrow,
+                                            (unsigned)pc);
+                                /* `x is T[]` where T is `!T`/`!!T`: the element is in no
+                                 * metadata row -- it is bound per call. decode_type_arg
+                                 * resolves a parameter through the stack in flight (the same
+                                 * rule `typeof(T)` uses: gbind for `!!T`, targ for `!T`).
+                                 * With the argument in hand the question is the element's
+                                 * IDENTITY, which is what MethodTable::CanCastTo compares;
+                                 * an unbound parameter still refuses rather than guessing. */
+                                int handled4 = 0;
+                                if (sb4 && sl4 >= 3 && sb4[0] == 0x1D &&
+                                    (sb4[1] == 0x13 || sb4[1] == 0x1E)) {
+                                    uint32_t ti4 = sb4[2];
+                                    uint32_t etk4 = 0;
+                                    int eimg4 = -1;
+                                    if (sb4[1] == 0x1E && vm->ngbind > 0 &&
+                                        (int)ti4 < vm->gbind[vm->ngbind - 1].n) {
+                                        etk4 = vm->gbind[vm->ngbind - 1].t[ti4];
+                                        eimg4 = vm->gbind[vm->ngbind - 1].img[ti4];
+                                    } else if (sb4[1] == 0x13 && vm->ntarg > 0 &&
+                                               (int)ti4 < vm->targ[vm->ntarg - 1].n) {
+                                        etk4 = vm->targ[vm->ntarg - 1].t[ti4];
+                                        eimg4 = vm->targ[vm->ntarg - 1].img[ti4];
+                                    }
+                                    if (getenv("WET_TRACE")) {
+                                        char nm4[2 * WET_NET_NAME_MAX + 2] = "";
+                                        if (etk4) name_in_image9(vm, etk4, eimg4, nm4, sizeof nm4);
+                                        fprintf(stderr, "[tarr] etok=0x%08X eimg=%d bind=0x%08X "
+                                                "bimg=%d name='%s'\n", (unsigned)bo->etok,
+                                                (int)bo->eimg, (unsigned)etk4, eimg4, nm4);
+                                    }
+                                    if (etk4 && bo->etok > 0) {
+                                        handled4 = 1;
+                                        if ((uint32_t)bo->etok == etk4 && (int)bo->eimg == eimg4)
+                                            aok = 1;
+                                        else ano4 = 1;
+                                    }
+                                }
+                                if (!handled4) {
+                                    if ((int)bo->ek == want4) aok = 1;
+                                    else ano4 = 1;  /* a comparison was made, and it fails */
+                                }
                             }
                         }
                         /* WHY a cast decided, not just what it decided: `ano4` means "a

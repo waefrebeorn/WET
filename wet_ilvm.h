@@ -143,6 +143,11 @@ typedef struct {
     } targ[WET_ILVM_GENSTACK];
     int ntarg;
     int resolving_mspec; /* set while a MethodSpec's own MemberRef is being resolved */
+    int mspec_arity;     /* how many type arguments that MethodSpec instantiates: the ONLY
+                          * thing that picks between a generic and a non-generic overload of
+                          * the same name and arity (ECMA-335 II.22.29: a MethodSpec's Method
+                          * column names a generic method definition, so a candidate with a
+                          * different generic arity cannot be the target) */
     int no_chain_walk;   /* set while asking whether a type DECLARES a method: a body inherited
                           * from a base is not a declaration, and `constrained.` must box instead */
     /* The DECLARED parameter types of the intrinsic call in flight, from the call site's own
