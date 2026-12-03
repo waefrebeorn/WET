@@ -3364,3 +3364,43 @@ this slice. The four programs this slice named all moved: `gtest-optional-13` (9
 a `castclass` now sees the exception it expects instead of a refusal.
 
 `hosted/progs` is 75 programs, 74 same, 0 differ, 1 excluded (`async.cs`, refused by design).
+
+## An interface is implemented by the nearest type that LISTS it
+
+`class AA : A, I` re-lists an interface its base already implements and declares `public int Foo()`;
+a plain `class B : A` keeps the base's EXPLICIT `int I.Foo()`. So from ONE interface,
+`((I)new AA()).Foo()` is AA's body and `((I)new B()).Foo()` is A's (test-826 asserts both: "aa", then
+"a"). The dispatch now walks from the runtime type upward and takes, at each level that lists the
+interface, the EXPLICIT body first and the public method second.
+
+Explicit-first is not a detail: `public void Stop()` whose body calls `((IAutomobile)this).Stop()`
+maps the interface call onto itself when the public method is preferred, and the run dies of depth
+(test-136). Two interfaces with the SAME signature (`IA.Draw`, `IB.Draw`) are told apart by the
+interface the call NAMES -- `<interface full name>.<method>` -- and a suffix shape match is only the
+fallback for a loose call that carries no owner (test-30).
+
+## `Nullable<T>` is a CLI special case in three places
+
+Measured against the reference with `gtest-134` (which prints `null, 17, 7, null, haha`):
+
+- `unbox.any Nullable<T>` (III.4.33) accepts a box of `T` -- the result has `HasValue` true -- and a
+  null, which is `HasValue` false. It is not a cast, and treating it as one made `(bool?)boxedTrue` a
+  bare bool, so the lifted `&` in `gtest-605` read the missing `hasValue` slot as garbage.
+- `box` on a value that IS a `System.Nullable\`1` struct follows the nullable rule -- no value is a
+  null reference, a value boxes as the value -- even when the IL's token is a TYPE PARAMETER whose
+  binding the frame does not record. The value's own row and image are on the object.
+- `constrained.` on a struct carried as a reference takes the called method from the OBJECT's row and
+  image. `x.ToString()` on a `T` bound to `int?` used to dispatch through `Object.ToString` and print
+  `System.Nullable\`1` -- a wrong value, not a refusal.
+
+A boxed `nullable` with no value prints as an empty line, and so does any null a REFERENCE parameter
+receives (`Console.WriteLine(nullString)` used to print `0`, because the zero that stands for a null
+local was read as an integer: `gtest-439`).
+
+## Duplicate enum values are implementation-defined
+
+`enum E : sbyte { a = -3, b = d, c = T2.E2.B, d }` gives -3 two names and -2 two names, and the
+framework answers "a" for the first and "d" for the second (test-437). No rule in the CLI chooses
+between them; the answer is whichever index the framework's search over the sorted literals lands on.
+This runtime answers the FIRST declared match, which is the case the corpus exercises, and the other
+is recorded here as implementation-defined -- asserted nowhere, fixture `test-437` marked as such.
