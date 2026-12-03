@@ -121,3 +121,27 @@ asserted, and they are `differ`, not `refused`.
 
 So the module list below is ordered by refusal count, and a module is done when its class's refusals are
 zero -- not when some `same` number improves.
+
+## Reflection: what is built, and the one thing that is not (mg40)
+
+Built and measured: `System.Type::GetMethods` (flags are a MASK -- Public and NonPublic filter
+exclusively; no flags means Public|Instance|Static), `MethodBase/MethodInfo::Invoke` (call by handle
+through `run_in_image`, arguments unboxed from `object[]`, result boxed), member boxes satisfying
+`MethodInfo`/`MethodBase`/`MemberInfo`, parameter boxes `ParameterInfo`, type tokens `Type`. The walk
+runs twice over one body -- count, then fill -- so the array length cannot be a guess.
+
+NOT built, and it is the whole of `test-604`: the walk stops at the image boundary.
+`wet_netmeta_type_extends` answers 0 when the base type is outside the image, so every type
+extending `System.Object` loses the inherited members the framework returns (Finalize,
+MemberwiseClone). Measured: framework prints four lines, this runtime prints two.
+
+The piece, with the API for each step already in the tree:
+  1. `wet_netmeta_type_extends_token(buf, len, row)` -> coded TypeRef token for a base outside the image.
+  2. `wet_netmeta_typeref_name(buf, len, row, ns, cap, name, cap)` -> the base's namespace and name.
+  3. `type_row_of_name(vm, ns, name, &row, &img, why, cap)` -> the base's (image, row) across images.
+  4. Recurse the same walk with that (img, row); `gm_collect` must therefore take an image argument
+     and switch with `img_switch`, because every metadata read goes through the CURRENT image buffer.
+
+Rule this class keeps teaching: a correct-looking index or flag convention applied to the wrong
+table is silent. Every fix in this class was settled by running the framework's own exe and reading
+its bytes, not by reasoning about what the BCL "should" return.
