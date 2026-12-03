@@ -14593,6 +14593,45 @@ static int resolve_call_raw(wet_ilvm *vm, wet_rt *rt, uint32_t token, call_t *ou
                                         "%u row %u\n", nm, grow, mrow);
                             return 1;
                         }
+                        /* A LOOSE fallback: a generic type's method signatures mention !0, so an
+                         * instantiated call site (`Generic<Fault>::.ctor`) can never match them
+                         * literally. Name plus parameter COUNT, unique candidate only -- the same
+                         * rule find_loose_in_image applies across images, applied here to the one
+                         * TypeDef the token named. */
+                        {
+                            int want_n = (int)out->sig.nparams, hit = 0, hrow = 0;
+                            wet_netmeta_method ms3[256];
+                            if (grow && grow <= (uint32_t)rt->ntypes) {
+                                int nm3 = wet_netmeta_methods(vm->buf, vm->len, &rt->types[grow - 1],
+                                                              ms3, 256);
+                                for (int i3 = 0; i3 < nm3; i3++) {
+                                    if (strcmp(ms3[i3].name, nm)) continue;
+                                    const uint8_t *b3 = NULL;
+                                    size_t l3 = 0;
+                                    if (!wet_netmeta_method_sig_blob(vm->buf, vm->len,
+                                                                     (0x06u << 24) | ms3[i3].row,
+                                                                     &b3, &l3) || l3 < 2) continue;
+                                    /* II.23.2: calling convention, then the parameter count as a
+                                     * compressed unsigned integer. Below 0x80 that is one byte. */
+                                    if (b3[1] != (uint8_t)want_n) continue;
+                                    hit++;
+                                    hrow = (int)ms3[i3].row;
+                                }
+                            }
+                            if (hit == 1) {
+                                out->owner = grow;
+                                out->row = (uint32_t)hrow;
+                                out->img = vm->cur;
+                                if (trace)
+                                    fprintf(stderr, "[resolve]   generic instantiation: '%s' on "
+                                            "TypeDef %u row %d (by name and %d parameter(s))\n",
+                                            nm, grow, hrow, want_n);
+                                return 1;
+                            }
+                            if (trace)
+                                fprintf(stderr, "[resolve]   generic TypeDef %u has %d candidate(s) "
+                                        "for '%s' with %d parameter(s)\n", grow, hit, nm, want_n);
+                        }
                         if (trace)
                             fprintf(stderr, "[resolve]   generic TypeDef %u has no '%s' with this "
                                     "signature\n", grow, nm);
