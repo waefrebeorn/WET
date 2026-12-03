@@ -2347,6 +2347,7 @@ static int i_type_isprimitive_impl(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, 
     return 1;
 }
 
+
 static int i_type_isarray_impl(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     (void)vm; (void)rt;
     wobj *tt = (n >= 1) ? obj_of(&a[0]) : NULL;
@@ -2357,6 +2358,14 @@ static int i_type_isarray_impl(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_
     out->d = 0;
     return 1;
 }
+
+/* HasElementType is true for arrays, byrefs and pointers. This runtime makes a handle only for an
+ * array (ek 0xFF, pri 2 -- see i_type_isarray_impl); it never makes a byref or a pointer handle, so
+ * the array test IS the whole answer here rather than a guess about markers it cannot produce. */
+static int i_type_haselement(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    return i_type_isarray_impl(vm, rt, a, n, out);
+}
+
 
 static int i_type_issealed(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     (void)rt;
@@ -11530,6 +11539,8 @@ static const wet_intrin g_intrin[] = {
     {"System.Type", "IsPrimitiveImpl", 0, 1, i_type_isprimitive_impl, 1},
     {"System.Type", "IsArrayImpl", 0, 0, i_type_isarray_impl, 1},
     {"System.Type", "get_IsArray", 0, 1, i_type_isarray_impl, 1},
+    {"System.Type", "get_HasElementType", 0, 1, i_type_haselement, 1},
+    {"System.RuntimeType", "get_HasElementType", 0, 1, i_type_haselement, 1},
     {"System.Type", "get_IsSealed", 0, 1, i_type_issealed, 1},
     {"System.Type", "get_IsClass", 0, 1, i_type_isclass, 1},
     {"System.Type", "get_BaseType", 0, 1, i_type_basetype, 1},

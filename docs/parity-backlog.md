@@ -5,9 +5,9 @@ machine: the CLR's stdout is the expected value, the interpreter's is what it pr
 `return` is the code `Main` handed back (the runner prints it and exits with it, so a program
 that asserts by returning N is not indistinguishable from one that printed nothing).
 
-Gate line: `programs=545 same=358 differ=4 refused=183`.
+Gate line: `programs=545 same=358 differ=5 refused=182`.
 
-## Open differences (4)
+## Open differences (5)
 
 | program | class | landed at | CLR | interpreter |
 |---|---|---|---|---|
@@ -15,14 +15,14 @@ Gate line: `programs=545 same=358 differ=4 refused=183`.
 | gtest-anontype-11.cs | VALUE | the gate said line 1 | `line 1: hash = -2099011756` | `line 1: hash = 1992580592` |
 | test-437.cs | VALUE | the gate said line 1 | `line 1: d` | `line 1: b` |
 | test-621.cs | VALUE | the gate said line 1 | `line 1: b1: 120` | `line 1: b1: 0` |
+| test-xml-037.cs | REFUSED | Type.FindMembers: reflection over member lists is not modelled, and a wrong value is worse than none | `line 1: System.Reflection.RuntimeEventInfo` | `line 1: <nothing>` |
 
-## Refusals, clustered by reason (168)
+## Refusals, clustered by reason (159)
 
 A cluster is one wall, not one program: fix the top row and re-run before reading the next.
 
 | programs | reason |
 |---|---|
-| 11 | a static field is used through two different generic instantiations |
 | 8 | dispatch: GetMethods/1 |
 | 7 | ldtoken !T |
 | 7 | dispatch: GetCustomAttributes/1 |
@@ -32,10 +32,10 @@ A cluster is one wall, not one program: fix the top row and re-run before readin
 | 5 | Console.Write of an object with no type row and no known formatting |
 | 5 | castclass/isinst |
 | 5 | method row 55 (CreateEvent) has no body |
+| 5 | method row 342 (RoGetActivationFactory) has no body |
 | 4 | dispatch: get_IsByRef/0 |
 | 4 | dispatch: GetCustomAttributes/2 |
 | 4 | dispatch: StartNew/1 |
-| 4 | method row 342 (RoGetActivationFactory) has no body |
 | 3 | ToString on an object whose type row is not in any loaded image's metadata (kind=4 row=0 img=0 e |
 | 3 | dispatch: get_HasElementType/0 |
 | 3 | method row 1571 (GetSystemTimeAsFileTime) has no body |
@@ -96,3 +96,4 @@ A cluster is one wall, not one program: fix the top row and re-run before readin
 | 1 | method row 15792 (MemoryBarrier) has no body |
 | 1 | generic method instantiation forwards !T but the type in flight has no binding for it (call 'Cre |
 | 1 | call |
+| 1 | dispatch: FindMembers/4 |
