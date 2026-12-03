@@ -18320,9 +18320,48 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                         }
                         frow = fc.row;
                         fimg = fc.img;
+                    } else if ((ftok >> 24) == 0x2Bu) {
+                        /* A METHODSPEC: a method group over a GENERIC method
+                         * (`new Func<int>(Foo<int>.Bar)`). The spec is a MethodDef or MemberRef
+                         * plus the instantiation that binds its !!T's, and the delegate needs only
+                         * the resolved row -- the instantiation is already in the slot the compiler
+                         * emitted. Six programs were refused for lack of this branch, which reported
+                         * a perfectly good token as "not a MethodDef or MemberRef". */
+                        uint32_t mt2 = 0;
+                        const uint8_t *ins2 = NULL;
+                        size_t il2 = 0;
+                        if (!wet_netmeta_methodspec(vm->buf, vm->len, ftok & 0x00FFFFFFu, &mt2,
+                                                    &ins2, &il2)) {
+                            fail(vm, "newobj delegate: the MethodSpec does not resolve to a method");
+                            ok = 0;
+                            break;
+                        }
+                        if ((mt2 >> 24) == 0x06u) {
+                            frow = mt2 & 0x00FFFFFFu;
+                        } else if ((mt2 >> 24) == 0x0Au) {
+                            call_t fc2;
+                            if (!resolve_call(vm, rt, mt2, &fc2) || !fc2.row) {
+                                fail(vm, "newobj delegate: the MethodSpec's MemberRef does not resolve "
+                                         "to a method with a body");
+                                ok = 0;
+                                break;
+                            }
+                            frow = fc2.row;
+                            fimg = fc2.img;
+                        } else {
+                            fail(vm, "newobj delegate: the MethodSpec names a method handle this "
+                                     "runtime cannot resolve");
+                            ok = 0;
+                            break;
+                        }
                     } else {
-                        fail(vm, "newobj delegate: the method handle is not a MethodDef or "
-                                 "MemberRef token");
+                        {   /* name the token: a refusal must not hide what it read */
+                            char dw2[160];
+                            snprintf(dw2, sizeof dw2,
+                                     "newobj delegate: token 0x%08X (table 0x%02X) is not a MethodDef, "
+                                     "MemberRef or MethodSpec", ftok, (unsigned)((ftok >> 24) & 0xFF));
+                            fail(vm, dw2);
+                        }
                         ok = 0;
                         break;
                     }
