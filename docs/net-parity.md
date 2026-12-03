@@ -3869,3 +3869,29 @@ after : gtest-124 SAME | gtest-462 SAME
 
 `tools/sweep.sh` writes the swept commit and a UTC timestamp into the sweep output. Two sweeps in a
 row priced a binary one commit stale because the number was read without its provenance beside it.
+
+### Attribute arguments: what `0x1C` actually holds (open, measured)
+
+An `object`-typed attribute argument in `test-158` decodes to neither of the two shapes ECMA-335
+II.23.3 allows. The blob, byte for byte (row 5, 102 bytes):
+
+```
+01 00 55 5C 53 79 73 74 65 6D 2E 54 79 70 65 43 6F 64 65 2C 20 6D 73 63 6F 72 6C 69 62 2C ...
+     ^^ length byte says 85
+```
+
+The text after it is 93 bytes, not 85:
+
+```
+\System.TypeCode, mscorlib, Version=4.0.0.0, Culture=neutral, PublicKeyToken=b77a5c561934e089
+```
+
+followed by six `00` bytes where a two-byte named-argument count of 0 would leave four unexplained.
+So 0x55 is NOT this SerString's length, and reading it as one puts the cursor eight bytes early --
+which is exactly the wrong-value failure the refusal rule exists for: the named-argument count then
+reads `31 39` (`"19"`) out of the middle of the type name and reports 14641 named arguments.
+
+Both shapes were attempted and reverted: (a) value alone, (b) element tag + value. Neither lands the
+cursor. The next step is against a reference decoder -- `System.Reflection.Metadata`'s
+`BlobReader.ReadSerializedString` / the CA blob grammar in CoreCLR's `CustomAttribute` decoding --
+rather than another inference from the bytes. The measured facts above are the input to that check.
