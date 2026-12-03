@@ -2904,12 +2904,14 @@ static int i_type_getfields(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv
     char want[WET_NET_NAME_MAX];
     want[0] = 0;
     int have_name = 0;
+    int want_one = 0;              /* a NAME argument means GetField(name[, flags]) */
     if (n >= 2 && a[1].kind == ILV_REF && obj_of(&a[1])) {
         if (!str_ascii_of(a[1], want, sizeof want)) {
             fail(vm, "GetFields: the name is not ASCII");
             return 0;
         }
         have_name = 1;
+        want_one = 1;              /* GetField takes a name; GetFields takes flags */
     }
     uint32_t trow = tt->type_row;
     int timg = (int)tt->img;
@@ -2926,7 +2928,11 @@ static int i_type_getfields(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv
     int k = 0;
     for (int i2 = 0; i2 < nf; i2++)
         if (!have_name || !strcmp(fs[i2].name, want)) k++;
-    wobj *arr = obj_new(vm, rt, WOBJ_ARR, 0, k, ILV_REF);
+    /* 0x1C ELEMENT_TYPE_OBJECT, not ILV_REF: `ek` is an ECMA element type everywhere, and ILV_REF
+     * (4) collides with ELEMENT_TYPE_I1 -- a FieldInfo[] reported itself as a byte array. 0x0E would
+     * be as wrong the other way: it says "string", and the string fallback then claims every member
+     * call on an element. */
+    wobj *arr = obj_new(vm, rt, WOBJ_ARR, 0, k, 0x1C);
     if (!arr) { if (sw) img_switch(vm, save_cur); fail(vm, "out of memory"); return 0; }
     int at = 0;
     for (int i2 = 0; i2 < nf; i2++) {
@@ -2938,6 +2944,21 @@ static int i_type_getfields(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv
     }
     if (sw) img_switch(vm, save_cur);
     arr->n = k;
+    if (want_one) {
+        /* GetField("x") answers a FieldInfo, not a FieldInfo[]: the shared walk built an array and
+         * the probe then called GetCustomAttributes on the ARRAY (receiver kind=2, ek=0x04, n=1).
+         * Exactly one match or a refusal -- a null would print as nothing rather than as the truth
+         * that the field is absent. */
+        if (k != 1) {
+            snprintf(g_msg, sizeof g_msg,
+                     "GetField('%s') matched %d fields; the framework answers null for 0 and this "
+                     "runtime has no answer for more than one", want, k);
+            fail(vm, g_msg);
+            return 0;
+        }
+        *out = arr->v[0];
+        return 1;
+    }
     *out = ref_of(arr);
     return 1;
 }
