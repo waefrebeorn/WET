@@ -2650,6 +2650,56 @@ static int i_type_getmethodimpl(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet
  *
  * A null name selects every method the flags allow, which is what GetMethods() means; constructors
  * are not methods and belong to GetConstructors. */
+/* The GetMethods walk, run twice: once to COUNT and once to FILL. Two passes over one body is what
+ * makes the array length exact -- allocating a guess and shrinking it afterwards is how a member
+ * went missing the first time this chain was written. */
+static int gm_collect(wet_ilvm *vm, wet_rt *rt, wobj *arr, uint32_t trow, int timg, wet_rt *trt,
+                      const char *want, uint32_t bf, int *kout) {
+    int want_pub = (bf & 0x10u) != 0 || bf == 0;       /* Public is the default */
+    int allow_nonpub = (bf & 0x20u) != 0;              /* NonPublic */
+    int only_static = (bf & 0x08u) != 0 && !(bf & 0x04u);
+    int only_inst = (bf & 0x04u) != 0 && !(bf & 0x08u);
+    int declared_only = (bf & 0x02u) != 0;
+    int k = 0;
+    /* The chain, not the single type: the framework returns INHERITED members too. test-604 asks
+     * for nonpublic instance methods and the framework answers the two explicit interface
+     * implementations AND Object's Finalize and MemberwiseClone; stopping at the declared type
+     * printed two lines where the framework prints four. Private members of a base type are not
+     * inherited, so only public/family/famorassem survive past depth 0. */
+    for (uint32_t chain = trow, depth = 0; chain && depth < 16; depth++) {
+        if (chain > (uint32_t)trt->ntypes) break;
+        wet_netmeta_method ms[256];
+        int nm = wet_netmeta_methods(vm->buf, vm->len, &trt->types[chain - 1], ms, 256);
+        for (int i = 0; i < nm; i++) {
+            int is_static = (ms[i].flags & 0x0010u) != 0;
+            uint32_t acc = ms[i].flags & 0x0007u;
+            int is_pub = acc == 0x0006u;
+            if (is_pub ? !want_pub : !allow_nonpub) continue;
+            if (depth > 0 && !is_pub && acc != 3u && acc != 4u && acc != 5u) continue;
+            if (only_static && !is_static) continue;
+            if (only_inst && is_static) continue;
+            if (ms[i].name[0] == '.' && ms[i].name[1] == 'c') continue;
+            const char *mn = ms[i].name;
+            if (want[0]) {
+                size_t wl = strlen(want), ml = strlen(mn);
+                int hit = !strcmp(mn, want) ||
+                          (ml > wl && mn[ml - wl - 1] == '.' && !strcmp(mn + ml - wl, want));
+                if (!hit) continue;
+            }
+            if (arr) {
+                wobj *m = mk_row_token(vm, rt, ms[i].row, timg, 0xFD);
+                if (!m) { fail(vm, "out of memory"); return 0; }
+                arr->v[k] = ref_of(m);
+            }
+            k++;
+        }
+        if (declared_only) break;
+        chain = wet_netmeta_type_extends(vm->buf, vm->len, chain);
+    }
+    *kout = k;
+    return 1;
+}
+
 static int i_type_getmethods(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     if (n < 1) { fail(vm, "GetMethods with no receiver"); return 0; }
     wobj *tt = type_token(a[0], 0xFF);
@@ -2690,32 +2740,17 @@ static int i_type_getmethods(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_il
         fail(vm, "GetMethods on a type this runtime does not have in a loaded image");
         return 0;
     }
-    wet_netmeta_method ms[256];
     int save = vm->cur, sw = (timg != save);
     if (sw && !img_switch(vm, timg)) { fail(vm, "GetMethods: cannot switch image"); return 0; }
-    int nm = wet_netmeta_methods(vm->buf, vm->len, &trt->types[trow - 1], ms, 256);
-    if (sw) img_switch(vm, save);
-    wobj *arr = obj_new(vm, rt, WOBJ_ARR, 0, nm, ILV_REF);
-    if (!arr) { fail(vm, "out of memory"); return 0; }
     int k = 0;
-    for (int i = 0; i < nm; i++) {
-        int is_static = (ms[i].flags & 0x0010u) != 0;
-        int is_pub = (ms[i].flags & 0x0007u) == 0x0006u;
-        if (is_pub ? !want_pub : !allow_nonpub) continue;
-        if (only_static && !is_static) continue;
-        if (only_inst && is_static) continue;
-        if (ms[i].name[0] == '.' && (ms[i].name[1] == 'c')) continue;
-        const char *mn = ms[i].name;
-        if (want[0]) {
-            size_t wl = strlen(want), ml = strlen(mn);
-            int hit = !strcmp(mn, want) ||
-                      (ml > wl && mn[ml - wl - 1] == '.' && !strcmp(mn + ml - wl, want));
-            if (!hit) continue;
-        }
-        wobj *m = mk_row_token(vm, rt, ms[i].row, timg, 0xFD);
-        if (!m) { fail(vm, "out of memory"); return 0; }
-        arr->v[k++] = ref_of(m);
-    }
+    if (!gm_collect(vm, rt, NULL, trow, timg, trt, want, bf, &k)) { if (sw) img_switch(vm, save); return 0; }
+    wobj *arr = obj_new(vm, rt, WOBJ_ARR, 0, k, ILV_REF);
+    if (!arr) { if (sw) img_switch(vm, save); fail(vm, "out of memory"); return 0; }
+    int k2 = 0;
+    if (!gm_collect(vm, rt, arr, trow, timg, trt, want, bf, &k2)) { if (sw) img_switch(vm, save); return 0; }
+    if (sw) img_switch(vm, save);
+    if (k2 != k) { fail(vm, "GetMethods: the walk counted %d members and filled %d, which means the "
+                            "metadata changed under it"); return 0; }
     arr->n = k;
     *out = ref_of(arr);
     return 1;
@@ -18868,6 +18903,27 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                             nv.kind = ILV_REF;
                             f.st[f.sp - 1] = nv;
                             break;
+                        }
+                        if (!bfit && bo->kind == WOBJ_BOX &&
+                            (bo->ek == 0xFDu || bo->ek == 0xFCu || bo->ek == 0xFFu) && fq2[0]) {
+                            /* A member object IS the interface the framework gives it: a method
+                             * box is a MethodInfo and a MethodBase, a parameter box is a
+                             * ParameterInfo, a type token is a Type. `foreach (MethodInfo mi in
+                             * typeof(X).GetMethods(...))` casts EVERY element, so without this the
+                             * enumeration refuses its own elements (test-604). */
+                            static const char *const mi_names[] = {
+                                "System.Object", "System.Reflection.MemberInfo",
+                                "System.Reflection.MethodBase", "System.Reflection.MethodInfo",
+                                "System.Reflection.RuntimeMethodInfo", 0 };
+                            static const char *const pi_names[] = {
+                                "System.Object", "System.Reflection.ParameterInfo", 0 };
+                            static const char *const ty_names[] = {
+                                "System.Object", "System.Reflection.MemberInfo", "System.Type",
+                                "System.RuntimeType", "System.Reflection.IReflect", 0 };
+                            const char *const *set = (bo->ek == 0xFDu) ? mi_names
+                                                    : (bo->ek == 0xFCu) ? pi_names : ty_names;
+                            for (int q2 = 0; set[q2]; q2++)
+                                if (!strcmp(fq2, set[q2])) { bfit = 1; break; }
                         }
                         if (!bfit) {
                             /* A definite NO from the variance rule is an InvalidCastException,
