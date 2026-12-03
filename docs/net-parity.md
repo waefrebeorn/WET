@@ -3739,3 +3739,26 @@ It also means the two changes belong together and neither is correct alone:
    be answered no, and `dict.cs` pays for it in control characters.
 
 Both are reverted and the tree is clean; they land together or not at all.
+
+### Correction: `ek=4` is `ILV_REF`, not `ILV_I4` -- the array was built with the wrong element kind
+
+`wet_ilv_kind` is `{ ILV_VOID=0, ILV_I4=1, ILV_I8=2, ILV_R8=3, ILV_REF=4, ILV_ADDR, ILV_RAW }`, so the two
+numbers in
+
+```
+[want] et4=0xFF000008 want4=1 ek=4 etok=452985062 method=28440 pc=88
+```
+
+read the other way round from what was written above: the **target** expects `ILV_I4` (want4=1, correct for
+`Int32`), and the **receiver array holds `ILV_REF`** (ek=4). An `int[]` with REF slots.
+
+That is the defect, and it is not in the cast at all: a `TKey[]` allocated while `TKey` was still a type
+VARIABLE got REF slots instead of the bound element's kind, so `keys is TKey[]` compares REF against I4 and
+answers no -- and printing a slot that holds an int as a reference is why `dict.cs` emitted control
+characters. The previous section's claim ("ek=4 is ILV_I4, the receiver IS an int[]") was wrong and is
+corrected here.
+
+So the fix belongs at **array allocation**: resolve a VAR/MVAR element through the frame's binding before the
+slot kind is fixed, exactly as `decode_type_arg` already does for `typeof(TKey)`. Then `TKey[]` is built with
+I4, `keys is TKey[]` answers yes, and the two halves of the cast work (use the computed NO, and stop
+computing NO from an unsubstituted element) land without the suite paying.

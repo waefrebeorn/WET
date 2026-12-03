@@ -18751,6 +18751,13 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                                     want4 = ILV_R8;
                             }
                             if (want4 >= 0) {
+                                /* WHICH element fixed the expectation: a VAR that was never
+                                 * substituted cannot tell `TKey[]` from `long[]`, and answering
+                                 * "no" on that basis is what dict.cs paid for. */
+                                if (getenv("WET_TRACE"))
+                                    fprintf(stderr, "[want] et4=0x%08X want4=%d ek=%d etok=%ld "
+                                            "method=%u pc=%u\n", (unsigned)et4, want4, (int)bo->ek,
+                                            (long)bo->etok, (unsigned)vm->mrow, (unsigned)pc);
                                 if ((int)bo->ek == want4) aok = 1;
                                 else ano4 = 1;      /* a comparison was made, and it fails */
                             }
