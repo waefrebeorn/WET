@@ -3625,3 +3625,20 @@ refusal stood.
 Reverted rather than shipped: an edit whose effect cannot be shown is not a fix. The next step is
 precise -- trace what `type_kind_across_images` returns for the System.Core token, and whether the
 ambiguity guard fires, before putting any rule on top of it.
+
+### A TypeSpec row number means nothing outside the image whose IL carried it
+
+Measured this pass, and it closes the question the last section left open. Both casts reach the
+array branch (`[arr] tok=0x1B0000D1 tbl=0x1B r=209 rank=0`, `[arr] tok=0x1B0001DD tbl=0x1B
+r=477 rank=0`), but for the second the blob lookup fails: reading row 477 of the CALLER's TypeSpec
+table finds nothing, so the generic branch is skipped and the refusal prints the previous
+iteration's `sb4` -- which is why `blob0=0x15` appeared as evidence for a token it never read.
+
+Searching every image for that row does not fix it: a bare row number is per-image, the caller and
+System.Core both have a TypeSpec at their own row 209 with different bytes, and the ambiguity guard
+(correctly) refuses -- which is strictly worse than the single-image read, and it regressed the
+`IEnumerable`1` case that had been working. Reverted.
+
+What the fix needs is the image of the EXECUTING method -- the frame's own image -- not a search.
+That value is not threaded into this cast path yet, and inventing it from `vm->cur` is what produced
+both the skipped branch and the stale-blob evidence in the first place.
