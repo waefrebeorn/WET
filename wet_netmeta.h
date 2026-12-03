@@ -198,6 +198,19 @@ int wet_netmeta_type_has_attr(const uint8_t *buf, size_t len, uint32_t typedef_r
 /* TypeDef layout kind: 0 = auto, 1 = sequential, 2 = explicit (TypeAttributes LayoutMask). */
 int wet_netmeta_layout_kind(const uint8_t *buf, size_t len, uint32_t typedef_row);
 
+/* One CustomAttribute row: its row number, its constructor as a TOKEN, its value blob. */
+typedef struct {
+    uint32_t row;
+    uint32_t ctor_tok;      /* 0x06xxxxxx MethodDef or 0x0Axxxxxx MemberRef */
+    uint32_t value_idx;     /* #Blob index of the CA value blob */
+} wet_netmeta_ca;
+
+int wet_netmeta_customattrs(const uint8_t *buf, size_t len, uint32_t typedef_row,
+                            wet_netmeta_ca *out, int max);
+/* The same with the parent named explicitly: HasCustomAttribute tag + row. */
+int wet_netmeta_customattrs_of(const uint8_t *buf, size_t len, uint32_t parent_tag,
+                               uint32_t parent_row, wet_netmeta_ca *out, int max);
+
 /* FieldLayout.Offset for a FieldDef row; *found is 0 when the table has no row for it. */
 int wet_netmeta_field_layout_offset(const uint8_t *buf, size_t len, uint32_t field_row,
                                    uint32_t *off, int *found);

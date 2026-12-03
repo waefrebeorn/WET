@@ -11747,6 +11747,9 @@ static int i_array_getlength(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_il
     return 1;
 }
 
+static int i_field_getattrs(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out);
+static int i_type_getattrs(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out);
+
 static const wet_intrin g_intrin[] = {
     {"<array>", "Get", 2, 1, i_arr_get, 0},
     {"<array>", "Get", 3, 1, i_arr_get, 0},
@@ -12031,6 +12034,8 @@ static const wet_intrin g_intrin[] = {
     {"System.Type", "GetFields", 1, 1, i_type_getfields, 0},
     {"System.Type", "GetField", 1, 1, i_type_getfields, 0},
     {"System.Type", "GetField", 2, 1, i_type_getfields, 0},
+    {"System.Type", "GetCustomAttributes", 1, 1, i_type_getattrs, 0},
+    {"System.Type", "GetCustomAttributes", 2, 1, i_type_getattrs, 0},
     /* Type.GetMethod(name), GetMethod(name, flags) and the 3- and 4-argument Binder overloads all
      * resolve by NAME through the same walk; only the 6-argument GetMethodImpl was in this table, so
      * every ordinary GetMethod call refused with "dispatch: 'GetMethod' has no body". */
@@ -16231,6 +16236,185 @@ static int raise_bcl(wet_ilvm *vm, wet_rt *rt, frame *f, const char *name, const
  * exception escaped the frame (the value is in vm->exc_value). */
 static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_ilv *result);
 
+/* ---- custom attribute INSTANCES ---------------------------------------------------------
+ * Presence-questions about attributes were answered long ago. Reflection needs the OBJECTS:
+ * enumerate the CustomAttribute rows for (tag,row), decode each value blob against its
+ * constructor's own parameter types (ECMA-335 II.23.3), build an instance with the attribute
+ * type's field count, and RUN the constructor. Running it is the point -- an attribute's fields
+ * hold what its ctor put there, so a zero-filled instance and a constructed one are different
+ * answers and only one of them is true.
+ * Named arguments are counted and REFUSED by name: an attribute with a silently missing named
+ * argument prints a wrong value, which is worse than a refusal.
+ */
+static int ca_serstring(const uint8_t *b, size_t bn, size_t *at, char *out, size_t outn) {
+    size_t k = *at;
+    if (k >= bn) return 0;
+    uint8_t b0 = b[k++];
+    uint32_t len;
+    if ((b0 & 0x80u) == 0) len = b0;
+    else if ((b0 & 0xC0u) == 0x80u) { if (k >= bn) return 0; len = ((uint32_t)(b0 & 0x3Fu) << 8) | b[k++]; }
+    else if ((b0 & 0xE0u) == 0xC0u) {
+        if (k + 2 > bn) return 0;
+        len = ((uint32_t)(b0 & 0x1Fu) << 16) | ((uint32_t)b[k] << 8) | b[k + 1];
+        k += 2;
+    } else return 0;
+    if (len >= 0x1FFFFFFFu) { out[0] = 0; *at = k; return 1; }
+    if (k + len > bn || len >= outn) return 0;
+    memcpy(out, b + k, len);
+    out[len] = 0;
+    *at = k + len;
+    return 1;
+}
+
+static int ca_arg(wet_ilvm *vm, wet_rt *rt, const uint8_t *b, size_t bn, size_t *at,
+                  uint8_t ek, wet_ilv *out) {
+    memset(out, 0, sizeof *out);
+    switch (ek) {
+    case 0x02: if (*at + 1 > bn) return 0; out->kind = ILV_I4; out->i = b[(*at)++] ? 1 : 0; return 1;
+    case 0x08: case 0x09:
+        if (*at + 4 > bn) return 0;
+        { uint32_t u; memcpy(&u, b + *at, 4); *at += 4; out->kind = ILV_I4; out->i = (int32_t)u; }
+        return 1;
+    case 0x0A: case 0x0B:
+        if (*at + 8 > bn) return 0;
+        { uint64_t u; memcpy(&u, b + *at, 8); *at += 8; out->kind = ILV_I8; out->i = (int64_t)u; }
+        return 1;
+    case 0x0C:
+        if (*at + 4 > bn) return 0;
+        { float f; memcpy(&f, b + *at, 4); *at += 4; out->kind = ILV_R8; out->d = (double)f; }
+        return 1;
+    case 0x0D:
+        if (*at + 8 > bn) return 0;
+        { double d; memcpy(&d, b + *at, 8); *at += 8; out->kind = ILV_R8; out->d = d; }
+        return 1;
+    case 0x0E: case 0x12:
+        { char tmp[1024];
+          if (ek == 0x12) { if (*at >= bn || b[*at] != 0x80) return 0; (*at)++; }
+          if (!ca_serstring(b, bn, at, tmp, sizeof tmp)) return 0;
+          return mk_str_u8(vm, rt, tmp, out); }
+    default: return 0;
+    }
+}
+
+static int attrs_build(wet_ilvm *vm, wet_rt *rt, uint32_t ptag, uint32_t prow, int timg,
+                       wet_ilv *out) {
+    wet_rt *trt = rt_for(vm, timg);
+    if (!trt) { fail(vm, "GetCustomAttributes: no image to read metadata from"); return 0; }
+    wet_netmeta_ca cas[64];
+    int save_cur = (int)vm->cur;
+    int sw = (timg != save_cur);
+    if (sw && !img_switch(vm, timg)) { fail(vm, "GetCustomAttributes: cannot switch image"); return 0; }
+    int nca = wet_netmeta_customattrs_of(vm->buf, vm->len, ptag, prow, cas, 64);
+    wobj *arr = obj_new(vm, rt, WOBJ_ARR, 0, nca, 0x1C);
+    if (!arr) { if (sw) img_switch(vm, save_cur); fail(vm, "out of memory"); return 0; }
+    int made = 0;
+    for (int i2 = 0; i2 < nca; i2++) {
+        call_t cc;
+        memset(&cc, 0, sizeof cc);
+        if (!resolve_call(vm, rt, cas[i2].ctor_tok, &cc) || !cc.row) {
+            if (sw) img_switch(vm, save_cur);
+            fail(vm, "GetCustomAttributes: an attribute's constructor does not resolve in this image");
+            return 0;
+        }
+        uint32_t decl = 0;
+        { wet_rt *trt2 = rt_for(vm, cc.img);
+          if (trt2)
+            for (uint32_t r2 = 1; r2 <= (uint32_t)trt2->ntypes; r2++) {
+                if (!trt2->types[r2 - 1].methods_last) continue;
+                if (cc.row >= trt2->types[r2 - 1].methods_first &&
+                    cc.row <= trt2->types[r2 - 1].methods_last) { decl = r2; break; }
+            } }
+        if (!decl) {
+            if (sw) img_switch(vm, save_cur);
+            fail(vm, "GetCustomAttributes: the attribute constructor names no TypeDef in its image");
+            return 0;
+        }
+        const uint8_t *cb = NULL;
+        size_t cbn = 0;
+        if (!wet_netmeta_method_sig_blob(vm->buf, vm->len, cas[i2].ctor_tok, &cb, &cbn) || cbn < 2) {
+            if (sw) img_switch(vm, save_cur);
+            fail(vm, "GetCustomAttributes: the attribute constructor has no readable signature");
+            return 0;
+        }
+        const uint8_t *vb = NULL;
+        size_t vbn = 0;
+        if (!wet_netmeta_blob(vm->buf, vm->len, cas[i2].value_idx, &vb, &vbn) || vbn < 2) {
+            if (sw) img_switch(vm, save_cur);
+            fail(vm, "GetCustomAttributes: the attribute's value blob does not read");
+            return 0;
+        }
+        if (vb[0] != 0x01 || vb[1] != 0x00) {
+            if (sw) img_switch(vm, save_cur);
+            fail(vm, "GetCustomAttributes: the attribute's value blob has no 0x0001 prolog");
+            return 0;
+        }
+        size_t vo = 2;
+        int npar = (int)cb[1];
+        wet_netmeta_field fs[128];
+        int nf2 = wet_netmeta_fields(vm->buf, vm->len, &trt->types[decl - 1], fs, 128);
+        wobj *inst = obj_new(vm, rt, WOBJ_OBJ, decl, nf2 > 0 ? nf2 : 1, 0);
+        if (!inst) { if (sw) img_switch(vm, save_cur); fail(vm, "out of memory"); return 0; }
+        inst->img = (uint8_t)cc.img;
+        wet_ilv cargs[16];
+        memset(cargs, 0, sizeof cargs);
+        cargs[0] = ref_of(inst);
+        size_t po = 2;
+        int bad = 0;
+        for (int k2 = 0; k2 < npar && k2 < 15; k2++) {
+            if (po >= cbn) { bad = 1; break; }
+            uint8_t ek2 = cb[po++];
+            if (!ca_arg(vm, rt, vb, vbn, &vo, ek2, &cargs[k2 + 1])) { bad = 1; break; }
+        }
+        if (bad) {
+            if (sw) img_switch(vm, save_cur);
+            fail(vm, "GetCustomAttributes: this attribute's arguments use a type the CA decoder does "
+                     "not read, so no instance is invented for it");
+            return 0;
+        }
+        if (vo + 2 <= vbn) {
+            uint32_t named = (uint32_t)vb[vo] | ((uint32_t)vb[vo + 1] << 8);
+            if (named) {
+                if (sw) img_switch(vm, save_cur);
+                snprintf(g_msg, sizeof g_msg,
+                         "GetCustomAttributes: attribute row %u has %u named argument(s); decoding "
+                         "them is not built, and an attribute with a silently missing argument "
+                         "would print a wrong value", cas[i2].row, named);
+                fail(vm, g_msg);
+                return 0;
+            }
+        }
+        wet_ilv res;
+        memset(&res, 0, sizeof res);
+        if (!run_in_image(vm, cc.img, cc.row, cargs, npar + 1, &res)) {
+            if (sw) img_switch(vm, save_cur);
+            return 0;
+        }
+        arr->v[made++] = ref_of(inst);
+    }
+    if (sw) img_switch(vm, save_cur);
+    arr->n = made;
+    *out = ref_of(arr);
+    return 1;
+}
+
+static int i_field_getattrs(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    if (n < 1) { fail(vm, "FieldInfo.GetCustomAttributes with no receiver"); return 0; }
+    wobj *b = obj_of(&a[0]);
+    if (!b || b->kind != WOBJ_BOX || b->ek != 0xFB || !b->type_row) {
+        fail(vm, "FieldInfo.GetCustomAttributes on a receiver this runtime did not produce as a "
+                 "field handle");
+        return 0;
+    }
+    return attrs_build(vm, rt, 1u, b->type_row, (int)b->img, out);
+}
+
+static int i_type_getattrs(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    if (n < 1) { fail(vm, "GetCustomAttributes with no receiver"); return 0; }
+    wobj *tt = type_token(a[0], 0xFF);
+    if (!tt || !tt->type_row) { fail(vm, "GetCustomAttributes on a token that names no type row"); return 0; }
+    return attrs_build(vm, rt, 3u, tt->type_row, (int)tt->img, out);
+}
+
 static int do_call(wet_ilvm *vm, frame *f, uint32_t token, wet_ilv *out) {
     wet_rt *rt = rt_get(vm);
     if (!rt) { fail(vm, "cannot build the field/type table for this assembly"); return 0; }
@@ -18030,6 +18214,23 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                  * The intrinsic still answers for everything else, and the test is "does this type
                  * DECLARE its own method with a body": a BOX (a boxed int's ToString really is
                  * native -- Number.FormatInt32) and a type with no override both keep it. */
+                /* A MEMBER HANDLE answers its own protocol before dispatch is tried. A FieldInfo
+                 * handle carries a FieldDef row, which is NOT a TypeDef row, so walking "the runtime
+                 * type chain" from it names the DECLARING TYPE and truthfully reports that GTest`1
+                 * declares no GetCustomAttributes -- a true sentence about the wrong type. */
+                if (o && o->kind == WOBJ_BOX && o->ek == 0xFB &&
+                    !strcmp(c.name, "GetCustomAttributes")) {
+                    wet_ilv aargv[17];
+                    int an = 0;
+                    for (int i5 = 0; i5 < np + 1 && i5 < 17; i5++) aargv[an++] = f.st[f.sp - np - 1 + i5];
+                    wet_ilv rv5;
+                    memset(&rv5, 0, sizeof rv5);
+                    int ir5 = i_field_getattrs(vm, rt, aargv, an, &rv5);
+                    if (ir5 != 1) { ok = 0; break; }
+                    f.sp -= np + 1;
+                    if (strcmp(c.sig.ret, "void")) f.st[f.sp++] = rv5;
+                    break;
+                }
                 uint32_t ownrow = 0;
                 if (c.intrin >= 2 && !strcmp(g_intrin[c.intrin - 2].type, "System.Object") &&
                     o && o->type_row &&

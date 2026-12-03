@@ -1309,6 +1309,49 @@ int wet_netmeta_field_constant(const uint8_t *buf, size_t len, uint32_t field_ro
 /* Does a TypeDef carry an attribute whose type has this full name? Only a MEMBERREF ctor can be
  * resolved by name here (a MethodDef ctor belongs to a type that would have to be looked up in
  * reverse); `[Flags]` comes from mscorlib and is always a MemberRef. */
+/* Every CustomAttribute row whose parent is (tag, row), in row order.
+ * `wet_netmeta_type_has_attr` answers a yes/no question about one attribute NAME -- all `[Flags]`
+ * handling ever needed. Reflection needs INSTANCES: the constructor as a TOKEN, so the caller can
+ * resolve it in the right image, and the value blob, which is where the arguments live.
+ * HasCustomAttribute tags: 0 MethodDef, 1 Field, 3 TypeDef, 4 Param.
+ */
+int wet_netmeta_customattrs_of(const uint8_t *buf, size_t len, uint32_t parent_tag,
+                               uint32_t parent_row, wet_netmeta_ca *out, int max) {
+    const netimg *img = net_load(buf, len, NULL);
+    if (!img || !parent_row || max < 0) return 0;
+    const deftables *d = &img->d;
+    if (!d->nrows[T_CUSTOMATTRIBUTE] || !d->rowsize[T_CUSTOMATTRIBUTE]) return 0;
+    size_t rs = d->rowsize[T_CUSTOMATTRIBUTE];
+    size_t pw = hca_wid(d);
+    size_t tw = codedsz(d, &CODED_CUSTOMATTRIBUTETYPE);
+    int bw = d->wide_blob ? 4 : 2;
+    int k = 0;
+    for (uint32_t row = 1; row <= d->nrows[T_CUSTOMATTRIBUTE]; row++) {
+        size_t o = d->off[T_CUSTOMATTRIBUTE] + (size_t)(row - 1) * rs;
+        int ok = 1;
+        uint32_t parent = rd_idx(img->tbl, img->tblsz, o, pw == 4, &ok);
+        uint32_t ctor   = rd_idx(img->tbl, img->tblsz, o + pw, tw == 4, &ok);
+        uint32_t bidx   = rd_idx(img->tbl, img->tblsz, o + pw + tw, bw == 4, &ok);
+        if (!ok) return k;
+        if ((parent & 0x1Fu) != (parent_tag & 0x1Fu) || (parent >> 5) != parent_row) continue;
+        uint32_t tag = ctor & 0x7u, cr = ctor >> 3;      /* 2 MethodDef, 3 MemberRef */
+        if (!cr || (tag != 2u && tag != 3u)) continue;
+        if (k >= max) break;
+        if (out) {
+            out[k].row = row;
+            out[k].ctor_tok = (tag == 2u ? 0x06000000u : 0x0A000000u) | cr;
+            out[k].value_idx = bidx;
+        }
+        k++;
+    }
+    return k;
+}
+
+int wet_netmeta_customattrs(const uint8_t *buf, size_t len, uint32_t typedef_row,
+                            wet_netmeta_ca *out, int max) {
+    return wet_netmeta_customattrs_of(buf, len, 3u, typedef_row, out, max);
+}
+
 int wet_netmeta_type_has_attr(const uint8_t *buf, size_t len, uint32_t typedef_row,
                               const char *attr_name) {
     const netimg *img = NULL;
