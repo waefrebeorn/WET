@@ -3981,3 +3981,52 @@ shipped, and the tree stands at `aba747a` with the attribute cluster (`48db0f4`.
 intact. The next attempt must answer element identity, not just find the binding: `int[] as
 IEnumerable<int>` is TRUE, `object[] as ICollection<CSharpArgumentInfo>` is FALSE, and a "fits"
 answer that cannot distinguish those two is precisely what produced the 10.
+
+### Array casts, second attempt: the reference algorithm, and where it still breaks
+
+The research this time went to the implementation, not the docs, and found the whole rule in one
+function:
+
+```c++
+// methodtable.cpp
+BOOL MethodTable::ArraySupportsBizarreInterface(MethodTable * pInterfaceMT, ...) {
+    if (this->IsMultiDimArray() || !IsImplicitInterfaceOfSZArray(pInterfaceMT)) return FALSE;
+    return TypeDesc::CanCastParam(this->GetArrayElementTypeHandle(), pInterfaceMT->GetInstantiation()[0], pVisited);
+}
+BOOL MethodTable::ArrayIsInstanceOf(MethodTable* pTargetMT, ...) {
+    // rank must match exactly, then the same element comparison
+}
+```
+
+and `TypeDesc::CanCastParam` (typedesc.cpp) is: references by `CanCastTo`, whose identity test in
+`MethodTable::CanCastTo` is **`GetTypeDefRid() == rid && GetModule() == module`** -- row and image,
+never the spelling of a token and never a name; primitives by
+`GetNormalizedIntegralArrayElementType` equality (signedness erased, Boolean/Char/Single/Double
+apart); enums through their underlying type. `IsImplicitInterfaceOfSZArray` is the five generic
+interfaces of `ArrayIsSZArrayOfGenericIList`, unchanged from the earlier finding.
+
+An `elem_compatible` implementing exactly that was written (identity by resolved `(row, image)`,
+normalized primitives, enum-underlying, reference covariance through `type_implements`) and wired
+into the generic-interface branch. It produced, in order:
+
+1. gtest-linq-05 `REFUSED` -> `DIFFER` (`[main returned 10]`): a refusal converted to a wrong
+   value. Not shippable.
+2. With the module narrowed to **answer YES only** (never a new NO -- the old kind comparison keeps
+   the final say), the suite stayed 78/0/0 but the corpus programs fell back to their original
+   refusals: the answers that mattered were the ones the narrowing suppressed.
+3. A version that let the module deny casts turned `strings2.cs` (suite, previously same) into a
+   refusal further along -- a new NO is a behaviour change this runtime has not paid for.
+
+So all three shapes were measured and all three reverted; the tree is at `665cfb1` with the suite at
+79/78/0/0/1. What is now known precisely, and was not before:
+
+- the cast question is ONE call, `CanCastParam(element, interfaceArg)`;
+- element identity is `(TypeDefRid, Module)` -- resolving a TypeRef to its TypeDef first;
+- the array must carry its element token AND image, and today `etok` is 0 for arrays that were not
+  made by `newarr` (dtest-007/test-async-16 refuse exactly there, `etok=0x00000000`);
+- the SZARRAY branch's target element `0x01000008` resolved in image 0 to `System.String` while the
+  binding lived in image 1 -- the same image trap twice in one hour.
+
+The next slice is therefore not another cast rule: it is **stamping `etok`/`eimg` on every array
+the runtime creates**, so the identity question has an answer to work with, then re-running this
+module unchanged.
