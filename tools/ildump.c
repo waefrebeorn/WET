@@ -76,6 +76,15 @@ static int row_mode(const uint8_t *buf, size_t n, const char *what, uint32_t row
         cname[0] = 0;
         if (cls) wet_netmeta_token_name(buf, n, cls, cname, sizeof cname);
         printf("MemberRef row=%u parent=0x%08X '%s' name='%s' sig=0x%X\n", row, cls, cname, nm, sig);
+        /* The signature bytes decide `np`, and np decides which stack slot is the receiver:
+         * printing them keeps that from being guessed at. */
+        const uint8_t *sb = NULL;
+        size_t sl = 0;
+        if (wet_netmeta_blob(buf, n, sig, &sb, &sl) && sb) {
+            printf("  sig bytes:");
+            for (size_t z = 0; z < sl && z < 16; z++) printf(" %02X", sb[z]);
+            printf("\n");
+        }
         return 0;
     }
 
