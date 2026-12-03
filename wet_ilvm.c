@@ -1864,6 +1864,35 @@ static int i_str_replace(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *o
 /* String.Split(char[]): the CLR's default keeps empty entries, which is what a program that
  * writes "a,b,," and counts the parts expects. Returns a new string[] -- the array part of the
  * object model, not a framework type, so it needs no layout from another image. */
+/* ---- an array says what it holds ---------------------------------------------------------
+ *
+ * `ArraySupportsBizarreInterface` hands the cast question to
+ * `TypeDesc::CanCastParam(GetArrayElementTypeHandle(), interfaceArg)`, and that argument's identity
+ * is (TypeDefRid, Module) -- the element's definition, not a kind. An array with `etok == 0` can
+ * therefore answer nothing at all, which is exactly how dtest-007 and test-async-16 refused:
+ * `etok=0x00000000 ek=0x04`. Every array this runtime builds from a typed source records that
+ * source's element type here. The element types are not guesses -- each is fixed by the .NET
+ * signature of the member that returns the array (GetMethods(): MethodInfo[],
+ * GetGenericArguments(): Type[], String.Split(): string[], ...).
+ */
+static void arr_elem_marker(wobj *a, uint8_t et) {
+    if (!a) return;
+    a->etok = (int32_t)(0xFF000000u | (uint32_t)et);
+    a->eimg = 0;
+}
+
+static void arr_elem_type(wet_ilvm *vm, wobj *a, const char *ns, const char *nm) {
+    if (!a) return;
+    uint32_t row = 0;
+    int img = (int)vm->cur;
+    char why[64];
+    why[0] = 0;
+    if (type_row_of_name(vm, ns, nm, &row, &img, why, sizeof why) && row) {
+        a->etok = (int32_t)(0x02000000u | row);
+        a->eimg = (uint8_t)img;
+    }
+}
+
 static int i_str_split(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     if (n < 2 || !is_str(&a[0])) { fail(vm, "NullReferenceException (String.Split on a null string)"); return 0; }
     const wobj *s = obj_of(&a[0]);
@@ -1878,6 +1907,7 @@ static int i_str_split(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out
         for (int32_t k = 0; k < seps->n; k++)
             if (s->v[i].i == seps->v[k].i) { parts++; break; }
     wobj *arr = obj_new(vm, rt, WOBJ_ARR, 0, parts, ILV_REF);
+    arr_elem_marker(arr, 0x0E);                            /* string[] */
     if (!arr) { fail(vm, "out of memory"); return 0; }
     int32_t start = 0, p = 0;
     for (int32_t i = 0; i <= s->n; i++) {
@@ -2877,6 +2907,7 @@ static int i_type_getmethods(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_il
     int k = 0, at0 = 0;
     if (!gm_collect(vm, rt, NULL, timg, trow, want, bf, 0, &k, &at0)) return 0;
     wobj *arr = obj_new(vm, rt, WOBJ_ARR, 0, k, ILV_REF);
+    arr_elem_type(vm, arr, "System.Reflection", "MethodInfo");  /* GetMethods(): MethodInfo[] */
     if (!arr) { fail(vm, "out of memory"); return 0; }
     int k2 = 0, at = 0;
     if (!gm_collect(vm, rt, arr, timg, trow, want, bf, 0, &k2, &at)) return 0;
@@ -2933,6 +2964,7 @@ static int i_type_getfields(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv
      * be as wrong the other way: it says "string", and the string fallback then claims every member
      * call on an element. */
     wobj *arr = obj_new(vm, rt, WOBJ_ARR, 0, k, 0x1C);
+    arr_elem_type(vm, arr, "System.Reflection", "FieldInfo");  /* GetFields(): FieldInfo[] */
     if (!arr) { if (sw) img_switch(vm, save_cur); fail(vm, "out of memory"); return 0; }
     int at = 0;
     for (int i2 = 0; i2 < nf; i2++) {
@@ -3070,6 +3102,7 @@ static int i_method_getparameters(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, w
     }
     if (sw) img_switch(vm, save);
     wobj *arr = obj_new(vm, rt, WOBJ_ARR, 0, (uint8_t)(cnt ? cnt : 1), ILV_REF);
+    arr_elem_type(vm, arr, "System.Reflection", "ParameterInfo"); /* GetParameters(): ParameterInfo[] */
     if (!arr) { fail(vm, "out of memory"); return 0; }
     arr->n = (uint32_t)cnt;
     for (int i = 0; i < cnt; i++) {
@@ -3425,6 +3458,7 @@ static int i_type_getgenericargs(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, we
     }
     int na = (int)tt->n / 2;
     wobj *arr = obj_new(vm, rt, WOBJ_ARR, 0, (uint8_t)(na ? na : 1), ILV_REF);
+    arr_elem_type(vm, arr, "System", "Type");                  /* GetGenericArguments(): Type[] */
     if (!arr) { fail(vm, "out of memory"); return 0; }
     arr->n = (uint32_t)na;
     for (int i = 0; i < na; i++) {
@@ -10813,6 +10847,7 @@ static int i_type_getenumnames(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_
     type_marker_done(vm, save, sw);
     if (!got) { fail(vm, "Type.GetEnumNames on a type that is not an enum"); return 0; }
     wobj *arr = obj_new(vm, rt, WOBJ_ARR, 0, nl ? nl : 1, ILV_REF);
+    arr_elem_marker(arr, 0x0E);                            /* GetEnumNames(): string[] */
     if (!arr) { fail(vm, "out of memory"); return 0; }
     arr->rank = 1;
     arr->esz = (int32_t)sizeof(void *);
