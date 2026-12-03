@@ -4030,3 +4030,43 @@ So all three shapes were measured and all three reverted; the tree is at `665cfb
 The next slice is therefore not another cast rule: it is **stamping `etok`/`eimg` on every array
 the runtime creates**, so the identity question has an answer to work with, then re-running this
 module unchanged.
+
+### The array enumerator: the reference's own answers (oracle committed)
+
+The wall behind the cast cluster is `IEnumerable<T>.GetEnumerator` on an array, which CoreCLR
+routes to `SZArrayHelper` (`GetActualImplementationForArrayGenericIListOrIReadOnlyListMethod`,
+array.cpp). Rather than infer its behaviour, it was asked of the reference CLR --
+`tools/probe-array-enumerator.cs`, compiled and run against
+`C:/Windows/Microsoft.NET/Framework64/v4.0.30319/csc.exe`:
+
+```
+type = System.SZArrayHelper+SZGenericArrayEnumerator`1[[System.Int32, mscorlib, ...]]
+Current before MoveNext      = throws InvalidOperationException
+MoveNext #1                  = True          Current after #1 = 10
+MoveNext #2                  = True          Current after #2 = 20
+MoveNext #3                  = True          Current after #3 = 30
+Current after end            = throws InvalidOperationException
+MoveNext after end           = False
+Reset                        = ok
+Current after Reset          = throws InvalidOperationException
+MoveNext after Reset         = True
+nongeneric type = System.Array+SZArrayEnumerator   (same Current rules)
+empty array MoveNext         = False
+```
+
+So the contract this runtime has to reproduce, exactly:
+
+1. the enumerator starts at index -1 and **`Current` throws `InvalidOperationException`** there --
+   it is not null, not default(T);
+2. `MoveNext` advances and answers false at `index == length`; the element at the LAST index is
+   still current (the throw comes only once past it);
+3. `Reset` is supported on this framework version and returns to before-start, where `Current`
+   throws again (Core throws `NotSupportedException` here instead -- the reference being matched is
+   `.NET Framework 4.0`, so Reset works);
+4. an empty array answers false on the first `MoveNext` and never yields;
+5. the non-generic `IEnumerable.GetEnumerator` produces a *different* type
+   (`System.Array+SZArrayEnumerator`) with the same `Current` rules, so the name is observable
+   through `GetType()` and must not be shared with the generic one.
+
+Every one of those five points is a place where an implementation can look right and print a
+different program, so the probe stays in `tools/` beside `probe-array-casts.cs`.
