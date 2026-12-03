@@ -3712,3 +3712,30 @@ NO where the value needs YES. That is the one question left before this lands: w
 `dict.cs` reaches the array branch with `ano4` set. It is not `Iterator`1` and it is not the LINQ
 source, so the class rule is too wide -- it needs to be restricted to a class the receiver type
 chain can be shown to miss, not to any class target.
+
+### The cast that paid for the regression, named: `T[]` with an unbound element is answered NO
+
+One trace line identified it:
+
+```
+[ano] token=0x1B000218 method=28440 img=1 pc=88 kind=2 row=0 arrimg=1 emb=1 ana=0
+```
+
+- `method=28440` in mscorlib is `KeyCollection::System.Collections.ICollection.CopyTo` (flags 0x1E1).
+- `token=0x1B000218` is TypeSpec row 536: `1D 13 00` = **SZARRAY of VAR 0**, i.e. `TKey[]`.
+- `kind=2` — the receiver **is** an array, and `row=0` — its element type is not known.
+
+So `dict.cs` asks `keys is TKey[]` from inside `KeyCollection.CopyTo`, the receiver *is* a `TKey[]`, and the
+branch answered `ano4` (definite NO). The class rule did not do that: the blob is `1D`, not `15`. The
+**element comparison** did, because its element is a type VARIABLE and the code treats "cannot compare the
+element" as "no".
+
+That is the same defect as `array_fits_iface` collapsing unknown into no, in the one place still doing it.
+It also means the two changes belong together and neither is correct alone:
+
+1. a computed NO must be **used** (`isinst` -> null, `castclass` -> `InvalidCastException`), or the answer is
+   thrown away -- measured: closes `gtest-linq-03`, runs `gtest-linq-02`;
+2. a NO must not be **computed** when the element type is a VAR/MVAR -- measured: `TKey[] is TKey[]` must not
+   be answered no, and `dict.cs` pays for it in control characters.
+
+Both are reverted and the tree is clean; they land together or not at all.
