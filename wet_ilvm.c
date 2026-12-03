@@ -20494,6 +20494,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                  * following `constrained.` call found a null where it expected a struct. */
                 uint32_t t = 0;
                 int timg2 = (int)vm->cur;
+                int cellset = 0;      /* set when a branch has already written the destination */
                 int got2 = type_row_any(vm, in.token, &t, &timg2);
                 if (!got2 && (in.token >> 24) == 0x1B) {
                     /* A TYPESPEC destination: `initobj IEnumerator<!1>` clears a generic field
@@ -20526,7 +20527,17 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                                     if ((tk5 >> 24) == 0x01 || (tk5 >> 24) == 0x02) {
                                         t = tk5; timg2 = (int)vm->cur; got2 = 1;
                                     } else if ((tk5 >> 24) == 0xFF) {
-                                        *cell = (wet_ilv){ILV_I4, 0, 0};
+                                        /* The binding is a PRIMITIVE marker (0xFF | element type).
+                                         * Zero of the BOUND type, and mark the destination answered:
+                                         * this used to write the zero and leave `got2` false, so the
+                                         * tail of initobj overwrote the cell with a NULL reference --
+                                         * `default(T)` for T = int printed an empty line where the
+                                         * framework prints 0 (gtest-124, gtest-462). */
+                                        uint8_t ek5 = (uint8_t)(tk5 & 0xFFu);
+                                        if (ek5 == 0x0A) *cell = (wet_ilv){ILV_I8, 0, 0};
+                                        else if (ek5 == 0x0C || ek5 == 0x0D) *cell = (wet_ilv){ILV_R8, 0, 0};
+                                        else *cell = (wet_ilv){ILV_I4, 0, 0};
+                                        cellset = 1;
                                         break;
                                     }
                                 }
@@ -20534,6 +20545,9 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                         }
                     }
                 }
+                if (getenv("WET_TRACE"))
+                    fprintf(stderr, "[initobj] token=0x%08X got=%d trow=%u cellkind=%d "
+                            "ntarg=%d\n", (unsigned)in.token, got2, t, (int)cell->kind, vm->ntarg);
                 if (!got2 && ((in.token >> 24) == 0x13 || (in.token >> 24) == 0x1E)) {
                     /* `initobj !T` -- `default(T)` inside a generic type. The token names the
                      * VARIABLE, and only the binding says whether the default is null or a zeroed
@@ -20564,7 +20578,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                 /* A NULL REFERENCE, not an I4 0: the comment already said so, and an I4 zero in a
                  * reference slot is what made `t[i] = default(T)` over `T[]` read as non-null once a
                  * value stored into a reference array is boxed. */
-                *cell = (wet_ilv){ILV_REF, 0, 0};
+                if (!cellset) *cell = (wet_ilv){ILV_REF, 0, 0};
                 break;
             }
             case 0x1C: {                                                      /* sizeof   */
