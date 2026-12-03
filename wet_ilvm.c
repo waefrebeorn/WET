@@ -19030,7 +19030,12 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                             break;
                         }
                         if (!as_i(&st->v[0])) {          /* hasValue == false: a null reference */
-                            f.st[f.sp].kind = ILV_I4;
+                            /* A NULL REFERENCE, not an I4 0. The comment said "null reference" and
+                             * the code pushed a zero-valued int, which only looked right while a
+                             * reference slot could hold a raw value: `object n = (int?)null` then
+                             * printed `0` where the CLR prints nothing, and once a value written
+                             * into a reference array is boxed the wrong shape became visible. */
+                            f.st[f.sp].kind = ILV_REF;
                             f.st[f.sp].i = 0;
                             f.st[f.sp].d = 0;
                             f.sp++;
@@ -19409,6 +19414,22 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                 if (arr->ek == ILV_R8) { v.kind = ILV_R8; v.d = as_d(&v); v.i = 0; }
                 else if (arr->ek == ILV_I8) { v.kind = ILV_I8; v.i = as_i(&v); v.d = 0; }
                 else if (arr->ek == ILV_I4) { v.kind = ILV_I4; v.i = i4(as_i(&v)); v.d = 0; }
+                else if (arr->ek == ILV_REF && v.kind != ILV_REF) {
+                    /* Storing a VALUE into a reference-slotted array BOXES it, exactly as the
+                     * reference's Array.SetValue does: `object[] a = new object[3]; a[0] = 5;` holds
+                     * a boxed Int32 and reading it back as an int unboxes. Stored raw, the slot was
+                     * an I4 that every reader treated as a reference -- dict.cs printed its keys as
+                     * `\u0003,\u0005,\t`. */
+                    uint8_t pt = (v.kind == ILV_I4) ? 0x08 : (v.kind == ILV_I8) ? 0x0A
+                               : (v.kind == ILV_R8) ? 0x0D : 0;
+                    if (pt) {
+                        wobj *bx = obj_new(vm, rt, WOBJ_BOX, 0, 1, (uint8_t)v.kind);
+                        if (!bx) { fail(vm, "out of memory"); ok = 0; break; }
+                        bx->v[0] = v;
+                        bx->pri = (uint8_t)pri_of_elem(pt);
+                        v = ref_of(bx);
+                    }
+                }
                 /* NOTHING IS NORMALISED HERE. `newarr !T` cannot name the element's kind (the
                  * token is a TypeSpec), so such an array is marked ILV_REF and stores whatever it
                  * is given -- which is exactly right: `Queue<int>`'s backing array holds ILV_I4
@@ -19821,7 +19842,10 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                         break;
                     }
                 }
-                *cell = (wet_ilv){ILV_I4, 0, 0};          /* the default of a reference is null */
+                /* A NULL REFERENCE, not an I4 0: the comment already said so, and an I4 zero in a
+                 * reference slot is what made `t[i] = default(T)` over `T[]` read as non-null once a
+                 * value stored into a reference array is boxed. */
+                *cell = (wet_ilv){ILV_REF, 0, 0};
                 break;
             }
             case 0x1C: {                                                      /* sizeof   */
