@@ -3607,3 +3607,21 @@ means the TypeSpec branch that sets `et4` never ran, so the generic-instantiatio
 skipped before it can ask -- most likely `cl4` (the interface token) is empty and the whole
 `if (cl4 && type_name_of_token (...))` block is dead. The next attempt traces `cl4` there instead of
 editing the comparison. Both edits reverted; nothing unverified shipped.
+
+### The class target behind the array cast, and why the class rule did not fire
+
+The rule after `7099eae`: a **class** target settles an array cast without comparing element kinds,
+because an array is an instance of interfaces plus `System.Array`/`System.Object` and nothing else.
+`type_kind_across_images()` read `TypeAttributes.Interface` (0x20) from whichever image defines the
+row and answered `-1` on disagreement; the call site turned a definite class into a definite no.
+
+It did not fire on `gtest-linq-02`, whose target is `System.Linq.Enumerable+Iterator`1` -- a nested
+private class in **System.Core**. The blob is `15 12 80A9 01 1E 00`, so the class is the coded
+value 169: **tag 1 (TypeRef), row 42** -- a reference that must be resolved through `AssemblyRef`
+before any flags exist. The earlier `IEnumerable`1` case resolved the same way to mscorlib row
+`0x4D3`; the System.Core row did not resolve in this build, so the rule never saw a class and the
+refusal stood.
+
+Reverted rather than shipped: an edit whose effect cannot be shown is not a fix. The next step is
+precise -- trace what `type_kind_across_images` returns for the System.Core token, and whether the
+ambiguity guard fires, before putting any rule on top of it.
