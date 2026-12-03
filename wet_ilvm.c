@@ -9282,20 +9282,18 @@ static int dl_is_list(const wobj *o) {
  * (ReuseSlot: MethodAttributes.NewSlot 0x0100 clear). A `new` method with the same name is a
  * different slot and is skipped, which is the one case where name+signature alone would lie.
  * Only VIRTUAL methods are looked up: `ldftn` already named the exact method. */
-static uint32_t delegate_virtual_row(wet_ilvm *vm, int dimg, uint32_t row, wobj *target,
-                                     int *out_img) {
+static uint32_t virt_row_for_type(wet_ilvm *vm, int dimg, uint32_t row, uint32_t trow,
+                                  int timg, int *out_img) {
     const uint8_t *b = (dimg == vm->cur) ? vm->buf : (dimg >= 0 && dimg < vm->nimg) ? vm->img[dimg].buf : NULL;
     size_t l = (dimg == vm->cur) ? vm->len : (dimg >= 0 && dimg < vm->nimg) ? vm->img[dimg].len : 0;
     if (!b) return row;
     wet_netmeta_method m;
     if (!wet_netmeta_method_at(b, l, row, &m)) return row;
     if (!(m.flags & 0x0040u)) return row;                 /* not virtual: the row IS the method */
-    if (!target || !target->type_row) return row;         /* a static method has no receiver */
+    if (!trow) return row;                                /* a static method has no receiver */
     const uint8_t *sb = NULL;
     size_t sl = 0;
     if (!wet_netmeta_blob(b, l, m.sig_idx, &sb, &sl)) return row;
-    uint32_t trow = target->type_row;
-    int timg = (int)target->img;
     for (int depth = 0; depth < 16 && trow; depth++) {
         const uint8_t *tb = (timg == vm->cur) ? vm->buf : (timg >= 0 && timg < vm->nimg) ? vm->img[timg].buf : NULL;
         size_t tl = (timg == vm->cur) ? vm->len : (timg >= 0 && timg < vm->nimg) ? vm->img[timg].len : 0;
@@ -9319,6 +9317,14 @@ static uint32_t delegate_virtual_row(wet_ilvm *vm, int dimg, uint32_t row, wobj 
         trow = ext & 0x00FFFFFFu;
     }
     return row;
+}
+
+/* The same question for a receiver known only by its type row (an interface call resolved by
+ * mapping does not carry the object into the resolver). */
+static uint32_t delegate_virtual_row(wet_ilvm *vm, int dimg, uint32_t row, wobj *target,
+                                     int *out_img) {
+    if (!target || !target->type_row) return row;
+    return virt_row_for_type(vm, dimg, row, target->type_row, (int)target->img, out_img);
 }
 
 static int type_is_delegate(wet_ilvm *vm, uint32_t row, int img) {
@@ -14771,8 +14777,16 @@ static int dispatch_method(wet_ilvm *vm, wet_rt *rt, const call_t *c, uint32_t r
                                         "[impl] %s: type %u lists '%s' -> %s row %u\n",
                                         pass == 2 ? "implicit" : "explicit", (unsigned)t, wn,
                                         ms[k].name, ms[k].row);
-                            *row = ms[k].row;
-                            *img = vm->cur;
+                            /* A mapping answers with the method the LISTING type declared, and
+                             * that method can be virtual: `FailingTest : GenericFileNode` does not
+                             * re-list FileNode, so Node::GetStat maps to GenericNode's virtual
+                             * body -- but the CLR calls it VIRTUALLY and lands in FailingTest's
+                             * override (test-372 prints "FailingTest -- Passed" for exactly this
+                             * reason). Resolve the override for the receiver's type before
+                             * returning; a non-virtual body comes back unchanged. */
+                            int vimg = (int)vm->cur;
+                            *row = virt_row_for_type(vm, (int)vm->cur, ms[k].row, rtype, vimg, &vimg);
+                            *img = vimg;
                             vm->error = NULL;
                             return 1;
                         }
