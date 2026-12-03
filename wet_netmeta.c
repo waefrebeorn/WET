@@ -840,6 +840,28 @@ int wet_netmeta_field_rva(const uint8_t *buf, size_t len, uint32_t field_row, ui
     return 0;
 }
 
+/* The Signature blob of one FieldDef row. A field's type is not in its name and not in its
+ * constant: it is in this blob, which is where `modreq`/`modopt` live too -- the only place a
+ * FieldInfo can learn that it carries a modifier at all.
+ * Field row: Flags (2 bytes), Name (string index), Signature (blob index).
+ */
+int wet_netmeta_field_sig_blob(const uint8_t *buf, size_t len, uint32_t field_row,
+                               const uint8_t **out, size_t *outn) {
+    const netimg *img = net_load(buf, len, NULL);
+    if (!img || !field_row || !out || !outn) return 0;
+    const deftables *d = &img->d;
+    if (!d->nrows[T_FIELD] || !d->rowsize[T_FIELD]) return 0;
+    if (field_row > d->nrows[T_FIELD]) return 0;
+    size_t rs = d->rowsize[T_FIELD];
+    size_t o = d->off[T_FIELD] + (size_t)(field_row - 1) * rs;
+    size_t so = o + 2 + (d->wide_str ? 4u : 2u);
+    int bw = d->wide_blob ? 4 : 2;
+    int ok = 1;
+    uint32_t bi = rd_idx(img->tbl, img->tblsz, so, bw == 4, &ok);
+    if (!ok) return 0;
+    return wet_netmeta_blob(buf, len, bi, out, outn);
+}
+
 int wet_netmeta_rva_to_off(const uint8_t *buf, size_t len, uint32_t rva, size_t *out) {
     if (!buf || !out) return 0;
     uint32_t lfanew = 0, nsec = 0, optsz = 0, magic = 0;

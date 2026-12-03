@@ -3736,6 +3736,9 @@ static int i_type_op_eq(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *ou
             return 0;
         }
         eq = (x->type_row == y->type_row && x->img == y->img);
+        if (!eq && getenv("WET_TRACE"))
+            fprintf(stderr, "[typeeq] x row=%u img=%d  y row=%u img=%d\n",
+                    x->type_row, (int)x->img, y->type_row, (int)y->img);
     }
     out->kind = ILV_I4;
     out->i = eq;
@@ -16408,6 +16411,96 @@ static int i_field_getattrs(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv
     return attrs_build(vm, rt, 1u, b->type_row, (int)b->img, out);
 }
 
+static int cmod_read_uint(const uint8_t *b, size_t bn, size_t *at, uint32_t *out) {
+    if (*at >= bn) return 0;
+    uint8_t b0 = b[(*at)++];
+    if ((b0 & 0x80u) == 0) { *out = b0; return 1; }
+    if ((b0 & 0xC0u) == 0x80u) { if (*at >= bn) return 0; *out = ((uint32_t)(b0 & 0x3Fu) << 8) | b[(*at)++]; return 1; }
+    if ((b0 & 0xE0u) == 0xC0u) {
+        if (*at + 2 > bn) return 0;
+        *out = ((uint32_t)(b0 & 0x1Fu) << 16) | ((uint32_t)b[*at] << 8) | b[*at + 1];
+        *at += 2;
+        return 1;
+    }
+    return 0;
+}
+
+/* `fi.GetRequiredCustomModifiers()` / `GetOptionalCustomModifiers()`.
+ *
+ * A modifier is not a property of the field's NAME; it is `ELEMENT_TYPE_CMOD_REQD` (0x1F) or
+ * CMOD_OPT (0x20) followed by a TypeDefOrRef coded index, at the front of the field's signature
+ * blob. So the signature is read, not guessed: an empty answer is correct only when the blob holds
+ * no marker of that kind, and the program then gets the real Type[] rather than an empty one that
+ * happens to look right.
+ */
+static int i_field_getmods(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out, int want_opt) {
+    if (n < 1) { fail(vm, "GetModifiers with no receiver"); return 0; }
+    wobj *b = obj_of(&a[0]);
+    if (!b || b->kind != WOBJ_BOX || b->ek != 0xFB || !b->type_row) {
+        fail(vm, "GetModifiers on a receiver this runtime did not produce as a field handle");
+        return 0;
+    }
+    int timg = (int)b->img;
+    wet_rt *trt = rt_for(vm, timg);
+    if (!trt) { fail(vm, "GetModifiers: no image to read metadata from"); return 0; }
+    int save_cur = (int)vm->cur;
+    int sw = (timg != save_cur);
+    if (sw && !img_switch(vm, timg)) { fail(vm, "GetModifiers: cannot switch image"); return 0; }
+    const uint8_t *sb = NULL;
+    size_t sn = 0;
+    if (!wet_netmeta_field_sig_blob(vm->buf, vm->len, b->type_row, &sb, &sn) || sn < 2) {
+        if (sw) img_switch(vm, save_cur);
+        fail(vm, "GetModifiers: the field has no readable signature blob");
+        return 0;
+    }
+    size_t at = 1;                       /* past 0x06 FIELD */
+    uint32_t toks[16];
+    int nt = 0;
+    while (at < sn && (sb[at] == 0x1F || sb[at] == 0x20)) {
+        uint8_t kind = sb[at++];
+        uint32_t v;
+        if (!cmod_read_uint(sb, sn, &at, &v)) {
+            if (sw) img_switch(vm, save_cur);
+            fail(vm, "GetModifiers: a modifier's TypeDefOrRef index does not decode");
+            return 0;
+        }
+        uint32_t tag = v & 3u, row = v >> 2;
+        uint32_t tok = (tag == 0u ? 0x02000000u : tag == 1u ? 0x01000000u : 0x1B000000u) | row;
+        if ((kind == 0x1F) == (want_opt == 0) && nt < 16) toks[nt++] = tok;
+    }
+    wobj *arr = obj_new(vm, rt, WOBJ_ARR, 0, nt, 0x1C);
+    if (!arr) { if (sw) img_switch(vm, save_cur); fail(vm, "out of memory"); return 0; }
+    for (int i2 = 0; i2 < nt; i2++) {
+        uint32_t trow2 = toks[i2] & 0x00FFFFFFu;
+        int timg2 = timg;
+        if ((toks[i2] >> 24) == 0x01) {
+            /* A TypeRef is a NAME in this image and a ROW in another. Measured: the modifier token
+             * carried row 2 of image 0 while `typeof(IsVolatile)` is row 2235 of image 1, so raw
+             * rows never compare equal. Resolve through the reference or the answer is a row number
+             * for a table that is not the one being asked about. */
+            uint32_t rr2 = 0;
+            int ri2 = 0;
+            char why3[256];
+            why3[0] = 0;
+            if (!type_row_of_typeref(vm, trow2, &rr2, &ri2, why3, sizeof why3) || !rr2) {
+                if (sw) img_switch(vm, save_cur);
+                fail(vm, "GetModifiers: a modifier's TypeRef does not resolve to a type in any "
+                         "loaded image");
+                return 0;
+            }
+            trow2 = rr2;
+            timg2 = ri2;
+        }
+        wobj *tb = obj_new(vm, rt, WOBJ_BOX, trow2, 1, 0xFF);
+        if (!tb) { if (sw) img_switch(vm, save_cur); fail(vm, "out of memory"); return 0; }
+        tb->img = (uint8_t)timg2;
+        arr->v[i2] = ref_of(tb);
+    }
+    if (sw) img_switch(vm, save_cur);
+    *out = ref_of(arr);
+    return 1;
+}
+
 static int i_type_getattrs(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     if (n < 1) { fail(vm, "GetCustomAttributes with no receiver"); return 0; }
     wobj *tt = type_token(a[0], 0xFF);
@@ -18219,13 +18312,18 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                  * type chain" from it names the DECLARING TYPE and truthfully reports that GTest`1
                  * declares no GetCustomAttributes -- a true sentence about the wrong type. */
                 if (o && o->kind == WOBJ_BOX && o->ek == 0xFB &&
-                    !strcmp(c.name, "GetCustomAttributes")) {
+                    (!strcmp(c.name, "GetCustomAttributes") ||
+                     !strcmp(c.name, "GetRequiredCustomModifiers") ||
+                     !strcmp(c.name, "GetOptionalCustomModifiers"))) {
                     wet_ilv aargv[17];
                     int an = 0;
                     for (int i5 = 0; i5 < np + 1 && i5 < 17; i5++) aargv[an++] = f.st[f.sp - np - 1 + i5];
                     wet_ilv rv5;
                     memset(&rv5, 0, sizeof rv5);
-                    int ir5 = i_field_getattrs(vm, rt, aargv, an, &rv5);
+                    int ir5 = !strcmp(c.name, "GetCustomAttributes")
+                            ? i_field_getattrs(vm, rt, aargv, an, &rv5)
+                            : i_field_getmods(vm, rt, aargv, an, &rv5,
+                                              !strcmp(c.name, "GetOptionalCustomModifiers"));
                     if (ir5 != 1) { ok = 0; break; }
                     f.sp -= np + 1;
                     if (strcmp(c.sig.ret, "void")) f.st[f.sp++] = rv5;
