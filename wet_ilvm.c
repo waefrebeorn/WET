@@ -13131,22 +13131,57 @@ static size_t inst_arg_bytes(uint32_t tk, int im, uint8_t *out) {
     return 1 + put_cu8(out + 1, (tk & 0x00FFFFFFu) << 2);
 }
 
-static uint64_t inst_key_of(wet_ilvm *vm, wet_rt *rt, uint32_t decl, const char *fname) {
-    uint8_t body[64];
-    size_t n = 0;
-    body[n++] = 0x15;
-    body[n++] = 0x12;
-    n += put_cu8(body + n, decl << 2);
-    const int32_t nargs = vm->ngbind > 0 ? vm->gbind[vm->ngbind - 1].n : 0;
-    body[n++] = (uint8_t)nargs;
-    for (int i = 0; i < nargs && i < 4; i++)
-        n += inst_arg_bytes(vm->gbind[vm->ngbind - 1].t[i], vm->gbind[vm->ngbind - 1].img[i],
-                            body + n);
-    (void)rt;
+static uint64_t name_key(uint32_t decl, char args[][WET_SIG_NAME_MAX], int n) {
     uint64_t h = 1469598103934665603ull;
-    for (size_t k = 0; k < n; k++) { h ^= body[k]; h *= 1099511628211ull; }
-    for (size_t k = 0; fname && fname[k]; k++) { h ^= (uint8_t)fname[k]; h *= 1099511628211ull; }
+    char hdr[16];
+    int hn = snprintf(hdr, sizeof hdr, "%u|", (unsigned)decl);
+    if (hn < 0) hn = 0;
+    if (hn > (int)sizeof hdr) hn = (int)sizeof hdr;
+    for (int i = 0; i < hn; i++) { h ^= (uint8_t)hdr[i]; h *= 1099511628211ull; }
+    for (int a = 0; a < n && a < 4; a++) {
+        const char *s = args[a];
+        const char *dot = strrchr(s, '.');
+        if (dot && dot[1]) s = dot + 1;
+        for (const char *q = s; *q; q++) { h ^= (uint8_t)*q; h *= 1099511628211ull; }
+        h ^= '|'; h *= 1099511628211ull;
+    }
     return h ? h : 1;
+}
+
+static uint64_t type_key_of(wet_ilvm *vm, uint32_t decl) {
+    const uint32_t *at = NULL;
+    const int8_t *ai = NULL;
+    int n = 0, src = 0;
+    for (int i = vm->ntarg - 1; i >= 0; i--) {
+        if ((uint32_t)vm->targ[i].owner != decl) continue;
+        at = vm->targ[i].t; ai = vm->targ[i].img; n = vm->targ[i].n; src = 1;
+        break;
+    }
+    if (!n && vm->ngbind > 0) {
+        at = vm->gbind[vm->ngbind - 1].t; ai = vm->gbind[vm->ngbind - 1].img;
+        n = vm->gbind[vm->ngbind - 1].n; src = 2;
+    }
+    if (n <= 0) return 0;
+    char nm[4][WET_SIG_NAME_MAX];
+    memset(nm, 0, sizeof nm);
+    int got = 0;
+    for (int i = 0; i < n && i < 4; i++) {
+        if (!type_name_of_token(vm, at[i], nm[got], sizeof nm[got]))
+            snprintf(nm[got], sizeof nm[got], "tok%u_img%d", (unsigned)at[i],
+                     ai ? (int)ai[i] : (int)vm->cur);
+        got++;
+    }
+    uint64_t kk = name_key(decl, nm, got);
+    if (getenv("WET_TRACE"))
+        fprintf(stderr, "[key] decl=%u src=%s args=%s,%s key=%llu\n", (unsigned)decl,
+                src == 1 ? "targ" : "gbind", got ? nm[0] : "-", got > 1 ? nm[1] : "-",
+                (unsigned long long)kk);
+    return kk;
+}
+
+static uint64_t inst_key_of(wet_ilvm *vm, wet_rt *rt, uint32_t decl, const char *fname) {
+    (void)rt; (void)fname;
+    return type_key_of(vm, decl);
 }
 
 /* Is this TypeDef generic? The metadata writes the arity into the name (`Bar`1`), which is what a
@@ -13227,16 +13262,18 @@ static uint32_t field_row_of_token(wet_ilvm *vm, wet_rt *rt, uint32_t token, int
                              * same field under the same instantiation share a key; List<int>
                              * and List<string> do not. */
                             if (inst_key) {
-                                uint64_t h = 1469598103934665603ull;
-                                for (size_t k = 0; k < tn; k++) {
-                                    h ^= tb[k];
-                                    h *= 1099511628211ull;
-                                }
-                                for (size_t k = 0; k < sizeof nm && nm[k]; k++) {
-                                    h ^= (uint8_t)nm[k];
-                                    h *= 1099511628211ull;
-                                }
-                                *inst_key = h ? h : 1;
+                                /* This token is OPEN: a field of `Foo<T>` written inside Foo<T>
+                                 * is `Foo`1<!0>::n`, and `!0` is not a type until the binding
+                                 * says which. Prefer the binding -- the key the .cctor's run is
+                                 * keyed on -- and fall back to the token's own names. */
+                                char an[4][WET_SIG_NAME_MAX];
+                                memset(an, 0, sizeof an);   /* spec_split fills only argc of them */
+                                uint32_t orow2 = tyrow;
+                                int argc2 = 0;
+                                spec_split(vm, class_tok, NULL, 0, an, 4, &orow2, NULL);
+                                for (; argc2 < 4 && an[argc2][0]; argc2++) { }
+                                uint64_t tk2 = type_key_of(vm, orow2);
+                                *inst_key = tk2 ? tk2 : (argc2 ? name_key(orow2, an, argc2) : 0);
                             }
                             return fs[i].row;
                         }
@@ -13258,20 +13295,14 @@ static uint32_t field_row_of_token(wet_ilvm *vm, wet_rt *rt, uint32_t token, int
  * when a different one already does -- sharing would be silently wrong, and a second cell is
  * representation this model does not have yet. */
 static int claim_static_inst(wet_ilvm *vm, wet_rt *rt, uint32_t frow, uint64_t key) {
-    /* Refused ON PURPOSE, and the reason is now measured rather than assumed. Storage per
-     * instantiation is in place (statics_of_key), and it is NOT sufficient: the type's .cctor
-     * state is still one flag per TypeDef (`cinited`), so the second instantiation's static
-     * initialisers never run and `Foo<string>.s` reads empty where the CLR reads "init". Giving
-     * each instantiation its own cells while sharing one .cctor flag turns a refusal into a SILENT
-     * WRONG VALUE -- measured: `1|2 / a| / 0|0` against the CLR's `1|2 / a|init / 2|1`.
-     * The slice needs both halves: keyed storage (done, below) and keyed .cctor state. Until the
-     * second half lands, a second instantiation refuses instead of lying. */
+    /* Bookkeeping, not a refusal. It used to fail loudly because keyed storage without a keyed
+     * .cctor run leaves the second instantiation's initialisers unrun -- `a|` where the CLR reads
+     * `a|init`. The run is now triggered by the block's own absence (see static_slot_k), so a
+     * second instantiation simply gets its own block and its own run. */
     if (!frow || frow > rt->nfields || !rt->finst) return 1;
-    if (!rt->finst[frow]) { rt->finst[frow] = key ? key : 1; return 1; }
-    if (rt->finst[frow] == key || (key && rt->finst[frow] == 1)) return 1;
-    fail(vm, "a static field is used through two different generic instantiations; each needs "
-             "its own storage AND its own .cctor state, and this model has one of each per type");
-    return 0;
+    if (!rt->finst[frow]) rt->finst[frow] = key ? key : 1;
+    (void)vm;
+    return 1;
 }
 
 /* A method declared on a TypeDef in THIS image, by name and signature. This is what a generic
@@ -13420,6 +13451,13 @@ static wet_ilv *statics_of_key(wet_rt *rt, uint32_t t, uint64_t key) {
     rt->sblk[rt->nsblk].cells = cells;
     rt->nsblk++;
     return cells;
+}
+
+static wet_staticblk *sblk_for(wet_rt *rt, uint32_t t, uint64_t key) {
+    if (!key) return NULL;
+    for (int i = 0; i < rt->nsblk; i++)
+        if (rt->sblk[i].t == t && rt->sblk[i].key == key) return &rt->sblk[i];
+    return NULL;
 }
 
 /* ---- generic method bindings ----------------------------------------------------- */
@@ -15103,9 +15141,9 @@ static int field_slot(wet_ilvm *vm, wet_rt *rt, uint32_t frow) {
  * here is a subset of legal behaviours, not a different one. A .cctor that touches its own
  * statics re-enters through the same type, so `cinit_busy` marks the type while it runs -- the
  * CLR sees a partially initialised type in that case, not a second run. */
-static int ensure_type_init(wet_ilvm *vm, wet_rt *rt, uint32_t trow) {
+static int cctor_run_once(wet_ilvm *vm, wet_rt *rt, uint32_t trow) {
     if (!trow || trow > rt->ntypes) return 1;
-    if (rt->cinited[trow] || rt->cinit_busy[trow]) return 1;
+    if (rt->cinit_busy[trow]) return 1;
     wet_netmeta_method ms_small[256];
     wet_netmeta_method *ms = NULL;
     int nm = methods_of(vm, &rt->types[trow - 1], ms_small, &ms);
@@ -15115,14 +15153,31 @@ static int ensure_type_init(wet_ilvm *vm, wet_rt *rt, uint32_t trow) {
         rt->cinit_busy[trow] = 1;
         wet_ilv rv;
         memset(&rv, 0, sizeof rv);
+        /* The body assigns through OPEN tokens (`Foo`1<!0>::tag`), so it needs the binding in
+         * flight -- otherwise the write resolves key 0 while the read resolves the keyed block. */
+        int tpushed = 0;
+        for (int q = vm->ntarg - 1; q >= 0; q--) {
+            if ((uint32_t)vm->targ[q].owner != trow) continue;
+            tpushed = targ_push_owned(vm, vm->targ[q].t, vm->targ[q].img, vm->targ[q].n, trow,
+                                      (int)vm->cur);
+            break;
+        }
         int rr = run_in_image(vm, vm->cur, ms[k].row, NULL, 0, &rv);
+        if (tpushed) targ_pop(vm);
         rt->cinit_busy[trow] = 0;
-        rt->cinited[trow] = 1;
         if (rr != 1) return 0;               /* refused, or threw: the reason is in vm->error */
         return 1;
     }
     if (ms != ms_small) free(ms);
-    rt->cinited[trow] = 1;                   /* nothing to run */
+    return 1;                                /* nothing to run: not an error, and not a flag */
+}
+
+/* Exactly once per TYPE -- correct only for the uninstantiated block (`key == 0`). */
+static int ensure_type_init(wet_ilvm *vm, wet_rt *rt, uint32_t trow) {
+    if (!trow || trow > rt->ntypes) return 1;
+    if (rt->cinited[trow]) return 1;
+    if (!cctor_run_once(vm, rt, trow)) return 0;
+    rt->cinited[trow] = 1;
     return 1;
 }
 
@@ -15135,7 +15190,17 @@ static wet_ilv *static_slot_k(wet_ilvm *vm, wet_rt *rt, uint32_t frow, uint64_t 
     if (!ensure_type_init(vm, rt, rt->fdecl[frow])) return NULL;
     /* Only the instantiation the field has CLAIMED gets a keyed block; anything else would be a
      * second cell for a type whose .cctor has run once. */
-    uint64_t use = (rt->finst && rt->finst[frow] == key) ? key : 0;
+    /* One .cctor run per INSTANTIATION, and the instantiation's own block IS the record of it: a
+     * block statics_of_key has not made yet means this instantiation's initialisers have not run.
+     * No separate keyed flag, so the flag and the cells cannot disagree -- which is what every
+     * earlier attempt got wrong. `key == 0` keeps the per-type flag. */
+    uint64_t use = key;
+    if (use) {
+        if (!sblk_for(rt, rt->fdecl[frow], use) && !cctor_run_once(vm, rt, rt->fdecl[frow]))
+            return NULL;
+    } else if (!ensure_type_init(vm, rt, rt->fdecl[frow])) {
+        return NULL;
+    }
     wet_ilv *st = statics_of_key(rt, rt->fdecl[frow], use);
     if (!st) { fail(vm, "the declaring type has no static field storage"); return NULL; }
     return &st[rt->fslot[frow]];
