@@ -4070,3 +4070,32 @@ So the contract this runtime has to reproduce, exactly:
 
 Every one of those five points is a place where an implementation can look right and print a
 different program, so the probe stays in `tools/` beside `probe-array-casts.cs`.
+
+### The cast module, fourth attempt: still wrong, and now precisely wrong
+
+With arrays carrying `etok` and a working array enumerator, the `CanCastParam` module was
+re-installed unchanged and measured again. The suite held (80/79/0/0/1 -- `strings2` no longer
+breaks, because the enumerator it needs now exists), so the earlier "new NO" symptom was the missing
+enumerator, not a wrong verdict. But the corpus disagreed:
+
+```
+gtest-linq-05   DIFFER   CLR "OK" / interpreter "[main returned 10]"
+dtest-005/035/046/050   UNHANDLED System.ArgumentNullException
+dtest-007, test-async-16/17/20   still refuse at etok=0 (arrays built outside the stamped helpers)
+```
+
+Two facts fall out of that, and they are different from the earlier guesses:
+
+1. `strings2` was never evidence about the module -- its regression came from the missing enumerator,
+   which is now built and asserted (`hosted/progs/enumar.cs`). The suite is therefore not a
+   discriminator for this module; only the corpus programs are.
+2. An `ArgumentNullException` in four programs means the module answered a cast in a way that let
+   `RuntimeBinder`-style code proceed with a null it should not have had. That is exactly the
+   "refusal converted into a wrong value" failure, in its second form: not a wrong scalar, but a
+   wrong YES that changes control flow.
+
+So the module is out again and the tree stands at `cf6a607`, suite 80/79/0/0/1, corpus 381/5/159.
+The next attempt must be per-program, not per-rule: for one dtest, print `(element, argument)` and
+the module's verdict beside the reference's observable behaviour (`null` vs an exception vs a
+value), then find the single verdict that differs. A rule implemented from the reference algorithm
+and then measured only in aggregate is what produced four reverts.
