@@ -18755,6 +18755,19 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                                 else ano4 = 1;      /* a comparison was made, and it fails */
                             }
                         }
+                        /* WHY a cast decided, not just what it decided: `ano4` means "a
+                         * comparison ran and it failed", and the difference between that and
+                         * "nothing could be compared" is the whole bug class in this branch --
+                         * `keys is TKey[]` inside KeyCollection.CopyTo is answered NO by a
+                         * comparison whose element is an unbound type VARIABLE. */
+                        if ((ano4 || aok) && getenv("WET_TRACE"))
+                            fprintf(stderr, "[ano] token=0x%08X method=%u img=%d pc=%u kind=%d "
+                                    "row=%u arrimg=%u ek=%d blob0=0x%02X sl=%u ano=%d aok=%d\n",
+                                    (unsigned)in.token, (unsigned)vm->mrow, (int)vm->mimg,
+                                    (unsigned)pc, (int)bo->kind, (unsigned)bo->type_row,
+                                    (unsigned)bo->img, (int)bo->ek,
+                                    (unsigned)(sb4 && sl4 ? sb4[0] : 0), (unsigned)sl4, (int)ano4,
+                                    (int)aok);
                         if (!aok && ano4) break;    /* the comparison said no: that IS the answer */
                         if (aok) {
                             bfit = 1;
