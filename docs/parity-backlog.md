@@ -5,9 +5,9 @@ machine: the CLR's stdout is the expected value, the interpreter's is what it pr
 `return` is the code `Main` handed back (the runner prints it and exits with it, so a program
 that asserts by returning N is not indistinguishable from one that printed nothing).
 
-Gate line: `programs=545 same=358 differ=5 refused=182`.
+Gate line: `programs=545 same=358 differ=4 refused=183`.
 
-## Open differences (5)
+## Open differences (4)
 
 | program | class | landed at | CLR | interpreter |
 |---|---|---|---|---|
@@ -15,7 +15,6 @@ Gate line: `programs=545 same=358 differ=5 refused=182`.
 | gtest-anontype-11.cs | VALUE | the gate said line 1 | `line 1: hash = -2099011756` | `line 1: hash = 1992580592` |
 | test-437.cs | VALUE | the gate said line 1 | `line 1: d` | `line 1: b` |
 | test-621.cs | VALUE | the gate said line 1 | `line 1: b1: 120` | `line 1: b1: 0` |
-| test-xml-037.cs | REFUSED | Type.FindMembers: reflection over member lists is not modelled, and a wrong value is worse than none | `line 1: System.Reflection.RuntimeEventInfo` | `line 1: <nothing>` |
 
 ## Refusals, clustered by reason (159)
 
@@ -23,21 +22,20 @@ A cluster is one wall, not one program: fix the top row and re-run before readin
 
 | programs | reason |
 |---|---|
+| 14 | callvirt on a string |
 | 8 | dispatch: GetMethods/1 |
-| 7 | ldtoken !T |
 | 7 | dispatch: GetCustomAttributes/1 |
-| 6 | callvirt on a string |
 | 6 | newobj delegate |
-| 6 | castclass/isinst of an array to 'System.Collections.Generic.IEnumerable`1[System.Int32]' (token  |
 | 5 | Console.Write of an object with no type row and no known formatting |
 | 5 | castclass/isinst |
 | 5 | method row 55 (CreateEvent) has no body |
 | 5 | method row 342 (RoGetActivationFactory) has no body |
+| 4 | castclass/isinst of an array to 'System.Collections.Generic.ICollection`1[Microsoft.CSharp.Runti |
 | 4 | dispatch: get_IsByRef/0 |
 | 4 | dispatch: GetCustomAttributes/2 |
 | 4 | dispatch: StartNew/1 |
 | 3 | ToString on an object whose type row is not in any loaded image's metadata (kind=4 row=0 img=0 e |
-| 3 | dispatch: get_HasElementType/0 |
+| 3 | dispatch: CreateInstanceDefaultCtor/4 |
 | 3 | method row 1571 (GetSystemTimeAsFileTime) has no body |
 | 3 | method row 15754 (GetFastDomainInternal) has no body |
 | 3 | dispatch: GetField/2 |
@@ -50,10 +48,12 @@ A cluster is one wall, not one program: fix the top row and re-run before readin
 | 2 | Decimal.FCallCompare on something that is not a decimal |
 | 2 | constrained |
 | 2 | StringBuilder.Append of a reference this runtime cannot lay out as characters |
-| 2 | castclass/isinst of an array to 'System.Linq.Enumerable+Iterator`1[System.String]' (token 0x1B00 |
+| 2 | ldtoken !T |
 | 2 | dispatch: get_Attributes/0 |
 | 2 | dispatch: get_IsAbstract/0 |
 | 2 | dispatch: get_Module/0 |
+| 2 | method row 15792 (MemoryBarrier) has no body |
+| 2 | Type.FindMembers |
 | 1 | dispatch: GetMember/1 |
 | 1 | ldflda through an address that is already the field |
 | 1 | CompareInfo.Compare on a null string |
@@ -68,7 +68,7 @@ A cluster is one wall, not one program: fix the top row and re-run before readin
 | 1 | dispatch: IsDefined/2 |
 | 1 | call to member 'Get' names a type token kind 0x1B (a generic instantiation is 0x1B) that this in |
 | 1 | method row 23950 (GetHashCode) has no body |
-| 1 | castclass/isinst of an array to 'System.Linq.Enumerable+Iterator`1[System.Int32]' (token 0x1B000 |
+| 1 | castclass/isinst of an array to 'System.Collections.Generic.ICollection`1[OrderByTests+Data]' (t |
 | 1 | dispatch: CompareTo/1 |
 | 1 | dispatch: get_DefaultValue/0 |
 | 1 | Convert.ToInt32 of something that is not a string |
@@ -89,11 +89,8 @@ A cluster is one wall, not one program: fix the top row and re-run before readin
 | 1 | typed references (mkrefany) are not modelled |
 | 1 | method row 4683 (_GetCurrentMethod) has no body |
 | 1 | dispatch: GetMethod/2 |
-| 1 | castclass/isinst of an array to 'System.Collections.Generic.ICollection`1[System.String]' (token |
 | 1 | dispatch: GetFields/1 |
 | 1 | NullReferenceException (ToString on null) |
 | 1 | method row 13060 (get_IsAttached) has no body |
-| 1 | method row 15792 (MemoryBarrier) has no body |
 | 1 | generic method instantiation forwards !T but the type in flight has no binding for it (call 'Cre |
 | 1 | call |
-| 1 | dispatch: FindMembers/4 |

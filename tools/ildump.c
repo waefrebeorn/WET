@@ -26,6 +26,59 @@ static int show(const wet_cil_ins *ins, void *ud) {
  * especially when two types can carry the same method name. These take the row directly. */
 static int row_mode(const uint8_t *buf, size_t n, const char *what, uint32_t row,
                     wet_netmeta_type *types, int nt) {
+    /* A TypeSpec is where a generic instantiation is written down, and its row number means
+     * nothing outside its own image: `callvirt #477::Select` in System.Core and a cast to #477 in
+     * the caller are DIFFERENT types wearing the same number. Printing the bytes and the class
+     * token is the only way to see which is which. */
+    if (!strcmp(what, "typespec")) {
+        const uint8_t *sb = NULL;
+        size_t sl = 0;
+        if (!wet_netmeta_typespec_blob(buf, n, row, &sb, &sl)) {
+            fprintf(stderr, "no typespec with row %u\n", row);
+            return 1;
+        }
+        printf("TypeSpec row=%u len=%u:", row, (unsigned)sl);
+        for (size_t z = 0; z < sl; z++) printf(" %02X", sb[z]);
+        printf("\n");
+        if (sl >= 3 && sb[0] == 0x15) {
+            uint32_t cls = 0;
+            if (sb[1] == 0x11 || sb[1] == 0x12) {
+                size_t o = 2;
+                unsigned v = sb[o++];
+                if ((v & 0x80) == 0) { }
+                else if ((v & 0xC0) == 0x80) { v = (uint32_t)((v & 0x3Fu) << 8) | sb[o++]; }
+                else if ((v & 0xE0) == 0xC0) { v = (uint32_t)((v & 0x1Fu) << 24) | ((uint32_t)sb[o] << 16) |
+                                                   ((uint32_t)sb[o+1] << 8) | sb[o+2]; o += 3; }
+                else { v = (uint32_t)((v & 0x0Fu) << 24) | ((uint32_t)sb[o] << 16) |
+                                     ((uint32_t)sb[o+1] << 8) | sb[o+2]; o += 3; }
+                uint32_t tbl = (v & 3u) == 0 ? 0x02u : (v & 3u) == 1 ? 0x01u : 0x1Bu;
+                cls = (tbl << 24) | (v >> 2);
+                char cn[2 * WET_NET_NAME_MAX + 2];
+                cn[0] = 0;
+                wet_netmeta_token_name(buf, n, cls, cn, sizeof cn);
+                printf("  GENERICINST class=0x%08X '%s'\n", cls, cn);
+            }
+        }
+        return 0;
+    }
+
+    /* A MemberRef is where a call to ANOTHER assembly actually points, and nothing else can
+     * answer what its parent is: `callvirt` landing on the wrong owner is a MemberRef row in the
+     * trace, and reading the parent token by hand is how a wrong name gets invented. */
+    if (!strcmp(what, "memberref")) {
+        uint32_t cls = 0, sig = 0;
+        char nm[WET_NET_NAME_MAX];
+        if (!wet_netmeta_memberref(buf, n, row, &cls, nm, sizeof nm, &sig)) {
+            fprintf(stderr, "no memberref with row %u\n", row);
+            return 1;
+        }
+        char cname[2 * WET_NET_NAME_MAX + 2];
+        cname[0] = 0;
+        if (cls) wet_netmeta_token_name(buf, n, cls, cname, sizeof cname);
+        printf("MemberRef row=%u parent=0x%08X '%s' name='%s' sig=0x%X\n", row, cls, cname, nm, sig);
+        return 0;
+    }
+
     for (int i = 0; i < nt; i++) {
         if (!strcmp(what, "type") && types[i].row == row) {
             printf("TypeDef row=%u ns='%s' name='%s' flags=0x%X nested_in=%u methods=%u..%u "
@@ -61,7 +114,10 @@ int main(int argc, char **argv) {
     if (argc < 4) {
         fprintf(stderr, "usage: %s <assembly> <Type> <Method>\n"
                         "       %s <assembly> #type <row>\n"
-                        "       %s <assembly> #method <row>\n", argv[0], argv[0], argv[0]);
+                        "       %s <assembly> #method <row>\n"
+                        "       %s <assembly> #memberref <row>\n"
+                        "       %s <assembly> #typespec <row>\n", argv[0], argv[0], argv[0],
+                        argv[0], argv[0]);
         return 2;
     }
     FILE *f = fopen(argv[1], "rb");
