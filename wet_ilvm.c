@@ -14769,8 +14769,30 @@ static int resolve_call_raw(wet_ilvm *vm, wet_rt *rt, uint32_t token, call_t *ou
          * dispatch after type row 0, which is <Module>: the failure then read "no method with
          * this name and arity on the runtime type chain" and pointed at a type nobody named.
          * A refusal that names the actual obstacle is the only useful answer. */
-        if (trace) fprintf(stderr, "[resolve]   unresolved: '%s' parent kind 0x%02X owner=%u row=%u intrin=%d\n",
-                           nm, (unsigned)((class_tok >> 24) & 0xFF), out->owner, out->row, out->intrin);
+        if (trace) {
+            /* The coded MemberRefParent is 3 TAG bits + a ROW; the tag is not the table number.
+             * Printing only `class_tok >> 24` named a table that had not been read, which sent one
+             * investigation at a TypeSpec decoder that never ran. Print the raw coded value, both
+             * halves, and the header of the row it points at. */
+            fprintf(stderr, "[resolve]   parent coded=0x%08X tag=%u row=%u\n",
+                    class_tok, (unsigned)(class_tok & 0x07u), (unsigned)(class_tok >> 3));
+            if ((class_tok >> 3) && (class_tok & 0x07u) == 3u) {
+                uint32_t prow = class_tok >> 3;
+                const uint8_t *tb0 = NULL;
+                size_t tn0 = 0;
+                if (wet_netmeta_typespec_blob(vm->buf, vm->len, prow, &tb0, &tn0) && tn0)
+                    fprintf(stderr, "[resolve]   TypeSpec row %u form=0x%02X len=%zu\n",
+                            prow, (unsigned)tb0[0], tn0);
+                else
+                    fprintf(stderr, "[resolve]   TypeSpec row %u does not read as a blob\n", prow);
+            }
+        }
+        /* `class_tok` is a TOKEN here (table << 24 | row), not a coded index -- wet_netmeta_memberref
+         * says so. The message called the table byte a "kind", and that word is what started one
+         * investigation at a TypeSpec decoder that had nothing to do with the failure. */
+        if (trace) fprintf(stderr, "[resolve]   unresolved: '%s' parent table 0x%02X row %u owner=%u row=%u intrin=%d\n",
+                           nm, (unsigned)((class_tok >> 24) & 0xFF), (unsigned)(class_tok & 0x00FFFFFFu),
+                           out->owner, out->row, out->intrin);
         if (bodyless_inst) {
             /* An interface member: the implementation is the receiver's, so let the call site
              * dispatch by name and signature on the runtime type. This is what `using` does --
