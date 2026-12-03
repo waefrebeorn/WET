@@ -3786,3 +3786,86 @@ visible. Reverted.
 The rule that would land: a reference-slotted array's slots start as **null**, a value written into one
 becomes a **box**, and a slot that was never written must never render as a zero. Those three are one
 change, and `boxnullable.cs` / `genericnull.cs` are its acceptance tests in the negative direction.
+
+## Five differ/refusal closures, each measured alone (mg45 and after)
+
+The rule this stretch held: one cause per change, the gate run per PROGRAM before the corpus was
+touched, and the suite (79 programs) re-measured on a cleared cache before every commit. A change
+that closed a refusal by answering wrongly was recorded as a differ, not as progress.
+
+### `gtest-202` — a `T[,]` field, four walls, byte-identical
+
+The program stores a struct through a generic-parameter 2-D array and calls its `ToString`. Four
+distinct defects sat on that path, each found by a trace that printed a value:
+
+```
+1  newobj delegate: token table 0x2B            MethodSpec (`new Func<int>(Foo<int>.Bar)`) was
+                                                accepted only as MethodDef 0x06 / MemberRef 0x0A
+2  generic TypeDef N has no '.ctor' with this   a generic type's own signatures mention !0, so an
+   signature                                    instantiated call site can never match them
+                                                literally -> name + parameter COUNT, unique only
+3  unresolved: '.ctor' parent table 0x1B        an array TypeSpec (`14 13 00 02 ...`, form 0x14,
+   row 2                                        element VAR 0, rank 2) is not a GENERICINST
+4  etok=0x02000003 for the bytes `13 00`        decode_type_arg does not know ELEMENT_TYPE_VAR and
+                                                answered "CLASS, row 3"; read the element from the
+                                                blob instead
+```
+
+```
+before: REFUSED  gtest-202.cs
+after : SAME     gtest-202.cs   (differ -> same, judged by the gate's own CLR run)
+```
+
+Wall 3 was attempted twice and failed twice for one mundane reason: the branch was placed INSIDE the
+`tb[0] == 0x15` guard, where a `0x14` blob can never arrive. Widening that guard to every array
+TypeSpec then broke `mdarray.cs` (`InitializeArray: only primitive element kinds are modelled`,
+suite 77/1), so the guard is narrow on purpose: only an array whose ELEMENT is a generic parameter
+(`0x13` VAR / `0x1E` MVAR) is taken there. Every other array keeps `typespec_array_kind`.
+
+### An array's identity is its kind
+
+Arrays have no TypeDef row, so an unresolved call on one stopped at *"the receiver names no type"* —
+true of the object, useless about the call. When the receiver is `WOBJ_ARR` and the call did not
+resolve, the member is now looked up in the `<array>` intrinsic table by name and **declared** arity
+(`np - 1`: the receiver is not a declared argument) and run through the resolved-intrinsic path.
+
+### `test-621` — ExplicitLayout is bytes at offsets
+
+`[FieldOffset(0)] int a` and `[FieldOffset(0)] byte b1` were two unrelated slots, so writing `a` left
+`b1` at zero. A TypeDef with `TypeAttributes.ExplicitLayout` (0x10) now stores its fields as bytes at
+the offsets `wet_netmeta_field_layout_offset` reports (the function existed with no caller), and
+`ldfld`/`stfld` go through that image.
+
+Width comes from the field's declared type (`field_width_of`), never from `field_kind_of`: every
+small integer is `ILV_I4` there and a 4-byte store for `b1` would erase `a`. The signature blob index
+is kept per field (`rt->fsig`) for exactly this question.
+
+```
+suite   78 same / 1 refused -> 78 same / 0 refused   (79 programs, cleared cache)
+test-621  b1: 0, b2: 0, b3: 0, b4: 0  ->  b1: 120, b2: 86, b3: 52, b4: 18   = CLR
+```
+
+The old note in this repository said the framework prints `17` for `b4`. It prints `18`
+(`0x12345678 >> 24`). The note was wrong; the framework's own run is the authority.
+
+### `gtest-124`, `gtest-462` — `default(T)` written, then overwritten
+
+```
+[initobj] token=0x1B000002 got=0 trow=0 cellkind=1 ntarg=1     (TypeSpec row 2 = `13 00`, VAR 0)
+```
+
+The TypeSpec-of-VAR branch found the binding, saw the primitive marker `0xFF|0x08`, wrote the zero of
+the bound type — and left `got2` false, so the tail of `initobj` executed its fallback
+`*cell = ILV_REF null` and clobbered it. Two writes, the second wrong, and the wrong one won. The
+branch now sets the kind from the marker (`I8` for int64, `R8` for float/double, `I4` otherwise) and
+marks the destination answered.
+
+```
+before: gtest-124 "" | gtest-462 ""  (framework "0")
+after : gtest-124 SAME | gtest-462 SAME
+```
+
+### Sweeps carry their commit now
+
+`tools/sweep.sh` writes the swept commit and a UTC timestamp into the sweep output. Two sweeps in a
+row priced a binary one commit stale because the number was read without its provenance beside it.
