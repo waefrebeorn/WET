@@ -16401,15 +16401,27 @@ static int ca_arg(wet_ilvm *vm, wet_rt *rt, const uint8_t *b, size_t bn, size_t 
               /* mcs qualifies names inside attribute blobs: "System.Int32, mscorlib, Version=..." is
                * a simple name plus assembly identity, and the identity names an ASSEMBLY, which is
                * not part of the type's name. Cut it before anything else looks at the string. */
-              { char *comma = strchr(tmp, ',');
-                if (comma && !strchr(tmp, '[')) *comma = 0; }
-              if (strchr(tmp, '[')) {
+              { /* cut the assembly identity: the first comma at bracket depth 0. A comma inside
+                 * `[[...]]` belongs to a generic argument's own identity, not to this name. */
+                int depth4 = 0;
+                for (char *q4 = tmp; *q4; q4++) {
+                    if (*q4 == '[') depth4++;
+                    else if (*q4 == ']') { if (depth4 > 0) depth4--; }
+                    else if (*q4 == ',' && depth4 == 0) { *q4 = 0; break; }
+                } }
+              if (strchr(tmp, '[') && !(strlen(tmp) > 2 && tmp[strlen(tmp)-2] == '[' &&
+                                         tmp[strlen(tmp)-1] == ']')) {
                   snprintf(g_msg, sizeof g_msg,
                            "GetCustomAttributes: the Type argument '%s' is a generic "
                            "instantiation; binding its argument list is not built", tmp);
                   fail(vm, g_msg);
                   return 0;
               }
+              /* An SZARRAY name ("X[]") is not a lookup: it is the element's handle marked pri 2,
+               * which is exactly what `ldtoken X[]` mints. Resolving the name to its element and
+               * answering with that would be a wrong value. */
+              int is_arr = (strlen(tmp) > 2 && tmp[strlen(tmp)-2] == '[' && tmp[strlen(tmp)-1] == ']');
+              if (is_arr) tmp[strlen(tmp) - 2] = 0;
               char nsx[512], nmx[512];
               const char *dot = strrchr(tmp, '.');
               if (dot) {
@@ -16423,7 +16435,7 @@ static int ca_arg(wet_ilvm *vm, wet_rt *rt, const uint8_t *b, size_t bn, size_t 
                   snprintf(nmx, sizeof nmx, "%s", tmp);
               }
               uint32_t rr4 = 0;
-              int ri4 = 0;
+              int ri4 = (int)vm->cur;
               char why4[256];
               why4[0] = 0;
               if (!type_row_of_name(vm, nsx, nmx, &rr4, &ri4, why4, sizeof why4) || !rr4) {
@@ -16433,9 +16445,9 @@ static int ca_arg(wet_ilvm *vm, wet_rt *rt, const uint8_t *b, size_t bn, size_t 
                   fail(vm, g_msg);
                   return 0;
               }
-              wobj *tb4 = obj_new(vm, rt, WOBJ_BOX, rr4, 0, 0xFF);
+              wobj *tb4 = mk_type_token(vm, rt, rr4, ri4);
               if (!tb4) { fail(vm, "out of memory"); return 0; }
-              tb4->img = (uint8_t)ri4;
+              if (is_arr) tb4->pri = 2;                    /* SZARRAY of the element type */
               wet_ilv rv6 = ref_of(tb4);
               *out = rv6;
               return 1;
