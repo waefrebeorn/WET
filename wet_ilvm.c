@@ -9281,9 +9281,46 @@ static int dl_flatten(wet_ilv dv, wet_ilv **out, int *n) {
 static int dl_same(const wet_ilv *a, const wet_ilv *b) {
     wobj *x = obj_of(a), *y = obj_of(b);
     if (!x || !y || x->kind != WOBJ_DELEGATE || y->kind != WOBJ_DELEGATE) return 0;
-    if (x->n != y->n || x->img != y->img || x->ek != y->ek) return 0;
+    /* ek 2 is the ldftn/ldvirtftn binding (a resolution hint), not part of the identity: the same
+     * row reached both ways is the same method, and Delegate.Equals compares the method the
+     * delegate will run. Only the intrinsic marker (ek 1) makes two delegates different kinds. */
+    if (x->n != y->n || x->img != y->img || (x->ek == 1) != (y->ek == 1)) return 0;
     wobj *xt = obj_of(&x->v[0]), *yt = obj_of(&y->v[0]);
     return xt == yt;
+}
+
+/* `==` on two delegates is Delegate.op_Equality, NOT a reference compare: two constructions from
+ * the same target and the same method are equal even though they are two objects, and two
+ * multicast lists are equal when their elements are, pairwise and in order. A null delegate is
+ * equal only to a null delegate. test-644 asserts `_value == M` after `_value = M`; a reference
+ * compare answers false and the program stops at `return 2`. */
+static int dl_equal(const wet_ilv *a, const wet_ilv *b) {
+    wobj *x = obj_of(a), *y = obj_of(b);
+    if (!x || !y) return !x && !y;
+    if (x == y) return 1;
+    wet_ilv *ax = NULL, *ay = NULL;
+    int nx = 0, ny = 0;
+    if (!dl_flatten(*a, &ax, &nx)) return 0;
+    if (!dl_flatten(*b, &ay, &ny)) { free(ax); return 0; }
+    int same = (nx == ny);
+    for (int i = 0; same && i < nx; i++) same = dl_same(&ax[i], &ay[i]);
+    free(ax); free(ay);
+    return same;
+}
+
+static int i_del_equals(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)rt;
+    if (n < 2) { fail(vm, "Delegate.op_Equality without two arguments"); return 0; }
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_I4;
+    out->i = dl_equal(&a[0], &a[1]);
+    return 1;
+}
+
+static int i_del_nequals(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    if (!i_del_equals(vm, rt, a, n, out)) return 0;
+    out->i = !out->i;
+    return 1;
 }
 
 /* `ArraySortHelper<T>.CreateArraySortHelper`: the CLR builds the closed helper through
@@ -11296,6 +11333,8 @@ static const wet_intrin g_intrin[] = {
     {"System.Threading.Monitor", "TryEnter", 4, 0, i_mon_enter4, 1},
     {"System.Delegate", "Combine", 2, 0, i_del_combine, 1},
     {"System.Delegate", "Remove", 2, 0, i_del_remove, 1},
+    {"System.Delegate", "op_Equality", 2, 0, i_del_equals, 1},
+    {"System.Delegate", "op_Inequality", 2, 0, i_del_nequals, 1},
     {"System.String", "Format", 2, 0, i_str_format, 0},
     {"System.String", "Format", 3, 0, i_str_format, 0},
     {"System.String", "Format", 4, 0, i_str_format, 0},
@@ -16543,8 +16582,12 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                     /* A delegate over a VIRTUAL method calls the override for its target, not the
                      * row it was built from -- see delegate_virtual_row. */
                     int vimg = (int)o->img;
-                    uint32_t vrow = delegate_virtual_row(vm, (int)o->img, (uint32_t)o->n,
-                                                         obj_of(&o->v[0]), &vimg);
+                    /* ek 2 says `ldftn` built this delegate: the token named the slot, so the
+                     * override is the wrong answer and no walk happens. */
+                    uint32_t dro = (uint32_t)o->n;
+                    uint32_t vrow = (o->ek == 2)
+                                  ? dro
+                                  : delegate_virtual_row(vm, o->img, dro, obj_of(&o->v[0]), &vimg);
                     if (obj_of(&o->v[0])) dargv[dn++] = o->v[0];   /* instance: target is `this` */
                     for (int i = 0; i < np; i++) dargv[dn + i] = f.st[f.sp - np + i];
                     dn += np;
@@ -17033,6 +17076,8 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                 if (!strcmp(c.name, ".ctor") && c.sig.nparams == 2 &&
                     (!c.owner || type_is_delegate(vm, c.owner, c.img))) {
                     uint32_t ftok = (uint32_t)f.st[f.sp - 1].i;
+                    int nonvirt = (ftok & 0x80000000u) != 0;   /* ldftn: the token names a slot */
+                    ftok &= 0x7FFFFFFFu;
                     uint32_t frow = 0;
                     int fimg = vm->cur;
                     if ((ftok >> 24) == 0x06u) frow = ftok & 0x00FFFFFFu;
@@ -17069,7 +17114,15 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                         ok = 0;
                         break;
                     }
-                    wobj *d = obj_new(vm, rt, WOBJ_DELEGATE, 0, (int32_t)frow, 0);
+                    if (getenv("WET_TRACE"))
+                        fprintf(stderr, "[newobj-delegate] frow=%u nonvirt=%d fimg=%d\n",
+                                frow, nonvirt, fimg);
+                    /* ek 2 marks a delegate whose slot `ldftn` already named. It cannot ride in
+                     * `n`: obj_new clamps a negative length to zero, so a sign-bit flag in the
+                     * row field is silently discarded (measured: the delegate arrived at Invoke
+                     * with n=0 and the run refused with "method row not found"). */
+                    wobj *d = obj_new(vm, rt, WOBJ_DELEGATE, 0, (int32_t)frow,
+                                      (uint8_t)(nonvirt ? 2 : 0));
                     if (!d) { fail(vm, "out of memory"); ok = 0; break; }
                     d->v[0] = f.st[f.sp - 2];        /* target; null for a static method */
                     d->img = (uint8_t)fimg;
@@ -18684,7 +18737,14 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                 continue;
             }
             case 0x06:                                                        /* ldftn */
-                push_i4(&f, (int64_t)in.token);
+                /* The same value as ldvirtftn -- the token -- plus one bit that says which one it
+                 * was. `ldftn` names a SLOT: `base.Foo` compiles to `ldftn X::Foo`, and the
+                 * delegate it builds must run X::Foo even when the receiver's runtime type
+                 * overrides it. Without the bit the two are indistinguishable at `newobj`, and
+                 * the invoke path resolves every delegate through the receiver's chain -- which
+                 * answers the override and turns `base.Foo` into a silent wrong value (test-283
+                 * returned 0 where the reference answers 1). */
+                push_i4(&f, (int64_t)((uint32_t)in.token | 0x80000000u));
                 break;
             case 0x07:                                                        /* ldvirtftn */
                 /* The same VALUE as ldftn -- the token -- and the difference is a promise: ldvirtftn
