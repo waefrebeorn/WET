@@ -12718,6 +12718,31 @@ static int name_across_images(wet_ilvm *vm, uint32_t tok, char *out, size_t cap)
     return hits > 0;
 }
 
+/* The TypeSpec blob for a row, preferring the RUNNING image. A token names a row in the table it
+ * was written in, and the interpreter is not always standing there: `tok=0x1B0001DD` read against
+ * the running image found nothing, the generic branch was skipped, and the refusal then printed the
+ * PREVIOUS iteration's blob as its evidence. So: read where the code is, and only when that image
+ * has no such row look elsewhere -- and then only if exactly ONE other image has it. Two images
+ * defining the same row is ambiguity, and an ambiguous decode is a forbidden failure, not a guess. */
+static int typespec_blob_any(wet_ilvm *vm, uint32_t row, const uint8_t **out, size_t *outlen) {
+    if (wet_netmeta_typespec_blob(vm->buf, vm->len, row, out, outlen)) return 1;
+    int hit = -1;
+    for (int k = 0; k < vm->nimg; k++) {
+        if (k == (int)vm->cur) continue;
+        const uint8_t *bb = vm->img[k].buf;
+        size_t bl = vm->img[k].len;
+        if (!bb) continue;
+        const uint8_t *sb = NULL;
+        size_t sl = 0;
+        if (!wet_netmeta_typespec_blob(bb, bl, row, &sb, &sl)) continue;
+        if (hit >= 0) return 0;                 /* two images, one row number: not decidable */
+        hit = k;
+        *out = sb;
+        *outlen = sl;
+    }
+    return hit >= 0;
+}
+
 static int array_fits_iface(wet_ilvm *vm, const char *iname, uint32_t arg, int have_arg,
                             wet_ilv_kind ek, int varidx) {
     if (!strcmp(iname, "System.Collections.IList") || !strcmp(iname, "System.Collections.ICollection") ||
@@ -18572,7 +18597,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                         int ano4 = 0;
                         uint32_t et4 = 0;                 /* the target's element token, for the message */
                         if (tbl4 == 0x1B && bo->rank <= 1 &&
-                            wet_netmeta_typespec_blob(vm->buf, vm->len, r4, &sb4, &sl4) &&
+                            typespec_blob_any(vm, r4, &sb4, &sl4) &&
                             sl4 >= 3 && sb4[0] == 0x15) {
                             /* GENERICINST: `T[] as ICollection<T>` and its siblings. The class is
                              * a full type (0x11|0x12 then the coded token), the argument after
@@ -18600,7 +18625,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                                 else if (fit == 0) ano4 = 1;    /* a comparison was made, and it fails */
                             }
                         } else if (tbl4 == 0x1B && bo->rank <= 1 &&
-                            wet_netmeta_typespec_blob(vm->buf, vm->len, r4, &sb4, &sl4) &&
+                            typespec_blob_any(vm, r4, &sb4, &sl4) &&
                             sl4 >= 2 && sb4[0] == 0x1D) {
                             size_t o4 = 1;
                             int8_t ei4 = 0;
