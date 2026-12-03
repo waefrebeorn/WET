@@ -194,6 +194,8 @@ typedef struct {
     int32_t  etok;      /* array element type TOKEN (0 when the element is a generic variable) */
     uint8_t  eimg;      /* the image etok belongs to */
     int16_t  gin;       /* 0 = none; else 1 + the index of this object's instantiation */
+    uint8_t *xb;        /* explicit-layout storage: the struct's BYTES, NULL for every normal type */
+    uint32_t xn;        /* how many bytes xb holds */
     wet_ilv  v[1];
 } wobj;
 
@@ -244,6 +246,7 @@ typedef struct {
                                  * DIFFERENT one refuses instead of sharing state. */
     uint8_t  *fkind;            /* [nfields+1] ILV_* kind of the declared field type, so an
                                  * unassigned field reads as a TYPED zero instead of VOID */
+    uint32_t *fsig;
     int8_t   *isval;            /* [ntypes+1] value type (derives from ValueType/Enum) */
     uint8_t  *cinited;          /* [ntypes+1] 1 = .cctor has run */
     uint8_t  *cinit_busy;       /* [ntypes+1] 1 while its .cctor runs (recursion guard) */
@@ -284,6 +287,74 @@ static int field_kind_of(wet_ilvm *vm, uint32_t sig_idx) {
     return ILV_REF;                                      /* class, string, array, object */
 }
 
+/* A field's WIDTH in bytes, from its declared type. field_kind_of answers the ILV kind, and the
+ * ILV kind is deliberately coarse -- every small integer is ILV_I4 -- which is exactly why it
+ * cannot answer this: an explicit-layout struct overlaps fields of DIFFERENT widths at the same
+ * offset (int a @0, byte b1 @0), and storing 4 bytes for b1 would erase a. */
+static int field_width_of(wet_ilvm *vm, uint32_t sig_idx) {
+    const uint8_t *b = NULL;
+    size_t n = 0;
+    if (!sig_idx || !wet_netmeta_blob(vm->buf, vm->len, sig_idx, &b, &n) || n < 2) return 0;
+    wet_sig r;
+    memset(&r, 0, sizeof r);
+    r.p = b; r.n = n; r.i = 1;
+    char nm[WET_SIG_NAME_MAX];
+    if (!wet_sig_type(&r, nm, sizeof nm, 0)) return 0;
+    if (!strcmp(nm, "bool") || !strcmp(nm, "int8") || !strcmp(nm, "uint8")) return 1;
+    if (!strcmp(nm, "char") || !strcmp(nm, "int16") || !strcmp(nm, "uint16")) return 2;
+    if (!strcmp(nm, "int32") || !strcmp(nm, "uint32") || !strcmp(nm, "float32")) return 4;
+    if (!strcmp(nm, "int64") || !strcmp(nm, "uint64") || !strcmp(nm, "float64") ||
+        !strcmp(nm, "native int") || !strcmp(nm, "native uint")) return 8;
+    return 0;                 /* a reference or a struct: not a scalar image of bytes */
+}
+
+/* Read a scalar of `w` bytes at `off` out of an explicit-layout struct and answer it as the
+ * ILV kind the field's declaration implies. Little-endian, which is the only layout this
+ * runtime claims. */
+static int xb_load(const wobj *o, uint32_t off, int w, uint8_t kind, wet_ilv *out) {
+    if (!o->xb || w <= 0 || (uint64_t)off + (uint64_t)w > o->xn) return 0;
+    uint64_t bits = 0;
+    memcpy(&bits, o->xb + off, (size_t)w);
+    memset(out, 0, sizeof *out);
+    out->kind = kind;
+    if (kind == ILV_R8) {
+        double d = 0;
+        if (w == 4) { float f2; uint32_t u = (uint32_t)bits; memcpy(&f2, &u, 4); d = f2; }
+        else memcpy(&d, &bits, 8);
+        out->d = d;
+    } else if (kind == ILV_I8) {
+        out->i = (int64_t)bits;
+    } else {
+        int64_t v = (int64_t)bits;
+        if (w == 1) v = (int8_t)(uint8_t)bits;      /* sign-extend: these are the CLR's byte */
+        else if (w == 2) v = (int16_t)(uint16_t)bits;
+        else if (w == 4) v = (int32_t)(uint32_t)bits;
+        out->i = v;
+    }
+    return 1;
+}
+
+static int xb_store(wobj *o, uint32_t off, int w, const wet_ilv *v) {
+    if (!o->xb || w <= 0 || (uint64_t)off + (uint64_t)w > o->xn) return 0;
+    uint64_t bits = 0;
+    if (v->kind == ILV_R8) {
+        if (w == 4) { float f2 = (float)v->d; uint32_t u; memcpy(&u, &f2, 4); bits = u; }
+        else memcpy(&bits, &v->d, 8);
+    } else bits = (uint64_t)as_i(v);
+    memcpy(o->xb + off, &bits, (size_t)w);
+    return 1;
+}
+
+/* A TypeDef with ExplicitLayout (0x10) stores its fields as BYTES at FieldLayout offsets; every
+ * other type keeps one slot per field. */
+static int is_explicit_layout(wet_ilvm *vm, uint32_t trow) {
+    wet_netmeta_type ty;
+    if (!trow) return 0;
+    memset(&ty, 0, sizeof ty);
+    if (!wet_netmeta_type_at(vm->buf, vm->len, trow, &ty)) return 0;
+    return (ty.flags & 0x10u) != 0;            /* TypeAttributes.ExplicitLayout */
+}
+
 static int rt_build(wet_ilvm *vm, wet_rt *rt) {
     wet_netmeta m;
     if (!wet_netmeta_parse(vm->buf, vm->len, &m)) return 0;
@@ -299,6 +370,7 @@ static int rt_build(wet_ilvm *vm, wet_rt *rt) {
     rt->fdecl = (uint32_t *)calloc(nf, sizeof *rt->fdecl);
     rt->fstatic = (uint8_t *)calloc(nf, sizeof *rt->fstatic);
     rt->fkind = (uint8_t *)calloc(nf, sizeof *rt->fkind);
+    rt->fsig = (uint32_t *)calloc(nf, sizeof *rt->fsig);
     rt->finst = (uint64_t *)calloc(nf, sizeof *rt->finst);
     rt->isval = (int8_t *)calloc(nt, sizeof *rt->isval);
     rt->cinited = (uint8_t *)calloc(nt, sizeof *rt->cinited);
@@ -334,6 +406,7 @@ static int rt_build(wet_ilvm *vm, wet_rt *rt) {
             for (int k = 0; k < n; k++) {
                 int is_static = (fs[k].flags & 0x0010) != 0;
                 rt->fkind[fs[k].row] = (uint8_t)field_kind_of(vm, fs[k].sig_idx);
+                rt->fsig[fs[k].row] = fs[k].sig_idx;
                 rt->fdecl[fs[k].row] = row;
                 rt->fstatic[fs[k].row] = (uint8_t)is_static;
                 rt->fslot[fs[k].row] = (int16_t)(is_static ? stat++ : inst++);
@@ -18644,6 +18717,21 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                     break;
                 }
                 o = unbox_val(o);
+                /* ExplicitLayout: the field lives at a BYTE offset, shared with its neighbours. */
+                {
+                    uint32_t xoff = 0;
+                    int xfound = 0;
+                    if (is_explicit_layout(vm, o->type_row) &&
+                        wet_netmeta_field_layout_offset(vm->buf, vm->len, frow, &xoff, &xfound) &&
+                        xfound) {
+                        int w = field_width_of(vm, rt->fsig[frow]);
+                        wet_ilv xv;
+                        if (w > 0 && xb_load(o, xoff, w, (uint8_t)rt->fkind[frow], &xv)) {
+                            f.st[f.sp - 1] = xv;
+                            break;
+                        }
+                    }
+                }
                 if (slot >= o->n) {
                     char whyf[224];
                     snprintf(whyf, sizeof whyf,
@@ -18693,6 +18781,26 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                 f.sp -= 2;
                 if (direct) { *direct = copy_val(vm, rt, val); break; }
                 o = unbox_val(o);
+                {
+                    uint32_t xoff = 0;
+                    int xfound = 0;
+                    if (is_explicit_layout(vm, o->type_row) &&
+                        wet_netmeta_field_layout_offset(vm->buf, vm->len, frow, &xoff, &xfound) &&
+                        xfound) {
+                        int w = field_width_of(vm, rt->fsig[frow]);
+                        if (w > 0) {
+                            if (!o->xb) { o->xn = 16; o->xb = (uint8_t *)calloc(1, o->xn); }
+                            if (!o->xb || !xb_store(o, xoff, w, &val)) {
+                                fail(vm, "explicit-layout store past the struct's byte image");
+                                ok = 0;
+                                break;
+                            }
+                            if (getenv("WET_TRACE"))
+                                fprintf(stderr, "[xset] off=%u w=%d kind=%d\n", xoff, w, (int)val.kind);
+                            break;
+                        }
+                    }
+                }
                 if (slot >= o->n) { fail(vm, "stfld outside the object's field slots"); ok = 0; break; }
                 o->v[slot] = copy_val(vm, rt, val);
                 break;
