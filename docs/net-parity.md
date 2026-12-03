@@ -3948,3 +3948,36 @@ What these say, in rules:
 
 These six rules are the specification the interpreter's array cast must satisfy; the probe stays in
 `tools/` so any future disagreement is a re-run, not an argument.
+
+### Array casts: what the signature bytes actually say (measured, change reverted)
+
+Working the array-cast cluster turned up three facts and one dead end. All four are worth more than
+the patch would have been.
+
+**1. The GENERICINST blob layout, from a decoder rather than a guess.**
+`System.Reflection.Metadata.Ecma335.SignatureDecoder.DecodeGenericInstantiation` reads
+`ELEMENT_TYPE_GENERICINST 0x15`, then `class|valuetype`, then `TypeDefOrRefOrSpecEncoded`, then
+`DecodeTypeSequence` -- an argument COUNT followed by that many full `Type`s, primitives included.
+So `15 12 80 A9 01 08` and `15 12 80 A9 01 1E 00` are both well-formed, and a decoder that only
+looks for a type TOKEN after the count is wrong for half of them.
+
+**2. `15 12 80 A9 01 1E 00` is `IEnumerable`1<!!0>` -- a METHOD variable.**
+gtest-linq-05's refusal was `T[] as IEnumerable<int>` inside `Enumerable.Select`. `0x1E` is MVAR,
+which indexes the METHOD's generic arguments (`gbind`), not the type's (`targ`) -- the same split
+the `newarr` path already makes. The failure message claimed the kind "is not the one this target
+names" while the real cause was reading the wrong binding frame.
+
+**3. Token spelling is not type identity.** dtest-005's array records its element as
+`0x01000011` (TypeRef row 0x11) while the binding for the same type says `0x02000007` (TypeDef row
+7). Two spellings, one type. Worse, resolving row 7 in the RUNNING image named
+`Microsoft.Win32.IAssemblyEnum` -- a different type that happens to live at that row -- because a
+row number means nothing outside the table it was written in. Identity has to be resolved (TypeRef
+through its ResolutionScope to a TypeDef), never compared as a token.
+
+**4. THE DEAD END.** Fixing only the MVAR frame moved gtest-linq-05 from `REFUSED` to
+`DIFFER`: CLR `"OK"`, interpreter `"[main returned 10]"`. That is a refusal converted into a wrong
+value -- the conversion this repo's rules forbid -- so the whole change was reverted rather than
+shipped, and the tree stands at `aba747a` with the attribute cluster (`48db0f4`..`0150743`)
+intact. The next attempt must answer element identity, not just find the binding: `int[] as
+IEnumerable<int>` is TRUE, `object[] as ICollection<CSharpArgumentInfo>` is FALSE, and a "fits"
+answer that cannot distinguish those two is precisely what produced the 10.
