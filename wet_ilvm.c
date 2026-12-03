@@ -12139,21 +12139,24 @@ static int write_object_tostring(wet_ilvm *vm, wet_rt *rt, wet_ilv v) {
                  * that: framework prints an empty line, this runtime printed 0. */
                 return 1;
             }
+            /* The SLOT's kind decides which formatter runs; ek only refines the render of an
+             * integer slot. Measured twice: test-anon-115 has ek=0x03 (Char) around an R8 and
+             * printed U+0003 for 3.1415, and test-anon-140 has ek=0x02 (Boolean) around 500 and
+             * printed True. ek is an annotation about the declared element type, and a generic
+             * instantiation can leave it disagreeing with the value it carries -- the value is the
+             * fact. Boolean and Char survive only when the slot can actually hold one. */
             int pri9 = PRI_NONE;
-            switch (o->ek) {
-            case 0x02: pri9 = PRI_BOOL; break;
-            case 0x03: pri9 = PRI_CHAR; break;
-            case 0x04: pri9 = PRI_I1;   break;
-            case 0x05: pri9 = PRI_U1;   break;
-            case 0x06: pri9 = PRI_I2;   break;
-            case 0x07: pri9 = PRI_U2;   break;
-            case 0x08: pri9 = PRI_I4;   break;
-            case 0x09: pri9 = PRI_U4;   break;
-            case 0x0A: pri9 = PRI_I8;   break;
-            case 0x0B: pri9 = PRI_U8;   break;
-            case 0x0C: pri9 = PRI_R4;   break;
-            case 0x0D: pri9 = PRI_R8;   break;
-            default: break;
+            /* An R4 slot arrives widened to R8, so ek is the only record that it was a float:
+             * printing 3.1415 as the double 3.1414999961853 answers the widening instead of the
+             * value (test-anon-115, measured). ek refines the render; it does not choose the
+             * formatter family. */
+            if (o->v[0].kind == ILV_R8) pri9 = (o->ek == 0x0C) ? PRI_R4 : PRI_R8;
+            else if (o->v[0].kind == ILV_I8) pri9 = PRI_I8;
+            else if (o->v[0].kind == ILV_I4) {
+                int64_t iv9 = as_i(&o->v[0]);
+                if (o->ek == 0x02 && (iv9 == 0 || iv9 == 1)) pri9 = PRI_BOOL;
+                else if (o->ek == 0x03 && iv9 >= 0 && iv9 < 0x110000) pri9 = PRI_CHAR;
+                else pri9 = PRI_I4;
             }
             if (pri9 != PRI_NONE) {
                 wet_ilv s9;
