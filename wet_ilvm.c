@@ -19459,22 +19459,6 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                 if (arr->ek == ILV_R8) { v.kind = ILV_R8; v.d = as_d(&v); v.i = 0; }
                 else if (arr->ek == ILV_I8) { v.kind = ILV_I8; v.i = as_i(&v); v.d = 0; }
                 else if (arr->ek == ILV_I4) { v.kind = ILV_I4; v.i = i4(as_i(&v)); v.d = 0; }
-                else if (arr->ek == ILV_REF && v.kind != ILV_REF) {
-                    /* Storing a VALUE into a reference-slotted array BOXES it, exactly as the
-                     * reference's Array.SetValue does: `object[] a = new object[3]; a[0] = 5;` holds
-                     * a boxed Int32 and reading it back as an int unboxes. Stored raw, the slot was
-                     * an I4 that every reader treated as a reference -- dict.cs printed its keys as
-                     * `\u0003,\u0005,\t`. */
-                    uint8_t pt = (v.kind == ILV_I4) ? 0x08 : (v.kind == ILV_I8) ? 0x0A
-                               : (v.kind == ILV_R8) ? 0x0D : 0;
-                    if (pt) {
-                        wobj *bx = obj_new(vm, rt, WOBJ_BOX, 0, 1, (uint8_t)v.kind);
-                        if (!bx) { fail(vm, "out of memory"); ok = 0; break; }
-                        bx->v[0] = v;
-                        bx->pri = (uint8_t)pri_of_elem(pt);
-                        v = ref_of(bx);
-                    }
-                }
                 /* NOTHING IS NORMALISED HERE. `newarr !T` cannot name the element's kind (the
                  * token is a TypeSpec), so such an array is marked ILV_REF and stores whatever it
                  * is given -- which is exactly right: `Queue<int>`'s backing array holds ILV_I4
