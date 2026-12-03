@@ -19234,50 +19234,83 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                 int64_t len = as_i(&f.st[--f.sp]);
                 if (len < 0) { fail(vm, "newarr with a negative length"); ok = 0; break; }
                 if (len > 1000000) { fail(vm, "newarr with an implausible length"); ok = 0; break; }
-                uint8_t ek = elem_kind(vm, in.token);
+                /* `new T[n]` inside a generic type names its element as a VARIABLE, and csc wraps
+                 * it in a TypeSpec as often as it emits the bare VAR token: mscorlib's
+                 * Dictionary.Initialize allocates `new TKey[3]` with `newarr 0x1B0000E6`, and
+                 * TypeSpec 230 is exactly `13 00`. Neither form names a storage kind by itself, so
+                 * the binding is resolved BEFORE the object exists -- otherwise `new TKey[3]` is an
+                 * ILV_REF array, `keys is TKey[]` compares REF with I4 and answers no, and printing
+                 * a key reads an int slot as a reference. */
+                uint32_t etok_eff = in.token;
+                int eimg_eff = vm->cur;
+                {
+                    const uint8_t *eb = NULL;
+                    size_t el = 0;
+                    uint32_t vtok = in.token;
+                    if ((vtok >> 24) == 0x1B &&
+                        wet_netmeta_typespec_blob(vm->buf, vm->len, vtok & 0x00FFFFFFu, &eb, &el) &&
+                        el == 2 && (eb[0] == 0x13 || eb[0] == 0x1E))
+                        vtok = ((eb[0] == 0x13) ? 0x13000000u : 0x1E000000u) | eb[1];
+                    uint8_t vt = (uint8_t)(vtok >> 24);
+                    if (vt == 0x13 || vt == 0x1E) {
+                        uint32_t vi = vtok & 0x00FFFFFFu;
+                        int nfr = (vt == 0x13) ? vm->ntarg : vm->ngbind;
+                        for (int fr = nfr - 1; fr >= 0; fr--) {
+                            const int32_t *tn = (vt == 0x13) ? vm->targ[fr].t : vm->gbind[fr].t;
+                            const int8_t *ti = (vt == 0x13) ? vm->targ[fr].img : vm->gbind[fr].img;
+                            int nn = (vt == 0x13) ? vm->targ[fr].n : vm->gbind[fr].n;
+                            if (vi >= (uint32_t)nn) continue;
+                            uint32_t tk3 = (uint32_t)tn[vi];
+                            uint8_t tb3 = (uint8_t)(tk3 >> 24);
+                            /* A bound argument is often a PRIMITIVE marker (0xFF000008 for
+                             * Int32) rather than a TypeDef row: Dictionary<int,string>'s `TKey`
+                             * binds that way, and rejecting it left `new TKey[3]` an ILV_REF array. */
+                            if (tb3 == 0x01 || tb3 == 0x02 || tb3 == 0xFF) {
+                                etok_eff = tk3;
+                                eimg_eff = (tb3 == 0xFF) ? vm->cur : ti[vi];
+                                break;
+                            }
+                        }
+                    }
+                }
+                /* A row number means nothing in another image's tables, so read the kind in the
+                 * image the BINDING named and come back. */
+                int save_cur = vm->cur;
+                if (eimg_eff >= 0 && eimg_eff < vm->nimg && eimg_eff != vm->cur) img_switch(vm, eimg_eff);
+                uint8_t ek;
+                uint8_t esz;
+                if ((etok_eff >> 24) == 0xFFu) {
+                    /* A bound generic argument arrives as a PRIMITIVE marker, and the marker's low
+                     * byte is the ECMA-335 element type: 0x08 is I4, not a reference. Reading it
+                     * through that table is what makes `new TKey[3]` (TKey=Int32) an ILV_I4 array
+                     * instead of an ILV_REF one. */
+                    uint8_t pe = (uint8_t)(etok_eff & 0xFF);
+                    esz = 4;
+                    switch (pe) {
+                    case 0x02: case 0x04: case 0x05: case 0x06: ek = ILV_I4; esz = (pe == 0x02 || pe == 0x05 || pe == 0x06) ? 1 : (pe == 0x04 ? 2 : 2); break;
+                    case 0x03: case 0x07: case 0x08: case 0x09: case 0x18: case 0x19: ek = ILV_I4; esz = (pe == 0x03 || pe == 0x07) ? 2 : 4; break;
+                    case 0x0A: case 0x0B: ek = ILV_I8; esz = 8; break;
+                    case 0x0C: case 0x0D: ek = ILV_R8; esz = 8; break;
+                    default: ek = ILV_REF; esz = 8; break;
+                    }
+                } else {
+                    ek = elem_kind(vm, etok_eff);
+                    esz = elem_size(vm, etok_eff);
+                }
+                if (vm->cur != save_cur) img_switch(vm, save_cur);
                 if (getenv("WET_TRACE"))
-                    fprintf(stderr, "[newarr] tok=0x%08X ek=%d esz=%d len=%ld ntarg=%d ngbind=%d "
-                            "targ0n=%d targ0=0x%08X method=%u pc=%u\n", (unsigned)in.token, (int)ek,
-                            (int)elem_size(vm, in.token), (long)len, vm->ntarg, vm->ngbind,
-                            vm->ntarg > 0 ? vm->targ[vm->ntarg - 1].n : -1,
-                            vm->ntarg > 0 && vm->targ[vm->ntarg - 1].n > 0
-                                ? (unsigned)vm->targ[vm->ntarg - 1].t[0] : 0u,
-                            (unsigned)vm->mrow, (unsigned)pc);
-                uint8_t esz = elem_size(vm, in.token);
+                    fprintf(stderr, "[newarr] tok=0x%08X eff=0x%08X ek=%d esz=%d len=%ld ntarg=%d "
+                            "ngbind=%d method=%u pc=%u\n", (unsigned)in.token, (unsigned)etok_eff,
+                            (int)ek, (int)esz, (long)len, vm->ntarg, vm->ngbind, (unsigned)vm->mrow,
+                            (unsigned)pc);
                 wobj *arr = obj_new(vm, rt, WOBJ_ARR, 0, (int32_t)len, ek);
                 /* The element's TOKEN is the only thing that knows `int[]` from `bool[]` -- both
                  * are ek ILV_I4 and esz 4. `Console.WriteLine(new int[3])` answers
                  * "System.Int32[]", and without the token there is no way to say it. */
                 if (arr) {
                     arr->esz = esz;
-                    arr->etok = (int32_t)in.token;
+                    arr->etok = (int32_t)etok_eff;
                     arr->eimg = (uint8_t)vm->cur;
-                    /* `new T[n]` inside a generic type: the token names the VARIABLE, and the
-                     * variable is bound by whatever instantiation is running. Substituting here
-                     * means an object returned as `object` still knows it is an int[]. */
-                    if ((in.token >> 24) == 0x13 && vm->ntarg > 0) {
-                        uint32_t vi3 = in.token & 0x00FFFFFFu;
-                        for (int fr3 = 0; fr3 < vm->ntarg; fr3++) {
-                            if (vi3 >= (uint32_t)vm->targ[fr3].n) continue;
-                            uint32_t tk3 = vm->targ[fr3].t[vi3];
-                            uint32_t tb3 = (tk3 >> 24) & 0xFF;
-                            if (tb3 == 0x01 || tb3 == 0x02) {
-                                arr->etok = (int32_t)tk3;
-                                /* The SLOT KIND has to follow the same binding, or `new T[n]`
-                                 * allocates REFERENCE slots for an int[]: `keys is TKey[]` inside
-                                 * Dictionary then compares ILV_REF with ILV_I4 and answers no, and
-                                 * printing a key reads an int as a pointer -- dict.cs's control
-                                 * characters. The token was substituted; the kind was not. */
-                                uint8_t ek3 = elem_kind(vm, tk3);
-                                if (ek3 != ek) {
-                                    ek = ek3;
-                                    arr->ek = ek3;
-                                    arr->esz = elem_size(vm, tk3);
-                                }
-                                break;
-                            }
-                        }
-                    }
                 }
                 if (!arr) { fail(vm, "out of memory"); ok = 0; break; }
                 for (int64_t i = 0; i < len; i++) {
