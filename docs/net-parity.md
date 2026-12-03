@@ -3447,3 +3447,22 @@ With those three, `explicit_iface_impl` finds `IOp<ushort>.Func` for the first c
 `IOp<uint>.Func` for the second, and the output is the CLR's `200, 400`. The earlier claim in this
 file that the interface MAP's key was the blocker was wrong: the map was never consulted, because
 the constrained path goes through `explicit_iface_impl` first -- the trace showed it.
+
+### The next wall, named: a generic TYPE's arguments never reach its methods
+
+Two of the largest refusal clusters in `docs/parity-backlog.md` are one rule, and the rule is
+ECMA-335's: an instantiation of a generic type is a type, so its static fields are per-instantiation
+and `typeof(T)` inside its methods denotes the instantiated argument. This runtime resolves a
+generic type's methods by NAME (`Dictionary`2::Add`) and carries no arguments into the call --
+`gen_push` is only ever called with `c.mv`/`c.nmv`, the MethodSpec's `!!T` binding, from seven call
+sites. Consequences, measured in the backlog:
+
+- 11 programs: "a static field is used through two different generic instantiations" -- one storage
+  slot where the CLR has two types.
+- 7 programs: "ldtoken of a type parameter with no binding in flight" -- `typeof(T)` inside
+  `List`1<int>`'s own body has nothing to name.
+
+Closing it means, at each call site where the receiver (or the owner type) carries an
+instantiation, pushing a `gen_push` frame from `objgen_of` before the callee runs and popping it
+after -- the same binding `constrained.` and `ldtoken !T` already read. That is a structural slice
+across seven sites, not a dispatch tweak, which is why it is recorded here rather than half-done.
