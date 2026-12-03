@@ -3463,7 +3463,22 @@ sites. Consequences, measured in the backlog:
 - 7 programs: "ldtoken of a type parameter with no binding in flight" -- `typeof(T)` inside
   `List`1<int>`'s own body has nothing to name.
 
-Closing it means, at each call site where the receiver (or the owner type) carries an
-instantiation, pushing a `gen_push` frame from `objgen_of` before the callee runs and popping it
-after -- the same binding `constrained.` and `ldtoken !T` already read. That is a structural slice
-across seven sites, not a dispatch tweak, which is why it is recorded here rather than half-done.
+### The half of that rule this model already had, and why adding the other half regressed
+
+Measured, then reverted -- this is the useful part. Per-instantiation static STORAGE already exists
+(`statics_of_key`, keyed on a hash of the declaration row and the bound arguments); what was missing
+is per-instantiation `.cctor` state, one flag per TypeDef (`cinited`). Adding the second half as a
+flag inside the static block, with one key function (`type_key_of`) feeding both `statics_of_key`
+and `ensure_type_init`, compiled and ran -- and took the suite from 75 same to **69 same, 6 refused**,
+with `gtest-collectioninit-01` (which used to refuse) now dying of a NullReferenceException.
+
+The cause is visible in the signature of the old key function: it hashed `vm->gbind`, the MethodSpec
+binding, while a type's instantiation lives in `vm->targ`. Two derivations that look equivalent
+produce two different blocks for one instantiation, so a static written by the `.cctor` under one
+key is read under the other and arrives empty. Keyed storage with a mismatched key is worse than a
+refusal: the refusal is loud and this is a null.
+
+So the real slice is not "add keyed cinit" but "one key derivation, adopted by every static access
+path" -- `ldsfld`, `stsfld`, `ldsflda`, and the field tokens those share, with an instrumented
+count of key sites before and after. Half of that is a regression, and it is recorded here rather
+than left in the tree: `git checkout -- wet_ilvm.c`, suite back to 75 same, `gtest-150` still 200/400.
