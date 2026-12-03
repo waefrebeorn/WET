@@ -3895,3 +3895,56 @@ Both shapes were attempted and reverted: (a) value alone, (b) element tag + valu
 cursor. The next step is against a reference decoder -- `System.Reflection.Metadata`'s
 `BlobReader.ReadSerializedString` / the CA blob grammar in CoreCLR's `CustomAttribute` decoding --
 rather than another inference from the bytes. The measured facts above are the input to that check.
+
+### Array cast compatibility: the reference answers, measured (oracle committed)
+
+The largest coherent refusal cluster is `castclass/isinst of an array to 'System.…'` (9 programs
+across two message shapes). Rather than infer the rules, they were ASKED of the reference desktop
+CLR that the corpus is compared against -- `tools/probe-array-casts.cs`, compiled and run with
+`C:/Windows/Microsoft.NET/Framework64/v4.0.30319/csc.exe`. The answers:
+
+```
+bool[] is byte[]                   = false      sbyte[] is byte[]           = true
+short[] is ushort[]                = true       int[] is uint[]             = true
+long[] is ulong[]                  = true       IntPtr[] is UIntPtr[]       = true
+IntPtr[] is long[]                 = true       int[] is short[]            = false
+char[] is ushort[]                 = false      float[] is double[]         = false
+DayOfWeek[] is int[]               = true       DayOfWeek[] is IList<int>   = true
+DayOfWeek[] is IList<DayOfWeek>    = true
+int[] is IList<uint>               = true       uint[] is IList<int>        = true
+int[] is IList<int>                = true       bool[] is IList<bool>       = true
+bool[] is IList<byte>              = false      int[] is IList<ValueType>   = false
+int[] is IList / ICollection / IEnumerable / Array / ICloneable /
+        IStructuralEquatable / IEnumerable<int> / IReadOnlyList<int>        = true (all)
+int[] is ICollection<object>       = false      string[] is IList<object>   = true
+string[] is object[]               = true       object[] is string[]        = false
+int[,] is Array                    = true       int[,] is IList             = true
+int[,] is IEnumerable<int>         = false      int[,] is IList<int>        = false
+```
+
+What these say, in rules:
+
+1. **Primitive elements compare by NORMALIZED integral type, not by identity.** Signedness is
+   erased within a width: `sbyte[]`≡`byte[]`, `short[]`≡`ushort[]`, `int[]`≡`uint[]`,
+   `long[]`≡`ulong[]`, and native int normalizes to 64 bits (`IntPtr[]`≡`long[]`). Widths never
+   mix (`int[]`≁`short[]`), and `bool`, `char`, `float`, `double` each stand alone -- `char[]` is
+   NOT `ushort[]`, which is the one that looks like it should be true. In CoreCLR this is
+   `GetNormalizedIntegralArrayElementType` compared for equality, and ECMA-335 I.8.7.1 calls it
+   *array-element-compatible*: "agnostic with respect to enumerations and integral signed-ness".
+2. **An enum's element type is its underlying type, and also still itself**: `DayOfWeek[]` is both
+   `int[]` and `IList<DayOfWeek>`.
+3. **Every array is `System.Array` and its interfaces**, at ANY rank: `IList`, `ICollection`,
+   `IEnumerable`, `ICloneable`, `IStructuralEquatable` (and `IStructuralComparable`) come from
+   `System.Array`'s own TypeDef, so `int[,]` satisfies them.
+4. **The generic collection interfaces apply ONLY to zero-based rank-1** (`SZARRAY`) and are
+   reached through element compatibility: `int[]` is `IList<uint>` but `int[,]` is not
+   `IList<int>`. CoreCLR adds exactly five -- `IList<T>`, `ICollection<T>`, `IEnumerable<T>`,
+   `IReadOnlyList<T>`, `IReadOnlyCollection<T>` -- in `ArrayIsSZArrayOfGenericIList`
+   (`src/coreclr/vm/array.cpp`), with the methods mapped to `SZArrayHelper`.
+5. **Reference elements are covariant one way**: `string[]` is `object[]` and `IList<object>`;
+   `object[]` is not `string[]`; a VALUE-type element is not covariant into `object`
+   (`int[]` is not `ICollection<object>`, is not `IList<ValueType>`).
+6. **Rank must match exactly** for array-to-array (`int[,]` vs `int[]` never converts).
+
+These six rules are the specification the interpreter's array cast must satisfy; the probe stays in
+`tools/` so any future disagreement is a re-run, not an argument.
