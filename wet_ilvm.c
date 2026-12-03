@@ -10061,6 +10061,15 @@ static int i_console_out(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *o
         wet_ilv s;
         if (!fmt_prim(vm, rt, PRI_R4, v, &s)) return 0;
         put_units(obj_of(&s));
+    } else if ((!strcmp(pt, "string") || !strcmp(pt, "object") || !strncmp(pt, "class ", 6)) &&
+               !obj_of(&v) && as_i(&v) == 0) {
+        /* A null that a REFERENCE parameter receives prints nothing. The slot that carries it does
+         * not always keep its kind (`ldnull` into a local is a plain zero), so the DECLARED type is
+         * what decides -- reading the zero as an integer printed "0" for a null string. */
+    } else if (v.kind == ILV_REF && !obj_of(&v)) {
+        /* A NULL REFERENCE prints nothing, whatever the parameter's declared type says. Reading
+         * the zero that stands for it as an integer printed "0" where the CLR prints an empty
+         * line -- `Console.WriteLine(nullString)`, which gtest-439 does through a generic field. */
     } else if (v.kind == ILV_I4) printf("%d", (int)(int32_t)v.i);
     else if (v.kind == ILV_I8) printf("%lld", (long long)v.i);
     else if (v.kind == ILV_R8) {
