@@ -17962,10 +17962,28 @@ static void fill_systemtime(wet_ilvm *vm, wet_rt *rt, wobj *parent, const char *
  * (128 wide chars), DynamicDaylightTimeDisabled@428. Fields are set by name; a name this struct
  * does not have is simply not set. */
 static int i_security_object_for_frame(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
-    (void)vm; (void)rt; (void)a; (void)n;
+    (void)n;
     memset(out, 0, sizeof *out);
-    out->kind = ILV_REF;                 /* a null reference, which is what "no descriptor" is */
+    out->kind = ILV_REF;
     out->i = 0;
+    /* MEASURED (referencesource, SecurityRuntime): the `create` flag decides what null MEANS.
+     * Assert/Deny/PermitOnly pass true and FailFast on null; RevertAssert passes false and throws
+     * InvalidOperationException("ExecutionEngine_MissingSecurityDescriptor") on null. The desktop
+     * returns a real descriptor in BOTH cases for a normal frame, so build one: a descriptor whose
+     * assert list is empty is exactly the no-op RevertAssert performs under full trust. */
+    int create = 1;
+    if (a && n >= 2) create = (int)a[1].i;
+    else if (a && n >= 1) create = (int)a[0].i;
+    wobj *o = bcl_obj_make(vm, rt, "System.Security.FrameSecurityDescriptor", NULL, NULL, 0);
+    if (o) {
+        out->i = (int64_t)(intptr_t)o;
+        return 1;
+    }
+    /* No descriptor type to build: say which case is being answered with null, so a FailFast or a
+     * missing-descriptor throw downstream is attributable instead of mysterious. */
+    if (wet_tr())
+        fprintf(stderr, "[cas] FrameSecurityDescriptor not buildable; answering null (create=%d)\n",
+                create);
     return 1;
 }
 
