@@ -6802,3 +6802,27 @@ Two guards in `Marshal.SizeOf` were checked directly, both identical to the desk
 `typeof(int).GetType()` = `System.RuntimeType` with `IsInstanceOfType` true, and `IsGenericType`
 false for non-generic types (true for `List<int>` and `List<>`). The exception is thrown below both,
 so it is neither the RuntimeType check nor the non-generic check.
+
+### The registry wall, measured
+
+Three programs (`gtest-optional-24`, `test-74`, `test-async-80`) now stop at
+`Microsoft.Win32.Win32Native::RegOpenKeyEx` row 168 (`flags=0x2093`, no body), called from
+`System.AppContextDefaultValues::TryGetSwitchOverridePartial` row 526 — the compatibility-switch
+lookup that reads `HKLM\SOFTWARE\Microsoft\.NETFramework` for `Switch.*` values.
+
+`Microsoft.Win32.SafeHandles.SafeRegistryHandle` declares **zero** instance fields: the `HKEY`
+lives in the inherited `SafeHandle.handle`. So `bcl_obj_make` cannot fabricate one, and the missing
+primitive is **call a managed constructor from an intrinsic** — the ctor `(IntPtr, bool)` runs
+`SafeHandle`'s base ctor, which is IL this VM can already execute via `wet_ilvm_call`. That
+primitive is reusable for any framework object whose state its own ctor sets.
+
+The registry must be read for real rather than answered as "no switches configured", because a
+machine that does set one would then be given a wrong answer. Finalizers never run here, so
+`SafeHandle.ReleaseHandle` will not close the key: a leak, not a wrong value.
+
+### Diagnostics: `[called from row=]` used to name the callee
+
+The no-body refusal printed `vm->mrow`/`vm->mimg`, which are the *current* method, so it read as a
+method calling itself (`row 168 ... called from row=168`) and sent a reader hunting a caller that
+was already in hand. It now prints the frame below on the depth-indexed `stkrow`/`stkimg` stack and
+says `[called from the entry point]` when there is none.
