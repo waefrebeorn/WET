@@ -1154,7 +1154,12 @@ static int field_var_kind(wet_ilvm *vm, const wobj *o, uint32_t vi, uint32_t dro
             uint32_t at2 = a[vi];
             if ((at2 >> 24) == 0xFF) {
                 switch (at2 & 0xFF) {
-                case 0x02: case 0x04: case 0x05: case 0x06: case 0x07:
+                /* 0x03 CHAR was missing from this list, so a `!0` field instantiated as char
+                 * answered "no kind" and the caller kept the reference fallback: `char b` read as
+                 * a null REFERENCE (gtest-220's `box Char` got kind 4 and the null-box rule then
+                 * refused the program). ELEMENT_TYPE list: 02 BOOLEAN, 03 CHAR, 04 I1, 05 U1,
+                 * 06 I2, 07 U2, 08 I4, 09 U4, 0C R4 -- all one machine word here. */
+                case 0x02: case 0x03: case 0x04: case 0x05: case 0x06: case 0x07:
                 case 0x08: case 0x09: case 0x0C: return ILV_I4;
                 case 0x0A: case 0x0B: return ILV_I8;
                 case 0x0D: return ILV_R8;
@@ -26045,6 +26050,9 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                         /* `!n` has no kind of its own: ask the DECLARING type's instantiation. */
                         {
                             int vk = field_var_kind_of_sig(vm, rt, o, frow);
+                            if (getenv("WET_FLDDBG"))
+                                fprintf(stderr, "[ldfldz] frow=%u vk=%d kind_before=%d fkind=%u\n",
+                                        frow, vk, (int)dv.kind, (unsigned)rt->fkind[frow]);
                             if (vk) dv.kind = (uint8_t)vk;
                         }
                         if (dv.kind == ILV_VOID) dv.kind = ILV_REF;
@@ -27506,6 +27514,11 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                     }
                 }
                 uint32_t brow = 0;
+                /* `box` of a null reference IS a null reference (ECMA-335 II.4.1: a null is null
+                 * for every reference type). mscorlib's `box !0 / brtrue` idiom in System.Core
+                 * `GetUpdateDelegate` (row 2613) is exactly this test, and boxing an empty value
+                 * there answered "not null" for a field that is null. */
+                if (v.kind == ILV_REF && !obj_of(&v)) { f.st[f.sp++] = v; break; }
                 if (getenv("WET_BOXDBG")) {
                     unsigned bt = ((unsigned)in.token >> 24) & 0xFF;
                     fprintf(stderr, "[boxdbg] tok=0x%08X table=0x%02X row=%u vkind=%d vrow=%u cur=%d\n",

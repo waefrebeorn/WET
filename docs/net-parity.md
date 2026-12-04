@@ -6561,3 +6561,33 @@ the desktop. The invariant to fix is: an UNWRITTEN cell reads as the zero of its
 false for bool, 0 for int, null only for references. Boxing was hiding it, and so was the
 element-type-carrying box in the bool case.
 
+### `char` is element type 0x03, and it was missing from the kind table
+
+`field_var_kind` maps a `!n` field's instantiated element type to a stack kind. Its switch listed
+`02, 04..09, 0C` -- and not `03`, ELEMENT_TYPE_CHAR. A `!0` field instantiated as `char` therefore
+answered "no kind", the caller kept the PRECOMPUTED kind, and that can only be the reference
+fallback for a parameter-typed field -- so `char b` in `A<int>.B<char>.C<bool>` read as a null
+REFERENCE. Nothing visible failed: `box Char` of that null built an empty box that still reported
+System.Char, and the program printed the desktop's answer. The wrongness only surfaced when a
+`box` of a null was finally left null.
+
+### `box` of a null reference is a null reference
+
+ECMA-335 II.4.1: a null is null for every reference type, and `box` of it does not allocate.
+mscorlib uses exactly that as a test -- System.Core `GetUpdateDelegate` (row 2613) is
+`ldarg.1 / ldobj !0 / box !0 / brtrue.s / ...` and builds the call site's `Target` only when the box
+is null. Boxing an empty value there said "not null" for a field that is null, so `Target` was never
+created and the `dynamic` call sites died in `callvirt` on null.
+
+The rule had been measured as costing three programs (gtest-220, gtest-244, test-async-20,
+428 -> 425). Both prerequisites are now fixed and it costs nothing:
+
+* gtest-244 -- `default(T)` on a METHOD parameter looked up the type-argument stack (`1E 00` is
+  MVAR, `13 00` is VAR): fixed in `8cef41e`.
+* gtest-220 -- `char` missing from the kind table above: fixed here.
+
+Measured after both: suite 92/92; corpus **428 same / 6 differ / 111 refused**, and the seven
+`dtest-*` call-site programs now reach `System.ArgumentException` instead of a NullReferenceException
+inside mscorlib, which is the binder refusing a signature it cannot match rather than the runtime
+losing a value.
+
