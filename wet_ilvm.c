@@ -3084,8 +3084,48 @@ static int i_type_isprimitive(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_i
  * top-level type -- which is the reference contract, and `enclosing` is the reader that already
  * exists for it. ReflectedType is the type itself: nothing here hands out a member obtained from a
  * base, so the two differ only when the CLR's binder says they do. */
+/* Which TypeDef row owns a MethodDef row. MethodDef rows are handed out in blocks per type, so the
+ * row is found by walking the type list -- the same lookup CreateDelegate does, kept here because a
+ * MEMBER handle carries a MethodDef row where a type handle carries a TypeDef row, and reading it as
+ * a TypeDef row answers a true sentence about the wrong type (measured: `Substring`'s declaring type
+ * came back as `ArraySortHelper`1`). */
+static uint32_t owner_type_of_method(wet_ilvm *vm, wet_rt *rt, uint32_t mrow) {
+    for (uint32_t t = 1; t <= (uint32_t)rt->ntypes; t++) {
+        wet_netmeta_method msx[512];
+        wet_netmeta_method *ms = msx;
+        int nmx = methods_of(vm, &rt->types[t - 1], msx, &ms);
+        if (!ms) continue;
+        int hit = 0;
+        for (int k = 0; k < nmx; k++) if (ms[k].row == mrow) { hit = 1; break; }
+        if (ms != msx) free(ms);
+        if (hit) return t;
+    }
+    return 0;
+}
+
 static int i_type_declaringtype(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     if (n < 1) { fail(vm, "Type.get_DeclaringType with no receiver"); return 0; }
+    {
+        wobj *mo = obj_of(&a[0]);
+        if (mo && mo->kind == WOBJ_BOX && mo->ek == 0xFD && mo->type_row) {
+            int here = (int)mo->img;
+            int save = vm->cur;
+            wet_rt *mrt = rt_for(vm, here);
+            if (mrt) {
+                if (save != here) img_switch(vm, here);
+                uint32_t orow = owner_type_of_method(vm, mrt, mo->type_row);
+                if (save != here) img_switch(vm, save);
+                if (!orow) {
+                    fail(vm, "get_DeclaringType: the method row belongs to no type in its image");
+                    return 0;
+                }
+                wobj *mk = mk_type_token(vm, rt, orow, here);
+                if (!mk) { fail(vm, "out of memory"); return 0; }
+                *out = ref_of(mk);
+                return 1;
+            }
+        }
+    }
     uint32_t row = 0;
     wet_rt *r2 = NULL;
     int save = 0, sw = 0;
@@ -3375,6 +3415,22 @@ static int method_row_of_token(wet_ilv v, wobj **out) {
     *out = o;
     return 1;
 }
+/* wet_sig_parse_method prints a primitive parameter by its IL name ("int32"), and a Type[] gives
+ * the framework name ("System.Int32"). Both name the same type; the table is the identity between
+ * them, not a guess. Anything not in it is already a full type name on both sides. */
+static const char *sig_name_norm(const char *n) {
+    static const struct { const char *il, *fx; } m[] = {
+        {"int8", "System.SByte"}, {"uint8", "System.Byte"}, {"int16", "System.Int16"},
+        {"uint16", "System.UInt16"}, {"int32", "System.Int32"}, {"uint32", "System.UInt32"},
+        {"int64", "System.Int64"}, {"uint64", "System.UInt64"}, {"float32", "System.Single"},
+        {"float64", "System.Double"}, {"bool", "System.Boolean"}, {"char", "System.Char"},
+        {"string", "System.String"}, {"object", "System.Object"}, {"native int", "System.IntPtr"},
+        {"native uint", "System.UIntPtr"}, {"void", "System.Void"},
+    };
+    for (size_t i = 0; i < sizeof m / sizeof m[0]; i++) if (!strcmp(n, m[i].il)) return m[i].fx;
+    return n;
+}
+
 static int i_type_getmethodimpl(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     if (n < 2) { fail(vm, "GetMethodImpl with fewer than two arguments"); return 0; }
     wobj *tt = type_token(a[0], 0xFF);
@@ -3397,6 +3453,26 @@ static int i_type_getmethodimpl(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet
         fail(vm, "GetMethodImpl on a type this runtime does not have in a loaded image");
         return 0;
     }
+    /* The PARAMETER TYPES. `GetMethod(name, bindingAttr, binder, types, modifiers)` is how the C#
+     * binder asks for a method, and answering by name alone hands back the first overload with that
+     * name -- which the binder then refuses to bind, correctly, and reports as an error. The public
+     * overloads put the array at index 3 (or 4 when a Binder precedes it); either way it is a Type[]
+     * of handles, and each handle names one parameter type. */
+    char pnames[8][WET_NET_NAME_MAX * 2];
+    int npnames = 0;
+    for (int ai = 2; ai < n && !npnames; ai++) {
+        wobj *ta = obj_of(&a[ai]);
+        if (!ta || ta->kind != WOBJ_ARR) continue;
+        for (int k = 0; k < ta->n && npnames < 8; k++) {
+            wobj *th = obj_of(&ta->v[k]);
+            if (!th || th->ek != 0xFF) { npnames = 0; break; }
+            char fn[WET_NET_NAME_MAX * 2];
+            fn[0] = 0;
+            if (!full_name_of(vm, th, fn, sizeof fn) || !fn[0]) { npnames = 0; break; }
+            snprintf(pnames[npnames], sizeof pnames[0], "%s", fn);
+            npnames++;
+        }
+    }
     wet_netmeta_method ms[64];
     int save = vm->cur, sw = (timg != save);
     if (sw && !img_switch(vm, timg)) { fail(vm, "GetMethodImpl: cannot switch image"); return 0; }
@@ -3410,7 +3486,34 @@ static int i_type_getmethodimpl(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet
         if (only_inst && is_static) continue;
         const char *mn = ms[i].name;
         size_t wl = strlen(want);
-        if (!strcmp(mn, want)) { found = i; break; }
+        /* With parameter types given, a name match is only a CANDIDATE: the signature decides. A
+         * method whose parameter list differs is a different method, and returning it is the wrong
+         * answer the binder reported as a bind error. */
+        int name_ok = 0;
+        if (!strcmp(mn, want)) name_ok = 1;
+        else {
+            size_t ml0 = strlen(mn);
+            if (ml0 > wl && mn[ml0 - wl - 1] == '.' && !strcmp(mn + ml0 - wl, want)) name_ok = 1;
+        }
+        if (name_ok && npnames > 0) {
+            const uint8_t *sb = NULL;
+            size_t sl = 0;
+            wet_sig_method sg;
+            if (!wet_netmeta_blob(vm->buf, vm->len, ms[i].sig_idx, &sb, &sl) ||
+                !wet_sig_parse_method(sb, sl, &sg)) name_ok = 0;
+            else if ((int)sg.nparams != npnames) name_ok = 0;
+            else {
+                for (int q = 0; q < npnames && name_ok; q++) {
+                    if (strcmp(sig_name_norm(sg.params[q]), pnames[q])) {
+                        if (wet_tr())
+                            fprintf(stderr, "[getm] param %d: signature '%s' vs asked '%s'\n", q,
+                                    sg.params[q], pnames[q]);
+                        name_ok = 0;
+                    }
+                }
+            }
+        }
+        if (name_ok) { found = i; break; }
         /* `GetMethod ("I.Clear")` names an EXPLICIT interface implementation, whose metadata name
          * is the fully qualified one. */
         size_t ml = strlen(mn);
@@ -3421,6 +3524,13 @@ static int i_type_getmethodimpl(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet
         memset(out, 0, sizeof *out);
         out->kind = ILV_I4;
         return 1;
+    }
+    if (wet_tr()) {
+        char own[WET_NET_NAME_MAX * 2];
+        own[0] = 0;
+        wet_netmeta_token_name(vm->buf, vm->len, 0x02000000u | trow, own, sizeof own);
+        fprintf(stderr, "[getm] type=%s row=%u img=%d want='%s' found row=%u name='%s' npar=%d\n",
+                own, (unsigned)trow, timg, want, (unsigned)ms[found].row, ms[found].name, npnames);
     }
     wobj *m = mk_row_token(vm, rt, ms[found].row, timg, 0xFD);
     if (!m) { fail(vm, "out of memory"); return 0; }
@@ -13753,6 +13863,13 @@ static const wet_intrin g_intrin[] = {
     {"System.RuntimeType", "get_Assembly", 0, 1, i_type_assembly, 1},
     {"System.Type", "get_Namespace", 0, 1, i_type_namespace, 1},
     {"System.RuntimeType", "get_Namespace", 0, 1, i_type_namespace, 1},
+    /* The call site's STATIC type decides which entry answers: `m1.DeclaringType` on a MethodInfo
+     * resolves through MemberInfo, not through Type, and an intrinsic keyed only `System.Type` is
+     * never consulted there -- the call fell through to dispatch, which walked the RECORD's row as if
+     * it were a type row and refused as `ArraySortHelper`1`. */
+    {"System.Reflection.MemberInfo", "get_DeclaringType", 0, 1, i_type_declaringtype, 1},
+    {"System.Reflection.MethodBase", "get_DeclaringType", 0, 1, i_type_declaringtype, 1},
+    {"System.Reflection.MethodInfo", "get_DeclaringType", 0, 1, i_type_declaringtype, 1},
     {"System.Type", "get_DeclaringType", 0, 1, i_type_declaringtype, 1},
     {"System.RuntimeType", "get_DeclaringType", 0, 1, i_type_declaringtype, 1},
     {"System.Type", "get_ReflectedType", 0, 1, i_type_reflectedtype, 1},

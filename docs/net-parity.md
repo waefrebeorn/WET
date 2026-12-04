@@ -4892,3 +4892,33 @@ Next concrete step, therefore: parameter-type matching in the GetMethod family, 
 binder receives is the one it asked for. Diagnostics added along the way and kept: `[fail]` prints
 every refusal under WET_TRACE (a framework-caught refusal is otherwise invisible), `[raise]` prints
 every constructed exception, and the depth guard names the last fourteen bodies entered.
+
+## GetMethod now answers the overload that was asked for
+
+`GetMethod(name, bindingAttr, binder, types, modifiers)` and its shorter forms carry a `Type[]`, and
+the intrinsic ignored it: it returned the first method whose NAME matched. MEASURED difference:
+
+```
+typeof(string).GetMethod("Substring", new Type[]{typeof(int), typeof(int)})
+  CLR      System.String Substring(Int32, Int32)
+  before   the first Substring found -- refusing to bind was the binder's correct response
+```
+
+The array is read from whichever argument slot holds it (2 for `GetMethod(name, types)`, 3 or 4 for the
+overloads with a Binder), each handle is turned into its full name, and a candidate must match the
+parameter count AND every parameter name. `wet_sig_parse_method` prints a primitive parameter by its
+IL name (`int32`), while a `Type` handle gives the framework name (`System.Int32`); `sig_name_norm` is
+the table between them -- an identity, not a guess.
+
+Two follow-on fixes, both measured:
+
+- `MemberInfo.get_DeclaringType` / `MethodInfo.get_DeclaringType` (and the MethodBase spelling) had to
+  be registered, not just `System.Type`: `m1.DeclaringType` is a callvirt whose STATIC type is
+  MemberInfo, so the Type entry is never consulted and the call fell into dispatch, which read the
+  method row as a TypeDef row and answered `ArraySortHelper`1` for `Substring`.
+- A member handle's row is a MethodDef row. `owner_type_of_method` walks the TypeDef list to find the
+  type whose method block contains it -- the same lookup `CreateDelegate` needs, now shared.
+
+`GetMethod` answers exactly what the CLR answers for the probe above. The binder still ends in
+mscorlib's own `Assembly.op_Equality` loop, so the bind error has another source; that is the next
+thread to pull.
