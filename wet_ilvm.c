@@ -16339,6 +16339,18 @@ static int i_buffer_memmove(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv
     if (wet_tr())
         fprintf(stderr, "[memmove] ntarg=%d tok=0x%08X nbind=%d\n", vm->ntarg,
                 vm->ntarg > 0 ? vm->targ[vm->ntarg - 1].t[0] : 0u, vm->ngbind);
+    /* Both sides already POINTERS (the form the marshaller hands us for a pinned StringBuilder or
+     * array): the request is a byte range, so it is a byte copy -- measured on test-74, where both
+     * `array_holding` sides came back null with nbind=0, i.e. there was no managed array to size. */
+    if (a[0].kind == ILV_RAW && a[1].kind == ILV_RAW && a[0].i && a[1].i) {
+        int64_t bl = as_i(&a[2]);
+        if (bl < 0) {
+            fail(vm, "Buffer.Memmove: a negative byte count");
+            return 0;
+        }
+        memmove((void *)(intptr_t)a[0].i, (void *)(intptr_t)a[1].i, (size_t)bl);
+        return 1;
+    }
     int esz = targ_elem_bytes(vm);
     /* THE ARRAYS ARE AUTHORITATIVE about their own element size: they were allocated with it
      * (`newarr` recorded it, a string is chars). The generic instantiation is a statement about the
