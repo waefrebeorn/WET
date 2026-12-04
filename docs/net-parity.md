@@ -6869,3 +6869,37 @@ intrinsics that were never reached. Rule: before editing a refusal site, run the
 
 `[tostring-null] argkind=1 i=47` -- a raw `ILV_I4` cell reaching `Object.ToString`. A raw primitive
 cell IS its own box, so `i_obj_tostring` formats it; only a null `ILV_REF` is a null dereference.
+
+### `SecurityRuntime.GetSecurityObjectForFrame`, measured
+
+`ecall.cpp` maps `GetSecurityObjectForFrame` straight to `SecurityRuntime::GetSecurityObjectForFrame`
+(the one entry in `gCOMSecurityRuntimeFuncs`). The managed declaration is
+`FrameSecurityDescriptor GetSecurityObjectForFrame(ref StackCrawlMark, bool create)`.
+
+The two callers differ in the `create` argument, and that difference is the whole behaviour:
+
+- `PermissionSet::Assert/Deny/PermitOnly` pass **true** and `FailFast` when the result is null.
+- `SecurityRuntime::RevertAssert` (row 7736, called from `PermissionSet::RevertAssert` row 7453)
+  passes **false** and throws `InvalidOperationException("ExecutionEngine_MissingSecurityDescriptor")`
+  when the result is null.
+
+So answering **null** is only correct for `create == true`. For `create == false` the desktop
+returns the frame's real descriptor and calls `RevertAssert()` on it, which is a no-op when the frame
+holds no asserts. Measured consequence of returning null unconditionally: `gtest-056`/`gtest-072`/
+`test-233` now get past the CAS wall and die at
+
+```
+[throw] from method row=7736 il=32 img=1 exc=System.InvalidOperationException
+```
+
+That is the missing-descriptor throw, i.e. our null was believed — the wrong answer is now visible
+instead of hidden behind a refusal.
+
+**Next step:** for `create == false`, build a `FrameSecurityDescriptor` (the type exists in mscorlib;
+`bcl_obj_make` plus its ctor) and return it. Its `RevertAssert()` over an empty assert list is the
+no-op the desktop performs. Do not answer null for `create == false` again.
+
+Also measured on the same run: `[throw] row=14466 il=22 exc=System.ArgumentNullException` (a
+`Hashtable.get_Item(null)` inside `PermissionTokenFactory::GetToken`) — that one is a **correct**
+framework throw, and it is caught; it was not the escaping exception even though `exc_row` reported
+14466 at first. The escaping throw is the *second* one, at row 7736.
