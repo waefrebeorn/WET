@@ -23567,8 +23567,9 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                 if (!obj_of(&exc)) { fail(vm, "throw of a value that is not an exception object"); ok = 0; break; }
                 set_exc_name_from_obj(vm, obj_of(&exc));
                 if (wet_tr()) {
-                    fprintf(stderr, "[throw] %s from method row=%u il=%u; callers:",
-                            vm->error ? vm->error : "?", m.row, (unsigned)(pc - 1));
+                    fprintf(stderr, "[throw] %s from method row=%u il=%u img=%d exc=%s; callers:",
+                            vm->error ? vm->error : "?", m.row, (unsigned)(pc - 1), (int)vm->cur,
+                            vm->exc_name[0] ? vm->exc_name : "?");
                     for (int ci = 1; ci < 8 && ci <= vm->callringn; ci++) {
                         int k = (vm->callringn - ci) % 16;
                         if (k < 0) k += 16;
