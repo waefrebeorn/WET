@@ -129,6 +129,24 @@ int wet_netmeta_param_sequence(const uint8_t *buf, size_t len, uint32_t row, uin
 int wet_netmeta_param_at(const uint8_t *buf, size_t len, uint32_t row, char *name, size_t cap,
                          uint32_t *flags, uint32_t *seq);
 
+/* One PROPERTY of a TypeDef: the three tables that describe a property (II.22.34: Property 0x17
+ * plus PropertyMap 0x15 for the owning run, MethodSemantics 0x18 for get_/set_). `blob` is the
+ * PropertySig index in the blob heap; `getter`/`setter` are MethodDef rows, 0 when absent. */
+typedef struct {
+    uint32_t row, flags, blob, getter, setter;
+    char name[WET_NET_NAME_MAX];
+} wet_netmeta_prop;
+
+/* The properties of TypeDef row `typedef_row`, in table order. Returns 1 on success (including a
+ * type with none), 0 on a parse failure. */
+int wet_netmeta_props_of_type(const uint8_t *buf, size_t len, uint32_t typedef_row,
+                              wet_netmeta_prop *out, int cap, int *n_out);
+/* ONE Property row (0x17) with its MethodSemantics, by row number. */
+int wet_netmeta_prop_at(const uint8_t *buf, size_t len, uint32_t prow, wet_netmeta_prop *out);
+/* The type a PropertySig names (the getter's return type), as a readable name. */
+int wet_netmeta_prop_type_name(const uint8_t *buf, size_t len, uint32_t blobidx, char *out,
+                               size_t cap);
+
 /* The signature blob behind a method token: MethodDef (0x06) or MemberRef (0x0A).
  * Returns 1 on success. */
 int wet_netmeta_method_sig_blob(const uint8_t *buf, size_t len, uint32_t token,

@@ -5364,3 +5364,46 @@ number paired with the program's image. The suite caught it because the suite is
 program in it is a gate; that is what the suite is for.
 
 Corpus **406 same** (was 404), 9 differ, 130 refused; suite back to 92/92.
+
+## Properties: three tables, not a cache
+
+`GetProperties`/`GetProperty` refused at `RuntimeType.get_Cache`, and the reason was structural: this
+runtime had no reader for the three tables that MAKE a property (II.22.34). A property is not a
+method and not a field -- the metadata says so with
+
+* **PropertyMap 0x15** -- `Parent` (TypeDef), `PropertyList` (first Property row of a contiguous
+  run; the run ends at the next map row's `PropertyList` or the last Property row),
+* **Property 0x17** -- `Flags` (PropertyAttributes), `Name` (string heap), `Type` (a **PropertySig**
+  blob),
+* **MethodSemantics 0x18** -- `Semantics` (Setter 0x0001, Getter 0x0002, Other 0x0004), `Method`,
+  `Association` (a HasSemantics coded index whose ODD tag is Property).
+
+`PropertySig` is the one signature in II.23.2 that puts the TYPE before the index parameters
+(`[callconv][ParamCount][Type][params...]`), so the property's type is read by skipping the
+call-convention byte, consuming the compressed count, and then running the ordinary Type grammar --
+which is why `int32` and `string` come out of `get_PropertyType` exactly as the C# declares them.
+`wet_netmeta_props_of_type` walks the run and one pass of MethodSemantics assigns get_/set_ to it;
+`wet_netmeta_prop_at` does the same for a single row, which is all a PropertyInfo handle stores.
+
+The handle is ek 0xFC's sibling, **0xFE** (PropertyInfo was already the MemberTypes mapping for
+`0xFE`), and `recv_runtime_type` maps it to `RuntimePropertyInfo`. Two measurement traps:
+
+* `MemberInfo::get_Name`'s intrinsic is what dispatch finds FIRST for a property handle (MemberInfo
+  is the declaration every member object inherits), and it answered "not a type token from GetType"
+  -- it now forwards ek 0xFE to the Property table, the same way it already forwarded ek 0xFC to
+  Param.
+* a property handle needs the field slots `RuntimePropertyInfo` declares, and that type lives in
+  **mscorlib**, not in the image that owns the Property row: looking it up in the type's own image
+  (the program's) read a program type's field count instead, so the handle was built with one slot
+  and `ldfld slot 8` refused. The lookup now takes the image the name lookup says OWNS the row.
+
+Measured end-to-end with a purpose-built program: `GetProperties()` on a two-property class answers
+`count=2`, `Foo int32 read=True write=True`, `Bar string read=True write=False`, and
+`GetProperty("Bar").GetSetMethod()` answers null while `GetGetMethod()` does not.
+
+Corpus stays **406 same** / 9 differ / 130 refused: the programs that were blocked on `get_Cache`
+now stop one level deeper (`test-397` reaches an NRE inside RuntimePropertyInfo's own IL, which
+addresses fields this model leaves null; `gtest-etree-27` reaches `ArgumentException` from the
+expression-tree binder). That is progress of the measured kind -- the wall moved -- and the next
+step is to populate those fields (m_reflectedType, m_name, the metadata token) at handle creation
+instead of letting mscorlib's IL read zeros.

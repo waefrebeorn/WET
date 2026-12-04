@@ -13,6 +13,7 @@
  * Every read is bounds-checked. A malformed file returns 0 with a reason in `why`.
  */
 #include "wet_netmeta.h"
+#include "wet_sig.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -1058,6 +1059,137 @@ int wet_netmeta_typespec_blob(const uint8_t *buf, size_t len, uint32_t row,
 /* A Param row's NAME (`II.22.20 <flags> <sequence> <name>`). `GetParameters()[0].Name` is
  * "value", "a", "args" -- and with no accessor every reflection test that asks for a parameter's
  * name refused at GetMethod before it could ask. */
+/* ---- properties: PropertyMap 0x15, Property 0x17, MethodSemantics 0x18 (II.22.34) ---------- */
+
+int wet_netmeta_prop_type_name(const uint8_t *buf, size_t len, uint32_t blobidx, char *out,
+                               size_t cap) {
+    const uint8_t *p = NULL;
+    size_t n = 0;
+    if (out && cap) out[0] = 0;
+    if (!out || cap < 2 || !wet_netmeta_blob(buf, len, blobidx, &p, &n) || !p || n < 2) return 0;
+    /* PropertySig (II.23.2.5) is [callconv][ParamCount][TYPE][index params...]: the TYPE comes
+     * before the index parameters, which is the one way it differs from a MethodDefSig. */
+    wet_sig r;
+    r.p = p;
+    r.n = n;
+    r.i = 1;                 /* skip the calling-convention byte */
+    r.err = 0;
+    uint32_t cnt = 0;
+    if (!wet_sig_compressed(&r, &cnt)) return 0;
+    return wet_sig_type(&r, out, cap, 0) ? 1 : 0;
+}
+
+int wet_netmeta_prop_at(const uint8_t *buf, size_t len, uint32_t prow, wet_netmeta_prop *out) {
+    const netimg *img = NULL;
+    const char *why = "ok";
+    if (!out || !prow) return 0;
+    memset(out, 0, sizeof *out);
+    if (!(img = net_load(buf, len, &why))) return 0;
+    const deftables *d = &img->d;
+    if (prow > d->nrows[T_PROPERTY] || !d->rowsize[T_PROPERTY]) return 0;
+    size_t o = d->off[T_PROPERTY] + (size_t)(prow - 1) * d->rowsize[T_PROPERTY];
+    int ok = 1;
+    uint32_t fl = 0;
+    if (!rd_u16(img->tbl, img->tblsz, o, &fl)) return 0;
+    uint32_t sidx = rd_idx(img->tbl, img->tblsz, o + 2, d->wide_str, &ok);
+    uint32_t bidx = rd_idx(img->tbl, img->tblsz, o + 2 + (d->wide_str ? 4u : 2u), d->wide_blob,
+                           &ok);
+    if (!ok) return 0;
+    out->row = prow;
+    out->flags = fl;
+    out->blob = bidx;
+    const char *nm = wet_netmeta_heap_string(buf, len, sidx);
+    if (nm) snprintf(out->name, sizeof out->name, "%s", nm);
+    size_t wmeth = idxsz(d, T_METHODDEF), wassoc = codedsz(d, &CODED_HASSEMANTICS);
+    for (uint32_t m = 1; m <= d->nrows[T_METHODSEMANTICS]; m++) {
+        size_t mo = d->off[T_METHODSEMANTICS] + (size_t)(m - 1) * d->rowsize[T_METHODSEMANTICS];
+        int ok2 = 1;
+        uint32_t sem = 0;
+        if (!rd_u16(img->tbl, img->tblsz, mo, &sem)) return 0;
+        uint32_t meth = rd_idx(img->tbl, img->tblsz, mo + 2, wmeth == 4, &ok2);
+        uint32_t assoc = rd_idx(img->tbl, img->tblsz, mo + 2 + wmeth, wassoc == 4, &ok2);
+        if (!ok2) return 0;
+        if ((assoc & 1u) != 1u || (assoc >> 1) != prow) continue;
+        if (sem & 1u) out->setter = meth;
+        if (sem & 2u) out->getter = meth;
+    }
+    return 1;
+}
+
+int wet_netmeta_props_of_type(const uint8_t *buf, size_t len, uint32_t typedef_row,
+                              wet_netmeta_prop *out, int cap, int *n_out) {
+    const netimg *img = NULL;
+    const char *why = "ok";
+    if (n_out) *n_out = 0;
+    if (!typedef_row || !(img = net_load(buf, len, &why))) return 0;
+    const deftables *d = &img->d;
+    if (!d->nrows[T_PROPERTYMAP] || !d->rowsize[T_PROPERTYMAP] || !d->rowsize[T_PROPERTY])
+        return 1;                                  /* a type with no properties at all */
+    size_t wpar = idxsz(d, T_TYPEDEF), wpl = idxsz(d, T_PROPERTY);
+    uint32_t start = 0, end = 0;
+    int found = 0;
+    for (uint32_t r = 1; r <= d->nrows[T_PROPERTYMAP] && !found; r++) {
+        size_t o = d->off[T_PROPERTYMAP] + (size_t)(r - 1) * d->rowsize[T_PROPERTYMAP];
+        int ok = 1;
+        uint32_t par = rd_idx(img->tbl, img->tblsz, o, wpar == 4, &ok);
+        uint32_t pl = rd_idx(img->tbl, img->tblsz, o + wpar, wpl == 4, &ok);
+        if (!ok) return 0;
+        if (par != typedef_row) continue;
+        start = pl;
+        end = d->nrows[T_PROPERTY] + 1;             /* the run ends at the next map row... */
+        if (r < d->nrows[T_PROPERTYMAP]) {
+            int ok2 = 1;
+            uint32_t pl2 = rd_idx(img->tbl, img->tblsz, o + d->rowsize[T_PROPERTYMAP], wpl == 4,
+                                  &ok2);
+            if (ok2 && pl2 > pl) end = pl2;
+        }
+        found = 1;
+    }
+    if (!found) return 1;
+    if (end > d->nrows[T_PROPERTY] + 1) end = d->nrows[T_PROPERTY] + 1;
+
+    int n = 0;
+    /* The getter/setter association is one pass over MethodSemantics for the whole run: its
+     * Association column is a HasSemantics coded index whose ODD tag is Property. */
+    for (uint32_t p = start; p < end && n < cap; p++) {
+        size_t o = d->off[T_PROPERTY] + (size_t)(p - 1) * d->rowsize[T_PROPERTY];
+        int ok = 1;
+        uint32_t fl = 0;
+        if (!rd_u16(img->tbl, img->tblsz, o, &fl)) return 0;
+        uint32_t sidx = rd_idx(img->tbl, img->tblsz, o + 2, d->wide_str, &ok);
+        uint32_t bidx = rd_idx(img->tbl, img->tblsz, o + 2 + (d->wide_str ? 4u : 2u),
+                               d->wide_blob, &ok);
+        if (!ok) return 0;
+        wet_netmeta_prop *q = &out[n++];
+        memset(q, 0, sizeof *q);
+        q->row = p;
+        q->flags = fl;
+        q->blob = bidx;
+        const char *nm = wet_netmeta_heap_string(buf, len, sidx);
+        if (nm) snprintf(q->name, sizeof q->name, "%s", nm);
+    }
+    size_t wmeth = idxsz(d, T_METHODDEF), wassoc = codedsz(d, &CODED_HASSEMANTICS);
+    for (uint32_t m = 1; m <= d->nrows[T_METHODSEMANTICS]; m++) {
+        size_t o = d->off[T_METHODSEMANTICS] + (size_t)(m - 1) * d->rowsize[T_METHODSEMANTICS];
+        int ok = 1;
+        uint32_t sem = 0;
+        if (!rd_u16(img->tbl, img->tblsz, o, &sem)) return 0;
+        uint32_t meth = rd_idx(img->tbl, img->tblsz, o + 2, wmeth == 4, &ok);
+        uint32_t assoc = rd_idx(img->tbl, img->tblsz, o + 2 + wmeth, wassoc == 4, &ok);
+        if (!ok) return 0;
+        if ((assoc & 1u) != 1u) continue;                      /* tag 1 = Property */
+        uint32_t prow = assoc >> 1;
+        if (prow < start || prow >= end) continue;
+        for (int i = 0; i < n; i++) {
+            if (out[i].row != prow) continue;
+            if (sem & 1u) out[i].setter = meth;                 /* Setter 0x0001 */
+            if (sem & 2u) out[i].getter = meth;                 /* Getter 0x0002 */
+        }
+    }
+    if (n_out) *n_out = n;
+    return 1;
+}
+
 int wet_netmeta_param_at(const uint8_t *buf, size_t len, uint32_t row, char *name, size_t cap,
                          uint32_t *flags, uint32_t *seq) {
     const netimg *img = NULL;

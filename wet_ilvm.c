@@ -4934,6 +4934,209 @@ static int i_param_name(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *ou
     *out = mk_str(vm, rt, u, len);
     return 1;
 }
+/* ---- properties: Type.GetProperties/GetProperty and the PropertyInfo handle (ek 0xFE) -------
+ * A property is not a method and not a field: the metadata says it in three tables (Property 0x17
+ * for the name and signature, PropertyMap 0x15 for the run owned by a TypeDef, MethodSemantics 0x18
+ * for its get_/set_). mscorlib answers these through RuntimeTypeCache/MemberInfoCache, which is why
+ * every reflection program that touched a property stopped at `get_Cache`. */
+
+static int prop_handle(wet_ilvm *vm, wet_ilv *v, wet_netmeta_prop *out, int *pimg) {
+    wobj *o = obj_of(v);
+    if (!o || o->ek != 0xFE || !o->type_row) {
+        fail(vm, "the receiver is not a property handle");
+        return 0;
+    }
+    int save = vm->cur, sw = ((int)o->img != save);
+    if (sw && !img_switch(vm, (int)o->img)) { fail(vm, "property: cannot switch image"); return 0; }
+    int ok = wet_netmeta_prop_at(vm->buf, vm->len, o->type_row, out);
+    if (sw) img_switch(vm, save);
+    if (!ok) { fail(vm, "no Property row for this handle"); return 0; }
+    if (pimg) *pimg = (int)o->img;
+    return 1;
+}
+
+static int i_prop_name(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    wet_netmeta_prop p;
+    (void)n;
+    if (!prop_handle(vm, &a[0], &p, NULL)) return 0;
+    return mk_str_u8(vm, rt, p.name, out);
+}
+
+static int i_prop_attributes(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    wet_netmeta_prop p;
+    (void)rt; (void)n;
+    if (!prop_handle(vm, &a[0], &p, NULL)) return 0;
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_I4;
+    out->i = p.flags;                      /* PropertyAttributes: SpecialName 0x200, HasDefault 0x1000 */
+    return 1;
+}
+
+static int i_prop_canread(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    wet_netmeta_prop p;
+    (void)rt; (void)n;
+    if (!prop_handle(vm, &a[0], &p, NULL)) return 0;
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_I4;
+    out->i = p.getter ? 1 : 0;
+    return 1;
+}
+
+static int i_prop_canwrite(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    wet_netmeta_prop p;
+    (void)rt; (void)n;
+    if (!prop_handle(vm, &a[0], &p, NULL)) return 0;
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_I4;
+    out->i = p.setter ? 1 : 0;
+    return 1;
+}
+
+static int i_prop_accessor(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    wet_netmeta_prop p;
+    int pimg = 0;
+    if (!prop_handle(vm, &a[0], &p, &pimg)) return 0;
+    int want_set = (n >= 2) ? (as_i(&a[1]) != 0) : 0;
+    uint32_t mrow = want_set ? p.setter : p.getter;
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_REF;                  /* a null MethodInfo when the accessor is absent */
+    if (!mrow) return 1;
+    wobj *h = mk_row_token(vm, rt, mrow, pimg, 0xFD);
+    if (!h) { fail(vm, "out of memory"); return 0; }
+    *out = ref_of(h);
+    return 1;
+}
+
+static int i_prop_getmethod(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    wet_ilv aa[2];
+    aa[0] = a[0];
+    memset(&aa[1], 0, sizeof aa[1]);
+    aa[1].kind = ILV_I4;
+    aa[1].i = 0;
+    return i_prop_accessor(vm, rt, aa, 2, out);
+}
+
+static int i_prop_setmethod(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    wet_ilv aa[2];
+    aa[0] = a[0];
+    memset(&aa[1], 0, sizeof aa[1]);
+    aa[1].kind = ILV_I4;
+    aa[1].i = 1;
+    return i_prop_accessor(vm, rt, aa, 2, out);
+}
+
+static int i_prop_type(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    wet_netmeta_prop p;
+    (void)n;
+    if (!prop_handle(vm, &a[0], &p, NULL)) return 0;
+    char tn[WET_NET_NAME_MAX];
+    tn[0] = 0;
+    wobj *o = obj_of(&a[0]);
+    int save = vm->cur, sw = (o && (int)o->img != save);
+    if (sw && !img_switch(vm, (int)o->img)) { fail(vm, "get_PropertyType: cannot switch image"); return 0; }
+    (void)wet_netmeta_prop_type_name(vm->buf, vm->len, p.blob, tn, sizeof tn);
+    if (sw) img_switch(vm, save);
+    return mk_str_u8(vm, rt, tn, out);
+}
+
+/* A property handle must carry the field slots RuntimePropertyInfo has, because once dispatch maps
+ * ek 0xFE to that type, its own members (m_reflectedType, m_name, ...) are addressed as slots --
+ * a one-slot handle refused with "field slot 8 on an object of kind 0xFE with 1 slot(s)". */
+static wobj *mk_prop_handle(wet_ilvm *vm, wet_rt *rt, uint32_t prow, int pimg) {
+    /* RuntimePropertyInfo is declared in mscorlib, NOT in the image that owns the Property row: the
+     * FIRST attempt looked it up in the type's own image (the program's) and read a program type's
+     * field count as 0 -- one slot, and `ldfld slot 8` refused. Search every loaded image. */
+    uint32_t trow = 0;
+    int timg = -1;
+    int slots = 1;
+    for (int i = 0; i < (int)vm->nimg; i++) {
+        uint32_t tr = 0;
+        int cand = i;
+        if (type_row_of_name(vm, "System.Reflection", "RuntimePropertyInfo", &tr, &cand, NULL, 0) &&
+            tr) {
+            trow = tr;
+            timg = cand;          /* the image the lookup says OWNS the row, not the probe's */
+            break;
+        }
+    }
+    wet_rt *prt = timg >= 0 ? rt_for(vm, timg) : NULL;
+    if (prt && trow && (int)trow <= prt->ntypes) {
+        slots = (int)(base_slots(vm, prt, timg, trow) + prt->ninst[trow]);
+        if (slots > 63) slots = 63;
+        if (slots < 1) slots = 1;
+    }
+    wobj *b = obj_new(vm, rt, WOBJ_BOX, prow, slots, 0xFE);
+    if (b) b->img = (uint8_t)pimg;
+    return b;
+}
+
+/* Type.GetProperties() / GetProperties(BindingFlags) / GetProperty(name[, bf]) */
+static int i_type_getproperties(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    if (n < 1) { fail(vm, "GetProperties with no receiver"); return 0; }
+    wobj *tt = type_token(a[0], 0xFF);
+    if (!tt) { fail(vm, "GetProperties on a receiver that is not a type handle"); return 0; }
+    const char *want = NULL;
+    char wantbuf[WET_NET_NAME_MAX];
+    wantbuf[0] = 0;
+    int want_one = 0;
+    for (int i = 1; i < n; i++) {
+        if (a[i].kind == ILV_REF || a[i].kind == ILV_VOID) {
+            wobj *so = obj_of(&a[i]);
+            if (so && so->kind == WOBJ_STR)
+                if (str_ascii_of(a[i], wantbuf, sizeof wantbuf)) { want = wantbuf; want_one = 1; }
+        }
+    }
+    int timg = (int)tt->img;
+    int save_cur = (int)vm->cur;
+    int sw = (timg != save_cur);
+    if (sw && !img_switch(vm, timg)) { fail(vm, "GetProperties: cannot switch image"); return 0; }
+    wet_netmeta_prop ps[128];
+    int np = 0;
+    if (!wet_netmeta_props_of_type(vm->buf, vm->len, tt->type_row, ps, 128, &np)) {
+        if (sw) img_switch(vm, save_cur);
+        fail(vm, "GetProperties: the Property/PropertyMap tables did not parse");
+        return 0;
+    }
+    int k = 0;
+    for (int i2 = 0; i2 < np; i2++)
+        if (!want || !strcmp(ps[i2].name, want)) k++;
+    if (want_one) {
+        if (k != 1) {
+            snprintf(g_msg, sizeof g_msg,
+                     "GetProperty('%s') matched %d properties; the framework answers null for 0 and "
+                     "this runtime has no answer for more than one", want, k);
+            if (sw) img_switch(vm, save_cur);
+            fail(vm, g_msg);
+            return 0;
+        }
+        for (int i2 = 0; i2 < np; i2++)
+            if (!strcmp(ps[i2].name, want)) {
+                wobj *b = mk_prop_handle(vm, rt, ps[i2].row, timg);
+                if (!b) { if (sw) img_switch(vm, save_cur); fail(vm, "out of memory"); return 0; }
+                if (sw) img_switch(vm, save_cur);
+                *out = ref_of(b);
+                return 1;
+            }
+        if (sw) img_switch(vm, save_cur);
+        fail(vm, "GetProperty: the property vanished between the count and the walk");
+        return 0;
+    }
+    wobj *arr = obj_new(vm, rt, WOBJ_ARR, 0, k, 0x1C);
+    if (!arr) { if (sw) img_switch(vm, save_cur); fail(vm, "out of memory"); return 0; }
+    arr_elem_type(vm, arr, "System.Reflection", "PropertyInfo");
+    int at = 0;
+    for (int i2 = 0; i2 < np; i2++) {
+        if (want && strcmp(ps[i2].name, want)) continue;
+        wobj *b = mk_prop_handle(vm, rt, ps[i2].row, timg);   /* 0xFE: a PropertyInfo handle */
+        if (!b) { if (sw) img_switch(vm, save_cur); fail(vm, "out of memory"); return 0; }
+        arr->v[at++] = ref_of(b);
+    }
+    if (sw) img_switch(vm, save_cur);
+    arr->n = k;
+    *out = ref_of(arr);
+    return 1;
+}
+
 /* ParameterInfo.Attributes: the Param row's Flags column is exactly ParameterAttributes (In 1,
  * Out 2, Optional 0x10, HasDefault 0x1000, ...), so no cache and no field walk is needed. */
 static int i_param_attributes(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
@@ -5714,6 +5917,8 @@ static int i_type_op_ne(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *ou
 
 static int i_method_name(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out);
 static int mk_str_u8(wet_ilvm *vm, wet_rt *rt, const char *s, wet_ilv *out);
+static int i_prop_name(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out);
+
 static int i_type_name(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     wobj *mo0 = obj_of(&a[0]);
     if (mo0 && mo0->kind == WOBJ_BOX && mo0->ek == 0xFD) return i_method_name(vm, rt, a, n, out);
@@ -5732,6 +5937,10 @@ static int i_type_name(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out
         return mk_str_u8(vm, rt, g.name, out);
     }
     if (mo0 && mo0->kind == WOBJ_BOX && mo0->ek == 0xFC) return i_param_name(vm, rt, a, n, out);
+    /* MemberInfo::get_Name is the declaration every member object inherits, and its intrinsic is the
+     * one dispatch finds first for a PropertyInfo handle too -- so it must forward a property handle
+     * to the Property table rather than answer "not a type token". */
+    if (mo0 && mo0->kind == WOBJ_BOX && mo0->ek == 0xFE) return i_prop_name(vm, rt, a, n, out);
     (void)n;
     wobj *tt = type_token(a[0], 0xFF);
     if (!tt) { fail(vm, "get_Name on a receiver that is not a type token from GetType"); return 0; }
@@ -15439,6 +15648,33 @@ static const wet_intrin g_intrin[] = {
     {"System.Reflection.MethodInfo", "get_Attributes", 0, 0, i_method_attributes, 1},
     {"System.Reflection.ParameterInfo", "get_Position", 0, 0, i_param_position, 1},
     {"System.Reflection.ParameterInfo", "get_Attributes", 0, 1, i_param_attributes, 1},
+    {"System.Reflection.PropertyInfo", "get_Name", 0, 1, i_prop_name, 1},
+    {"System.Reflection.RuntimePropertyInfo", "get_Name", 0, 1, i_prop_name, 1},
+    {"System.Reflection.PropertyInfo", "get_Attributes", 0, 1, i_prop_attributes, 1},
+    {"System.Reflection.RuntimePropertyInfo", "get_Attributes", 0, 1, i_prop_attributes, 1},
+    {"System.Reflection.PropertyInfo", "get_CanRead", 0, 1, i_prop_canread, 1},
+    {"System.Reflection.RuntimePropertyInfo", "get_CanRead", 0, 1, i_prop_canread, 1},
+    {"System.Reflection.PropertyInfo", "get_CanWrite", 0, 1, i_prop_canwrite, 1},
+    {"System.Reflection.RuntimePropertyInfo", "get_CanWrite", 0, 1, i_prop_canwrite, 1},
+    {"System.Reflection.PropertyInfo", "get_PropertyType", 0, 1, i_prop_type, 1},
+    {"System.Reflection.RuntimePropertyInfo", "get_PropertyType", 0, 1, i_prop_type, 1},
+    {"System.Reflection.PropertyInfo", "GetGetMethod", 1, 0, i_prop_getmethod, 1},
+    {"System.Reflection.RuntimePropertyInfo", "GetGetMethod", 1, 0, i_prop_getmethod, 1},
+    {"System.Reflection.PropertyInfo", "GetGetMethod", 0, 1, i_prop_getmethod, 1},
+    {"System.Reflection.RuntimePropertyInfo", "GetGetMethod", 0, 1, i_prop_getmethod, 1},
+    {"System.Reflection.PropertyInfo", "GetSetMethod", 1, 0, i_prop_setmethod, 1},
+    {"System.Reflection.RuntimePropertyInfo", "GetSetMethod", 1, 0, i_prop_setmethod, 1},
+    {"System.Reflection.PropertyInfo", "GetSetMethod", 0, 1, i_prop_setmethod, 1},
+    {"System.Reflection.RuntimePropertyInfo", "GetSetMethod", 0, 1, i_prop_setmethod, 1},
+    {"System.Type", "GetProperties", 0, 1, i_type_getproperties, 1},
+    {"System.Type", "GetProperties", 1, 1, i_type_getproperties, 1},
+    {"System.Type", "GetProperties", 2, 1, i_type_getproperties, 1},
+    {"System.RuntimeType", "GetProperties", 0, 1, i_type_getproperties, 1},
+    {"System.RuntimeType", "GetProperties", 1, 1, i_type_getproperties, 1},
+    {"System.Type", "GetProperty", 1, 1, i_type_getproperties, 1},
+    {"System.Type", "GetProperty", 2, 1, i_type_getproperties, 1},
+    {"System.RuntimeType", "GetProperty", 1, 1, i_type_getproperties, 1},
+    {"System.RuntimeType", "GetProperty", 2, 1, i_type_getproperties, 1},
     {"System.RuntimeType", "GetMember", 1, 1, i_type_getmembers, 0},
     {"System.RuntimeType", "GetMember", 2, 1, i_type_getmembers, 0},
     {"System.RuntimeType", "GetMembers", 0, 1, i_type_getmembers, 0},
@@ -19190,6 +19426,13 @@ static void recv_runtime_type(wet_ilvm *vm, const wobj *o, uint32_t *row, int *i
                 mtn = "RuntimeConstructorInfo";
         }
         if (type_row_of_name(vm, "System.Reflection", mtn, &r, &i2, NULL, 0)) { *row = r; *img = i2; }
+    } else if (o->ek == 0xFE) {
+        /* A PROPERTY handle's `type_row` is a Property row (0x17): as a TypeDef row it named nothing
+         * and `p.Name` dispatched to Type's own get_Name, which refused. */
+        if (type_row_of_name(vm, "System.Reflection", "RuntimePropertyInfo", &r, &i2, NULL, 0)) {
+            *row = r;
+            *img = i2;
+        }
     } else if (o->ek == 0xFC) {
         /* A PARAMETER handle's `type_row` is a Param row number. Read as a TypeDef row it landed on
          * <Module>, which is why `p.Attributes` on a ParameterInfo refused (gtest-262). */
