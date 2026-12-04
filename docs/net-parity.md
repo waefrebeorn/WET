@@ -5722,3 +5722,24 @@ field whose `T1` is A's parameter rather than C's) is still the open differ.
 
 Measured after both reverts: suite 92/92, corpus **407 / 8 differ / 130 refused**.
 
+### `gtest-039` measured: the binding holds the INTERFACE's argument, not the implementation's
+
+The box inside `Monkey<V,W>.Jump` is `box !1` / `box !2`, and the fight was with a binding that
+looked empty. It is not empty -- it is one entry short:
+
+    [boxvar] ix=2 ok=0 ntarg=1 tn=1 t0=0xFF00000C
+    [boxvar] ix=1 ok=0 ntarg=1 tn=1 t0=0xFF00000C
+
+`0xFF00000C` is ELEMENT_TYPE_R4 -- **float**. The call site pushed the receiver's record, but the
+record it pushed is `IMonkey<float>`'s single argument, because the call in the source is
+`monkey.Jump()` through the **interface**, not through `Monkey<float,float>`. The callee's body asks
+for the nested type's parameters (`!1`, `!2`), which are V and W -- both float here -- while the
+frame carries one entry.
+
+So the fix is not a formatter and not a lookup order: it is that an object dispatched through an
+interface must keep the IMPLEMENTATION's instantiation. Measured consequence of not having it: the
+box falls back to the value's widened kind (`r8`), `pri` becomes Double, and .NET Framework 4's
+`Single.ToString` (G7) becomes G15 -- `3.14` prints as `3.14000010490417`.
+
+The same missing record is why `ldtoken !T` refuses four programs and `constrained.` has to guess.
+
