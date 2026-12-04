@@ -5544,3 +5544,16 @@ The `ldnull` change still measures 406 same / 8 differ / 131 refused -- one prog
 the "differ beats refused" rule -- so it stays held back, with the exact next step recorded here:
 the ToString override dispatcher must propagate result 2 (exception raised) instead of reading it as
 "no value".
+
+#### The dispatcher was not the blocker either; the BOX is
+
+Propagating result 2 from the ToString override dispatcher (instead of reading it as "no value") did
+what it says: `gtest-261` now surfaces a real `NullReferenceException` -- `UNHANDLED:
+System.NullReferenceException`. The gate counts that as REFUSED, not SAME, which means the reference
+CLR does NOT throw there. So the exception is this runtime's invention, and its source is the box
+itself: some path boxes a NULL where the CLR boxes a string (`elem_kind=4 elem_objkind=-1`).
+
+That is the third hypothesis in this area to be killed by measurement, and the cheapest remaining
+one: find which `box` (or unbox) produces a `WOBJ_BOX` with `ek=0x0E` over a null reference. The
+`ldnull`, Invoke and dispatcher changes are all correct on their own and are held back only because
+this one program measures worse under "differ beats refused".
