@@ -74,7 +74,15 @@ static char g_msg[128];
  * the message that frame held a decompressed assembly image -- the run reported
  * "REFUSED: Pf<0x1f>\x8b" instead of the reason. A refusal that cannot outlive its own frame is
  * not a refusal. */
+static int wet_tr(void);
+
 static void fail(wet_ilvm *vm, const char *msg) {
+    /* A refusal the FRAMEWORK catches is invisible in the transcript: the binder turns it into an
+     * error record and the program goes on (or, worse, asks for a resource string). Printing it under
+     * the trace is the only way to see the first thing that actually went wrong. */
+    if (wet_tr() && !vm->error)
+        fprintf(stderr, "[fail] %.200s (method=%u img=%d)\n", msg ? msg : "",
+                (unsigned)vm->mrow, (int)vm->mimg);
     if (vm->error) return;
     char *b = vm->errbuf;
     size_t cap = sizeof vm->errbuf;
@@ -3125,7 +3133,12 @@ static wobj *asm_obj_for_image(wet_ilvm *vm, wet_rt *rt, int img) {
     }
     wobj *o = obj_new(vm, rt, WOBJ_OBJ, row, 0, 0);
     if (!o) return NULL;
-    o->img = (uint8_t)img;
+    /* TWO images are in play and they are not the same one: `img` is the image whose assembly this
+     * object REPRESENTS, while the object's own type row (RuntimeAssembly) lives in mscorlib. The
+     * first version wrote both into o->img, so `a.GetType().FullName` looked the type name up in
+     * the program's image and refused. The represented image is pri; o->img stays the row's. */
+    o->img = (uint8_t)rimg;
+    o->pri = img;
     return o;
 }
 
@@ -19185,7 +19198,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
         static char why[640];
         size_t off = (size_t)snprintf(why, sizeof why, "call depth exceeded at row %u; last:",
                                       (unsigned)row);
-        for (int i = 0; i < vm->callringn && i < 8 && off < sizeof why - 80; i++) {
+        for (int i = 0; i < vm->callringn && i < 14 && off < sizeof why - 80; i++) {
             int k = (vm->callringn - 1 - i) % 16;
             if (k < 0) k += 16;
             uint32_t fr = vm->callring[k];
@@ -22680,6 +22693,11 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                 if (o && !fits && o->kind == WOBJ_CMP && r && r <= rt->ntypes &&
                     strstr(rt->types[r - 1].name, "Comparer"))
                     fits = 1;
+                if (wet_tr())
+                    fprintf(stderr, "[isinst2] op=0x%02X o=%s kind=%d ek=0x%02X row=%u img=%u cur=%d "
+                            "r=%u fits=%d\n", op, o ? "yes" : "null", o ? (int)o->kind : 0,
+                            o ? (unsigned)o->ek : 0, o ? (unsigned)o->type_row : 0,
+                            o ? (unsigned)o->img : 0, (int)vm->cur, (unsigned)r, fits);
                 if (o && o->ek == 0xFF && !fits && r && r <= rt->ntypes) {
                     const char *cn = rt->types[r - 1].name;
                     if (!strcmp(cn, "RuntimeType") || !strcmp(cn, "Type") ||

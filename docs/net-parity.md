@@ -4871,3 +4871,24 @@ over it made the binder take the "not invokable" path and raise an error for `1 
 
 Where this stops: `Assembly.GetManifestResourceStream` -- an image's resource directory is not
 mapped, so the refusal names the resource instead of recursing.
+
+## The binder reached its own error path, and the reason is the next work item
+
+With the identity rules fixed, `dynamic d = 1; d + 2;` runs deeper than ever and no longer refuses
+anything: a traced run reports ZERO `[fail]` lines and still ends in
+`call depth exceeded ... 11550 ResourceManager..ctor -> 11577 SetAppXConfiguration -> 17270
+Assembly::op_Equality`. SetAppXConfiguration compares two assemblies, Assembly::op_Equality falls
+through to `Object.Equals`, Assembly.Equals asks `this == (o as Assembly)` again -- the loop is
+mscorlib's own, and it is only reachable because the BINDER decided it had an error to describe.
+
+No refusal means no missing intrinsic: the binder is calling `SetError` because it could not bind
+`1 + 2`. `Type.GetMethod(name, bindingAttr, binder, types, modifiers)` -- the intrinsic added earlier
+in this chain -- selects by NAME and ignores `types` entirely, and that is written in the table's
+comment rather than hidden. The C# binder asks for `op_Addition` by name and relies on the returned
+MethodInfo being the one whose parameters are `(int, int)`. Returning the first name match is a wrong
+answer, and the binder's error record is the correct response to it.
+
+Next concrete step, therefore: parameter-type matching in the GetMethod family, so the MethodInfo the
+binder receives is the one it asked for. Diagnostics added along the way and kept: `[fail]` prints
+every refusal under WET_TRACE (a framework-caught refusal is otherwise invisible), `[raise]` prints
+every constructed exception, and the depth guard names the last fourteen bodies entered.
