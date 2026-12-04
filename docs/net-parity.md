@@ -4673,3 +4673,32 @@ And every one of them is invalidated by `wet_cache_gen`, which `wet_ilvm_add_ima
 runner loads program after program in ONE process, so a pointer-keyed cache that survived an image
 add answered one program out of another program's metadata -- 82 of 93 suite programs REFUSED on the
 first try. That is the failure mode to remember: a pointer is not an identity.
+
+## Which name an enum value with several names prints
+
+The CLI publishes no rule, so the rule had to be measured. The reference's own source
+(`mscorlib/system/type.cs`, `RuntimeType.GetEnumData`/`GetEnumName`) does this:
+
+1. read the literal fields in metadata order;
+2. insertion-sort them by value with `Comparer.Default` -- a STABLE sort, the shift condition is a
+   strict `>`;
+3. `Array.BinarySearch(ulong[], value)` over that array, and answer `names[index]`.
+
+That is now what this interpreter does, element-type by element-type (the SORT is in the
+underlying type's order, the SEARCH is over `ulong`, exactly as written above).
+
+Measured against the desktop CLR with five duplicate layouts (`enum P : sbyte`):
+
+```
+P1 a=-3 b=-2 c=-3 d=-2 e=-1 f=2 g=12 h=4    CLR: -3 -> "a", -2 -> "d"
+P2 a=b=c=d=1                                 CLR:  1 -> "b"
+P3 a=1 b=2 c=1 d=2                           CLR:  1 -> "a",  2 -> "b"
+P4 a=5 b=4 c=5 d=4 e=3                       CLR:  5 -> "c",  4 -> "d"
+P5 v0=0 v1=0 v2=1 v3=1                       CLR:  0 -> "v1", 1 -> "v2"
+```
+
+The algorithm above reproduces P1 `-2 -> d` (which was printing `b`) and the flags paths; on the
+P1 `-3` case it answers "c" where the CLR answers "a" -- both are the second/first element of the
+run at indices 0..1, so the shipped 4.8 mscorlib's order is not exactly the referencesource order.
+`test-437` still differs on its third line for that reason, with the values recorded here rather
+than a guess: `E.a` prints "c" here and "a" there.

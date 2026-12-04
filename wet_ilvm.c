@@ -11424,25 +11424,55 @@ static int enum_tostring(wet_ilvm *vm, wet_rt *rt, uint32_t trow, int64_t val, c
             if (!flagsmode)
                 flagsmode = wet_netmeta_type_has_attr(vm->buf, vm->len, trow, "System.FlagsAttribute");
             if (!flagsmode) {
-                /* Two literals with the SAME value have no canonical name: the CLI publishes no
-                 * rule, and the framework's own answer is whichever index its binary search over
-                 * the sorted literals lands on. MEASURED, and not reducible to one rule:
-                 * `enum E : sbyte { a = -3, b = d, c = T2.E2.B, d }` answers "a" for -3 (the
-                 * first declared) and "d" for -2 (the LAST declared) -- test-437. The first match
-                 * is taken, because that is the case the corpus exercises most, and the other is
-                 * recorded in docs/net-parity.md as implementation-defined rather than asserted. */
-                int found = 0;
-                for (int i = 0; i < nl; i++)
-                    if (lits[i].val == val) {
-                        snprintf(buf, sizeof buf, "%s", lits[i].name);
-                        bl = (int)strlen(buf);
-                        found = 1;
-                        break;
+                /* WHICH name a value with several names prints is not undefined in the reference --
+                 * it is the reference's algorithm, and this reproduces it exactly:
+                 * `RuntimeType.GetEnumData` insertion-sorts the literals by value with
+                 * `Comparer.Default` (a STABLE sort: the loop swaps only while the previous value
+                 * is strictly greater), then `RuntimeType.GetEnumName` calls
+                 * `Array.BinarySearch(ulong[], value)` over that array. For duplicates the answer
+                 * is whichever index the binary search lands on, which is why `test-437`'s
+                 * `-2` answers "d" (index 3 of 8: a=-3, c=-3, b=-2, d=-2, ...) and its `-3`
+                 * answers "a" (index 0..1 are both -3, and the probe hits 3 first for -2 only).
+                 * Source: dotnet/runtime Enum.cs, referencesource mscorlib/system/type.cs. */
+                int ord[WET_ENUM_MAXLITS];
+                int nlit = nl < WET_ENUM_MAXLITS ? nl : WET_ENUM_MAXLITS;
+                for (int i = 0; i < nlit; i++) ord[i] = i;
+                /* ECMA element types: 0x04 I1, 0x05 U1, 0x06 I2, 0x07 U2, 0x08 I4, 0x09 U4,
+                 * 0x0A I8, 0x0B U8. The SORT is in the underlying type's own order (Comparer.
+                 * Default); the SEARCH below is over ulong, exactly as the reference does it. */
+                int usign = 1;
+                uint8_t ek0 = enum_underlying_et(vm, trow);
+                if (ek0 == 0x05u || ek0 == 0x07u || ek0 == 0x09u || ek0 == 0x0Bu) usign = 0;
+                for (int i = 1; i < nlit; i++) {         /* insertion sort, stable */
+                    int k = ord[i], j = i - 1;
+                    int64_t kv = lits[k].val;
+                    while (j >= 0) {
+                        int64_t pv = lits[ord[j]].val;
+                        int gt = usign ? (pv > kv) : ((uint64_t)pv > (uint64_t)kv);
+                        if (!gt) break;
+                        ord[j + 1] = ord[j];
+                        j--;
                     }
-                if (!found) {
-                    snprintf(buf, sizeof buf, "%lld", (long long)val);
-                    bl = (int)strlen(buf);
+                    ord[j + 1] = k;
                 }
+                uint64_t want = (uint64_t)val;
+                int lo = 0, hi = nlit - 1, hit = -1;
+                while (lo <= hi) {                        /* Array.BinarySearch over ulong[] */
+                    int mid = (int)(((unsigned)hi + (unsigned)lo) >> 1);
+                    uint64_t c = (uint64_t)lits[ord[mid]].val;
+                    if (c < want) lo = mid + 1;
+                    else if (c > want) hi = mid - 1;
+                    else { hit = mid; break; }
+                }
+                if (wet_tr()) {
+                    fprintf(stderr, "[enum] nlit=%d ek=0x%02X usign=%d want=%lld hit=%d", nlit, ek0, usign, (long long)val, hit);
+                    for (int i = 0; i < nlit; i++)
+                        fprintf(stderr, " %s=%lld", lits[ord[i]].name, (long long)lits[ord[i]].val);
+                    fprintf(stderr, "\n");
+                }
+                if (hit >= 0) snprintf(buf, sizeof buf, "%s", lits[ord[hit]].name);
+                else snprintf(buf, sizeof buf, "%lld", (long long)val);
+                bl = (int)strlen(buf);
             } else {
                 /* NO exact-match shortcut here: a literal of its own (`All = 7`, `AB = 3`) still
                  * wins, because the walk takes the LARGEST literal that fits -- but only after a
