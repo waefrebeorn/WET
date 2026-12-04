@@ -5527,3 +5527,20 @@ string, and the CLI's answer is a `NullReferenceException`, not "0" and not a re
 this file cannot raise a managed exception (they only call `fail`), which is the real blocker for
 re-applying the `ldnull` change: the fix needs the intrinsic call sites to be able to raise
 `NullReferenceException` into the running frame, exactly as `ldelem` does for a null array.
+
+#### Correction: intrinsics CAN raise, so the blocker is narrower than that
+
+`intrin_raise(vm, rt, name)` already exists (line 6081) and builds a real exception object with its
+type row and image, which is how `String.get_Chars`, `Convert.ToInt32` and friends raise
+`IndexOutOfRangeException` / `FormatException`. So the earlier statement that intrinsics cannot raise
+was wrong: they can, by name.
+
+Using it for the box-over-a-null-string case moves `gtest-261` from a refusal to a REAL raised
+`NullReferenceException` -- and then to a different refusal, `a ToString override did not return a
+value`, which is the reflection ToString dispatcher treating the raised exception as "no value".
+That is the remaining defect, and it is much smaller than the architecture change that was assumed.
+
+The `ldnull` change still measures 406 same / 8 differ / 131 refused -- one program the worse under
+the "differ beats refused" rule -- so it stays held back, with the exact next step recorded here:
+the ToString override dispatcher must propagate result 2 (exception raised) instead of reading it as
+"no value".
