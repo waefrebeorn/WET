@@ -6742,3 +6742,11 @@ with `kind 0xFD with 0 slot(s)` (6 programs: `gtest-etree-05/20`, `test-562`,
 `test-async-14/18/56`, the latter three on builders, `kind 0xE6`). Either the proxy must carry
 the field-table size of the type it stands for, with its payload kept out of band, or the
 accessors (`get_Signature`, `GetParameters`, ...) must be answered from metadata directly.
+
+### Tracing is a performance change
+
+`intrin_find` runs on every call. A `getenv("WET_INTR")` added there to see why a
+`System.Environment::GetVersion` entry never matched turned `zzperf` from `same` into
+`TIMEOUT: still running after 30000 ms` while all 92 other programs stayed green. Diagnose with a
+static flag compiled in (or a print outside the loop), and after adding any trace re-read the
+suite totals, not just the probe that motivated it.
