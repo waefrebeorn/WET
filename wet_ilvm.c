@@ -24278,7 +24278,17 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                 wobj *o = NULL;
                 wet_ilv *direct = NULL;
                 if (!resolve_obj(vm, rt, &f.st[f.sp - 1], rt->fdecl[frow], &o, &direct)) {
-                    fail(vm, "NullReferenceException (ldfld on a null reference)");
+                    /* Name the field and the receiver: "ldfld on a null reference" alone cannot say
+                     * WHICH of a method's loads was null, and the answer is usually a field this
+                     * runtime never filled rather than a bug in the program. */
+                    char w[220];
+                    snprintf(w, sizeof w,
+                             "NullReferenceException: ldfld of field row %u (slot %d) on a null "
+                             "reference (arg kind=%d ek=0x%02X i=%lld cur=%d)",
+                             (unsigned)frow, slot, (int)f.st[f.sp - 1].kind,
+                             (unsigned)(obj_of(&f.st[f.sp - 1]) ? obj_of(&f.st[f.sp - 1])->ek : 0),
+                             (long long)f.st[f.sp - 1].i, (int)vm->cur);
+                    fail(vm, w);
                     ok = 0; break;
                 }
                 if (direct) {
