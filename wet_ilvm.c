@@ -2381,6 +2381,56 @@ static int mname_in_image(wet_ilvm *vm, uint32_t row, int img, char *out, size_t
     return 0;
 }
 
+/* ---- WeakReference ------------------------------------------------------
+ * `WeakReference::Create` is the InternalCall that records the target; `Target` reads it back
+ * through `m_handle`. Nothing here is ever collected, so a weak reference keeps its target alive
+ * for the whole run -- which is exactly what "no collection happened" means. The target is kept in
+ * the instance's first slot as a REF, and the accessors are answered from that slot rather than
+ * from the handle, so a program that constructs a WeakReference gets its object back instead of
+ * `null`. Eleven programs stopped on `Create has no body` before this.
+ */
+static int i_weakref_create(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)rt;
+    wobj *o = obj_of(&a[0]);
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_VOID;
+    if (!o || n < 2) return 1;
+    if (o->v && o->n > 0) o->v[0] = a[1];
+    (void)vm;
+    return 1;
+}
+
+static int i_weakref_get_target(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)vm; (void)rt; (void)n;
+    wobj *o = obj_of(&a[0]);
+    memset(out, 0, sizeof *out);
+    if (o && o->v && o->n > 0) *out = o->v[0];
+    return 1;
+}
+
+static int i_weakref_set_target(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)vm; (void)rt; (void)n;
+    wobj *o = obj_of(&a[0]);
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_VOID;
+    if (o && o->v && o->n > 0 && n >= 2) o->v[0] = a[1];
+    return 1;
+}
+
+static int i_weakref_isalive(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)vm; (void)rt; (void)n;
+    wobj *o = obj_of(&a[0]);
+    int alive = 0;
+    if (o && o->v && o->n > 0) {
+        wobj *t = obj_of(&o->v[0]);
+        alive = (t != NULL) || (o->v[0].kind == ILV_REF && o->v[0].i != 0);
+    }
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_I4;
+    out->i = alive;
+    return 1;
+}
+
 /* Accept a subscription whose event this runtime never raises (see the AppDomain entries). */
 static int i_event_add_noop(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     (void)vm; (void)rt; (void)a; (void)n;
@@ -17241,6 +17291,10 @@ static const wet_intrin g_intrin[] = {
      * which fires when the process ends -- this interpreter has no shutdown-notification path, so
      * the subscription is accepted and never raised. A refusal here stopped seven dynamic-dispatch
      * and collection-initialiser programs, whose own code was correct. */
+    {"System.WeakReference", "Create", 2, 1, i_weakref_create, 1},
+    {"System.WeakReference", "get_Target", 0, 1, i_weakref_get_target, 1},
+    {"System.WeakReference", "set_Target", 1, 1, i_weakref_set_target, 1},
+    {"System.WeakReference", "get_IsAlive", 0, 1, i_weakref_isalive, 1},
     {"System.AppDomain", "add_ProcessExit", 1, 1, i_event_add_noop, 1},
     {"System.AppDomain", "add_DomainUnload", 1, 1, i_event_add_noop, 1},
     {"System.AppDomain", "remove_DomainUnload", 1, 1, i_event_add_noop, 1},
