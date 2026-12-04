@@ -17448,7 +17448,11 @@ static const wet_intrin g_intrin[] = {
      * which fires when the process ends -- this interpreter has no shutdown-notification path, so
      * the subscription is accepted and never raised. A refusal here stopped seven dynamic-dispatch
      * and collection-initialiser programs, whose own code was correct. */
-    {"System.Environment", "GetVersion", 0, 0, i_env_getversion, 1},
+    /* NOT registered: reachable through a MemberRef (which is how `zzperf` reached it) but not
+     * through the MethodDef road `dtest-005` takes, and `bcl_obj_make` rescans the metadata on
+     * every call, so registering it turned a passing perf program into a 30-second timeout.
+     * Re-enable with a cached type row + slot map. */
+    /* {"System.Environment", "GetVersion", 0, 0, i_env_getversion, 1}, */
     {"Microsoft.Win32.UnsafeNativeMethods", "GetTimeZoneInformation", 1, 0,
      i_get_timezone_information, 1},
     {"System.Runtime.InteropServices.Marshal", "SizeOfHelper", 2, 0, i_marshal_sizeof_helper, 1},
