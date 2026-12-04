@@ -4802,6 +4802,71 @@ static int i_method_createdelegate(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, 
     return 1;
 }
 
+/* Assembly.GetType(string, bool, bool) -- the InternalCall behind Assembly.GetType(name). Answers from
+ * the assembly's OWN TypeDef table (namespace.name, and nested types as Outer+Inner per the CLR's
+ * naming), and returns null or raises TypeLoadException according to throwOnError. */
+/* Assembly.GetType(string, bool, bool) -- the InternalCall behind Assembly.GetType(name). It answers
+ * from the assembly's OWN TypeDef table, and it answers with the SAME handle typeof(X) produces, so a
+ * program can compare `a.GetType("System.Object") == typeof(object)` (measured: the CLR prints True
+ * and so does this, which is the only way to know the interning is right).
+ *
+ * Measured argument shape (WET_GT trace): n=4, a[0] REF assembly, a[1] REF string, a[2] INT
+ * throwOnError, a[3] INT ignoreCase -- the receiver IS handed along even though the method is static
+ * in the metadata, which is why reading a[n-1] here would have looked at a bool. */
+static int i_asm_gettype3(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    if (n < 2) { fail(vm, "Assembly.GetType needs (assembly, name)"); return 0; }
+    wet_ilv v0 = a[0];
+    wet_ilv *c0 = cell_of(&v0);
+    wobj *as = obj_of(c0 ? c0 : &v0);
+    if (!as) { fail(vm, "Assembly.GetType on a null assembly"); return 0; }
+    int aimg = (int)as->pri;
+    wet_ilv v1 = a[1];
+    wet_ilv *c1 = cell_of(&v1);
+    wobj *so = obj_of(c1 ? c1 : &v1);
+    if (!so || so->kind != WOBJ_STR) { fail(vm, "Assembly.GetType needs a type name string"); return 0; }
+    char name[512];
+    int k = 0;
+    for (int i = 0; i < so->n && k < (int)sizeof name - 1; i++) name[k++] = (char)(unsigned char)so->v[i].i;
+    name[k] = 0;
+    int throwOnError = (n >= 3) ? (int)a[2].i : 1;
+    int icase = (n >= 4) ? (int)a[3].i : 0;
+    uint32_t row = 0;
+    int img = -1;
+    char why[192];
+    why[0] = 0;
+    int found = 0;
+    if (!icase) {
+        found = type_row_by_fullname(vm, name, &row, &img) && row && img == aimg;
+    } else {
+        uint32_t cap = 65536;
+        wet_netmeta_type *ts = (wet_netmeta_type *)malloc(sizeof *ts * cap);
+        if (!ts) { fail(vm, "out of memory reading the type table"); return 0; }
+        const uint8_t *ab = NULL;
+        size_t al = 0;
+        if (aimg == (int)vm->cur) { ab = vm->buf; al = vm->len; }
+        else if (aimg >= 0 && aimg < WET_ILVM_IMAGES) { ab = vm->img[aimg].buf; al = vm->img[aimg].len; }
+        int nt = ab ? wet_netmeta_types(ab, al, ts, (int)cap) : 0;
+        for (int i = 0; i < nt && !found; i++) {
+            char full[512];
+            snprintf(full, sizeof full, "%s%s%s", ts[i].ns, ts[i].ns[0] ? "." : "", ts[i].name);
+            if (!strcasecmp(full, name)) { row = ts[i].row; img = aimg; found = 1; }
+        }
+        free(ts);
+    }
+    if (!found) {
+        if (!throwOnError) { memset(out, 0, sizeof *out); out->kind = ILV_REF; return 1; }
+        char why2[256];
+        snprintf(why2, sizeof why2, "Assembly.GetType: no type named '%s' in this assembly", name);
+        fail(vm, why2);
+        return intrin_raise(vm, rt, "System.TypeLoadException");
+    }
+    wobj *th = mk_type_token(vm, rt, row, img);
+    if (!th) { fail(vm, "out of memory making a type handle"); return 0; }
+    memset(out, 0, sizeof *out);
+    *out = ref_of(th);
+    return 1;
+}
+
 /* FieldInfo.FieldType: the Type a FieldDef row declares. The handle carries (row, image); the
  * signature blob carries the element type (II.23.2.4), so the answer is read from metadata, not
  * guessed from the field's name. Primitives, `class`/`valuetype` tokens and TypeRefs resolve; a
@@ -16471,6 +16536,8 @@ static const wet_intrin g_intrin[] = {
     {"System.Reflection.MethodBase", "GetMethodFromHandle", 2, 0, i_getmethodfromhandle, 1},
     {"System.Reflection.MethodInfo", "GetGenericArguments", 0, 1, i_member_getgenericargs, 1},
     {"System.Reflection.RuntimeAssembly", "get_FullName", 0, 1, i_asm_fullname, 1},
+    {"System.Reflection.RuntimeAssembly", "GetType", 3, 0, i_asm_gettype3, 1},
+    {"System.Reflection.RuntimeAssembly", "GetType", 4, 0, i_asm_gettype3, 1},
     {"System.Reflection.Assembly", "get_FullName", 0, 1, i_asm_fullname, 1},
     {"System.Reflection.RuntimeAssembly", "get_ToString", 0, 1, i_asm_fullname, 1},
     {"System.Resources.ManifestBasedResourceGroveler", "GetNeutralResourcesLanguageAttribute", 3, 0,

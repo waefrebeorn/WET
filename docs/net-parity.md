@@ -6092,3 +6092,42 @@ count is a fact that has to be explained, not rounded. It is the next item, and 
 Corpus unchanged by `FieldType`: **414 same / 6 differ / 125 refused**, suite 92/92 -- it is a
 capability, not yet a corpus win.
 
+### The second hidden row has a name: `__TransparentProxy` (row 2052)
+
+Joining the CLR's `GetTypes()` list to the TypeDef table by **metadata token** instead of by name
+settled the count that had been left open. The CLR's own tokens are the honest key, because nested
+types are spelled `Outer+Inner` there and by their own name here, which made the name diff useless:
+
+    TypeDef rows 2..3356              3355
+    CLR GetTypes() tokens             3354
+    rows the CLR never hands back     2052  System.Runtime.Remoting.Proxies.__TransparentProxy
+
+And the type is invisible to the desktop CLR through every door, not just `GetTypes`:
+
+    a.GetType ("System.Runtime.Remoting.Proxies.__TransparentProxy")   -> null
+    a.ManifestModule.ResolveType (0x02000804)                          -> ArgumentException
+        "Token 0x02000804 is not a valid Type token in the scope of module ..."
+    count of __TransparentProxy inside GetTypes()                      -> 0
+
+So it is not a filtering rule about visibility or COM attributes -- the CLR cannot build a TypeHandle
+for that TypeDef at all, which is why it is absent from the list AND unresolvable by token. Its metadata
+here is unremarkable (`flags=0x100100` = Sealed|BeforeFieldInit, NotPublic, 1 method, 5 fields), so
+whatever makes it unloadable is not in the flags this runtime reads. That stays an open question, and
+`GetTypes` stays unimplemented rather than shipping two extra handles the CLR refuses to produce.
+
+### `Assembly.GetType(name)` -- answered from the assembly's own table
+
+The InternalCall (row 17373) is now answered: the name is looked up in the assembly's OWN TypeDef table
+and the result is the SAME handle `typeof(X)` hands out, so `a.GetType("System.Object") == typeof(object)`
+is True exactly as on the CLR:
+
+    CLR:  gettype=System.Object same=True / missing=null
+    WET:  gettype=System.Object same=True / missing=null
+
+The measured argument shape mattered: n=4 with **a[0] the assembly**, a[1] the name, a[2] throwOnError,
+a[3] ignoreCase -- the receiver is handed along even though the method is static in the metadata, so
+reading the last argument as "the assembly" would have looked at a bool and refused for the wrong reason.
+`ignoreCase` is honoured by a case-insensitive scan; a missing name returns null or raises
+`TypeLoadException` per `throwOnError`; nested-type spelling (`Outer+Inner`) is NOT handled yet and will
+report "no type named".
+
