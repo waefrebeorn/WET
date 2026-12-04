@@ -17364,6 +17364,44 @@ static int i_safehandle_internaldispose(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, in
     return 1;
 }
 
+/* String.IndexOfAny(char[]), with the optional startIndex and count. Answers -1 when no character
+ * matches, exactly as the framework does. An out-of-range start/count is refused rather than
+ * clamped: the desktop throws ArgumentOutOfRangeException there, and a clamped answer would be a
+ * wrong value. */
+static int i_string_indexofany(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)rt;
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_I4;
+    out->i = -1;
+    wobj *s = obj_of(&a[0]);
+    wobj *arr = obj_of(&a[1]);
+    if (!s || s->kind != WOBJ_STR) {
+        fail(vm, "IndexOfAny: the receiver is not a string");
+        return 0;
+    }
+    if (!arr) {
+        fail(vm, "IndexOfAny: the anyOf argument is null");
+        return 0;
+    }
+    int start = (n >= 3) ? (int)a[2].i : 0;
+    int count = (n >= 4) ? (int)a[3].i : (int)s->n - start;
+    if (start < 0 || count < 0 || start > (int)s->n || start + count > (int)s->n) {
+        fail(vm, "IndexOfAny: startIndex/count are outside the string");
+        return 0;
+    }
+    for (int i = start; i < start + count; i++) {
+        int ch = (int)(s->v[i].i & 0xFFFF);
+        for (int j = 0; j < arr->n; j++) {
+            if ((arr->v[j].kind == ILV_I4 || arr->v[j].kind == ILV_I8) &&
+                (int)(arr->v[j].i & 0xFFFF) == ch) {
+                out->i = i;
+                return 1;
+            }
+        }
+    }
+    return 1;
+}
+
 /* CompatibilitySwitch.GetValueInternalCall: the runtime's table of `Switch.*` values under
  * HKLM\SOFTWARE\Microsoft\.NETFramework. The desktop answers a dictionary when there are any and
  * null when there are none. This host enumerates the real key: no `Switch.*` value means the null
@@ -17870,6 +17908,9 @@ static const wet_intrin g_intrin[] = {
     {"Microsoft.Win32.Win32Native", "RegOpenKeyEx", 5, 0, i_reg_open_key_ex, 0},
     {"System.Runtime.InteropServices.SafeHandle", "InternalDispose", 0, 1, i_safehandle_internaldispose, 0},
     {"System.Runtime.Versioning.CompatibilitySwitch", "GetValueInternalCall", 0, 0, i_compat_getvalue, 0},
+    {"System.String", "IndexOfAny", 1, 1, i_string_indexofany, 0},
+    {"System.String", "IndexOfAny", 2, 1, i_string_indexofany, 0},
+    {"System.String", "IndexOfAny", 3, 1, i_string_indexofany, 0},
     {"System.Environment", "GetVersion", 0, 0, i_env_getversion, 1},
     /* NOT registered yet: filling OSVERSIONINFO in field order made `dtest-005` reach further and
      * then die with an UNHANDLED System.ArgumentException, i.e. a wrong struct is worse than the
