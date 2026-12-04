@@ -171,6 +171,16 @@ typedef struct {
         int8_t owner_img;
     } targ[WET_ILVM_GENSTACK];
     int ntarg;
+    /* The CLOSED argument list of the generic instantiation that a keyed static read is about to
+     * run a .cctor for. `cctor_run_once` pushes it as the binding so the body's OPEN tokens
+     * (`Foo`1<!0>::tag`) resolve to the SAME key the reader computed -- otherwise the .cctor mints
+     * a key from the open parameter's name and the reader looks at a different, empty block
+     * (measured: the same FieldDef with key 5424715753015577427 written and 9165206787610363357
+     * read, which is why `new ArrayList().Add` saw a null `_items`). */
+    uint32_t key_targ[4];
+    int8_t key_targ_img[4];
+    int nkey_targ;
+    uint32_t key_decl;
     int resolving_mspec; /* set while a MethodSpec's own MemberRef is being resolved */
     int mspec_arity;     /* how many type arguments that MethodSpec instantiates: the ONLY
                           * thing that picks between a generic and a non-generic overload of

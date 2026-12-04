@@ -6233,3 +6233,28 @@ resolved argument list (not just its hash) into `cctor_run_once` for a generic t
 binding, so `!0` inside the .cctor resolves to the instantiation that triggered the run. Not done this
 step: the tree is left working, the measurement is recorded, and the next change is named.
 
+### The fix: the .cctor runs with the CLOSED instantiation the reader keyed on
+
+The measurement above named the fix, and this is it. Two changes, both about which argument list the
+key is minted from:
+
+**1. The key comes from the binding, on both sides.** `field_row_of_token` already preferred
+`type_key_of`, but only *after* a token-name fallback, and the fallback was what fired: the .cctor's
+own `stsfld` names the OPEN spec (`EmptyArray`1<!0>`), the reader names the CLOSED one
+(`EmptyArray`1<object>`) and the two hashed differently. Now the closed TypeSpec's arguments are
+decoded (`decode_type_arg`, which already knows GENERICINST), pushed as a binding frame, and the key is
+taken from `type_key_of` through that frame -- the SAME function the .cctor's own bodies go through.
+
+**2. `cctor_run_once` pushes those arguments when none are in flight.** The keyed read triggers the run
+because its block is absent, so the arguments that produced the key are handed over in
+`vm->key_targ/key_targ_img/key_decl` and pushed as the binding for the run. Inside the .cctor, `!0` now
+means `object`, and its `stsfld` mints exactly the key the reader will look for.
+
+    gtest-collectioninit-01   CLR: 1 2 3 4 OK      WET: 1 2 3 4 OK
+    corpus  422 same / 6 differ / 117 refused  ->  428 same / 6 differ / 111 refused
+    moved   gtest-collectioninit-01, gtest-exmethod-12, test-148, test-580, test-anon-12, test-iter-07
+    suite   92/92
+
+Six programs, one rule: a static of a generic type is keyed by the instantiation the .cctor was run
+FOR, and nothing else.
+

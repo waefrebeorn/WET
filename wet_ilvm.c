@@ -18396,6 +18396,9 @@ static int find_loose_in_image(wet_ilvm *vm, int idx, const char *ns, const char
 
 static uint32_t field_row_of_token(wet_ilvm *vm, wet_rt *rt, uint32_t token, int *ok,
                                    uint64_t *inst_key);
+static int targ_push_owned(wet_ilvm *vm, const uint32_t *t, const int8_t *im, int n, uint32_t owner,
+                           int owner_img);
+static void targ_pop(wet_ilvm *vm);
 static int type_row_of_typeref(wet_ilvm *vm, uint32_t tr, uint32_t *row, int *img, char *why,
                                size_t whycap);
 
@@ -18624,6 +18627,8 @@ static uint32_t field_row_of_token(wet_ilvm *vm, wet_rt *rt, uint32_t token, int
                              * same field under the same instantiation share a key; List<int>
                              * and List<string> do not. */
                             if (inst_key) {
+                                vm->key_decl = 0;
+                                vm->nkey_targ = 0;
                                 /* This token is OPEN: a field of `Foo<T>` written inside Foo<T>
                                  * is `Foo`1<!0>::n`, and `!0` is not a type until the binding
                                  * says which. Prefer the binding -- the key the .cctor's run is
@@ -18635,6 +18640,54 @@ static uint32_t field_row_of_token(wet_ilvm *vm, wet_rt *rt, uint32_t token, int
                                 spec_split(vm, class_tok, NULL, 0, an, 4, &orow2, NULL);
                                 for (; argc2 < 4 && an[argc2][0]; argc2++) { }
                                 uint64_t tk2 = type_key_of(vm, orow2);
+                                /* ONE generator for both sides: push the CLOSED arguments, take the
+                                 * key from the binding (the same path the .cctor's own bodies take),
+                                 * and leave the arguments in vm so `cctor_run_once` can push the
+                                 * same binding when the keyed block is absent. A key minted here
+                                 * from the token's own names is not the key the .cctor mints from
+                                 * its OPEN spec, and the two disagreed by measurement. */
+                                {
+                                    const uint8_t *cb = NULL;
+                                    size_t cl = 0;
+                                    if (wet_netmeta_typespec_blob(vm->buf, vm->len,
+                                                                  class_tok & 0x00FFFFFFu, &cb, &cl) &&
+                                        cl >= 3 && cb[0] == 0x15) {
+                                        size_t co = 2;      /* 0x15, then the class form byte */
+                                        uint32_t cargc = 0;
+                                        /* skip the open type's own coded token */
+                                        uint32_t ign = 0;
+                                        if (rd_cu(cb, cl, &co, &ign) && rd_cu(cb, cl, &co, &cargc) &&
+                                            cargc > 0 && cargc <= 4) {
+                                            int8_t ci2 = (int8_t)vm->cur;
+                                            uint32_t ct2[4];
+                                            int8_t cim[4];
+                                            int got2 = 0;
+                                            for (uint32_t k2 = 0; k2 < cargc; k2++) {
+                                                uint32_t a2 = decode_type_arg(vm, cb, cl, &co, &ci2);
+                                                if (!a2) break;
+                                                ct2[got2] = a2;
+                                                cim[got2] = ci2;
+                                                got2++;
+                                            }
+                                            if (got2 == (int)cargc) {
+                                                int push2 = targ_push_owned(vm, ct2, cim,
+                                                                            got2, orow2,
+                                                                            (int)vm->cur);
+                                                uint64_t bk2 = push2 ? type_key_of(vm, orow2) : 0;
+                                                if (push2) targ_pop(vm);
+                                                if (bk2) {
+                                                    tk2 = bk2;
+                                                    vm->key_decl = orow2;
+                                                    vm->nkey_targ = got2;
+                                                    for (int j2 = 0; j2 < got2; j2++) {
+                                                        vm->key_targ[j2] = ct2[j2];
+                                                        vm->key_targ_img[j2] = cim[j2];
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
                                 *inst_key = tk2 ? tk2 : (argc2 ? name_key(orow2, an, argc2) : 0);
                             }
                             return fs[i].row;
@@ -20863,6 +20916,16 @@ static int cctor_run_once(wet_ilvm *vm, wet_rt *rt, uint32_t trow) {
             tpushed = targ_push_owned(vm, vm->targ[q].t, vm->targ[q].img, vm->targ[q].n, trow,
                                       (int)vm->cur);
             break;
+        }
+        if (!tpushed && vm->key_decl == trow && vm->nkey_targ > 0) {
+            /* The run was triggered by a CLOSED read (`EmptyArray<object>.Value`), and no binding
+             * was in flight. Without this the body's own `stsfld` names the OPEN spec and mints a
+             * second key, so the value lands where the reader never looks. */
+            uint32_t tt[4];
+            int8_t ti[4];
+            int nn = vm->nkey_targ > 4 ? 4 : vm->nkey_targ;
+            for (int i = 0; i < nn; i++) { tt[i] = vm->key_targ[i]; ti[i] = vm->key_targ_img[i]; }
+            tpushed = targ_push_owned(vm, tt, ti, nn, trow, (int)vm->cur);
         }
         int rr = run_in_image(vm, vm->cur, ms[k].row, NULL, 0, &rv);
         if (tpushed) targ_pop(vm);
