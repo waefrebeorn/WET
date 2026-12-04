@@ -17856,14 +17856,17 @@ static void fill_systemtime(wet_ilvm *vm, wet_rt *rt, wobj *parent, const char *
         wobj *st = obj_of(&parent->v[slot]);
         if (!st) return;                 /* nothing was allocated there to fill */
         const uint16_t *w = (const uint16_t *)src;
-        fill_named_int(vm, rt, st, "wYear", w[0]);
-        fill_named_int(vm, rt, st, "wMonth", w[1]);
-        fill_named_int(vm, rt, st, "wDayOfWeek", w[2]);
-        fill_named_int(vm, rt, st, "wDay", w[3]);
-        fill_named_int(vm, rt, st, "wHour", w[4]);
-        fill_named_int(vm, rt, st, "wMinute", w[5]);
-        fill_named_int(vm, rt, st, "wSecond", w[6]);
-        fill_named_int(vm, rt, st, "wMilliseconds", w[7]);
+        /* The MANAGED SystemTime names, measured with ildump (row 12211 is `Month`, owner
+         * `SystemTime`): Year, Month, DayOfWeek, Day, Hour, Minute, Second, Milliseconds. The
+         * native `wYear`-style names are the SYSTEMTIME spelling and match nothing here. */
+        fill_named_int(vm, rt, st, "Year", w[0]);
+        fill_named_int(vm, rt, st, "Month", w[1]);
+        fill_named_int(vm, rt, st, "DayOfWeek", w[2]);
+        fill_named_int(vm, rt, st, "Day", w[3]);
+        fill_named_int(vm, rt, st, "Hour", w[4]);
+        fill_named_int(vm, rt, st, "Minute", w[5]);
+        fill_named_int(vm, rt, st, "Second", w[6]);
+        fill_named_int(vm, rt, st, "Milliseconds", w[7]);
         return;
     }
 }
