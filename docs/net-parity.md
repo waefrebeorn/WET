@@ -4784,3 +4784,26 @@ the same object `ldftn` builds -- for a STATIC method, and refuses by name for a
 because a method handle here records (row, image) and not the receiver it was taken from. The binder
 asks for it on `get_IsDynamicallyInvokable`, so the next obstacle is the receiver a method handle
 does not carry.
+
+## ValueType.GetHashCode is an identity, not a function of the value
+
+`gtest-iter-14` and `test-455` both print `346948956` on the CLR and a different number here. The
+reference source says the answer is "the first non-static field's hashcode, or the type's hashcode
+when there are no fields", so the hunt started there and ended in a measurement:
+
+```
+program A (structs A..H, each overriding GetHashCode to call base):
+  A(1 int) = 346948956   B(2 int) = 1770249370   C(1 long) = -1101417512   D(1 double) = 321882902
+  E(0 fld) = 346948956   F(3 int) = 1770249370   G(1 str) = -1101417512    H(1 st)    = 321882902
+program B (the same shapes, renamed and declared in another order):
+  ZzzzLongName(1 int) = 346948956   A(1 int) = 1770249370
+```
+
+The value does not follow the fields or the name; it follows the STRUCT'S DECLARATION SLOT, cycling
+with period four (`E` repeats `A`, `F` repeats `B`, ...). It is the runtime's per-type identity, and
+reproducing it would mean reproducing the desktop CLR's allocation order, not the program's meaning.
+This runtime hashes the VALUE instead (seed from the type name, then the first non-null field, as
+before), which is what a hash is for and what any other runtime does with the same freedom.
+
+Those two programs are therefore a documented divergence rather than a defect, and they are the only
+ones in the corpus whose answer is an identity instead of a value.
