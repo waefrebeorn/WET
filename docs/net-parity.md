@@ -4807,3 +4807,36 @@ before), which is what a hash is for and what any other runtime does with the sa
 
 Those two programs are therefore a documented divergence rather than a defect, and they are the only
 ones in the corpus whose answer is an identity instead of a value.
+
+## An open instance delegate, and the twelve questions the binder asks a Type
+
+`MethodInfo.CreateDelegate(Type)` on an INSTANCE method with a null first argument is an **open
+instance delegate**: the delegate's signature carries the hidden `this` as its first parameter and
+`Target` stays null (learn.microsoft.com, System.Delegate.CreateDelegate). WET marks it `ek 3` and
+`Invoke` binds argument 0 as the receiver instead of prepending a target. The C# binder asks for
+exactly this delegate -- `typeof(MemberInfo).GetMethod("get_IsDynamicallyInvokable",
+NonPublic|Public|Instance).CreateDelegate(...)` -- so refusing it stopped `dynamic` at its first
+instruction.
+
+With the delegate running, the binder walks Type's shape questions one after another. Each answer
+here comes from the TypeDef row or the runtime's value-type table, never from a name's appearance:
+
+```
+IsByRef / IsPointer   FALSE: a handle is a TypeDef row or an array marker; this runtime never
+                      builds the byref or pointer TypeSpec handle the CLR answers True for
+IsValueType           r2->isval[row]
+IsInterface           0x0020    IsAbstract 0x0080    IsSealed 0x0100
+IsPublic / IsNotPublic  visibility bits 0..2 of the flags word
+IsPrimitive           isval, namespace System, name in the fourteen CorElementType names
+Namespace             the TypeDef's namespace field; "" when it has none (the reference returns
+                      "" for the global namespace, not null)
+DeclaringType         NestedClass (0x29) enclosing row, or null for a top-level type
+ReflectedType         the receiver
+IsGenericParameter    FALSE: no TypeSpec this runtime builds is a `!0`/`!!0`
+Array.Clone           a new array, same element kind/width/rank/dims, cells copied (shallow)
+```
+
+Nine refusals of the form `dispatch: 'get_X' with 0 argument(s) has no body ... type 'System.Object'
+declares 0 method(s)` became answers in one pass. The next obstacle is `castclass` of an array of
+references to another reference array (token 0x1B00007A): the array records its element kind, not the
+element type, so the covariance question cannot be answered yet.

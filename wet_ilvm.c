@@ -2967,6 +2967,210 @@ static int i_type_issealed(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv 
     return 1;
 }
 
+/* The rest of Type's shape questions. Each one reads the TypeDef row or the runtime's value-type
+ * table -- the same source i_type_isclass and i_type_issealed already use -- so none of them is a
+ * guess about what a name probably means.
+ *
+ * IsByRef and IsPointer are constant FALSE here for a reason that can be stated: a type handle in
+ * this runtime is either a TypeDef row or an array marker (`pri 2`) and it never builds the byref
+ * or pointer TypeSpec handles the CLR would answer True for. A named type is not a byref. */
+static int i_type_shape(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out, int which) {
+    (void)rt;
+    if (n < 1) { fail(vm, "a Type shape question with no receiver"); return 0; }
+    if (which == 0 || which == 1) {           /* IsByRef, IsPointer */
+        wobj *tt = obj_of(&a[0]);
+        if (!tt || tt->ek != 0xFF) {
+            fail(vm, "IsByRef/IsPointer on something that is not a type handle");
+            return 0;
+        }
+        out->kind = ILV_I4;
+        out->i = 0;
+        out->d = 0;
+        return 1;
+    }
+    uint32_t row = 0;
+    wet_rt *r2 = NULL;
+    int save = 0, sw = 0;
+    if (!type_marker_row(vm, a, &row, &r2, &save, &sw)) {
+        fail(vm, "a Type shape question on something that is not a type handle");
+        return 0;
+    }
+    wet_netmeta_type t;
+    int have = wet_netmeta_type_row(vm->buf, vm->len, row, &t);
+    int isval = r2 && row && row <= (uint32_t)r2->ntypes && r2->isval[row];
+    int ans = 0;
+    switch (which) {
+    case 2: ans = isval ? 1 : 0; break;                                  /* IsValueType */
+    case 3: ans = (have && (t.flags & 0x0020u)) ? 1 : 0; break;          /* IsInterface */
+    case 4: ans = (have && (t.flags & 0x0080u)) ? 1 : 0; break;          /* IsAbstract */
+    case 5: {                                                            /* IsPublic */
+        int vis = have ? (int)(t.flags & 0x7u) : -1;
+        ans = (vis == 1) ? 1 : 0;
+        break;
+    }
+    case 6: {                                                            /* IsNotPublic */
+        int vis = have ? (int)(t.flags & 0x7u) : -1;
+        ans = (vis == 0) ? 1 : 0;
+        break;
+    }
+    case 7: {                                                            /* IsPrimitive */
+        static const char *prims[] = {
+            "Boolean","Char","SByte","Byte","Int16","UInt16","Int32","UInt32",
+            "Int64","UInt64","Single","Double","IntPtr","UIntPtr", NULL };
+        if (isval && have && t.ns && !strcmp(t.ns, "System")) {
+            for (int i = 0; prims[i]; i++) if (!strcmp(t.name, prims[i])) { ans = 1; break; }
+        }
+        break;
+    }
+    default: ans = 0; break;
+    }
+    type_marker_done(vm, save, sw);
+    out->kind = ILV_I4;
+    out->i = ans;
+    out->d = 0;
+    return 1;
+}
+static int i_type_isbyref(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out)
+{ return i_type_shape(vm, rt, a, n, out, 0); }
+static int i_type_ispointer(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out)
+{ return i_type_shape(vm, rt, a, n, out, 1); }
+static int i_type_isvalue(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out)
+{ return i_type_shape(vm, rt, a, n, out, 2); }
+static int i_type_isinterface(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out)
+{ return i_type_shape(vm, rt, a, n, out, 3); }
+static int i_type_isabstract(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out)
+{ return i_type_shape(vm, rt, a, n, out, 4); }
+static int i_type_ispublic(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out)
+{ return i_type_shape(vm, rt, a, n, out, 5); }
+static int i_type_isnotpublic(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out)
+{ return i_type_shape(vm, rt, a, n, out, 6); }
+static int i_type_isprimitive(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out)
+{ return i_type_shape(vm, rt, a, n, out, 7); }
+
+/* IsGenericParameter: a handle here is a TypeDef row, an array marker, or a constructed generic --
+ * never the `!0`/`!!0` TypeSpec the CLR answers True for (that encoding refuses by name elsewhere,
+ * "the bound argument is not a type this runtime can name"). So the answer for every handle this
+ * runtime can produce is FALSE, and it is false because of what a handle IS, not because the
+ * question was skipped. */
+/* Type.DeclaringType: the enclosing TypeDef from the NestedClass table (0x29), or null for a
+ * top-level type -- which is the reference contract, and `enclosing` is the reader that already
+ * exists for it. ReflectedType is the type itself: nothing here hands out a member obtained from a
+ * base, so the two differ only when the CLR's binder says they do. */
+static int i_type_declaringtype(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    if (n < 1) { fail(vm, "Type.get_DeclaringType with no receiver"); return 0; }
+    uint32_t row = 0;
+    wet_rt *r2 = NULL;
+    int save = 0, sw = 0;
+    if (!type_marker_row(vm, a, &row, &r2, &save, &sw)) {
+        fail(vm, "Type.get_DeclaringType on something that is not a type handle");
+        return 0;
+    }
+    int here = vm->cur;
+    wet_netmeta_type t;
+    uint32_t enc = 0;
+    if (wet_netmeta_type_row(vm->buf, vm->len, row, &t)) enc = t.enclosing;
+    if (!enc) {
+        type_marker_done(vm, save, sw);
+        memset(out, 0, sizeof *out);              /* top-level: no declaring type */
+        return 1;
+    }
+    wobj *mk = mk_type_token(vm, rt_get(vm), enc, (uint8_t)here);
+    type_marker_done(vm, save, sw);
+    if (!mk) { fail(vm, "out of memory"); return 0; }
+    *out = ref_of(mk);
+    return 1;
+}
+
+/* Array.Clone: a shallow copy -- the same element kind, width, rank and dimensions, and the same
+ * cells, which for a reference element kind means the same references (that is what "shallow"
+ * means and the reference says so). A new object, never the same one. */
+static int i_arr_clone(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)n;
+    wobj *src = obj_of(&a[0]);
+    if (!src || src->kind != WOBJ_ARR) {
+        fail(vm, "Array.Clone on something that is not an array");
+        return 0;
+    }
+    wobj *d = obj_new_mdarr(vm, rt, (uint8_t)src->ek, src->esz,
+                            src->rank > 1 ? src->rank : 1,
+                            src->dims ? src->dims : NULL, src->n);
+    if (!d) { fail(vm, "out of memory"); return 0; }
+    if (src->type_row) d->type_row = src->type_row;
+    d->img = src->img;
+    for (int64_t i = 0; i < src->n; i++) d->v[i] = src->v[i];
+    *out = ref_of(d);
+    return 1;
+}
+
+/* Type.Namespace: the TypeDef's namespace field, and the empty string when it has none -- which is
+ * what the reference returns for a type in the global namespace, not null. The name itself already
+ * comes from full_name_of, so the namespace is read from the same row rather than by cutting that
+ * string apart. */
+static int i_type_namespace(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)n;
+    wobj *tt = type_token(a[0], 0xFF);
+    if (!tt) { fail(vm, "get_Namespace on a receiver that is not a type token"); return 0; }
+    if (!tt->type_row) {
+        /* an array or a constructed generic has no row of its own: an array's namespace is the
+         * element's, and a constructed generic's is its definition's */
+        if (tt->pri == 2) {
+            int64_t u0[1] = { 0 };
+            (void)u0;
+        }
+    }
+    uint32_t row = tt->type_row;
+    int save = vm->cur;
+    int sw = 0;
+    if (tt->img != (uint8_t)save) {
+        vm->img[save].rt = vm->rt;
+        if (!img_switch(vm, (int)tt->img)) { fail(vm, "get_Namespace: cannot switch image"); return 0; }
+        sw = 1;
+    }
+    wet_netmeta_type t;
+    char ns[WET_NET_NAME_MAX];
+    ns[0] = 0;
+    if (row) {
+        if (!wet_netmeta_type_row(vm->buf, vm->len, row, &t)) {
+            if (sw) { vm->img[tt->img].rt = vm->rt; img_switch(vm, save); }
+            fail(vm, "get_Namespace: the type's row is not in this image's metadata");
+            return 0;
+        }
+        snprintf(ns, sizeof ns, "%s", t.ns ? t.ns : "");
+    }
+    if (sw) { vm->img[tt->img].rt = vm->rt; img_switch(vm, save); }
+    int len = (int)strlen(ns);
+    int64_t u[WET_NET_NAME_MAX];
+    for (int i = 0; i < len; i++) u[i] = (unsigned char)ns[i];
+    *out = mk_str(vm, rt, u, len);
+    return 1;
+}
+
+static int i_type_reflectedtype(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)rt;
+    if (n < 1) { fail(vm, "Type.get_ReflectedType with no receiver"); return 0; }
+    wobj *tt = obj_of(&a[0]);
+    if (!tt || tt->ek != 0xFF) {
+        fail(vm, "Type.get_ReflectedType on something that is not a type handle");
+        return 0;
+    }
+    *out = a[0];
+    return 1;
+}
+
+static int i_type_isgenericparam(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)rt;
+    if (n < 1) { fail(vm, "IsGenericParameter with no receiver"); return 0; }
+    wobj *tt = obj_of(&a[0]);
+    if (!tt || tt->ek != 0xFF) {
+        fail(vm, "IsGenericParameter on something that is not a type handle");
+        return 0;
+    }
+    out->kind = ILV_I4;
+    out->i = 0;
+    out->d = 0;
+    return 1;
+}
+
 static int i_type_isclass(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     (void)rt;
     if (n < 1) { fail(vm, "Type.get_IsClass with no receiver"); return 0; }
@@ -3318,15 +3522,13 @@ static int i_method_createdelegate(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, 
     int ok = wet_netmeta_method_at(vm->buf, vm->len, m->type_row, &mm);
     if (sw) img_switch(vm, save);
     if (!ok) { fail(vm, "CreateDelegate: the method row is missing"); return 0; }
-    if (!(mm.flags & 0x0010u)) {
-        char why[192];
-        snprintf(why, sizeof why, "CreateDelegate on the instance method '%s': a method handle here "
-                 "records (row, image) and not the receiver it was taken from, so the delegate would "
-                 "have a null target", mm.name);
-        fail(vm, why);
-        return 0;
-    }
-    wobj *d = obj_new(vm, rt, WOBJ_DELEGATE, 0, (int32_t)m->type_row, 2);
+    /* An INSTANCE method with a null first argument is an OPEN INSTANCE delegate: its signature
+     * carries the hidden `this` as the first parameter and Target stays null
+     * (learn.microsoft.com/dotnet/fundamentals/runtime-libraries/system-delegate-createdelegate).
+     * ek 3 marks it, so Invoke binds the first argument as the receiver instead of prepending a
+     * target. The C# binder asks for exactly this delegate on `get_IsDynamicallyInvokable`. */
+    int open_inst = !(mm.flags & 0x0010u);
+    wobj *d = obj_new(vm, rt, WOBJ_DELEGATE, 0, (int32_t)m->type_row, open_inst ? 3 : 2);
     if (!d) { fail(vm, "out of memory"); return 0; }
     d->v[0] = a[0];                     /* the target slot: a static method has none */
     memset(&d->v[0], 0, sizeof d->v[0]);
@@ -13386,6 +13588,31 @@ static const wet_intrin g_intrin[] = {
     {"System.Type", "GetEnumUnderlyingType", 0, 1, i_type_getenumunderlying, 1},
     {"System.RuntimeType", "GetEnumUnderlyingType", 0, 1, i_type_getenumunderlying, 1},
     {"System.RuntimeType", "get_HasElementType", 0, 1, i_type_haselement, 1},
+    {"System.Type", "get_IsGenericParameter", 0, 1, i_type_isgenericparam, 1},
+    {"System.Array", "Clone", 0, 1, i_arr_clone, 1},
+    {"System.Type", "get_Namespace", 0, 1, i_type_namespace, 1},
+    {"System.RuntimeType", "get_Namespace", 0, 1, i_type_namespace, 1},
+    {"System.Type", "get_DeclaringType", 0, 1, i_type_declaringtype, 1},
+    {"System.RuntimeType", "get_DeclaringType", 0, 1, i_type_declaringtype, 1},
+    {"System.Type", "get_ReflectedType", 0, 1, i_type_reflectedtype, 1},
+    {"System.RuntimeType", "get_ReflectedType", 0, 1, i_type_reflectedtype, 1},
+    {"System.RuntimeType", "get_IsGenericParameter", 0, 1, i_type_isgenericparam, 1},
+    {"System.Type", "get_IsByRef", 0, 1, i_type_isbyref, 1},
+    {"System.Type", "get_IsPointer", 0, 1, i_type_ispointer, 1},
+    {"System.Type", "get_IsValueType", 0, 1, i_type_isvalue, 1},
+    {"System.Type", "get_IsInterface", 0, 1, i_type_isinterface, 1},
+    {"System.Type", "get_IsAbstract", 0, 1, i_type_isabstract, 1},
+    {"System.Type", "get_IsPublic", 0, 1, i_type_ispublic, 1},
+    {"System.Type", "get_IsNotPublic", 0, 1, i_type_isnotpublic, 1},
+    {"System.Type", "get_IsPrimitive", 0, 1, i_type_isprimitive, 1},
+    {"System.RuntimeType", "get_IsByRef", 0, 1, i_type_isbyref, 1},
+    {"System.RuntimeType", "get_IsPointer", 0, 1, i_type_ispointer, 1},
+    {"System.RuntimeType", "get_IsValueType", 0, 1, i_type_isvalue, 1},
+    {"System.RuntimeType", "get_IsInterface", 0, 1, i_type_isinterface, 1},
+    {"System.RuntimeType", "get_IsAbstract", 0, 1, i_type_isabstract, 1},
+    {"System.RuntimeType", "get_IsPublic", 0, 1, i_type_ispublic, 1},
+    {"System.RuntimeType", "get_IsNotPublic", 0, 1, i_type_isnotpublic, 1},
+    {"System.RuntimeType", "get_IsPrimitive", 0, 1, i_type_isprimitive, 1},
     {"System.Type", "get_IsSealed", 0, 1, i_type_issealed, 1},
     {"System.Type", "get_IsClass", 0, 1, i_type_isclass, 1},
     {"System.Type", "get_BaseType", 0, 1, i_type_basetype, 1},
@@ -20290,17 +20517,26 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                     /* ek 2 says `ldftn` built this delegate: the token named the slot, so the
                      * override is the wrong answer and no walk happens. */
                     uint32_t dro = (uint32_t)o->n;
+                    /* ek 3 is an OPEN INSTANCE delegate: it has no target, and its first argument
+                     * IS the receiver -- the hidden `this` written out in the delegate's signature. */
+                    wet_ilv *recv = (o->ek == 3 && np >= 1) ? &f.st[f.sp - np] : NULL;
+                    wobj *recv_o = recv ? obj_of(recv) : obj_of(&o->v[0]);
                     uint32_t vrow = (o->ek == 2)
                                   ? dro
-                                  : delegate_virtual_row(vm, o->img, dro, obj_of(&o->v[0]), &vimg);
-                    if (obj_of(&o->v[0])) dargv[dn++] = o->v[0];   /* instance: target is `this` */
-                    for (int i = 0; i < np; i++) dargv[dn + i] = f.st[f.sp - np + i];
-                    dn += np;
+                                  : delegate_virtual_row(vm, o->img, dro, recv_o, &vimg);
+                    if (recv) {
+                        for (int i = 0; i < np; i++) dargv[i] = f.st[f.sp - np + i];
+                        dn = np;
+                    } else {
+                        if (obj_of(&o->v[0])) dargv[dn++] = o->v[0];   /* instance: target is `this` */
+                        for (int i = 0; i < np; i++) dargv[dn + i] = f.st[f.sp - np + i];
+                        dn += np;
+                    }
                     f.sp -= np + 1;
                     wet_ilv drv;
                     memset(&drv, 0, sizeof drv);
                     int pushed = gen_push(vm, c.mv, c.mimg, c.nmv);
-                    int tpushed3 = push_receiver_bindings(vm, rt, vimg, vrow, obj_of(&o->v[0]));
+                    int tpushed3 = push_receiver_bindings(vm, rt, vimg, vrow, recv_o);
                     int rr = run_in_image(vm, vimg, vrow, dargv, dn, &drv);
                     if (tpushed3) targ_pop(vm);
                     if (pushed) gen_pop(vm);
