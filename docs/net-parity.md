@@ -5763,3 +5763,22 @@ can be built there from the object instead of trusting whichever caller pushed a
 that is done, `box !2` inside a generic type's method falls back to the value's widened kind and
 `Single.ToString`'s G7 becomes G15.
 
+### The real defect is UPSTREAM: the ctor's MethodSpec decoded `!!0` as the type's `!0`
+
+Pushing the receiver's record onto the binding stack at frame entry made `gtest-039` print
+`Monkey System.String from System.String` (and made `dtest-007` refuse on `ldtoken !T`), so it was
+reverted -- but the reason it went wrong is the important measurement:
+
+    [objgen] owner=4 nta=3 ta=FF00000E FF00000E FF00000E
+
+`new Monkey<T,U>(this, u)` inside `Zoo<T>.GetTheMonkey<U>` instantiates the ctor as
+`Monkey<!0, !!0>`, so the record SHOULD be `[string, float]`. It is `[string, string]`: **`!!0` was
+decoded as the declaring type's `!0`**, i.e. the method type parameter was resolved from the type's
+binding instead of the method's. Every layer above inherits that: the object's record is wrong, the
+frame built from it is wrong, and `box !2` ends at a String where the CLI has a Single -- which is
+exactly why `Single.ToString`'s G7 came out as G15.
+
+So the next step is not in `box`, not in the call sites, and not in `run_in_image`: it is the argument
+DECODER for a MethodSpec, which must read `!!n` from the method instantiation and `!n` from the
+declaring type's -- two different stacks, and one of them is currently being read twice.
+
