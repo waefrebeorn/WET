@@ -201,13 +201,23 @@ const char *wet_cil_opname(const wet_cil_ins *ins) {
  */
 int wet_cil_eh_parse(const uint8_t *buf, size_t len, const wet_cil_body *body, wet_cil_eh *out,
                      int max) {
-    if (!buf || !body || !body->ok || !body->fat || !out || max <= 0) return 0;
+    /* A SMALL header can carry sections too (CorILMethod_SmallFormat + CorILMethod_MoreSects), and
+     * returning 0 for every small-header method left `f->neh` at 0 -- measured on dtest-005, where
+     * eight frames unwound with clauses=0 and a framework exception escaped a method that has a
+     * try block. */
+    if (!buf || !body || !body->ok || !out || max <= 0) return 0;
     /* re-read the header's flags: they are not kept in wet_cil_body */
     uint32_t lfanew = 0;
     (void)lfanew;
     /* the header starts at code_off minus hdr dwords; walk back through the fat layout */
     size_t hdr = body->code_off;
-    uint32_t flags = ((uint32_t)buf[hdr - 12] | ((uint32_t)buf[hdr - 11] << 8)) & 0x0FFF;
+    uint32_t flags;
+    if (body->fat) {
+        flags = ((uint32_t)buf[hdr - 12] | ((uint32_t)buf[hdr - 11] << 8)) & 0x0FFF;
+    } else {
+        if (hdr < 1) return 0;
+        flags = buf[hdr - 1];                       /* the one-byte small-format header */
+    }
     if (!(flags & 0x08)) return 0;
     size_t sec = body->code_off + (((size_t)body->code_size + 3) & ~(size_t)3);
     if (sec + 4 > len) return 0;
