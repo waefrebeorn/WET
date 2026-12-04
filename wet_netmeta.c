@@ -588,6 +588,58 @@ int wet_netmeta_methodimpl_body(const uint8_t *buf, size_t len, uint32_t class_r
     return 0;
 }
 
+
+/* Where a TypeRef lives: the ResolutionScope coded index (tags 0=Module, 1=ModuleRef,
+ * 2=AssemblyRef, 3=TypeRef) says which assembly must be loaded before that type can be named at
+ * all. Returns 1 and the assembly's name when the scope is an AssemblyRef, 0 when the type is
+ * defined in this module or nested, -1 on a malformed row. The CLR loads the named assembly on
+ * demand; a runtime that looks only at the images it was handed can only refuse. */
+/* The Assembly table's own name (row 0x20): [HashAlgId(4)][Major(2)][Minor(2)][Build(2)][Rev(2)]
+ * [Flags(4)][PublicKey(blob)][Name(string)]...  -- one row at most. Used to answer "is the assembly
+ * a TypeRef asks for already loaded", which is the only question that keeps on-demand loading from
+ * loading a second copy of mscorlib. */
+int wet_netmeta_assembly_name(const uint8_t *buf, size_t len, char *out, size_t cap) {
+    const netimg *img = NULL;
+    const char *why = "ok";
+    if (!out || !cap || !(img = net_load(buf, len, &why))) return 0;
+    const deftables *d = &img->d;
+    if (!d->nrows[T_ASSEMBLY] || !d->rowsize[T_ASSEMBLY]) return 0;
+    size_t o = d->off[T_ASSEMBLY];
+    size_t nameoff = o + 16 + (size_t)(d->wide_blob ? 4 : 2);
+    int ok = 1;
+    uint32_t idx = rd_idx(img->tbl, img->tblsz, nameoff, d->wide_str, &ok);
+    if (!ok) return 0;
+    const char *s2 = wet_netmeta_heap_string(buf, len, idx);
+    if (!s2) return 0;
+    snprintf(out, cap, "%s", s2);
+    return 1;
+}
+
+int wet_netmeta_typeref_asm(const uint8_t *buf, size_t len, uint32_t row, char *out, size_t cap) {
+    const netimg *img = NULL;
+    const char *why = "ok";
+    if (!(img = net_load(buf, len, &why))) return -1;
+    const deftables *d = &img->d;
+    if (!row || row > d->nrows[T_TYPEREF] || !d->rowsize[T_TYPEREF]) return -1;
+    size_t rs = d->rowsize[T_TYPEREF];
+    size_t rswid = codedsz(d, &CODED_RESOLUTIONSCOPE);
+    size_t o = d->off[T_TYPEREF] + (size_t)(row - 1) * rs;
+    int ok = 1;
+    uint32_t scope = rd_idx(img->tbl, img->tblsz, o, 0, &ok);
+    if (!ok) return -1;
+    unsigned tag = scope & 0x3u;
+    uint32_t rid = scope >> 2;
+    if (tag != 2u || !rid || rid > d->nrows[T_ASSEMBLYREF] || !d->rowsize[T_ASSEMBLYREF]) return 0;
+    size_t arow = d->off[T_ASSEMBLYREF] + (size_t)(rid - 1) * d->rowsize[T_ASSEMBLYREF];
+    size_t nameoff = arow + 12 + (size_t)(d->wide_blob ? 4 : 2);
+    uint32_t idx = rd_idx(img->tbl, img->tblsz, nameoff, d->wide_str, &ok);
+    if (!ok) return -1;
+    const char *s = wet_netmeta_heap_string(buf, len, idx);
+    if (!s) return -1;
+    snprintf(out, cap, "%s", s);
+    return 1;
+}
+
 int wet_netmeta_asmrefs(const uint8_t *buf, size_t len, char names[][WET_NET_NAME_MAX], int cap) {
     const netimg *img = NULL;
     const char *why = "ok";

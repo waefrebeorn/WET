@@ -32,7 +32,12 @@ typedef struct {
     double d;
 } wet_ilv;
 
-#define WET_ILVM_IMAGES 4
+/* On-demand assembly loading: the host hands the VM bytes for the assembly a TypeRef's
+ * ResolutionScope names, when it was not already loaded. */
+typedef uint8_t *(*wet_asm_fetch)(void *ud, const char *asmname, size_t *len);
+#define WET_ILVM_IMAGES 16
+/* assemblies this VM loaded itself, on demand, from a TypeRef's scope; it owns their bytes */
+#define WET_ILVM_LOADED 16
 
 /* The ambient culture's NUMBER FORMATTING, filled by the host from the OS locale -- the same
  * source the CLR reads through GetLocaleInfoEx. `got` false means the host supplied none, and
@@ -96,6 +101,7 @@ typedef struct {
     const uint8_t *buf;
     size_t len;
     void *rt;               /* that image's lazily built type/field cache */
+    int binder;             /* Microsoft.CSharp: refuses by name, see wet_ilvm_add_image */
 } wet_ilvm_image;
 
 /* Depth of the generic-binding stack. Four instantaneous arguments is what a MethodSpec in
@@ -116,6 +122,10 @@ typedef struct {
     wet_ilv exc_value;
     wet_ilvm_image img[WET_ILVM_IMAGES];
     int nimg;
+    wet_asm_fetch asm_fetch;
+    void *asm_ud;
+    uint8_t *loaded[WET_ILVM_LOADED];
+    int nloaded;
     /* `localloc` buffers: raw byte memory that lives until the frame that asked for it returns
      * (see run()). ILV_RAW is a real address into one of these, which is the one place this
      * runtime addresses bytes rather than wet_ilv slots. */
@@ -191,6 +201,16 @@ typedef struct {
  * Without this, a `call` into another assembly is refused -- which is the honest boundary
  * for a one-image interpreter, not a limitation to paper over. */
 int wet_ilvm_add_image(wet_ilvm *vm, const uint8_t *buf, size_t len);
+
+/* On-demand assembly loading. The CLR resolves a TypeRef through its ResolutionScope and loads the
+ * named assembly when it is not already in the AppDomain -- which is how an attribute whose type
+ * lives in System.dll can be READ by Microsoft.CSharp when the program never referenced System.dll.
+ * A runtime that only looks at the images it was handed can only refuse that read, so it must be
+ * able to ask its host for one more file. The host returns a malloc'd copy it does not keep (the
+ * VM owns and frees it) and NULL when the assembly cannot be found. */
+typedef uint8_t *(*wet_asm_fetch)(void *ud, const char *asmname, size_t *len);
+void wet_ilvm_set_asm_loader(wet_ilvm *vm, wet_asm_fetch fn, void *ud);
+#define WET_ILVM_LOADED 16
 
 /* Execute a MethodDef row with the given arguments. Returns 1 on success; on failure
  * `vm->error` names the reason ("unsupported opcode 0x..", "budget", ...). */

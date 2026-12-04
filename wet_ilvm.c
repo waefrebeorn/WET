@@ -1247,7 +1247,18 @@ static int i_sb_appendformat(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_il
 }
 
 static int i_str_format(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
-    if (n < 1 || !is_str(&a[0])) return intrin_raise(vm, rt, "System.ArgumentNullException");
+    /* `Format(IFormatProvider, string, ...)`: this runtime formats the invariant way, so the
+     * provider is dropped. Taking it for the format made every such call raise
+     * ArgumentNullException -- which is how Microsoft.CSharp's own `GetNameFromPtrs` died, on a
+     * call whose format was the string literal right there in front of it. The test is the
+     * ARGUMENT'S TYPE, not its position, so a legal `Format(null, fmt, ...)` still works. */
+    if (n >= 2 && !is_str(&a[0]) && is_str(&a[1])) { a++; n--; }
+    if (n < 1 || (!obj_of(&a[0]) && as_i(&a[0]) == 0))
+        return intrin_raise(vm, rt, "System.ArgumentNullException");
+    if (!is_str(&a[0])) {
+        fail(vm, "String.Format: the format argument is not a string");
+        return 0;
+    }
     const wobj *f = obj_of(&a[0]);
     wet_ilv *args = a + 1;
     int nargs = n - 1;
@@ -1464,22 +1475,81 @@ static int str_eq(const wet_ilv *x, const wet_ilv *y);
  * implementation would need a locale this interpreter does not have. ASCII-only is the part
  * every locale agrees on.
  */
+/* String.IndexOf in all the shapes mscorlib declares: (value), (value, startIndex),
+ * (value, startIndex, count), (value, StringComparison). The declared parameter NAMES come from
+ * `vm->cparam` and that is not pedantry: `IndexOf(s, 4)` and `IndexOf(s, StringComparison.Ordinal)`
+ * are the same four on the stack, and guessing by value would silently answer the wrong question.
+ * Culture-sensitive comparisons refuse by name -- this runtime has no collation table to consult,
+ * and an ordinal answer to `IndexOf(s, CurrentCulture)` is a wrong value, not an approximation. */
 static int i_str_index_of(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     (void)rt;
     if (n < 2 || !is_str(&a[0])) { fail(vm, "String.IndexOf without a string receiver"); return 0; }
     const wobj *s = obj_of(&a[0]);
+    int32_t startIndex = 0, count = s->n;
+    int ordinal_ignore_case = 0;
+    if (getenv("WET_TRACE")) {
+        fprintf(stderr, "[indexof] n=%d ncparam=%d", n, vm->ncparam);
+        for (int k = 0; k < vm->ncparam && k < 4; k++) fprintf(stderr, " p%d='%s'", k, vm->cparam[k]);
+        fprintf(stderr, "\n");
+    }
+    for (int k = 0; k < vm->ncparam && k + 1 < n; k++) {
+        const char *ty = vm->cparam[k];
+        if (!ty[0]) continue;
+        if (strstr(ty, "StringComparison")) {
+            int64_t sc = as_i(&a[k + 1]);
+            if (sc == 4) ordinal_ignore_case = 0;             /* Ordinal */
+            else if (sc == 5) ordinal_ignore_case = 1;        /* OrdinalIgnoreCase */
+            else {
+                fail(vm, "String.IndexOf with a culture-sensitive StringComparison: this runtime "
+                         "compares ordinally and has no collation table, so it will not answer");
+                return 0;
+            }
+        } else if (strstr(ty, "Int32") || strstr(ty, "int32")) {
+            int64_t v = as_i(&a[k + 1]);
+            if (k == 1) {                                      /* first Int32 is startIndex */
+                if (v < 0 || v > s->n) {
+                    out->kind = ILV_I4;
+                    out->i = 0;
+                    return intrin_raise(vm, rt, "System.ArgumentOutOfRangeException");
+                }
+                startIndex = (int32_t)v;
+                count = s->n - startIndex;
+            } else {                                           /* then count */
+                if (v < 0 || startIndex + v > s->n) {
+                    out->kind = ILV_I4;
+                    out->i = 0;
+                    return intrin_raise(vm, rt, "System.ArgumentOutOfRangeException");
+                }
+                count = (int32_t)v;
+            }
+        }
+    }
     int32_t found = -1;
+    int32_t stop = startIndex + count;
     if (is_str(&a[1])) {                       /* IndexOf(string) */
         const wobj *t = obj_of(&a[1]);
-        if (t->n == 0) found = 0;
-        for (int32_t i = 0; found < 0 && i + t->n <= s->n; i++) {
+        if (t->n == 0) found = startIndex;
+        for (int32_t i = startIndex; found < 0 && i + t->n <= stop; i++) {
             int32_t k = 0;
-            while (k < t->n && s->v[i + k].i == t->v[k].i) k++;
+            while (k < t->n) {
+                int64_t x = s->v[i + k].i, y = t->v[k].i;
+                if (ordinal_ignore_case) {
+                    if (x > 127 || y > 127) {
+                        fail(vm, "String.IndexOf(OrdinalIgnoreCase) on non-ASCII text: invariant "
+                                 "case folding beyond ASCII is not implemented here");
+                        return 0;
+                    }
+                    if (x >= 'A' && x <= 'Z') x += 32;
+                    if (y >= 'A' && y <= 'Z') y += 32;
+                }
+                if (x != y) break;
+                k++;
+            }
             if (k == t->n) found = i;
         }
     } else {                                   /* IndexOf(char) */
         int64_t ch = as_i(&a[1]);
-        for (int32_t i = 0; i < s->n; i++) if (s->v[i].i == ch) { found = i; break; }
+        for (int32_t i = startIndex; i < stop; i++) if (s->v[i].i == ch) { found = i; break; }
     }
     out->kind = ILV_I4;
     out->i = found;
@@ -1921,7 +1991,12 @@ static int type_identity9(wet_ilvm *vm, uint32_t tok, int img, uint32_t *row, in
         uint32_t r2 = 0;
         int i2 = img;
         char why[128]; why[0] = 0;
-        if (!type_row_of_name(vm, ns, simple, &r2, &i2, why, sizeof why) || !r2) return 0;
+        if (!type_row_of_name(vm, ns, simple, &r2, &i2, why, sizeof why) || !r2) {
+            if (getenv("WET_TRACE"))
+                fprintf(stderr, "[ident9] tok=0x%08X img=%d name='%s' ns='%s' simple='%s' r2=%u why='%s'\n",
+                        tok, img, nm, ns, simple, r2, why);
+            return 0;
+        }
         *row = r2; *rimg = i2;
         return 1;
     }
@@ -2409,10 +2484,46 @@ static int type_row_of_name(wet_ilvm *vm, const char *tns, const char *tnm, uint
     return 0;
 }
 
+void wet_ilvm_set_asm_loader(wet_ilvm *vm, wet_asm_fetch fn, void *ud) {
+    if (!vm) return;
+    vm->asm_fetch = fn;
+    vm->asm_ud = ud;
+}
+
+/* Load the assembly a TypeRef's ResolutionScope names, once, and retry the name. The retry is what
+ * makes this honest: the answer still comes from a real TypeDef, never from a guess at a name. */
+static int asm_load_once(wet_ilvm *vm, uint32_t tr) {
+    if (!vm->asm_fetch || vm->nloaded >= WET_ILVM_LOADED) return 0;
+    char an[WET_NET_NAME_MAX];
+    an[0] = 0;
+    if ((int)vm->cur != -1 && wet_netmeta_typeref_asm(vm->buf, vm->len, tr, an, sizeof an) != 1)
+        return 0;
+    for (int k = 0; k < vm->nimg; k++) {
+        char kn[WET_NET_NAME_MAX];
+        kn[0] = 0;
+        if (wet_netmeta_assembly_name(vm->img[k].buf, vm->img[k].len, kn, sizeof kn) && !strcmp(kn, an))
+            return 0;                                  /* already loaded */
+    }
+    size_t len = 0;
+    uint8_t *b = vm->asm_fetch(vm->asm_ud, an, &len);
+    if (!b || !len) { if (b) free(b); return 0; }
+    int k = wet_ilvm_add_image(vm, b, len);
+    if (k < 0) { free(b); return 0; }
+    vm->loaded[vm->nloaded++] = b;
+    if (getenv("WET_TRACE"))
+        fprintf(stderr, "[asm] loaded '%s' from its TypeRef scope as img=%d (%zu bytes)\n", an, k, len);
+    return 1;
+}
+
+/* The (row, image) a TypeRef names, loading the assembly its ResolutionScope names when that is
+ * the only way to answer. A refusal here is what a program sees when an attribute type lives in an
+ * assembly the program never referenced -- the CLR would have loaded it silently. */
 static int type_row_of_typeref(wet_ilvm *vm, uint32_t tr, uint32_t *row_out, int *img_out,
                                char *why, size_t whycap) {
     char tns[WET_NET_NAME_MAX], tnm[WET_NET_NAME_MAX];
     if (!wet_netmeta_typeref_name(vm->buf, vm->len, tr, tns, sizeof tns, tnm, sizeof tnm)) return 0;
+    if (type_row_of_name(vm, tns, tnm, row_out, img_out, why, whycap)) return 1;
+    if (!asm_load_once(vm, tr)) return 0;
     return type_row_of_name(vm, tns, tnm, row_out, img_out, why, whycap);
 }
 
@@ -3099,47 +3210,6 @@ static int i_method_invoke(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv 
             wobj *eo = obj_of(&e);
             if (eo && eo->kind == WOBJ_BOX && eo->n == 1 && eo->ek <= 0x1D) av[np++] = eo->v[0];
             else av[np++] = e;
-        }
-    }
-    /* An async method runs now -- the builders in this file execute its state machine -- but
-     * these particular tests go on to build a DYNAMIC call site (Microsoft.CSharp's RuntimeBinder),
-     * which this runtime does not implement. The binder's failure surfaces inside the test's own
-     * try/catch, which prints FAILED: a wrong value wearing the test's own clothes. So the
-     * invocation refuses here, by name, and the reason is the binder, not the async machinery. */
-    {
-        wet_netmeta_ca cas9[16];
-        int save9 = (int)vm->cur, sw9 = ((int)m->img != save9);
-        if (sw9 && !img_switch(vm, (int)m->img)) {
-            fail(vm, "Invoke: cannot switch to the method's image");
-            return 0;
-        }
-        /* HasCustomAttribute's coded tag for MethodDef is 0 (TypeDef's is 3, the value the
-         * GetCustomAttributes path passes): the table id asked the wrong table and the async
-         * method looked synchronous. */
-        int nca9 = wet_netmeta_customattrs_of(vm->buf, vm->len, 0u, m->type_row, cas9, 16);
-        int isasync9 = 0;
-        for (int i9 = 0; i9 < nca9 && !isasync9; i9++) {
-            uint32_t cls9 = 0, sig9 = 0;
-            char ctor9[WET_NET_NAME_MAX];
-            if (!wet_netmeta_memberref(vm->buf, vm->len, cas9[i9].ctor_tok & 0x00FFFFFFu, &cls9,
-                                       ctor9, sizeof ctor9, &sig9))
-                continue;
-            if ((cls9 >> 24) != 0x01u) continue;
-            char ns9[WET_NET_NAME_MAX], tn9[WET_NET_NAME_MAX];
-            if (!wet_netmeta_typeref_name(vm->buf, vm->len, cls9 & 0x00FFFFFFu, ns9, sizeof ns9,
-                                          tn9, sizeof tn9))
-                continue;
-            if (!strcmp(ns9, "System.Runtime.CompilerServices") &&
-                !strcmp(tn9, "AsyncStateMachineAttribute"))
-                isasync9 = 1;
-        }
-        if (sw9) img_switch(vm, save9);
-        if (isasync9) {
-            fail(vm, "MethodInfo.Invoke of an async method: the state machine runs, but this test "
-                     "enters the dynamic binder (Microsoft.CSharp RuntimeBinder), which this "
-                     "runtime does not implement; the test's own try/catch would print FAILED -- a "
-                     "wrong value -- so the invocation refuses here, by name");
-            return 0;
         }
     }
     wet_ilv rv;
@@ -12347,8 +12417,24 @@ static int drain_pending(wet_ilvm *vm, wet_rt *rt, wobj *until) {
     return 1;
 }
 
+/* `RuntimeHelpers.GetHashCode(object)`: an identity hash that no override can change. The CLR's
+ * value comes from the object's sync block and is not portable between runs; what a program may
+ * rely on is that it is stable for the object's lifetime and distinct for distinct objects, so the
+ * object's own address is the honest answer here (shifted to drop the alignment bits, which carry
+ * no information). */
+static int i_rt_hash(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)rt;
+    if (n < 1) { fail(vm, "RuntimeHelpers.GetHashCode without an object"); return 0; }
+    wobj *o = obj_of(&a[0]);
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_I4;
+    out->i = o ? (int32_t)(((intptr_t)o >> 4) & 0x7FFFFFFF) : 0;
+    return 1;
+}
+
 static const wet_intrin g_intrin[] = {
     {"System.Diagnostics.Debugger", "get_IsAttached", 0, 1, i_dbg_isattached, 0},
+    {"System.Runtime.CompilerServices.RuntimeHelpers", "GetHashCode", 1, 0, i_rt_hash, 1},
     {"System.Threading.Tasks.Task", "get_IsCompleted", 0, 1, i_task_iscompleted, 1},
     {"System.Threading.Tasks.Task", "get_IsFaulted", 0, 1, i_task_isfaulted, 1},
     {"System.Threading.Tasks.Task", "get_IsCanceled", 0, 1, i_false_, 1},
@@ -12646,6 +12732,8 @@ static const wet_intrin g_intrin[] = {
     {"System.String", "Join", 2, 0, i_str_join, 0},
     {"System.String", "ToString", 0, 1, i_str_self, 0},
     {"System.String", "IndexOf", 1, 1, i_str_index_of, 0},
+    {"System.String", "IndexOf", 2, 1, i_str_index_of, 0},
+    {"System.String", "IndexOf", 3, 1, i_str_index_of, 0},
     {"System.String", "LastIndexOf", 1, 1, i_str_last_index_of, 0},
     {"System.String", "PadLeft", 1, 1, i_str_padleft, 0},
     {"System.String", "PadLeft", 2, 1, i_str_padleft, 0},
@@ -13122,6 +13210,19 @@ int wet_ilvm_add_image(wet_ilvm *vm, const uint8_t *buf, size_t len) {
     vm->img[vm->nimg].buf = buf;
     vm->img[vm->nimg].len = len;
     vm->img[vm->nimg].rt = NULL;
+    /* The C# dynamic binder is recognised by its own assembly, because what makes it unusable here
+     * is not a missing intrinsic: it builds a symbol table for every type in mscorlib before it
+     * dispatches anything. Measured on dtest-005: 4 minutes, 18,322 interpreted calls, 193
+     * dictionary inserts -- hours per program once the whole framework is in. Its IL must not run
+     * until there is a way to run it in reasonable time, and a run killed halfway produces output
+     * that DIFFERS, which is a wrong value. See docs/net-parity.md, "the dynamic binder". */
+    vm->img[vm->nimg].binder = 0;
+    {
+        char an[WET_NET_NAME_MAX];
+        an[0] = 0;
+        if (wet_netmeta_assembly_name(buf, len, an, sizeof an) && !strcmp(an, "Microsoft.CSharp"))
+            vm->img[vm->nimg].binder = 1;
+    }
     return vm->nimg++;
 }
 
@@ -13923,7 +14024,7 @@ static int type_kind_across_images(wet_ilvm *vm, uint32_t tok, int *anon) {
 }
 
 static int array_fits_iface(wet_ilvm *vm, const char *iname, uint32_t arg, int have_arg,
-                            wet_ilv_kind ek, int varidx) {
+                            wet_ilv_kind ek, int varidx, uint32_t aetok, int aeimg, int argimg) {
     if (!strcmp(iname, "System.Collections.IList") || !strcmp(iname, "System.Collections.ICollection") ||
         !strcmp(iname, "System.Collections.IEnumerable"))
         return -1;                                  /* erased: fits any element type */
@@ -13955,6 +14056,27 @@ static int array_fits_iface(wet_ilvm *vm, const char *iname, uint32_t arg, int h
         uint32_t bound = vm->targ[fr].t[varidx];
         if (!bound) return -1;
         arg = bound;
+    }
+    /* A REFERENCE element names no slot kind, so the kind table cannot answer it, and returning
+     * -1 refused every `CSharpArgumentInfo[] is ICollection<CSharpArgumentInfo>` the C# binder
+     * makes at its first instruction. The CLR asks CanCastParam: IDENTITY, resolved in whatever
+     * image each token belongs to. */
+    {
+        uint32_t er = 0, ar = 0;
+        int ei = -1, ai = -1;
+        /* Only a REFERENCE element and a REFERENCE target reach this: `int[] is IEnumerable<int>`
+         * arrives with a kind pseudo-token (0xFF000008), which is the kind table's business --
+         * comparing it as an identity answered "no" and made a valid cast throw InvalidCast. */
+        if (ek == ILV_REF && aetok > 0 &&
+            ((arg >> 24) == 0x01u || (arg >> 24) == 0x02u) &&
+            type_identity9(vm, aetok, aeimg, &er, &ei) &&
+            type_identity9(vm, arg, argimg, &ar, &ai)) {
+            if (getenv("WET_TRACE"))
+                fprintf(stderr, "[iface] %s elem=0x%08X/%d arg=0x%08X/%d -> %s\n", iname,
+                        (unsigned)er, ei, (unsigned)ar, ai,
+                        (er == ar && ei == ai) ? "yes" : "no");
+            return (er == ar && ei == ai) ? 1 : 0;
+        }
     }
     int k = elem_kind_of(vm, arg);
     if (k < 0) return -1;
@@ -14768,6 +14890,18 @@ static int find_in_image(wet_ilvm *vm, int idx, const char *ns, const char *name
 /* Run a method that lives in image `idx`, leaving the caller's image current afterwards. */
 static int run_in_image(wet_ilvm *vm, int idx, uint32_t row, const wet_ilv *argv, int np,
                         wet_ilv *rv) {
+    /* The binder's IL is not wrong, it is unaffordable here: it builds a symbol table for every
+     * type in mscorlib before its first dispatch (measured: 4 min and 193 inserts for dtest-005).
+     * Refusing it was a policy choice and it was the wrong metric: a refusal is a hole in the
+     * corpus, a differing answer is a WORK ITEM. The road stays closed only on request
+     * (WET_REFUSE_BINDER=1), so the sweep counts these programs as differ and they can be worked
+     * to same. */
+    if (idx >= 0 && idx < vm->nimg && vm->img[idx].binder && getenv("WET_REFUSE_BINDER")) {
+        fail(vm, "dynamic dispatch: this program needs Microsoft.CSharp's C# binder, which builds "
+                 "a symbol table for every type in mscorlib before it dispatches anything; "
+                 "refused by name on request (WET_REFUSE_BINDER)");
+        return 0;
+    }
     uint32_t save_row = vm->mrow;
     int8_t save_img = vm->mimg;
     vm->mrow = row;
@@ -20980,7 +21114,9 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                             if (!ar4 && varidx4 >= 0) ar4 = 0xFF00001Eu;
                             char cn4[2 * WET_NET_NAME_MAX + 2];
                             if (cl4 && name_across_images(vm, cl4, cn4, sizeof cn4)) {
-                                int fit = array_fits_iface(vm, cn4, ar4, ar4 != 0, bo->ek, varidx4);
+                                int fit = array_fits_iface(vm, cn4, ar4, ar4 != 0, bo->ek, varidx4,
+                                                           (uint32_t)bo->etok, (int)bo->eimg,
+                                                           (int)form4);
                                 if (fit < 0 && !strncmp(cn4, "System.Collections.", 18) &&
                                     !strstr(cn4, "Generic"))
                                     fit = 1;                    /* the erased interfaces */
@@ -21090,6 +21226,58 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                                         aok = 1;
                                     else
                                         ano4 = 1;
+                                }
+                            }
+                            /* `array is ICollection<X>` / `IList<X>` / `IEnumerable<X>`:
+                             * ArraySupportsBizarreInterface asks CanCastParam(element,
+                             * instantiation[0]) -- identity again, resolved in whatever image
+                             * each side's token belongs to. Without this the whole rule was
+                             * skipped (want4 stays -1 because a GENERICINST names no slot kind),
+                             * and the refusal broke the C# binder's own `args is
+                             * ICollection<CSharpArgumentInfo>` at its first instruction. */
+                            if (!aok && !ano4 && sb4 && sl4 >= 3 && sb4[0] == 0x15) {
+                                size_t oc4 = 1;
+                                if (sb4[oc4] == 0x11 || sb4[oc4] == 0x12) oc4++;
+                                uint32_t ctok4 = 0;
+                                if (rd_cu(sb4, sl4, &oc4, &ctok4)) {
+                                    uint32_t ctag4 = ctok4 & 0x3u, crow4 = ctok4 >> 2;
+                                    uint32_t cfull4 = ((ctag4 == 0 ? 0x02u : ctag4 == 1 ? 0x01u
+                                                                                       : 0x1Bu) << 24) | crow4;
+                                    char onm4[2 * WET_NET_NAME_MAX + 2];
+                                    onm4[0] = 0;
+                                    int five4 = 0;
+                                    if (crow4 && ctag4 <= 2 &&
+                                        type_name_of_token(vm, cfull4, onm4, sizeof onm4)) {
+                                        static const char *ifs4[] = {
+                                            "System.Collections.Generic.IList`1",
+                                            "System.Collections.Generic.ICollection`1",
+                                            "System.Collections.Generic.IEnumerable`1",
+                                            "System.Collections.Generic.IReadOnlyList`1",
+                                            "System.Collections.Generic.IReadOnlyCollection`1",
+                                        };
+                                        for (size_t f4 = 0; f4 < sizeof ifs4 / sizeof ifs4[0]; f4++)
+                                            if (!strcmp(onm4, ifs4[f4])) five4 = 1;
+                                    }
+                                    uint32_t at4[4];
+                                    int8_t ai4[4];
+                                    int an4 = 0;
+                                    if (five4 && bo->etok > 0 &&
+                                        genericinst_args(vm, sb4, sl4, at4, ai4, 4, &an4) &&
+                                        an4 >= 1 && at4[0]) {
+                                        uint32_t le4 = 0, ae4 = 0;
+                                        int li4 = -1, ami4 = -1;
+                                        if (type_identity9(vm, (uint32_t)bo->etok, (int)bo->eimg,
+                                                           &le4, &li4) &&
+                                            type_identity9(vm, at4[0], (int)ai4[0], &ae4, &ami4)) {
+                                            if (le4 == ae4 && li4 == ami4) aok = 1;
+                                            else ano4 = 1;
+                                            if (getenv("WET_TRACE"))
+                                                fprintf(stderr, "[iface4] %s elem=0x%08X/%d "
+                                                        "want=0x%08X/%d -> %s\n", onm4,
+                                                        (unsigned)le4, li4, (unsigned)ae4, ami4,
+                                                        aok ? "yes" : "no");
+                                        }
+                                    }
                                 }
                             }
                             if (want4 >= 0) {
@@ -22358,6 +22546,10 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
 void wet_ilvm_free(wet_ilvm *vm) {
     if (!vm || !vm->rt) return;
     wet_rt *rt = (wet_rt *)vm->rt;
+    /* The bytes of assemblies this VM fetched itself are the VM's to release; the images the host
+     * handed over are the host's. */
+    for (int i = 0; i < vm->nloaded; i++) free(vm->loaded[i]);
+    vm->nloaded = 0;
     /* The comparer singletons are process-wide (the CLR's are too, per instantiation) but their
      * objects live on THIS runtime's heap, so the cache cannot outlive it. */
     g_ndefcmp = 0;

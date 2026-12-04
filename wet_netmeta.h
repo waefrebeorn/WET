@@ -144,6 +144,9 @@ int wet_netmeta_methodimpl_body(const uint8_t *buf, size_t len, uint32_t class_r
 /* The simple names of the assemblies this image REFERENCES (table 0x23 AssemblyRef), in row
  * order, so a loader can open the assemblies a program actually names instead of guessing.
  * Returns the number stored; `cap` bounds it. */
+int wet_netmeta_assembly_name(const uint8_t *buf, size_t len, char *out, size_t cap);
+int wet_netmeta_typeref_asm(const uint8_t *buf, size_t len, uint32_t row, char *out,
+                            size_t cap);
 int wet_netmeta_asmrefs(const uint8_t *buf, size_t len, char names[][WET_NET_NAME_MAX], int cap);
 
 /* How many generic parameters a TypeDef row (0x2A GenericParam, Owner tag 0) declares: 0 for a

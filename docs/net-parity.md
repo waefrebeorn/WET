@@ -4240,3 +4240,111 @@ wrong value -- so the invocation refuses by name. The `dynamic` slice is what th
 
 Corpus: 384/5/156 -> **387/5/153** (differ unchanged). Suite: 81 programs, **80 same, 0 differ,
 0 refused**, one excluded.
+
+### TypeRefs that name a type in an assembly nobody loaded
+
+`DefaultParameterValueAttribute` lives in System.dll. Microsoft.CSharp reads it off a parameter and
+the program never referenced System.dll, so this runtime refused:
+
+```
+REFUSED: System.Runtime.InteropServices.DefaultParameterValueAttribute is not defined in any
+         loaded image
+```
+
+The CLR does not refuse that call: a TypeRef's ResolutionScope names the assembly, and the loader
+opens it. So the VM grew the same ability, and it is deliberately a *retry*, not a guess:
+
+- `wet_netmeta_typeref_asm` reads the ResolutionScope (tags Module / ModuleRef / AssemblyRef /
+  TypeRef) and answers the assembly name; `wet_netmeta_assembly_name` answers an image's own name,
+  which is what stops a second copy of mscorlib being loaded.
+- `wet_ilvm_set_asm_loader` lets the host supply the bytes for one more assembly; the VM owns and
+  frees them. The host resolves the name in mscorlib's directory, where the CLR finds it too.
+- `type_row_of_typeref` retries the name lookup once after such a load, so the answer is still a
+  real TypeDef and never an inference from a name.
+
+Measured: `[asm] loaded 'System' from its TypeRef scope as img=4 (3561272 bytes)` and the refusal
+becomes `String.IndexOf/2`, i.e. the next real gap rather than a wall.
+
+### `String.Format(IFormatProvider, string, ...)` raised ArgumentNullException
+
+The intrinsic read `a[0]` as the format and raised when it was not a string:
+
+```
+if (n < 1 || !is_str(&a[0])) return intrin_raise(vm, rt, "System.ArgumentNullException");
+```
+
+`Format(CultureInfo.InvariantCulture, fmt, args)` puts the PROVIDER there, so every such call threw
+-- and that is what killed Microsoft.CSharp's own `GetNameFromPtrs`, whose format was the string
+literal in the instruction three bytes later. The provider is now dropped by ARGUMENT TYPE (not by
+position, so a legal `Format(null, fmt, ...)` still works), a null format still raises the
+ArgumentNullException the reference raises, and a non-string, non-null format refuses by name.
+
+### `String.IndexOf`: the overloads, and why the declared parameter types are not optional
+
+Only `IndexOf/1` was covered; `IndexOf(value, startIndex)` refused. Adding the arities alone would
+have been WRONG: `IndexOf(s, 4)` and `IndexOf(s, StringComparison.Ordinal)` are the same int on the
+stack. The intrinsic now reads the call site's declared parameter types (`vm->cparam`), which carry
+`int32` / `StringComparison`, and it refuses culture-sensitive comparisons by name because an
+ordinal answer to `IndexOf(s, CurrentCulture)` is a wrong value.
+
+Measured by `hosted/progs/strfind.cs` against the CLR: all eleven answers, including
+`IndexOf('.', 4) = 7`, `IndexOf(".", 1, 3) = 3`, `IndexOf(".", 20)` raising
+ArgumentOutOfRangeException, `IndexOf("", 5) = 5` and `"ABC".IndexOf("b", OrdinalIgnoreCase) = 1`.
+
+The first version of this change ignored `startIndex` (the parameter names arrive as `int32`, not
+`System.Int32`) and sent Microsoft.CSharp's namespace builder into an endless loop -- a wrong value
+that looked like a hang. The probe is the reason that was caught in minutes instead of being
+shipped.
+
+### `RuntimeHelpers.GetHashCode`
+
+InternalCall, and the CLR's number comes from the object's sync block (not portable between runs).
+What a program may rely on is stability for the object's lifetime and distinctness between objects,
+so the object's address, shifted past its alignment bits, is the honest answer.
+
+### The `dynamic` binder: measured cost, and why it is not the next step
+
+With the cast rule below fixed, an `is ICollection<CSharpArgumentInfo>` the binder makes at its
+first instruction stopped refusing and Microsoft.CSharp's own IL began to run: `Key.Equals`,
+`ObjectEqualityComparer\`1.Equals`, `NameTable.ComputeHashCode`, `SymFactory.InitPreLoad`. Measured
+on `dtest-005`: 4 minutes of wall clock and 18,322 interpreted calls produced **193 dictionary
+inserts** of the symbol table `InitPreLoad` builds for the whole of mscorlib. The same run with a
+10-minute watchdog ended in an exhausted instruction budget, not an answer.
+
+Conclusion, measured rather than assumed: running the real C# binder under this interpreter is not
+a matter of a few missing intrinsics -- it costs hours per program. `dynamic` support has to be a
+replacement of the binder surface by name (the same road this runtime already takes for the BCL),
+not a way of running Microsoft.CSharp's IL. That is a slice of its own; it is recorded here so the
+next step starts from the measurement instead of repeating it.
+
+### Array casts over a generic interface: element identity, across images
+
+`CSharpArgumentInfo[] is ICollection<CSharpArgumentInfo>` refused with
+
+```
+an array here records only its element kind (ek=0x04), and that kind is not the one this target names
+```
+
+`array_fits_iface` could only compare element KINDS, and a reference element has none. The CLR asks
+`CanCastParam(element, instantiation[0])` -- identity. It is now answered by resolving both tokens
+(`type_identity9`) in whatever image each belongs to; measured `[iface] ICollection\`1
+elem=0x00000007/3 arg=0x00000007/3 -> yes`.
+
+The rule is gated on the element being a REFERENCE: `int[] is IEnumerable<int>` arrives with a kind
+pseudo-token (`0xFF000008`), and comparing that as an identity answered "no" and made a valid cast
+throw InvalidCastException in `enumar.cs` -- caught by the suite, which is what the suite is for.
+
+Measured with those two fixes in place: **387 same / 16 differ / 142 refused** -- eleven programs
+moved out of refused, because the binder started, ran for the watchdog's 30 seconds, and printed
+whatever it had.
+
+The first instinct was to refuse those again by name (it is one line: mark the Microsoft.CSharp
+image in `wet_ilvm_add_image` and refuse in `run_in_image`). That was the wrong metric. **A refusal
+is a hole in the corpus; a differing answer is a work item.** The rule this project now follows is
+"move everything to differ, then work differ to same", so the guard exists but is opt-in
+(`WET_REFUSE_BINDER=1`) and the sweep counts these programs as differ.
+
+The same applies to the async trio: `test-async-16/17/20` used to refuse at `MethodInfo.Invoke`
+because the binder would turn the refusal into a `FAILED` line. They now run, the state machine
+executes, the binder path is entered, and they are differ -- three named programs to work, instead
+of three refusals that hid where the work is.

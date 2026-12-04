@@ -30,6 +30,18 @@ static uint8_t *slurp(const char *path, size_t *len) {
     *len = (size_t)n;
     return b;
 }
+/* The framework directory the VM may fetch one more assembly from, when a TypeRef's
+ * ResolutionScope names an assembly the program never referenced (System.dll, for an attribute the
+ * C# binder reads). Same directory as mscorlib: that is where the CLR finds it too. */
+static char g_asmdir[512];
+static uint8_t *asm_fetch_default(void *ud, const char *name, size_t *len) {
+    (void)ud;
+    if (!g_asmdir[0] || !name || !name[0] || strchr(name, '/') || strchr(name, '\\')) return NULL;
+    char path[2048];
+    snprintf(path, sizeof path, "%.480s/%.200s.dll", g_asmdir, name);
+    return slurp(path, len);
+}
+
 
 /* A watchdog, because an interpreter defect can spin WITHOUT executing an instruction, and the
  * instruction budget only counts instructions. Measured: mscorlib's FormatHelper, reached through
@@ -142,6 +154,7 @@ static int run_one(const char *asm_path, const char *ref_path, const char *want_
         snprintf(dir, sizeof dir, "%s", ref_path);
         char *sl = strrchr(dir, '/');
         if (sl) *sl = 0;
+        snprintf(g_asmdir, sizeof g_asmdir, "%s", dir);
         for (int i = 0; i < nr; i++) {
             char path[2048];
             size_t rl2 = 0;
@@ -160,6 +173,9 @@ static int run_one(const char *asm_path, const char *ref_path, const char *want_
     }
     /* A program, not a probe: the guard is generous. WET_BUDGET lowers it, which is how a hang
      * gets a location instead of a timeout. */
+    /* Refusals that used to read "X is not defined in any loaded image" when X lives in an
+     * assembly the program never referenced are answered by fetching it, exactly as the CLR does. */
+    wet_ilvm_set_asm_loader(&vm, asm_fetch_default, NULL);
     vm.entry_args = entry_args;
     vm.budget = 400000000;
     if (getenv("WET_BUDGET")) vm.budget = atoi(getenv("WET_BUDGET"));
