@@ -104,6 +104,14 @@ static uint32_t find_entry(const uint8_t *abuf, size_t alen, const wet_netmeta_t
 
 static int run_one(const char *asm_path, const char *ref_path, const char *want_type,
                    const char *want_name, uint8_t *rbuf, size_t rlen) {
+    /* --batch runs program after program in ONE process, and the interpreter's metadata caches are
+     * keyed by (buffer, length). The next program's buffer can land at the same address with the
+     * same length -- these test assemblies are all a few kilobytes -- so a table cached for the
+     * previous program answered questions about this one. The gate read it as `no Program.Main() in
+     * <enumunderlying.exe>` while the very same file ran perfectly on its own. The generation is
+     * bumped HERE, before any lookup, because run_one asks the metadata for the entry point before
+     * the VM (which is what normally bumps it) exists. */
+    wet_netmeta_reset_caches();
     size_t alen = 0;
     uint8_t *abuf = slurp(asm_path, &alen);
     if (!abuf) { fprintf(stderr, "cannot read %s\n", asm_path); return 2; }

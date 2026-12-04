@@ -3222,20 +3222,48 @@ static int gm_collect(wet_ilvm *vm, wet_rt *rt, wobj *arr, int img, uint32_t tro
     return 1;
 }
 
-/* Type.MemberType. MEASURED against the desktop CLR: a top-level type answers TypeInfo (32) and a
- * nested type answers NestedType (128) -- NOT the union a reader might expect. */
+static int i_method_attributes(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out);
+
+/* MemberType. MEASURED against the desktop CLR: a top-level type answers TypeInfo (32) and a nested
+ * type answers NestedType (128) -- NOT the union a reader might expect -- while the member records
+ * this runtime already carries answer Method (8) / Constructor (1) / Field (4) / Property (16).
+ *
+ * `get_MemberType` is ABSTRACT on MemberInfo, so a call through `Type` resolves to
+ * `MemberInfo::get_MemberType` and there is no body to run: the record's own kind IS the answer. */
 static int i_type_membertype(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     (void)rt; (void)n;
+    wobj *o = obj_of(&a[0]);
+    if (!o) { fail(vm, "get_MemberType on a null receiver"); return 0; }
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_I4;
+    if (o->ek == 0xFB) { out->i = 4;  return 1; }    /* FieldInfo      -> MemberTypes.Field */
+    if (o->ek == 0xFE) { out->i = 16; return 1; }    /* PropertyInfo   -> MemberTypes.Property */
+    if (o->ek == 0xFD) {                             /* MethodInfo / ConstructorInfo */
+        wobj *tt = o;
+        wet_netmeta_method m;
+        int save = vm->cur, sw = ((int)tt->img != save);
+        if (sw && !img_switch(vm, (int)tt->img)) { fail(vm, "get_MemberType: cannot switch image"); return 0; }
+        int ok = wet_netmeta_method_at(vm->buf, vm->len, tt->type_row, &m);
+        if (sw) img_switch(vm, save);
+        if (!ok) { fail(vm, "get_MemberType: method row missing"); return 0; }
+        int is_ctor = !strcmp(m.name, ".ctor") || !strcmp(m.name, ".cctor");
+        out->i = is_ctor ? 1 : 8;
+        return 1;
+    }
+    if (o->ek != 0xFF) {
+        char why[128];
+        snprintf(why, sizeof why, "get_MemberType: record kind 0x%02X is not a member this runtime "
+                 "carries a MemberTypes answer for", (unsigned)o->ek);
+        fail(vm, why);
+        return 0;
+    }
     wobj *tt = type_token(a[0], 0xFF);
-    if (!tt) { fail(vm, "get_MemberType on a receiver that is not a type handle"); return 0; }
     wet_netmeta_type t;
     int save = vm->cur, sw = ((int)tt->img != save);
     if (sw && !img_switch(vm, (int)tt->img)) { fail(vm, "get_MemberType: cannot switch image"); return 0; }
     int ok = wet_netmeta_type_row(vm->buf, vm->len, tt->type_row, &t);
     if (sw) img_switch(vm, save);
     if (!ok) { fail(vm, "get_MemberType: type row missing"); return 0; }
-    memset(out, 0, sizeof *out);
-    out->kind = ILV_I4;
     out->i = t.enclosing ? 128 : 32;       /* MemberTypes.NestedType / MemberTypes.TypeInfo */
     return 1;
 }
@@ -3243,7 +3271,19 @@ static int i_type_membertype(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_il
 /* Type.Attributes (TypeAttributes) is the TypeDef's own flags word -- the same number the metadata
  * carries, exactly as MethodBase.Attributes is the MethodDef's. */
 static int i_type_attributes(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
-    (void)rt; (void)n;
+    wobj *any = obj_of(&a[0]);
+    /* `get_Attributes` is inherited from MemberInfo by every member record, so the SAME call site
+     * arrives here with a method instead of a type. The method's attributes word is the MethodDef's,
+     * which is what i_method_attributes already answers. */
+    if (any && any->ek == 0xFD) return i_method_attributes(vm, rt, a, n, out);
+    if (any && any->ek == 0xFB) {
+        /* A FieldInfo record carries the FieldDef row, and this module has no by-row field reader
+         * (wet_netmeta_fields answers the fields OF A TYPE). Naming that gap beats answering the
+         * type's attributes word, which would be a wrong value. */
+        fail(vm, "get_Attributes on a FieldInfo: this runtime reads fields per type, not per row, "
+                 "so the field's own attributes word has no reader yet");
+        return 0;
+    }
     wobj *tt = type_token(a[0], 0xFF);
     if (!tt) { fail(vm, "get_Attributes on a receiver that is not a type handle"); return 0; }
     wet_netmeta_type t;
@@ -13239,12 +13279,16 @@ static const wet_intrin g_intrin[] = {
     {"System.RuntimeType", "GetMember", 2, 1, i_type_getmembers, 0},
     {"System.RuntimeType", "GetMembers", 0, 1, i_type_getmembers, 0},
     {"System.RuntimeType", "GetMembers", 1, 1, i_type_getmembers, 0},
+    {"System.Reflection.MemberInfo", "get_MemberType", 0, 0, i_type_membertype, 0},
+    {"System.Reflection.MethodBase", "get_MemberType", 0, 0, i_type_membertype, 0},
+    {"System.Reflection.MethodInfo", "get_MemberType", 0, 0, i_type_membertype, 0},
     {"System.RuntimeType", "get_MemberType", 0, 0, i_type_membertype, 0},
     {"System.RuntimeType", "get_Attributes", 0, 0, i_type_attributes, 0},
     {"System.Type", "GetMember", 1, 1, i_type_getmembers, 0},
     {"System.Type", "GetMember", 2, 1, i_type_getmembers, 0},
     {"System.Type", "GetMembers", 0, 1, i_type_getmembers, 0},
     {"System.Type", "GetMembers", 1, 1, i_type_getmembers, 0},
+    {"System.Reflection.MemberInfo", "get_Attributes", 0, 0, i_type_attributes, 1},
     {"System.Type", "get_MemberType", 0, 0, i_type_membertype, 0},
     {"System.Type", "get_Attributes", 0, 0, i_type_attributes, 0},
     {"System.Type", "GetMethods", 0, 1, i_type_getmethods, 0},
@@ -13432,6 +13476,8 @@ static int intrin_find(const char *type, const char *method, int nparams) {
         if (g_intrin[i].nargs != nparams) continue;
         return (int)i + 2;                     /* 0 = none, 1 = Object::.ctor no-op */
     }
+    if (getenv("WET_TRACE_INTRIN") && method && !strcmp(method, "get_MemberType"))
+        fprintf(stderr, "[intrin] miss type='%s' method='%s' nparams=%d\n", type, method, nparams);
     return 0;
 }
 

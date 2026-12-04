@@ -4721,3 +4721,32 @@ The refusals did not all become answers: they moved. `dtest-001` now runs far en
 Microsoft.CSharp's binder to raise `IndexOutOfRangeException` inside it, `gtest-167` reaches
 `castclass/isinst of an array to ''` (a TypeSpec this runtime still cannot name). They are differences
 to work on rather than holes, which is the direction the corpus is supposed to move in.
+
+## One process, many programs: the cache is not keyed by an address
+
+`--batch` runs program after program in a single process. The TypeDef table cache is keyed by
+`(buffer, length)`, and the next program's buffer can land at the same address with the same length
+-- these fixture assemblies are a few kilobytes each. The stale table then answered questions about
+the previous program, and the gate reported
+
+```
+DIFFER   enumunderlying.cs  line 1: CLR "6", interpreter "no Program.Main() in ...\build\cache\hosted-progs\enumunderlying.exe"
+```
+
+for a file that ran perfectly on its own, every time, in a full-suite run and never alone. The
+generation is now bumped at the TOP of `run_one`, because the entry point is looked up before the VM
+(which was what bumped it) exists. Suite: `programs=93 same=92 differ=0 refused=0`.
+
+## get_MemberType / get_Attributes are inherited from MemberInfo
+
+`Type.MemberType` does not resolve to `RuntimeType::get_MemberType` at the call site: the MemberRef
+names `MemberInfo::get_MemberType`, which is ABSTRACT, so there is no body to run and the dispatch
+walk reported `type '<Module>' has 0 methods`. The record's own kind is the answer, and it is
+registered against the abstract declarations too:
+
+- type token: TypeInfo (32) top-level, NestedType (128) nested -- measured, not the union;
+- method record: Method (8), or Constructor (1) for `.ctor`/`.cctor`;
+- field record: Field (4); property record: Property (16).
+
+`get_Attributes` on a method record defers to the MethodDef flags reader, so the same intrinsic
+answers for `MethodInfo` and for `Type`.
