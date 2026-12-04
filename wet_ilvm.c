@@ -5020,6 +5020,29 @@ static int i_type_getmethodimpl(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet
         size_t ml = strlen(mn);
         if (ml > wl && mn[ml - wl - 1] == '.' && !strcmp(mn + ml - wl, want)) found = i;
     }
+    /* No parameter types and SEVERAL overloads: the desktop raises AmbiguousMatchException, and
+     * picking the first name match is a wrong answer where a refusal belongs ("Ambiguous match
+     * found."). Same name rule as the scan above, including the explicit-implementation form. */
+    if (found >= 0 && npnames == 0) {
+        int second = -1;
+        size_t wl2 = strlen(want);
+        for (int i = found + 1; i < nm && second < 0; i++) {
+            int is_static = (ms[i].flags & 0x0010u) != 0;
+            int is_pub = (ms[i].flags & 0x0007u) == 0x0006u;
+            if (!is_pub && !allow_nonpub) continue;
+            if (only_static && !is_static) continue;
+            if (only_inst && is_static) continue;
+            const char *mn = ms[i].name;
+            size_t ml = strlen(mn);
+            if (!strcmp(mn, want) ||
+                (ml > wl2 && mn[ml - wl2 - 1] == '.' && !strcmp(mn + ml - wl2, want)))
+                second = i;
+        }
+        if (second >= 0) {
+            if (sw) img_switch(vm, save);
+            return intrin_raise(vm, rt, "System.Reflection.AmbiguousMatchException");
+        }
+    }
     if (sw) img_switch(vm, save);
     if (found < 0) {                                  /* not found: a null reference, as the CLR */
         memset(out, 0, sizeof *out);
@@ -23414,6 +23437,19 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
     }
     if (trace_on()) fprintf(stderr, "[enter] img=%d row=%u %s depth=%d ntarg=%d ngbind=%d\n",
                             vm->cur, row, m.name, vm->depth, vm->ntarg, vm->ngbind);
+    if (getenv("WET_ESRC") && m.name && strstr(m.name, "EventSource")) {
+        fprintf(stderr, "[esrc] enter %s row=%u img=%d ring:", m.name, row, (int)vm->cur);
+        for (int ci = 1; ci < 12 && ci <= vm->callringn; ci++) {
+            int k = (vm->callringn - ci) % 16;
+            if (k < 0) k += 16;
+            char cn[WET_NET_NAME_MAX * 2];
+            cn[0] = 0;
+            if (!mname_in_image(vm, vm->callring[k], (int)vm->callringimg[k], cn, sizeof cn)) cn[0] = 0;
+            fprintf(stderr, " %s/%u(img%d)", cn[0] ? cn : "?", (unsigned)vm->callring[k],
+                    (int)vm->callringimg[k]);
+        }
+        fprintf(stderr, "\n");
+    };
     if (trace_on() && getenv("WET_ARGS_TRACE")) {
         fprintf(stderr, "[args] row=%u nargs=%d:", row, nargs);
         for (int i = 0; i < nargs && i < 8; i++) {
