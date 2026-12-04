@@ -5782,3 +5782,31 @@ So the next step is not in `box`, not in the call sites, and not in `run_in_imag
 DECODER for a MethodSpec, which must read `!!n` from the method instantiation and `!n` from the
 declaring type's -- two different stacks, and one of them is currently being read twice.
 
+### ECMA-335 says which stack each form belongs to -- and both PUSH sites are swapped too
+
+Spec checked, not assumed (ECMA-335 6th ed., fetched from ecma-international.org):
+
+- **II.23.2.8**: `!0` names a parameter of the TYPE, `!!0` a parameter of the METHOD.
+- **II.23.2.15 MethodSpec**: the blob is `GENERICINST GenArgCount Type*` -- "the blob then
+  specifies the instantiated type, repeating a total of GenArgCount times", so the arguments are
+  ordinary Type specs and their own VAR/MVAR are resolved in the context where the token is used.
+
+`decode_type_arg` disagrees with both: `0x13` (VAR) reads `vm->targ`, `0x1E` (MVAR) reads
+`vm->gbind` -- the comment above it even states the opposite rule and the code was never flipped
+with it. Three corrections were measured on top of that:
+
+1. flip only (`VAR -> gbind`, `MVAR -> targ`): `dtest-007` refuses `ldtoken !T` and `gtest-220` goes
+   silent.
+2. flip with a fallback to the other stack: identical failures -- so a `gbind` frame EXISTS and holds
+   something wrong, masking the fallback.
+3. flip + fallback + pushing the receiver's record at frame entry: `gtest-039` itself refuses
+   (`ToString on null`).
+
+The reason all three fail is that the stacks are swapped at the PUSH sites as well:
+`gen_push(vm, c.mv, c.mimg, c.nmv)` pushes the MethodSpec's **method** arguments onto `gbind` (the
+type stack) at six call sites, while `targ_push_owned(..., receiver's objgen, ...)` pushes the
+receiver's **type** arguments onto `targ` (the method stack). Decode and push have to be corrected
+together, or every program that works today breaks -- which is exactly what these three measurements
+show. The object record in gtest-039 (`[string, string, string]` where `[string, float]` belongs) is
+the first casualty of that swap, and `Single.ToString` printing G15 instead of G7 is the last.
+
