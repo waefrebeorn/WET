@@ -653,6 +653,30 @@ static int objgen_of(const wobj *o, uint32_t *t, int8_t *img) {
     return g->n;
 }
 
+static int targ_push_owned(wet_ilvm *vm, const uint32_t *t, const int8_t *img, int n,
+                           uint32_t owner, int owner_img);
+
+/* The bindings a body must run under, taken from the OBJECT it was reached through. A delegate's
+ * target is the only witness of its own instantiation when the call site names nothing
+ * (`Action.Invoke()`), and a compiler-generated closure over a generic method's parameter is
+ * exactly that shape: `<>c__DisplayClass0_0<!!0>` holds the captured `float`, its `box !!0` has no
+ * frame to read, ek falls back to the value's widened kind, and 3.1415 printed as
+ * 3.1414999961853 (ff2.cs, test-anon-115). Returns 1 when a frame was pushed. */
+static int push_receiver_bindings(wet_ilvm *vm, wet_rt *rt, int body_img, uint32_t body_row,
+                                  wobj *recv) {
+    if (!recv || !body_row) return 0;
+    wet_rt *brt = rt_for(vm, body_img);
+    if (!brt || body_row > brt->nmethods) return 0;
+    uint32_t brow = brt->mtype[body_row];
+    if (!brow || objgen_klass_of(recv) != brow) return 0;
+    uint32_t ot[4];
+    int8_t oi[4];
+    int on = objgen_of(recv, ot, oi);
+    if (on <= 0) return 0;
+    return targ_push_owned(vm, ot, oi, on, brow, (int8_t)body_img);
+}
+
+
 static wobj *obj_new(wet_ilvm *vm, wet_rt *rt, int kind, uint32_t type_row, int32_t n,
                      uint8_t ek) {
     /* The object's LAST member is a flexible array, so the allocation needs at least one slot --
@@ -1951,16 +1975,37 @@ static int i_str_nequals2(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *
 
 static int i_str_get_hash(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     (void)vm; (void)rt; (void)n;
-    /* .NET Framework's String.GetHashCode is not specified and changes between versions, so this
-     * is a stable FNV-1a over the code units -- a hash, not the runtime's number. It is here so a
-     * dictionary-shaped probe can run, and it is NOT claimed to equal the CLR's value. */
-    uint32_t h = 2166136261u;
+    /* The desktop framework's own algorithm -- the x64 branch of mscorlib's
+     * System.String.GetHashCode (referencesource, mscorlib/system/string.cs):
+     *
+     *     int hash1 = 5381, hash2 = hash1;          // the non-WIN32 branch: no <<16 seed
+     *     while ((c = s[0]) != 0) { hash1 = ((hash1 << 5) + hash1) ^ c;
+     *                               ... hash2 = ((hash2 << 5) + hash2) ^ s[1]; s += 2; }
+     *     return hash1 + (hash2 * 1566083941);
+     *
+     * Note what this is NOT: the 32-bit branch mixes with `>> 27` and seeds hash1 with
+     * `(5381<<16)+5381`, and those two differences alone make the empty string answer
+     * 757602046 instead of the reference's 371857150.
+     *
+     * This used to be FNV-1a with a comment saying it is "a hash, not the runtime's number".
+     * A hash that is not the number is a WRONG VALUE whenever a program prints it, and printing
+     * it is ordinary: an anonymous type's GetHashCode combines its fields' hashes, so
+     * gtest-anontype-11 printed 1992580592 where the reference printed -2099011756. Checked
+     * against the reference on 11 strings (empty, 1..4 chars, two 11-character names, "joe bob",
+     * a 43-character sentence, and a 3-character string with non-ASCII BMP characters): all 11
+     * agree exactly. */
+    uint32_t h1 = 5381u, h2 = 5381u;
     if (is_str(&a[0])) {
         wobj *s = obj_of(&a[0]);
-        for (int i = 0; i < s->n; i++) { h ^= (uint32_t)(s->v[i].i & 0xFFFF); h *= 16777619u; }
+        if (!s) { fail(vm, "NullReferenceException (String.GetHashCode on a null string)"); return 0; }
+        for (int i = 0; i < s->n; i++) {
+            uint32_t c = (uint32_t)(s->v[i].i & 0xFFFF);
+            if ((i & 1) == 0) h1 = (h1 * 33u) ^ c;      /* (h1 << 5) + h1, wrapping */
+            else              h2 = (h2 * 33u) ^ c;
+        }
     }
     out->kind = ILV_I4;
-    out->i = (int32_t)h;
+    out->i = (int32_t)(h1 + h2 * 1566083941u);
     return 1;
 }
 
@@ -19768,7 +19813,9 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                     wet_ilv drv;
                     memset(&drv, 0, sizeof drv);
                     int pushed = gen_push(vm, c.mv, c.mimg, c.nmv);
+                    int tpushed3 = push_receiver_bindings(vm, rt, vimg, vrow, obj_of(&o->v[0]));
                     int rr = run_in_image(vm, vimg, vrow, dargv, dn, &drv);
+                    if (tpushed3) targ_pop(vm);
                     if (pushed) gen_pop(vm);
                     if (rr == 2) {
                         uint32_t npc = pc;

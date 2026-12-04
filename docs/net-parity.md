@@ -4487,3 +4487,63 @@ The next stopper, measured with the same trace: the sorter's `newobj` arrives wi
 time, one layer below this fix. `EnumerableSorter`2<string,string>`'s second argument never reaches
 the frame because decoding the TypeSpec of a type instantiated inside a generic type resolves `!1`
 against a binding stack that has no 2-argument frame at that moment.
+
+## A captured `float` is a float, not a widened double
+
+```
+Make(3.1415F)()                  reference "3.1415"   ours "3.1414999961853"
+ViaField(3.1415F)                 both "3.1415"
+object o = 3.1415F; WriteLine(o)  both "3.1415"
+```
+
+`Make<S>(S s)` returns a closure over `s`, and printing the captured value answered the
+WIDENING instead of the value. The reason is a chain, each link measured with `WET_TRACE`:
+
+- the closure `<>c__DisplayClass0_0<!!0>` is built with the right argument
+  (`[newobj-gen] owner=4 nta=1 ta0=0xFF00000C` -- 0x0C is Single), and the object records it;
+- the lambda body is reached through `Action.Invoke()`, a call that names no instantiation, and
+  the delegate path pushed only the METHOD's generics -- so the frame stack was empty
+  (`[box] tok=0x1B000003 tx=0x00000000 nta=0 ngb=0`);
+- `box !!0` therefore resolved to nothing, fell back to the VALUE's widened kind (R8), and Single
+  formats as R8: `%.15G` prints 3.1414999961853.
+
+The fix is `push_receiver_bindings`: a body reached through an object runs under the object's own
+recorded instantiation, when that record's class IS the body's declaring type. The delegate path
+now pushes it, and 3.1415 stays 3.1415 (`floatclosure.cs`, `floatfmt.cs` in the suite;
+`test-anon-115` in the corpus went from differ to same).
+
+## `String.GetHashCode` is the framework's number, not a hash of our own
+
+It used to be FNV-1a, with a comment saying so. A hash that is not the number is a WRONG VALUE the
+moment a program prints it, and printing it is ordinary -- an anonymous type's `GetHashCode`
+combines its fields', so `gtest-anontype-11` printed `1992580592` where the reference printed
+`-2099011756`.
+
+The reference's own algorithm, read from referencesource (`mscorlib/system/string.cs`), has two
+branches and they do not agree; the x64 branch is the one this reference runs:
+
+```
+int hash1 = 5381, hash2 = hash1;                     // NOT (5381<<16)+5381 -- that is the 32-bit seed
+while ((c = s[0]) != 0) { hash1 = ((hash1<<5)+hash1) ^ c;
+                          ... hash2 = ((hash2<<5)+hash2) ^ s[1]; s += 2; }   // no >>27 either
+return hash1 + (hash2 * 1566083941);
+```
+
+Checked against the reference on eleven strings (empty; 1, 2, 3 and 4 characters; `joe bob`;
+`main street`; `hello world`; `GetIndexError_Null`; a 43-character sentence; a 3-character string
+of non-ASCII BMP characters): all eleven agree exactly, including the empty string, where the
+32-bit branch answers 757602046 and the reference answers 371857150. `gtest-anontype-11` is same.
+
+## Open: `ValueType.GetHashCode` answers a different number every call
+
+```
+struct S { }        s1.GetHashCode()  reference 346948956 (same every run, every call)
+                    ours      228767253, then 228767276, then 228767282
+struct P { int a; string b; }  p and q equal   reference: same hash   ours: different hashes
+```
+
+For a value type this runtime asks the BOX for an identity hash, so two equal structs disagree and
+the same struct disagrees with itself -- which breaks the one contract `GetHashCode` has. The
+reference's number comes from the type's method table and is not reproducible here, but the
+CONTRACT is: `tools/probe-valuetype-hash.cs` is the measurement, and the fix is to hash the value's
+slots (and a type-derived constant for a struct with no fields) instead of the box.
