@@ -17854,7 +17854,26 @@ static void fill_systemtime(wet_ilvm *vm, wet_rt *rt, wobj *parent, const char *
         int slot = field_slot(vm, rt, fs[i].row);
         if (slot < 0 || slot >= parent->n) return;
         wobj *st = obj_of(&parent->v[slot]);
-        if (!st) return;                 /* nothing was allocated there to fill */
+        if (!st) {
+            /* The framework left the nested value null, so make it -- with the calling convention
+             * measured from dto_val: obj_new(vm, rt, WOBJ_VAL, type_row, nslots, 0), then img and
+             * n, then the slots. Eight fields: Year, Month, DayOfWeek, Day, Hour, Minute, Second,
+             * Milliseconds. */
+            uint32_t tr = 0;
+            int ti = (int)vm->cur;
+            if (!type_row_by_fullname(vm, "SystemTime", &tr, &ti) || !tr) return;
+            wet_rt *r2 = rt;
+            if (ti != (int)vm->cur) {
+                wet_rt *rr = rt_for(vm, (uint8_t)ti);
+                if (rr) r2 = rr;
+            }
+            wobj *nv = obj_new(vm, r2, WOBJ_VAL, tr, 8, 0);
+            if (!nv) return;
+            nv->img = (uint8_t)ti;
+            nv->n = 8;
+            parent->v[slot] = ref_of(nv);
+            st = nv;
+        }
         const uint16_t *w = (const uint16_t *)src;
         /* The MANAGED SystemTime names, measured with ildump (row 12211 is `Month`, owner
          * `SystemTime`): Year, Month, DayOfWeek, Day, Hour, Minute, Second, Milliseconds. The
@@ -17869,6 +17888,48 @@ static void fill_systemtime(wet_ilvm *vm, wet_rt *rt, wobj *parent, const char *
         fill_named_int(vm, rt, st, "Milliseconds", w[7]);
         return;
     }
+}
+
+/* kernel32!GetDynamicTimeZoneInformation: the same shape as TIME_ZONE_INFORMATION with the key
+ * name appended (DYNAMIC_TIME_ZONE_INFORMATION, 432 bytes): Bias@0, StandardName@4 (32), StandardDate@68,
+ * StandardBias@84, DaylightName@88 (32), DaylightDate@152, DaylightBias@168, TimeZoneKeyName@172
+ * (128 wide chars), DynamicDaylightTimeDisabled@428. Fields are set by name; a name this struct
+ * does not have is simply not set. */
+static int i_get_dynamic_timezone_info(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)n;
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_I4;
+    wobj *o = obj_of(&a[0]);
+    if (!o && a[0].kind == ILV_ADDR) {
+        wet_ilv *cell = cell_of(&a[0]);
+        if (cell) o = obj_of(cell);
+    }
+    if (!o) {
+        fail(vm, "GetDynamicTimeZoneInformation: the argument is not an object");
+        return 0;
+    }
+    HMODULE k = GetModuleHandleW(L"kernel32.dll");
+    typedef DWORD(WINAPI * gdtzi_fn)(LPVOID);
+    gdtzi_fn fn = k ? (gdtzi_fn)(void *)GetProcAddress(k, "GetDynamicTimeZoneInformation") : NULL;
+    if (!fn) {
+        fail(vm, "GetDynamicTimeZoneInformation: kernel32 does not export it");
+        return 0;
+    }
+    uint8_t buf[432];
+    memset(buf, 0, sizeof buf);
+    DWORD r = fn(buf);
+    out->i = (int32_t)r;
+    const int32_t *i32 = (const int32_t *)buf;
+    fill_named_int(vm, rt, o, "Bias", i32[0]);
+    fill_named_str(vm, rt, o, "StandardName", (const wchar_t *)(buf + 4));
+    fill_named_str(vm, rt, o, "DaylightName", (const wchar_t *)(buf + 88));
+    fill_systemtime(vm, rt, o, "StandardDate", buf + 68);
+    fill_systemtime(vm, rt, o, "DaylightDate", buf + 152);
+    fill_named_int(vm, rt, o, "StandardBias", i32[84 / 4]);
+    fill_named_int(vm, rt, o, "DaylightBias", i32[168 / 4]);
+    fill_named_str(vm, rt, o, "TimeZoneKeyName", (const wchar_t *)(buf + 172));
+    fill_named_int(vm, rt, o, "DynamicDaylightTimeDisabled", i32[428 / 4]);
+    return 1;
 }
 
 static int i_get_timezone_information(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
@@ -18264,6 +18325,9 @@ static const wet_intrin g_intrin[] = {
      * SecurityManager, which is where the name suggests it lives. */
     {"System.Security.CodeAccessSecurityEngine", "QuickCheckForAllDemands", 0, 0, i_quick_check_all_demands, 0},
     {"Microsoft.Win32.Win32Native", "SetErrorMode_VistaAndOlder", 1, 0, i_set_error_mode, 0},
+    /* Measured: [nobody] row=337 fq='Microsoft.Win32.UnsafeNativeMethods' nargs=1 -- NOT Win32Native. */
+    {"Microsoft.Win32.UnsafeNativeMethods", "GetDynamicTimeZoneInformation", 1, 0, i_get_dynamic_timezone_info, 0},
+    {"Microsoft.Win32.Win32Native", "GetDynamicTimeZoneInformation", 1, 0, i_get_dynamic_timezone_info, 0},
     {"System.String", "StartsWith", 1, 1, i_string_startswith, 0},
     {"System.String", "StartsWith", 2, 1, i_string_startswith, 0},
     {"System.Security.SecurityManager", "QuickCheckForAllDemands", 0, 0, i_quick_check_all_demands, 0},
