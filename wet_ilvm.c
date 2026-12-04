@@ -18018,7 +18018,8 @@ static void fill_systemtime(wet_ilvm *vm, wet_rt *rt, wobj *parent, const char *
  * A FIELD signature starts with 0x06, so the element type is blob[1] (ECMA-335 II.23.2.12):
  * 0x11 VALUETYPE recurses into the named row, scalars take a zero of their kind, references are
  * null. Depth-capped; an unresolvable field leaves the slot zero rather than aborting the type. */
-static wobj *zero_value(wet_ilvm *vm, wet_rt *rt, uint32_t row, int img, int depth) {
+static wobj *zero_value(wet_ilvm *vm, wet_rt *rt, uint32_t row, int img, int depth,
+                        uint32_t spec) {
     if (!row || depth > 4) return NULL;
     wet_rt *r2 = rt;
     if (img >= 0 && img != (int)vm->cur) {
@@ -18069,10 +18070,56 @@ static wobj *zero_value(wet_ilvm *vm, wet_rt *rt, uint32_t row, int img, int dep
             uint32_t frow = 0;
             int fimg = img;
             if (type_row_any(vm, tok, &frow, &fimg) && frow) {
-                wobj *nz = zero_value(vm, r2, frow, fimg, depth + 1);
+                wobj *nz = zero_value(vm, r2, frow, fimg, depth + 1, 0);
                 if (nz) { z->v[slot] = ref_of(nz); continue; }
             }
             z->v[slot] = (wet_ilv){ILV_REF, 0, 0};
+            continue;
+        }
+        if ((el == 0x13 || el == 0x1E) && bn >= 3 && (spec >> 24) == 0x1B) {
+            /* `!0` / `!!0` -- the field's type is the generic ARGUMENT, which only the TypeSpec
+             * blob spells out. Without this, `Nullable<decimal>`'s `value` field fell through to
+             * the scalar branch and held an I4 zero (measured: [ldfldb] frow=1875 slot=1
+             * cellkind=1), so GetValueOrDefault handed back an int where a Decimal belongs. */
+            const uint8_t *sb = NULL;
+            size_t sn = 0;
+            uint32_t vi = b[2];
+            if (vi < 16 && wet_netmeta_typespec_blob(vm->buf, vm->len, spec & 0x00FFFFFFu, &sb, &sn) &&
+                sn > 3 && sb[0] == 0x15) {
+                size_t op = 1;
+                if (sb[op] == 0x11 || sb[op] == 0x12) {
+                    op++;
+                    uint32_t tv = 0;                       /* compressed TypeDefOrRef */
+                    uint32_t bt = sb[op];
+                    if (!(bt & 0x80)) { tv = bt; op += 1; }
+                    else if ((bt & 0xC0) == 0x80 && op + 1 < sn) { tv = (uint32_t)(bt & 0x3F) << 8 | sb[op + 1]; op += 2; }
+                    else if ((bt & 0xE0) == 0xC0 && op + 3 < sn) { tv = (uint32_t)(bt & 0x1F) << 24 | (uint32_t)sb[op+1] << 16 | (uint32_t)sb[op+2] << 8 | sb[op+3]; op += 4; }
+                    if (op < sn) {
+                        uint32_t cnt = sb[op++];           /* small counts only: < 0x80 */
+                        for (uint32_t ai = 0; ai < cnt && op < sn; ai++) {
+                            uint8_t ae = sb[op++];
+                            uint32_t atok = 0;
+                            if (ae == 0x11 || ae == 0x12) {
+                                uint32_t bt2 = sb[op];
+                                if (!(bt2 & 0x80)) { atok = bt2; op += 1; }
+                                else if ((bt2 & 0xC0) == 0x80 && op + 1 < sn) { atok = (uint32_t)(bt2 & 0x3F) << 8 | sb[op+1]; op += 2; }
+                                else if ((bt2 & 0xE0) == 0xC0 && op + 3 < sn) { atok = (uint32_t)(bt2 & 0x1F) << 24 | (uint32_t)sb[op+1] << 16 | (uint32_t)sb[op+2] << 8 | sb[op+3]; op += 4; }
+                            }
+                            if (ai == vi && atok) {
+                                uint32_t atag = atok & 3, ar = atok >> 2;
+                                uint32_t at = (atag == 0 ? 0x02000000u : atag == 1 ? 0x01000000u : 0x1B000000u) | ar;
+                                uint32_t arow = 0;
+                                int aimg = img;
+                                if (type_row_any(vm, at, &arow, &aimg) && arow) {
+                                    wobj *az = zero_value(vm, r2, arow, aimg, depth + 1, 0);
+                                    if (az) z->v[slot] = ref_of(az);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if (z->v[slot].kind == ILV_VOID) z->v[slot] = (wet_ilv){ILV_I4, 0, 0};
             continue;
         }
         if (el == 0x0A) z->v[slot] = (wet_ilv){ILV_I8, 0, 0};
@@ -30314,7 +30361,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                         /* zero_value allocates the shape AND zeroes every field by its signature's
                          * element type, which is what was missing: the slots existed but held
                          * nothing, so `default(Nullable<decimal>)` had an empty inner decimal. */
-                        wobj *z = zero_value(vm, trt, t, timg2, 0);
+                        wobj *z = zero_value(vm, trt, t, timg2, 0, in.token);
                         if (!z) {
                             int32_t n = trt->ninst[t];
                             z = obj_new(vm, trt, WOBJ_VAL, t, n > 0 ? n : 1, 0);
