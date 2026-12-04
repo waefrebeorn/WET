@@ -1057,6 +1057,7 @@ static int i_mon_try1(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out)
 }
 
 static int i_obj_tostring(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out);
+static int wetdec_raise(wet_ilvm *vm, wet_rt *rt, const char *name, const char *msg);
 static int i_i32_tostring(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out);
 static int i_i64_tostring(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out);
 static int i_dbl_tostring(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out);
@@ -2230,9 +2231,32 @@ static int i_str_substring(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv 
  * in the CLR (ArgumentException) and is raised here so a C# catch sees it. */
 static int i_str_replace(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     if (n < 3 || !is_str(&a[0])) { fail(vm, "NullReferenceException (String.Replace on a null string)"); return 0; }
-    if (!is_str(&a[1]) || !is_str(&a[2])) {
-        fail(vm, "String.Replace with a non-string argument: this intrinsic does not dispatch ToString");
-        return 0;
+    /* A non-string argument is replaced by its ToString(), which is what the BCL overload taking
+     * objects does -- the same dispatch StringBuilder.Append(object) already uses. */
+    if (!is_str(&a[1])) {
+        wet_ilv t1;
+        memset(&t1, 0, sizeof t1);
+        if ((a[1].kind == ILV_REF && !a[1].i) || a[1].kind == ILV_VOID) {
+            /* Replace(null, ...) is ArgumentNullException in the BCL, not a null dereference. */
+            return wetdec_raise(vm, rt, "System.ArgumentNullException", "String.Replace: oldValue is null");
+        }
+        if (!i_obj_tostring(vm, rt, &a[1], 1, &t1) || !is_str(&t1)) {
+            fail(vm, "String.Replace: the old-value argument has no ToString");
+            return 0;
+        }
+        a[1] = t1;
+    }
+    if (!is_str(&a[2])) {
+        wet_ilv t2;
+        memset(&t2, 0, sizeof t2);
+        if ((a[2].kind == ILV_REF && !a[2].i) || a[2].kind == ILV_VOID) {
+            return wetdec_raise(vm, rt, "System.ArgumentNullException", "String.Replace: newValue is null");
+        }
+        if (!i_obj_tostring(vm, rt, &a[2], 1, &t2) || !is_str(&t2)) {
+            fail(vm, "String.Replace: the new-value argument has no ToString");
+            return 0;
+        }
+        a[2] = t2;
     }
     const wobj *s = obj_of(&a[0]), *o = obj_of(&a[1]), *w = obj_of(&a[2]);
     if (o->n == 0) return intrin_raise(vm, rt, "System.ArgumentException");
