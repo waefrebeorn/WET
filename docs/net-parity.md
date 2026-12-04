@@ -6427,3 +6427,27 @@ Where it stops now: `RuntimeTypeHandle.GetInterfaces` (row 4584). That one is re
 the InterfaceImpl table plus the base chain -- and it is the next change, not a stub.
 Corpus 427 same / 6 differ / 112 refused, suite 92/92, all measured after this build.
 
+### GetInterfaces and GetCorElementType, from the tables that hold them
+
+* **`RuntimeTypeHandle.GetInterfaces`** (row 4584) is the MethodTable's interface list: every
+  InterfaceImpl row of the type AND of its base chain, each once. `wet_netmeta_interfaces` already
+  read II.22.23 (the Class column is a plain TypeDef index, not a coded one); the new walk resolves
+  each Interface coded token -- TypeDef, TypeRef, or a generic-instantiation TypeSpec -- through
+  `type_token_of_tok`, keys the dedupe on (row, image) because a row number means nothing outside its
+  table, and REFUSES the whole call when one interface cannot be named: a shorter list would be a
+  wrong answer.
+* **`RuntimeTypeHandle.GetCorElementType`** (row 4569) is the CorElementType the metadata implies:
+  the primitive code for a primitive (so `Type.GetTypeCode` answers Int32, not Object), STRING for
+  System.String, OBJECT for System.Object, ARRAY for System.Array, VALUETYPE for anything whose base
+  chain reaches System.ValueType or System.Enum, CLASS otherwise.
+
+Measured, corpus 427/6/112 -> **428 same / 6 differ / 111 refused**, suite 92/92:
+
+    test-async-21  REFUSED -> SAME
+    test-async-20  DIFFER  -> SAME
+    dtest-007      SAME    -> DIFFER
+
+The `dtest-007` move is the binder reaching further, not a lost answer: it now prints
+`TargetInvocationException` where the test wants the inner exception, i.e. the `Invoke` path's wrapper
+needs its InnerException -- the next change.
+

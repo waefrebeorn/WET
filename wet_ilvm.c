@@ -5315,6 +5315,177 @@ static int gmem_fields(wet_ilvm *vm, wet_rt *rt, wobj *arr, int img, uint32_t tr
 /* Type.GetMember(name[, flags]) and Type.GetMembers([flags]): MemberInfo[], methods first and then
  * fields -- MEASURED order on the desktop CLR (`GetMembers(Public|Instance|Static|DeclaredOnly)` on
  * `class N1 { class Nested{} public int f; public void M(){} }` prints M, .ctor, f). */
+/* ---- a type TOKEN of any kind, as a Type object ------------------------------------------
+ * TypeDef, TypeRef and a generic-instantiation TypeSpec are the three shapes metadata uses for
+ * "a type". `ldtoken` carries this same recipe inline; it is a function here because
+ * GetInterfaces needs it once per interface in the type's whole chain. NULL means the token could
+ * not be resolved -- the caller names it and refuses, because a missing interface is a wrong
+ * answer, not a smaller one. */
+static int decl_type_full_name(wet_ilvm *vm, uint32_t row, char *out, size_t cap);
+
+static wobj *type_token_of_tok(wet_ilvm *vm, wet_rt *rt, uint32_t tok, int img) {
+    uint8_t tk = (uint8_t)(tok >> 24);
+    uint32_t row = tok & 0x00FFFFFFu;
+    if (tk == 0x02u) return row ? mk_type_token(vm, rt, row, (uint8_t)img) : NULL;
+    if (tk == 0x01u) {
+        uint32_t r2 = 0;
+        int i2 = img;
+        char why[96];
+        why[0] = 0;
+        if (!type_row_of_typeref(vm, row, &r2, &i2, why, sizeof why) || !r2) return NULL;
+        return mk_type_token(vm, rt, r2, (uint8_t)i2);
+    }
+    if (tk == 0x1Bu) {
+        const uint8_t *sb = NULL;
+        size_t sn = 0;
+        if (!wet_netmeta_typespec_blob(vm->buf, vm->len, row, &sb, &sn) || !sb || sn < 3) return NULL;
+        if (sb[0] != 0x15) return NULL;                 /* only an instantiation names a type */
+        size_t so = 1;
+        int8_t cimg = (int8_t)img;
+        uint32_t klass = decode_type_arg(vm, sb, sn, &so, &cimg);
+        if (!klass) return NULL;
+        uint32_t argc = 0;
+        if (!rd_cu(sb, sn, &so, &argc) || argc > 4) return NULL;
+        uint32_t ga[4];
+        int8_t gi[4];
+        int gn = 0;
+        for (uint32_t i = 0; i < argc; i++) {
+            int8_t aim = (int8_t)img;
+            ga[gn] = decode_type_arg(vm, sb, sn, &so, &aim);
+            gi[gn] = aim;
+            gn++;
+        }
+        return mk_type_token_inst(vm, rt, klass & 0x00FFFFFFu, (int)cimg, ga, gi, gn);
+    }
+    return NULL;
+}
+
+/* `RuntimeTypeHandle.GetCorElementType` (row 4569): CoreCLR answers
+ * `MethodTable::GetInternalCorElementType()`, the CorElementType the type's metadata implies --
+ * ELEMENT_TYPE_STRING for System.String, OBJECT for System.Object, ARRAY for System.Array, the
+ * primitive code for a primitive, VALUETYPE for anything whose base chain reaches System.ValueType
+ * or System.Enum, and CLASS for everything else. The value types that ARE primitives answer their
+ * primitive code first, which is why the table is consulted before the base-chain walk. */
+static const struct { const char *nm; int et; } g_corelem[] = {
+    {"System.Void", 0x01},   {"System.Boolean", 0x02}, {"System.Char", 0x03},
+    {"System.SByte", 0x04},  {"System.Byte", 0x05},    {"System.Int16", 0x06},
+    {"System.UInt16", 0x07}, {"System.Int32", 0x08},   {"System.UInt32", 0x09},
+    {"System.Int64", 0x0A},  {"System.UInt64", 0x0B},  {"System.Single", 0x0C},
+    {"System.Double", 0x0D}, {"System.String", 0x0E},  {"System.TypedReference", 0x16},
+    {"System.IntPtr", 0x18}, {"System.UIntPtr", 0x19}, {"System.Object", 0x1C},
+    {"System.Array", 0x14},
+};
+
+static int i_rth_getcorelementtype(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    if (n < 1) { fail(vm, "RuntimeTypeHandle.GetCorElementType with no receiver"); return 0; }
+    wobj *tt = type_token(a[0], 0xFF);
+    if (!tt || !tt->type_row) {
+        fail(vm, "RuntimeTypeHandle.GetCorElementType on something that is not a type handle");
+        return 0;
+    }
+    int save = vm->cur, sw = 0;
+    if ((int)tt->img != save && tt->img < vm->nimg) {
+        vm->img[save].rt = vm->rt;
+        if (!img_switch(vm, (int)tt->img)) {
+            fail(vm, "GetCorElementType: cannot switch to the type's image");
+            return 0;
+        }
+        sw = 1;
+    }
+    uint32_t cr = tt->type_row;
+    int et = -1;
+    for (int depth = 0; depth < 32 && cr; depth++) {
+        char fq[2 * WET_NET_NAME_MAX + 2];
+        fq[0] = 0;
+        if (!decl_type_full_name(vm, cr, fq, sizeof fq) || !fq[0]) break;
+        for (size_t i = 0; i < sizeof g_corelem / sizeof g_corelem[0]; i++)
+            if (!strcmp(fq, g_corelem[i].nm)) { et = g_corelem[i].et; break; }
+        if (et >= 0) break;
+        uint32_t etok = wet_netmeta_type_extends_token(vm->buf, vm->len, cr);
+        if (!etok) break;
+        wobj *bt = type_token_of_tok(vm, rt, etok, (int)vm->cur);
+        if (!bt) break;
+        cr = bt->type_row;
+        if ((int)bt->img != (int)vm->cur && bt->img < vm->nimg) {
+            vm->img[vm->cur].rt = vm->rt;
+            if (!img_switch(vm, (int)bt->img)) break;
+        }
+    }
+    if (sw) { vm->img[vm->cur].rt = vm->rt; img_switch(vm, save); }
+    if (et < 0) et = 0x12;                 /* a class: ELEMENT_TYPE_CLASS */
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_I4;
+    out->i = et;
+    return 1;
+}
+
+/* `RuntimeTypeHandle.GetInterfaces` (row 4584). CoreCLR answers the MethodTable's interface list:
+ * every interface the type declares (InterfaceImpl, II.22.23) AND every interface its base chain
+ * declares, each once. That is the walk below -- the type, then its Extends, and so on -- with the
+ * (row, image) pair as the key, because a row number means nothing outside the table it was
+ * written in. An interface this runtime cannot name refuses the whole call rather than quietly
+ * answering a shorter list. */
+static int i_rth_getinterfaces(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    if (n < 1) { fail(vm, "RuntimeTypeHandle.GetInterfaces with no receiver"); return 0; }
+    wobj *tt = type_token(a[0], 0xFF);
+    if (!tt || !tt->type_row) {
+        fail(vm, "RuntimeTypeHandle.GetInterfaces on something that is not a type handle");
+        return 0;
+    }
+    wobj *objs[128];
+    int no = 0;
+    int save = vm->cur;
+    int switched = 0;
+    uint32_t cr = tt->type_row;
+    int ci = (int)tt->img;
+    for (int depth = 0; depth < 32 && cr; depth++) {
+        if (ci >= 0 && ci < vm->nimg && ci != (int)vm->cur) {
+            if (!switched) { vm->img[save].rt = vm->rt; switched = 1; }
+            else vm->img[vm->cur].rt = vm->rt;
+            if (!img_switch(vm, ci)) {
+                if (switched) img_switch(vm, save);
+                fail(vm, "GetInterfaces: cannot switch to the image a type in the chain lives in");
+                return 0;
+            }
+        }
+        uint32_t toks[64];
+        int ni = wet_netmeta_interfaces(vm->buf, vm->len, cr, toks, 64);
+        for (int i = 0; i < ni; i++) {
+            wobj *o = type_token_of_tok(vm, rt, toks[i], (int)vm->cur);
+            if (!o) {
+                char nm5[2 * WET_NET_NAME_MAX + 2];
+                nm5[0] = 0;
+                type_name_of_token(vm, toks[i], nm5, sizeof nm5);
+                if (switched) { vm->img[vm->cur].rt = vm->rt; img_switch(vm, save); }
+                char wy5[256];
+                snprintf(wy5, sizeof wy5, "GetInterfaces: the interface token 0x%08X%s%s cannot be "
+                         "resolved, and leaving it out would answer a shorter list than the CLR's",
+                         (unsigned)toks[i], nm5[0] ? " '" : "", nm5[0] ? nm5 : "");
+                fail(vm, wy5);
+                return 0;
+            }
+            int dup = 0;
+            for (int j = 0; j < no; j++)
+                if (objs[j]->type_row == o->type_row && objs[j]->img == o->img) { dup = 1; break; }
+            if (!dup && no < 128) objs[no++] = o;
+        }
+        uint32_t etok = wet_netmeta_type_extends_token(vm->buf, vm->len, cr);
+        if (!etok) break;
+        wobj *bt = type_token_of_tok(vm, rt, etok, (int)vm->cur);
+        if (!bt) break;
+        cr = bt->type_row;
+        ci = (int)bt->img;
+    }
+    if (switched) { vm->img[vm->cur].rt = vm->rt; img_switch(vm, save); }
+    wobj *arr = obj_new(vm, rt, WOBJ_ARR, 0, (int32_t)(no > 0 ? no : 0), ILV_REF);
+    if (!arr) { fail(vm, "out of memory"); return 0; }
+    arr_elem_type(vm, arr, "System", "Type");
+    arr->n = no;
+    for (int i = 0; i < no; i++) arr->v[i] = ref_of(objs[i]);
+    *out = ref_of(arr);
+    return 1;
+}
+
 static int i_type_getmembers(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     if (n < 1) { fail(vm, "GetMembers with no receiver"); return 0; }
     wobj *tt = type_token(a[0], 0xFF);
@@ -16821,6 +16992,8 @@ static const wet_intrin g_intrin[] = {
     {"System.RuntimeTypeHandle", "GetAttributes", 1, 0, i_rth_getattributes, 1},
     {"System.RuntimeTypeHandle", "GetGCHandle", 2, 0, i_rth_getgchandle, 0},
     {"System.RuntimeTypeHandle", "GetModule", 1, 0, i_rth_getmodule, 0},
+    {"System.RuntimeTypeHandle", "GetInterfaces", 1, 0, i_rth_getinterfaces, 0},
+    {"System.RuntimeTypeHandle", "GetCorElementType", 1, 0, i_rth_getcorelementtype, 0},
     {"System.Reflection.RuntimeModule", "GetModuleType", 1, 0, i_mod_getmoduletype, 0},
     {"System.ModuleHandle", "GetModuleType", 2, 0, i_mod_getmoduletype, 0},
     /* `AppDomain.MemberInfoCacheCreation` raises the memberInfoCacheCreation MDA and nothing else --
