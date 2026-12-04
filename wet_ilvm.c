@@ -27437,6 +27437,17 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                     }
                 }
                 uint32_t brow = 0;
+                if (getenv("WET_BOXDBG")) {
+                    unsigned bt = ((unsigned)in.token >> 24) & 0xFF;
+                    fprintf(stderr, "[boxdbg] tok=0x%08X table=0x%02X row=%u vkind=%d vrow=%u cur=%d\n",
+                            (unsigned)in.token, bt, (unsigned)in.token & 0x00FFFFFFu, (int)v.kind,
+                            obj_of(&v) ? (unsigned)obj_of(&v)->type_row : 0u, (int)vm->cur);
+                    /* `box` takes a TYPE token: TypeDef, TypeRef or TypeSpec. Any other table means the
+                     * operand was rewritten or misread before here and the box carries a wrong type --
+                     * the silent kind of wrong. */
+                    if (bt != 0x01 && bt != 0x02 && bt != 0x1B)
+                        fprintf(stderr, "[boxdbg] NOT A TYPE TOKEN table=0x%02X\n", bt);
+                }
                 int bimg = (int)vm->cur;
                 if (tbl == 0x02) { brow = r; }
                 else if (tbl == 0x01) type_row_any(vm, in.token, &brow, &bimg);
