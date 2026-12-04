@@ -18032,6 +18032,12 @@ static wobj *zero_value(wet_ilvm *vm, wet_rt *rt, uint32_t row, int img, int dep
     if (!z) return NULL;
     z->img = (uint8_t)img;
     z->n = n;
+    /* The ROW belongs to `img`, but vm->buf is whatever image is CURRENT: reading mscorlib row 355
+     * through the guest's buffer found no type, the field loop ran zero times, and every slot stayed
+     * empty -- silently, because an empty slot reads as zero almost everywhere. bcl_obj_make
+     * switches the image for exactly this reason. */
+    int save_img = (int)vm->cur;
+    if (img >= 0 && img != save_img && !img_switch(vm, (uint8_t)img)) return z;
     wet_netmeta_type t;
     wet_netmeta_field fs[128];
     int nf = wet_netmeta_type_row(vm->buf, vm->len, row, &t)
@@ -18047,6 +18053,9 @@ static wobj *zero_value(wet_ilvm *vm, wet_rt *rt, uint32_t row, int img, int dep
         if (wet_netmeta_field_sig_blob(vm->buf, vm->len, fs[i].row, &b, &bn) && bn >= 2 && b[0] == 0x06)
             el = b[1];
         memset(&z->v[slot], 0, sizeof z->v[slot]);
+        if (wet_tr())
+            fprintf(stderr, "[zero] row=%u field=%s slot=%d el=0x%02X bn=%d\n", (unsigned)row,
+                    fs[i].name ? fs[i].name : "?", slot, (unsigned)el, (int)bn);
         if (el == 0x11 && bn >= 3) {                        /* VALUETYPE <TypeDefOrRef> */
             uint32_t v = b[2], used = 1;
             if (v & 0x80) {                                  /* compressed unsigned (II.23.2) */
@@ -18071,6 +18080,7 @@ static wobj *zero_value(wet_ilvm *vm, wet_rt *rt, uint32_t row, int img, int dep
         else if (el == 0x0E || el == 0x12 || el == 0x1C || el == 0x14) z->v[slot] = (wet_ilv){ILV_REF, 0, 0};
         else z->v[slot] = (wet_ilv){ILV_I4, 0, 0};
     }
+    if (img >= 0 && img != save_img) img_switch(vm, (uint8_t)save_img);
     return z;
 }
 
@@ -30284,6 +30294,10 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                 }
                 if (got2 && t >= 1) {
                     wet_rt *trt = rt_for(vm, timg2);
+                    if (wet_tr() && (!trt || t > (uint32_t)trt->ntypes || !trt->isval[t]))
+                        fprintf(stderr, "[initobj-skip] trt=%d t=%u ntypes=%d isval=%d img=%d\n",
+                                trt ? 1 : 0, (unsigned)t, trt ? (int)trt->ntypes : -1,
+                                (trt && t <= (uint32_t)trt->ntypes) ? (int)trt->isval[t] : -1, timg2);
                     if (trt && t <= (uint32_t)trt->ntypes && trt->isval[t]) {
                         /* zero_value allocates the shape AND zeroes every field by its signature's
                          * element type, which is what was missing: the slots existed but held
