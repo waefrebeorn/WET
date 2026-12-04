@@ -156,6 +156,7 @@ static int run_one(const char *asm_path, const char *ref_path, const char *want_
     vm.buf = abuf;
     vm.len = alen;
     if (rbuf) wet_ilvm_add_image(&vm, rbuf, rlen);
+    wet_ilvm_set_asm_path(&vm, asm_path);
     /* Every assembly the program's AssemblyRef table NAMES, opened from the same directory as
      * mscorlib. Without this the only framework image is mscorlib, so `Queue<T>` and `Stack<T>`
      * -- which live in System.dll in .NET Framework -- were "a type outside this assembly" even

@@ -125,6 +125,9 @@ typedef struct {
      * not be read as a stack (it keeps bodies that already returned). */
     uint32_t stkrow[WET_CRING];
     uint8_t stkimg[WET_CRING];
+    /* The guest assembly's own path. `AppDomain.SetupInformation.ApplicationBase` is its directory,
+     * so the VM has to be told it: the loader receives a buffer and the path was never handed on. */
+    char asm_path[512];
     int budget;             /* instructions remaining, so a loop cannot hang a test */
     const char *error;      /* set when the run stops; always points at errbuf */
     char errbuf[768];       /* the message itself: a refusal must outlive the frame that named it */
@@ -250,6 +253,7 @@ int wet_ilvm_call(wet_ilvm *vm, uint32_t method_row, const wet_ilv *args, int na
 
 /* Free the field/type cache and everything the interpreter allocated. Safe to call twice;
  * a vm used after this rebuilds its cache. */
+void wet_ilvm_set_asm_path(wet_ilvm *vm, const char *path);
 void wet_ilvm_free(wet_ilvm *vm);
 
 #endif /* WET_ILVM_H */

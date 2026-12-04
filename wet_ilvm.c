@@ -17022,6 +17022,11 @@ static int i_deleg_target(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *
     return 1;
 }
 
+void wet_ilvm_set_asm_path(wet_ilvm *vm, const char *path) {
+    if (!vm || !path) return;
+    snprintf(vm->asm_path, sizeof vm->asm_path, "%s", path);
+}
+
 /* ---- building a framework object from C ----------------------------------
  * An intrinsic that must answer an instance of a framework type cannot run that type's
  * constructor, so the object is built directly: the type is found by name, its instance fields
@@ -17165,6 +17170,61 @@ static int i_getversionex(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *
         if (e) o->v[5] = ref_of(e);
     }
     out->i = 1;
+    return 1;
+}
+
+/* AppContext.GetAppContextOverridesInternalCall: the runtime's per-application config overrides.
+ * This host populates none, which is the state the desktop answers as a null reference -- and
+ * `AppContext.GetData` merges "no overrides" without dereferencing it. */
+static int i_appcontext_overrides(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)vm; (void)rt; (void)a; (void)n;
+    /* It has to be a PUSHED null reference, not a void return: the caller's `stloc.0` reads it.
+     * ILV_VOID pushes nothing, which is what produced "stack underflow: opcode 0x0A". */
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_REF;
+    out->i = 0;
+    return 1;
+}
+
+/* AppDomain.get_SetupInformation: an `AppDomainSetup` whose `_AppBase` is the directory of the
+ * running assembly, with a trailing separator as the desktop reports it, and `_ConfigurationFile`
+ * set only when that file actually exists -- the host leaves it null otherwise. The getters read
+ * these fields directly, so no constructor has to run. */
+static int i_appdomain_get_setupinfo(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)a; (void)n;
+    memset(out, 0, sizeof *out);
+    if (!vm->asm_path[0]) {
+        fail(vm, "get_SetupInformation: the assembly path was never recorded");
+        return 0;
+    }
+    char exe[512], base[512];
+    snprintf(exe, sizeof exe, "%s", vm->asm_path);
+    snprintf(base, sizeof base, "%s", vm->asm_path);
+    char *s1 = strrchr(base, '\\'), *s2 = strrchr(base, '/');
+    char *sep = (s1 > s2) ? s1 : s2;
+    if (sep) sep[1] = 0;
+    else snprintf(base, sizeof base, ".\\");
+    int64_t u[512];
+    const char *names[2] = {"_AppBase", "_ConfigurationFile"};
+    wet_ilv vals[2];
+    int nv = 1;
+    int nu = u8_units(base, u, 512);
+    vals[0] = mk_str(vm, rt, u, nu);
+    char cfg[600];
+    snprintf(cfg, sizeof cfg, "%s.config", exe);
+    FILE *cf = fopen(cfg, "rb");
+    if (cf) {
+        fclose(cf);
+        int cu = u8_units(cfg, u, 512);
+        vals[1] = mk_str(vm, rt, u, cu);
+        nv = 2;
+    }
+    wobj *o = bcl_obj_make(vm, rt, "System.AppDomainSetup", names, vals, nv);
+    if (!o) {
+        fail(vm, "get_SetupInformation: System.AppDomainSetup has no _AppBase");
+        return 0;
+    }
+    *out = ref_of(o);
     return 1;
 }
 
@@ -17564,6 +17624,11 @@ static const wet_intrin g_intrin[] = {
      * through the MethodDef road `dtest-005` takes, and `bcl_obj_make` rescans the metadata on
      * every call, so registering it turned a passing perf program into a 30-second timeout.
      * Re-enable with a cached type row + slot map. */
+    {"System.AppDomain", "get_SetupInformation", 0, 1, i_appdomain_get_setupinfo, 1},
+    /* The body lives on `System.Runtime.Versioning.CompatibilitySwitch`, not on `AppContext` --
+     * the trace said so: [nobody] row=20846 fq='System.Runtime.Versioning.CompatibilitySwitch'. */
+    {"System.Runtime.Versioning.CompatibilitySwitch", "GetAppContextOverridesInternalCall", 0, 0, i_appcontext_overrides, 0},
+    {"System.AppContext", "GetAppContextOverridesInternalCall", 0, 0, i_appcontext_overrides, 0},
     {"System.Environment", "GetVersion", 0, 0, i_env_getversion, 1},
     /* NOT registered yet: filling OSVERSIONINFO in field order made `dtest-005` reach further and
      * then die with an UNHANDLED System.ArgumentException, i.e. a wrong struct is worse than the
