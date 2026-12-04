@@ -5425,3 +5425,24 @@ private MethodInfo[] m_otherMethod; private RuntimeType m_declaringType; ...`
 the other two are answered by the intrinsics. `test-397` now stops at
 `method row 4571 (GetModule) has no body: it is abstract or native (InternalCall)` -- a named gap
 (module objects), not a null dereference.
+
+## WriteFile is the real call, and a pinned pointer is not an array
+
+Console reaches stdout through `WriteFile`, and the measured signature (mscorlib row 82) is
+`int WriteFile(SafeFileHandle, byte[], int, int&, IntPtr)` -- five parameters, int32 return.
+`GetStdHandle` already returns the **real** OS handle, so the honest implementation is the real
+call: the bytes go to the file and the API's own FALSE comes back when the handle is not writable.
+Nothing about it is simulated, which is why it can be implemented without inventing anything.
+
+What it then met is the interesting part, and it is MEASURED rather than assumed:
+
+    WriteFile: the buffer is not an array ... (arg kind=5 ek=0x00 i=... obj=no cellkind=1)
+
+kind 5 is `ILV_ADDR` and cellkind 1 is `ILV_I4`: mscorlib's `__ConsoleStream` writes through
+`fixed (byte* p = bytes)`, and the address this runtime produces designates an **element**, not the
+array object. Recovering the owner by stepping back `offsetof(wobj, v)` and checking the candidate
+is in the runtime's heap did NOT find it, so the address is not `&arr->v[0]` of a heap array --
+that is the next thing to look at (`ldelema`/pin), not something to paper over with a guess.
+
+Three programs (`test-358`, `test-partial-31`, `test-xml-027`) stop at that named refusal. Corpus
+406/9/130, suite 92/92.

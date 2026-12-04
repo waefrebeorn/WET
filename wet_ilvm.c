@@ -1074,6 +1074,7 @@ static int field_slot(wet_ilvm *vm, wet_rt *rt, uint32_t frow);
 static int i_get_system_ui_lang(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out);
 static int i_dt_systime(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out);
 static int i_win32_getstdhandle(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out);
+static int i_win32_writefile(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out);
 static int i_win32_createevent(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out);
 static int i_win32_setevent(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out);
 static int i_win32_resetevent(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out);
@@ -11190,6 +11191,76 @@ static int i_win32_getstdhandle(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet
 #endif
 }
 
+/* WriteFile (measured signature, mscorlib row 82:
+ * `int WriteFile(SafeFileHandle, byte[], int, int&, IntPtr)` -- 5 params, int32 return). Console
+ * reaches real stdout through this, and GetStdHandle above already returns the REAL OS handle, so
+ * the honest answer is the real call: the bytes go to the file, and the API's own FALSE comes back
+ * when the handle is not writable. Nothing is invented. */
+static int i_win32_writefile(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)rt;
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_I4;
+    if (n < 3) { fail(vm, "WriteFile with fewer than 3 arguments"); return 0; }
+    wobj *buf = obj_of(&a[1]);
+    /* `fixed (byte* p = bytes)` hands the call a MANAGED POINTER (ILV_ADDR), not the array: the
+     * address is the cell the pin produced, and in this model that cell holds the array reference. */
+    if (!buf) {
+        wet_ilv *pin = cell_of(&a[1]);
+        if (pin && pin->kind == ILV_REF) buf = obj_of(pin);
+        else if (pin) {
+            /* The address is `&bytes[0]` -- the FIRST ELEMENT, not the array. The object is the
+             * allocation that element lives in, so step back by the offset of the flexible array
+             * and only accept the candidate if it is in this runtime's heap AND that really is its
+             * element 0. Anything else is not a pointer this runtime produced. */
+            wobj *cand = (wobj *)((char *)pin - offsetof(wobj, v));
+            for (int i = 0; i < rt->nheap; i++)
+                if (rt->heap[i] == cand) {
+                    if (cand->kind == WOBJ_ARR && &cand->v[0] == pin) buf = cand;
+                    break;
+                }
+        }
+    }
+    if (!buf || buf->kind != WOBJ_ARR) {
+        {
+            char w[240];
+            snprintf(w, sizeof w,
+                     "WriteFile: the buffer is not an array this runtime can read (arg kind=%d ek=0x%02X "
+                     "i=%lld obj=%s objkind=%d objn=%d cellkind=%d)", (int)a[1].kind,
+                     (unsigned)(buf ? buf->ek : 0), (long long)a[1].i, buf ? "yes" : "no",
+                     buf ? (int)buf->kind : -1, buf ? (int)buf->n : -1,
+                     cell_of(&a[1]) ? (int)cell_of(&a[1])->kind : -1);
+            fail(vm, w);
+        }
+        return 0;
+    }
+    int64_t nb = as_i(&a[2]);
+    if (nb < 0) nb = 0;
+    if (nb > buf->n) nb = buf->n;
+#ifdef _WIN32
+    HANDLE h = (HANDLE)(intptr_t)wait_handle_value(vm, &a[0]);
+    unsigned char *tmp = (unsigned char *)malloc((size_t)(nb > 0 ? nb : 1));
+    if (!tmp) { fail(vm, "out of memory"); return 0; }
+    for (int64_t i = 0; i < nb; i++) tmp[i] = (unsigned char)(buf->v[i].i & 0xFF);
+    DWORD wr = 0;
+    BOOL ok = WriteFile(h, tmp, (DWORD)nb, &wr, NULL);
+    free(tmp);
+    wet_ilv *cell = (n >= 4) ? cell_of(&a[3]) : NULL;
+    if (cell) {
+        cell->kind = ILV_I4;
+        cell->i = (int64_t)wr;
+        cell->d = 0;
+    }
+    out->i = ok ? 1 : 0;
+    if (!ok && getenv("WET_TRACE"))
+        fprintf(stderr, "[writefile] handle=%lld bytes=%lld failed (%lu)\n", (long long)wait_handle_value(vm, &a[0]),
+                (long long)nb, (unsigned long)GetLastError());
+    return 1;
+#else
+    fail(vm, "WriteFile: no console handles on this host");
+    return 0;
+#endif
+}
+
 /* ---- kernel event objects, modelled ------------------------------------------------------
  * `WaitHandle` keeps an OS handle and asks the OS to wait on it (referencesource: `InternalWaitOne`
  * -> `WaitOneNative` -> `WaitForSingleObjectEx`; WAIT_OBJECT_0 is 0, WAIT_TIMEOUT is 0x102). This
@@ -15611,6 +15682,8 @@ static const wet_intrin g_intrin[] = {
     {"System.GC", "KeepAlive", 1, 0, i_mon_void, 1},
     {"Microsoft.Win32.Win32Native", "GetStdHandle", 1, 0, i_win32_getstdhandle, 1},
     {"Microsoft.Win32.Win32Native", "CreateEvent", 4, 0, i_win32_createevent, 1},
+    {"Microsoft.Win32.Win32Native", "WriteFile", 5, 0, i_win32_writefile, 1},
+    {"Microsoft.Win32.UnsafeNativeMethods", "WriteFile", 5, 0, i_win32_writefile, 1},
     {"Microsoft.Win32.Win32Native", "SetEvent", 1, 0, i_win32_setevent, 1},
     {"Microsoft.Win32.Win32Native", "ResetEvent", 1, 0, i_win32_resetevent, 1},
     {"Microsoft.Win32.Win32Native", "WaitForSingleObject", 2, 0, i_win32_wait_single, 1},
