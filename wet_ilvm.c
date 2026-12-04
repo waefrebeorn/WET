@@ -16503,8 +16503,21 @@ static int i_task_getawaiter(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_il
     (void)vm; (void)rt; (void)n;
     /* The task IS its own awaiter here: there is no separate struct to carry, and every question
      * the compiler asks an awaiter (IsCompleted, GetResult) is a question about the task, which
-     * `tast_of` still recognises through the state machine's local. */
-    *out = a[0];
+     * `tast_of` still recognises through the state machine's local.
+     *
+     * The RESULT must be the task, not the receiver. `call` on a struct method passes the awaiter
+     * field by ADDRESS, so answering `*out = a[0]` handed the compiler an address into the state
+     * machine: it stored that address into `<>u__1`, and the later `ldflda <>u__1; call
+     * get_IsCompleted` dereferenced a stale ADDRESS and asked the task question of a 9-slot object
+     * that was never a task (the five `IsCompleted: recv kind=5 ... celln=9` refusals). */
+    {
+        wobj *t = tast_of(&a[0]);
+        if (!t) {
+            wet_ilv *c = cell_of(&a[0]);
+            if (c) t = tast_of(c);
+        }
+        *out = t ? ref_of(t) : a[0];
+    }
     return 1;
 }
 
@@ -16523,7 +16536,20 @@ static int i_task_iscompleted(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_i
                  a[0].kind, (unsigned long long)a[0].i, c9 ? 1 : 0,
                  q2 ? q2->kind : -1, q2 ? (unsigned)q2->ek : 0u, q2 ? (int)q2->n : -1,
                  (unsigned)vm->mrow, (int)vm->mimg);
-        fail(vm, m9);
+        if (getenv("WET_TASK")) {
+                    wobj *o9 = c9 ? obj_of(c9) : NULL;
+                    fprintf(stderr, "[task] recv k=%d i=0x%llX o=%p", (int)a[0].kind,
+                            (unsigned long long)a[0].i, (void *)o9);
+                    if (o9) {
+                        fprintf(stderr, " ok=%d n=%d tr=%u ek=0x%02X", (int)o9->kind, (int)o9->n,
+                                (unsigned)o9->type_row, (unsigned)o9->ek);
+                        for (int ci9 = 0; ci9 < (int)o9->n && ci9 < 12; ci9++)
+                            fprintf(stderr, " c%d={k%d i=0x%llX}", ci9, (int)o9->v[ci9].kind,
+                                    (unsigned long long)o9->v[ci9].i);
+                    }
+                    fprintf(stderr, "\n");
+                }
+                fail(vm, m9);
         return 0;
     }
     memset(out, 0, sizeof *out);
