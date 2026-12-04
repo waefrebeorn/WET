@@ -5001,3 +5001,42 @@ Corpus: 399 same, 9 differ, 137 refused (was 398/7/140). Two programs moved REFU
 (`gtest-039`, `gtest-261`) and one REFUSED->same (`gtest-065`); no program moved backwards. A
 REFUSED->DIFFER move counts as progress here by the standing policy -- a value the CLR and this
 runtime both compute, disagreeing on a number, is nearer the goal than a refusal.
+
+## A `constrained.` token's image is the CALLER's, and getting it wrong was invisible in the counts
+
+`constrained. H callvirt object::GetHashCode` on a program's own struct searched the CALLEE's image
+for the caller's row: `cximg0` fell back to `c.img` (mscorlib) whenever the constrained token was a
+plain 0x02 TypeDef, so row 3 meant `EmptyArray`1` instead of the program's `H`. The lookup missed,
+dispatch walked to `Object::GetHashCode`, and the struct's OWN override -- the whole reason the
+prefix exists -- was never called. The value that came out was a number, not a refusal:
+`h.GetHashCode()` and `typeof(int).GetHashCode()` disagreed where the CLR makes them identical,
+because a `RuntimeTypeHandle` is one reference field and its hash is the referent's.
+
+Rule applied: a 0x02 token is a TypeDef of the image whose IL is RUNNING -- one image's rows are
+never spelled in another image's IL -- so `crow_img_early = vm->cur` for that form.
+
+Measured effect on the corpus: **none** (399 same / 9 differ / 137 refused, every program unchanged).
+That is the point worth recording: a wrong-image dispatch produced plausible numbers on every test
+that exercises it, and only a probe (`struct H { public object m; override GetHashCode() => m.GetHashCode(); }`
+compared with `typeof(int).GetHashCode()`) made it visible.
+
+## Member handles answer the object protocol by IDENTITY
+
+`o.GetHashCode()` on a method/field/parameter handle popped into the object-wide intrinsic, which
+asks "does the receiver's type declare its own GetHashCode" and then dispatches on `type_row` -- but
+for a handle that row is a **MethodDef or FieldDef row**, and those numbers mean different types in
+different tables (mscorlib row 14288 is a constructor, not a type). `RuntimeMethodHandle.GetHashCode`
+forwards to exactly this call, so every dictionary keyed by a method handle landed here. Handles
+(ek 0xFB/0xFC/0xFD/0xFE) now answer with the identity hash the rest of the runtime uses -- the same
+`(pointer >> 4)` scheme `RuntimeHelpers.GetHashCode` uses -- before any dispatch is attempted.
+
+## Small natives the expression-tree builder needs, in the order it needed them
+
+`IsGenericTypeDefinition`, `ContainsGenericVariables` (on the Type AND on the `RuntimeTypeHandle`
+static it delegates to), `MethodInfo.IsStatic` (MethodAttributes 0x0010), `IsGenericMethod`,
+`ContainsGenericParameters` on a method, and `ValueType.GetHashCode` for `base.GetHashCode()` inside a
+struct -- which is a DIRECT call to a native with no IL, so it had no answer at all until it was
+registered. `ldobj` on a value that is already a WOBJ_VAL (a struct passed as a reference, which is
+how `ldarg.0` inside a struct method arrives) is a copy, not a refusal.
+
+The chain now stops at `ParameterInfo.get_ParameterType` on a parameter handle -- next step.

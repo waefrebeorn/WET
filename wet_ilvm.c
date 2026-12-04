@@ -2775,6 +2775,27 @@ static int i_obj_gettype(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *o
         *out = ref_of(mk);
         return 1;
     }
+    /* A box of a PRIMITIVE: `box int32` sets the element code and the slot, and nothing wants a
+     * TypeDef row until something asks `GetType()` or `is int`. The element code IS the type, so
+     * the row is looked up by the primitive's name -- the same table `ldtoken int32` uses. */
+    if (!o->type_row && o->kind == WOBJ_BOX && o->ek >= 0x02 && o->ek <= 0x1C) {
+        static const struct { uint8_t e; const char *nm; } prim_e[] = {
+            {0x02, "Boolean"}, {0x03, "Char"}, {0x04, "SByte"}, {0x05, "Byte"},
+            {0x06, "Int16"}, {0x07, "UInt16"}, {0x08, "Int32"}, {0x09, "UInt32"},
+            {0x0A, "Int64"}, {0x0B, "UInt64"}, {0x0C, "Single"}, {0x0D, "Double"},
+            {0x0E, "String"}, {0x1C, "Object"},
+        };
+        for (size_t q = 0; q < sizeof prim_e / sizeof prim_e[0]; q++) {
+            if (prim_e[q].e != (uint8_t)o->ek) continue;
+            uint32_t prow = 0;
+            int pimg = (int)vm->cur;
+            if (type_row_of_name(vm, "System", prim_e[q].nm, &prow, &pimg, NULL, 0) && prow) {
+                o->type_row = prow;
+                o->img = (uint8_t)pimg;
+            }
+            break;
+        }
+    }
     if (!o->type_row && o->kind == WOBJ_STR) {
         uint32_t row3 = 0;
         int img3 = (int)vm->cur;
@@ -3568,6 +3589,85 @@ static int gparams_to_array(wet_ilvm *vm, wet_rt *rt, int kind, uint32_t owner_r
     }
     arr_elem_type(vm, arr, "System", "Type");
     *out = ref_of(arr);
+    return 1;
+}
+
+/* How many generic parameters a METHOD handle declares: the MethodDef's GenericParam rows with
+ * owner kind 1. A handle that names a constructor is not generic either way. */
+static int method_gparam_count(wet_ilvm *vm, wobj *m) {
+    if (!m || m->ek != 0xFD || !m->type_row) return 0;
+    int save = vm->cur, sw = ((int)m->img != save);
+    if (sw) {
+        vm->img[save].rt = vm->rt;
+        if (!img_switch(vm, (int)m->img)) return 0;
+    }
+    wet_netmeta_gparam g[1];
+    int n = wet_netmeta_generic_params(vm->buf, vm->len, 1, m->type_row, g, 1);
+    if (sw) { vm->img[(int)m->img].rt = vm->rt; img_switch(vm, save); }
+    return n > 0;
+}
+
+/* ValueType.GetHashCode: a native with no IL body. ECMA does not pin the value -- the desktop
+ * runtime hashes the first non-null field, Mono hashes the fields in order -- and this runtime
+ * hashes its own slot layout (`wet_val_hash`), which is the same function `callvirt
+ * object::GetHashCode` already answers with for a struct that has no override. `base.GetHashCode()`
+ * inside a struct is a DIRECT call to it, which is why it had no answer. */
+static int i_valuetype_hash(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    if (n < 1) { fail(vm, "ValueType.GetHashCode with no receiver"); return 0; }
+    wobj *o = obj_of(&a[0]);
+    if (!o) {
+        wet_ilv *c0 = cell_of(&a[0]);
+        if (c0) o = obj_of(c0);
+    }
+    if (!o) { fail(vm, "ValueType.GetHashCode on a value this interpreter cannot name"); return 0; }
+    wet_rt *vrt = rt_for(vm, (int)o->img);
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_I4;
+    out->i = (int32_t)wet_val_hash(vm, vrt ? vrt : rt, o, 0);
+    return 1;
+}
+
+/* MethodInfo.IsStatic: the MethodDef's own MethodAttributes./* MethodInfo.IsStatic: the MethodDef's own MethodAttributes. 0x0010 is `static` in ECMA-335
+ * II.23.1.10, and the row is the only place it is written down -- a method handle here carries the
+ * row and the image, nothing else. */
+static int i_method_isstatic(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)rt;
+    if (n < 1) { fail(vm, "get_IsStatic with no receiver"); return 0; }
+    wobj *m = obj_of(&a[0]);
+    if (!m || m->ek != 0xFD || !m->type_row) {
+        fail(vm, "get_IsStatic on something that is not a method handle");
+        return 0;
+    }
+    int save = vm->cur, sw = ((int)m->img != save);
+    if (sw) {
+        vm->img[save].rt = vm->rt;
+        if (!img_switch(vm, (int)m->img)) { fail(vm, "get_IsStatic: cannot switch image"); return 0; }
+    }
+    wet_netmeta_method md;
+    int okm = method_by_row(vm, m->type_row, &md);
+    if (sw) { vm->img[(int)m->img].rt = vm->rt; img_switch(vm, save); }
+    if (!okm) { fail(vm, "get_IsStatic: the method row is not in this image's metadata"); return 0; }
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_I4;
+    out->i = (md.flags & 0x0010u) ? 1 : 0;
+    return 1;
+}
+
+/* MethodInfo.IsGenericMethod / IsGenericMethodDefinition./* MethodInfo.IsGenericMethod / IsGenericMethodDefinition. A handle this runtime builds from
+ * `ldtoken`/`ldftn` always names the OPEN definition -- the instantiation, when there is one,
+ * lives on the call site -- so the two answers agree here, and both are "the MethodDef declares
+ * parameters". */
+static int i_method_isgenericdef(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)rt;
+    if (n < 1) { fail(vm, "IsGenericMethodDefinition with no receiver"); return 0; }
+    wobj *m = obj_of(&a[0]);
+    if (!m || m->ek != 0xFD) {
+        fail(vm, "IsGenericMethodDefinition on something that is not a method handle");
+        return 0;
+    }
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_I4;
+    out->i = method_gparam_count(vm, m);
     return 1;
 }
 
@@ -14316,6 +14416,17 @@ static const wet_intrin g_intrin[] = {
     /* The two-argument form names the declaring type explicitly; expression trees use THIS one. */
     {"System.Reflection.MethodBase", "GetMethodFromHandle", 2, 0, i_getmethodfromhandle, 1},
     {"System.Reflection.MethodInfo", "GetGenericArguments", 0, 1, i_member_getgenericargs, 1},
+    {"System.ValueType", "GetHashCode", 0, 1, i_valuetype_hash, 1},
+    {"System.Reflection.MethodInfo", "get_IsStatic", 0, 1, i_method_isstatic, 1},
+    {"System.Reflection.MethodBase", "get_IsStatic", 0, 1, i_method_isstatic, 1},
+    {"System.Reflection.MethodInfo", "get_IsGenericMethod", 0, 1, i_method_isgenericdef, 1},
+    {"System.Reflection.MethodBase", "get_IsGenericMethod", 0, 1, i_method_isgenericdef, 1},
+    {"System.Reflection.MethodInfo", "get_IsGenericMethodDefinition", 0, 1, i_method_isgenericdef, 1},
+    {"System.Reflection.MethodBase", "get_IsGenericMethodDefinition", 0, 1, i_method_isgenericdef, 1},
+    /* `ContainsGenericParameters` on a METHOD asks the same question of the same table: the
+     * MethodDef declares parameters, so the method still contains variables. */
+    {"System.Reflection.MethodInfo", "get_ContainsGenericParameters", 0, 1, i_method_isgenericdef, 1},
+    {"System.Reflection.MethodBase", "get_ContainsGenericParameters", 0, 1, i_method_isgenericdef, 1},
     {"System.Reflection.MethodBase", "GetGenericArguments", 0, 1, i_member_getgenericargs, 1},
     {"System.Type", "GetGenericParameterConstraints", 0, 1, i_gparam_constraints, 1},
     {"System.RuntimeType", "GetGenericParameterConstraints", 0, 1, i_gparam_constraints, 1},
@@ -20567,6 +20678,14 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                      * from `default(Guid).ToString()`. The TypeRef is resolved here, and the image it
                      * resolves INTO is remembered because the box must carry it. */
                     int crow_img_early = -1;
+                    /* A 0x02 token is a TypeDef of the image whose IL is RUNNING: one image's rows
+                     * are never spelled in another image's IL. Leaving the image unset made the
+                     * dispatch below search the CALLEE's image for the caller's row --
+                     * `constrained. H callvirt object::GetHashCode` on a program's own struct looked
+                     * up mscorlib row 3 (`EmptyArray`1`), missed, and fell through to
+                     * Object::GetHashCode, so the struct's own override was never called and the
+                     * hash was the wrong number (not a refusal). */
+                    if ((ctype >> 24) == 0x02) crow_img_early = (int)vm->cur;
                     if (!crow && (ctype >> 24) == 0x01) {
                         uint32_t r2 = 0;
                         int i2 = -1;
@@ -20678,9 +20797,10 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                                 ok = 0;
                                 break;
                             }
-                            if (wet_tr() && !strcmp(c.name, "Equals"))
-                                fprintf(stderr, "[constr] vtok=0x%08X cellkind=%d npr=%d sp=%d\n",
-                                        vtok, (int)cell->kind, npr, (int)f.sp);
+                            if (wet_tr())
+                                fprintf(stderr, "[constr] %s vtok=0x%08X tbl=0x%02X vimg=%d cur=%d "
+                                        "cellkind=%d npr=%d\n", c.name, vtok, (unsigned)tb[0],
+                                        (int)vimg, (int)vm->cur, (int)cell->kind, npr);
                             if ((vtok >> 24) == 0xFFu) {
                                 uint8_t pe = (uint8_t)(vtok & 0xFF);
                                 if (pe == 0x0E || pe == 0x1C || pe == 0x18 || pe == 0x19) {
@@ -20853,6 +20973,35 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                      * value type's own chain: a hit that lands back in THIS image is T's own
                      * override and can be called directly. A hit in another image is the
                      * inherited method, which needs the box. */
+                    /* The prefix's own token can be a TypeSpec this runtime cannot resolve to a row
+                     * (a generic instantiation). The RECEIVER still says what it is: a struct
+                     * travels as a reference to a WOBJ_VAL that carries its own row and image, and
+                     * ECMA-335 III.2.1 asks exactly the type of the value on the stack. Without
+                     * this, `constrained. <TypeSpec> callvirt Object::GetHashCode` dispatched on row
+                     * 0 and refused a call the value type answers itself. */
+                    if (!crow && !cprim && c_xrow == 0) {
+                        int npc1 = (int)c.sig.nparams;
+                        if (f.sp >= npc1 + 1) {
+                            wet_ilv rv1 = f.st[f.sp - npc1 - 1];
+                            wet_ilv *c1 = cell_of(&rv1);
+                            wobj *ro1 = c1 ? obj_of(c1) : obj_of(&rv1);
+                            if (wet_tr())
+                                fprintf(stderr, "[constrained] prefix unresolved: rv kind=%d "
+                                        "cell=%p obj kind=%d ek=0x%02X row=%u img=%d\n",
+                                        (int)rv1.kind, (void *)c1, ro1 ? (int)ro1->kind : -1,
+                                        ro1 ? (unsigned)ro1->ek : 0,
+                                        ro1 ? (unsigned)ro1->type_row : 0,
+                                        ro1 ? (int)ro1->img : -1);
+                            if (ro1 && ro1->kind == WOBJ_VAL && ro1->type_row) {
+                                crow = ro1->type_row;
+                                crow_img_early = (int)ro1->img;
+                                if (wet_tr())
+                                    fprintf(stderr, "[constrained] unresolved prefix: the value says "
+                                            "row %u of image %d\n", (unsigned)crow,
+                                            crow_img_early);
+                            }
+                        }
+                    }
                     uint32_t ctarget = 0;
                     int cimg = (int)c.img;
                     /* NOTE: no `!c.intrin` guard here. `object::ToString` HAS an intrinsic
@@ -20881,10 +21030,10 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                         c.img = c_ximg;
                     }
                     if (wet_tr())
-                        fprintf(stderr, "[constrained] type_tok=0x%08X row=%u cur=%d cfound=%d "
-                                "cimg=%d ctarget=%u method=%s owner=%u row(of method)=%u off=%u\n",
-                                ctype, crow, vm->cur, cfound, cimg, ctarget, c.name, c.owner, c.row,
-                                (unsigned)pc);
+                        fprintf(stderr, "[constrained] type_tok=0x%08X row=%u cur=%d early=%d "
+                                "cximg0=%d cfound=%d cimg=%d ctarget=%u method=%s off=%u\n",
+                                ctype, crow, vm->cur, crow_img_early, cximg0, cfound, cimg, ctarget,
+                                c.name, (unsigned)pc);
                     /* "A hit in another image is an inherited method" holds for a value type
                      * declared in THIS image. When the constrained type itself lives in the other
                      * image (System.Guid), the hit IS its own override and running it there is the
@@ -21333,6 +21482,19 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                     if (!mk_str_u8(vm, rt, fnm, &sv6)) { ok = 0; break; }
                     f.sp -= np + 1;
                     f.st[f.sp++] = sv6;
+                    break;
+                }
+                /* A MEMBER HANDLE's object protocol is Object's, and Object's GetHashCode is
+                 * identity. Dispatching instead read `type_row` -- a METHODDEF row -- as a TypeDef
+                 * row: row 14288 of mscorlib is a constructor, not a type, and the answer was a
+                 * hash of that type's declaration (or a refusal, when the row named nothing).
+                 * `RuntimeMethodHandle.GetHashCode` forwards to this, so every dictionary keyed by
+                 * a method handle landed here. */
+                if (o && o->kind == WOBJ_BOX &&
+                    (o->ek == 0xFB || o->ek == 0xFC || o->ek == 0xFD || o->ek == 0xFE) &&
+                    np == 0 && !strcmp(c.name, "GetHashCode")) {
+                    f.sp -= np + 1;
+                    push_i4(&f, (int32_t)(((intptr_t)o >> 4) & 0x7FFFFFFF));
                     break;
                 }
                 if (o && o->kind == WOBJ_BOX && (o->ek == 0xFB || o->ek == 0xFD) &&
@@ -22604,7 +22766,22 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                 if (op == 0x71) {                                              /* ldobj */
                     NEED(1);
                     wet_ilv *cell = cell_of(&f.st[f.sp - 1]);
-                    if (!cell) { fail(vm, "ldobj on a value that is not a managed pointer"); ok = 0; break; }
+                    if (!cell) {
+                        /* `ldobj T` pops an ADDRESS. This interpreter passes a struct as a
+                         * reference to the WOBJ_VAL that holds it (`ldarg.0` inside a struct method
+                         * is such a reference, not a cell), and a value that arrived that way IS
+                         * the value the instruction asks for -- copying it is the load. A value
+                         * that is not an object at all still refuses. */
+                        wet_ilv v0 = f.st[f.sp - 1];
+                        wobj *o0 = obj_of(&v0);
+                        if (o0 && (o0->kind == WOBJ_VAL || o0->kind == WOBJ_BOX)) {
+                            f.st[f.sp - 1] = copy_val(vm, rt, v0);
+                            break;
+                        }
+                        fail(vm, "ldobj on a value that is not a managed pointer");
+                        ok = 0;
+                        break;
+                    }
                     f.st[f.sp - 1] = *cell;
                     break;
                 }
