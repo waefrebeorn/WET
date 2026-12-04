@@ -4589,3 +4589,21 @@ by `is_a`, a TypeRef by full name, and `object` catching everything. If the para
 the refusal stays, because a catch-all would catch what the reference lets through.
 
 Measured: `test-anon-124` same (it was a 30-second timeout two sweeps ago).
+
+## A delegate only runs when `Invoke` was named
+
+`gtest-exmethod-19` returned 10, where the reference prints `jaj:` and returns 0. Narrowed with a
+probe:
+
+```
+CLR          Func<string> f = c.M;  f.Target  ->  C (the instance)
+interpreter                              ->  "M!"  (the RESULT of calling f)
+CLR          D d = s.Test_1;        d.Target  ->  "jaj"
+interpreter                              ->  "jaj:"
+```
+
+Both delegate branches in the call path fire on `o->kind == WOBJ_DELEGATE` alone, so ANY member
+called on a delegate ran the delegate: `Target`, `Method`, `GetHashCode()`, `Equals(x)`. The invoke
+now requires `c.name` to be `Invoke`; everything else reaches the method that was named. Measured
+after: instance `Target` is the very object (`ReferenceEquals` True), a static delegate's `Target`
+is null, and it stays the target after the delegate runs -- and `gtest-exmethod-19` is same.

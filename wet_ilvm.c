@@ -12726,6 +12726,22 @@ static int i_rt_hash(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) 
     return 1;
 }
 
+/* `Delegate.Target`: the receiver of the method a delegate stands for, or null for a static one.
+ * This runtime stores a delegate as (target, method row) and knows both facts, but nothing answered
+ * the property -- `f.Target` returned THE RESULT OF CALLING f` ("M!" for `Func<string> f = c.M;
+ * f.Target`), because the unknown member fell through to the delegate's invoke path. d.Target is
+ * how a program asks what a delegate is bound to, and gtest-exmethod-19 returns 10 when it is
+ * wrong. */
+static int i_deleg_target(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)vm; (void)rt; (void)n;
+    memset(out, 0, sizeof *out);
+    wobj *d = obj_of(&a[0]);
+    if (d && d->kind == WOBJ_DELEGATE && obj_of(&d->v[0])) { *out = d->v[0]; return 1; }
+    out->kind = ILV_REF;          /* static, or not a delegate at all: null */
+    out->i = 0;
+    return 1;
+}
+
 static const wet_intrin g_intrin[] = {
     {"System.Diagnostics.Debugger", "get_IsAttached", 0, 1, i_dbg_isattached, 0},
     {"System.Runtime.CompilerServices.RuntimeHelpers", "GetHashCode", 1, 0, i_rt_hash, 1},
@@ -13019,6 +13035,8 @@ static const wet_intrin g_intrin[] = {
     {"System.String", "Equals", 3, 0, i_str_equals3, 0},
     {"System.String", "Equals", 1, 1, i_str_equals1, 0},
     {"System.String", "GetHashCode", 0, 1, i_str_get_hash, 0},
+    {"System.Delegate", "get_Target", 0, 1, i_deleg_target, 0},
+    {"System.MulticastDelegate", "get_Target", 0, 1, i_deleg_target, 0},
     {"System.String", "Substring", 1, 1, i_str_substring, 0},
     {"System.String", "Substring", 2, 1, i_str_substring, 0},
     {"System.String", "Replace", 2, 1, i_str_replace, 0},
@@ -19857,7 +19875,13 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                 }
                 /* Invoke on a delegate: the callee is the method the delegate carries, and the
                  * `this` it expects is the delegate's target -- nothing for a static method. */
-                if (o->kind == WOBJ_DELEGATE && o->ek == 1 && o->n >= 2) {
+                /* EVERY delegate branch below is the INVOKE. Any other member called on a delegate
+                 * -- `d.Target`, `d.Method`, `d.GetHashCode()`, `d.Equals(x)` -- must reach the
+                 * method that was named, not run the delegate: measured, `Func<string> f = c.M;
+                 * f.Target` answered "M!" (the RESULT of f()) and `string s = "jaj"; D d =
+                 * s.Test_1; (string)d.Target != "jaj"` made gtest-exmethod-19 return 10. */
+                int deleg_invoke = !c.name || !strcmp(c.name, "Invoke");
+                if (o->kind == WOBJ_DELEGATE && o->ek == 1 && o->n >= 2 && deleg_invoke) {
                     /* a delegate over an intrinsic: no IL, no `this`, just the table entry */
                     wet_ilv iargv[17];
                     for (int i = 0; i < np; i++) iargv[i] = f.st[f.sp - np + i];
@@ -19907,7 +19931,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                     if (strcmp(c.sig.ret, "void")) f.st[f.sp++] = lrv;
                     break;
                 }
-                if (o->kind == WOBJ_DELEGATE) {
+                if (o->kind == WOBJ_DELEGATE && deleg_invoke) {
                     wet_ilv dargv[17];
                     int dn = 0;
                     /* A delegate over a VIRTUAL method calls the override for its target, not the
