@@ -4575,6 +4575,9 @@ static int i_param_ptype(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *o
     uint32_t mrow = 0;
     int seq = 0;
     int okp = wet_netmeta_param_owner(vm->buf, vm->len, pp->type_row, &mrow, &seq);
+    if (getenv("WET_PDBG"))
+        fprintf(stderr, "[pdbg] prow=%u pimg=%d okp=%d mrow=%u seq=%d cur=%d\n",
+                (unsigned)pp->type_row, (int)pp->img, okp, (unsigned)mrow, seq, (int)vm->cur);
     wet_netmeta_method md;
     const uint8_t *blob = NULL;
     size_t blen = 0;
@@ -6103,6 +6106,11 @@ static int i_method_getparameters(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, w
     int save = vm->cur, sw = ((int)m->img != save);
     if (sw && !img_switch(vm, (int)m->img)) { fail(vm, "GetParameters: cannot switch image"); return 0; }
     int okm = wet_netmeta_method_at(vm->buf, vm->len, m->type_row, &md);
+    if (getenv("WET_PDBG"))
+        fprintf(stderr, "[gpdbg] mrow=%u mimg=%d okm=%d name='%s' params=%u..%u sig=%u\n",
+                (unsigned)m->type_row, (int)m->img, okm, okm ? md.name : "-",
+                okm ? (unsigned)md.param_first : 0u, okm ? (unsigned)md.param_last : 0u,
+                okm ? (unsigned)md.sig_idx : 0u);
     if (!okm) { if (sw) img_switch(vm, save); fail(vm, "GetParameters: method row missing"); return 0; }
     uint32_t first = md.param_first, last = md.param_last;
     int cnt = 0;
