@@ -6513,10 +6513,30 @@ reading byte zero gave 0x06 -- "ELEMENT_TYPE_I2" -- for every field in the table
 Measured after this slice: suite 92/92; corpus **428 same / 6 differ / 111 refused**,
 `test-async-20` and `test-async-21` (the C# binder's call sites) SAME.
 
-Next wall, named by the runtime: `get_ParameterType: the parameter type
-'class#64<class type#1374>' is not a type any loaded image declares` -- an INLINE GENERICINST in a
-method signature is not a token, so the name round-trip cannot resolve it. 7 programs sit there
-(dtest-005/008/011/035/046/050, dtest-collectioninit-01). A decoder that builds the Type from the
-signature bytes answers `test-async-21` but breaks `dtest-007` (binder signature matching), so it is
-not shipped until the argument/image encoding is proven, not guessed.
+### A parameter type written in the signature is not a token
+
+`get_ParameterType` named the signature's type and resolved that NAME back to a definition, which
+cannot work for `Func`2<int,string>`: an inline GENERICINST is not a token anywhere, so the spelling
+was `class#2<int32,string>` and the lookup refused. The grammar is
+`ELEMENT_TYPE_GENERICINST (CLASS|VALUETYPE) TypeDefOrRefEncoded GenArgCount Type*` -- the CLASS is a
+TypeDefOrRef (not a spec), and each argument is a full Type. `type_obj_of_sig` builds the Type from
+those bytes: definitions and TypeRefs through `type_row_of_typeref`, primitives through their
+TypeDef (`int x` must answer typeof(int), a real RuntimeType of System.Int32), and instantiations
+through `mk_type_token_inst`.
+
+Every argument slot in that encoding is a TOKEN, not a bare row -- `Type.GetGenericArguments` reads
+slot 2i as `<table><row>` and refused "an argument this runtime cannot name" until the decoder
+stored `0x02000000 | row`. Verified against the desktop with a reflection probe: `Func<int,string>`,
+`List<int>`, `Dictionary<string,int>`, `int`, `string` all answer name, IsGenericType, argument
+count and argument names identically. The name path still runs FIRST -- this only fills in answers
+where the old code refused.
+
+Measured after: suite 92/92; corpus **428 same / 6 differ / 111 refused** (unchanged counts, two
+tree tests moved to a deeper wall: gtest-etree-16/18 now reach ArgumentException).
+
+Next wall: the `dynamic` cluster (dtest-005/008/046/collectioninit-01) now throws a real
+NullReferenceException from the call site's `Target`, which is the `box`-of-null problem recorded
+above. Measured, not shipped: the null-box rule alone turns dtest-007 SAME and costs gtest-220,
+gtest-244 and test-async-20 (428 -> 425) -- those three have a value the desktop has as a zero and
+this runtime holds as a null REF, so boxing was papering over the upstream hole.
 

@@ -4349,6 +4349,147 @@ static int attrs_build(wet_ilvm *vm, wet_rt *rt, uint32_t ptag, uint32_t prow, i
  * first Param row of the block) and the Sequence number picks the entry. The name is then resolved
  * the way every other signature name is (`sig_type_name` for tokens, `sig_name_norm` for the IL
  * primitive spellings), and the answer is a Type handle. */
+/* The TypeDef a PRIMITIVE element names. A signature says `int32`, the metadata says
+ * `System.Int32`, and a parameter type is a Type object either way (II.23.2.12). */
+static uint32_t prim_typedef_row(wet_ilvm *vm, const char *full, int *img) {
+    uint32_t row = 0;
+    int im = img ? *img : (int)vm->cur;
+    if (!full || !full[0]) return 0;
+    if (!type_row_by_fullname(vm, full, &row, &im)) return 0;
+    if (img) *img = im;
+    return row;
+}
+
+static wobj *type_obj_of_sig(wet_ilvm *vm, wet_rt *rt, const uint8_t *b, size_t n, size_t *o,
+                             int img, int depth);
+
+/* One argument of a GENERICINST, as (row, image): the pair `mk_type_token_inst` stores. */
+static int sig_arg_def(wet_ilvm *vm, wet_rt *rt, const uint8_t *b, size_t n, size_t *o, int img,
+                       int depth, uint32_t *row, int8_t *aimg) {
+    wobj *tt = type_obj_of_sig(vm, rt, b, n, o, img, depth + 1);
+    if (!tt) return 0;
+    /* an instantiation inside an instantiation (`List<List<int>>`) has no slot in the two-slot
+     * argument encoding this runtime uses; saying the open type would be a wrong answer */
+    if (tt->pri) return 0;
+    /* a TOKEN, not a bare row: `Type.GetGenericArguments` reads slot 2i as `<table><row>` and
+     * refuses an argument it cannot turn into a Type, which is how this was caught */
+    *row = 0x02000000u | tt->type_row;
+    *aimg = (int8_t)tt->img;
+    return 1;
+}
+
+static wobj *type_obj_of_sig(wet_ilvm *vm, wet_rt *rt, const uint8_t *b, size_t n, size_t *o,
+                             int img, int depth) {
+    if (!b || *o >= n || depth > 4) return NULL;
+    uint8_t e = b[(*o)++];
+    uint32_t cu = 0;
+    if (e == 0x11 || e == 0x12) {                        /* valuetype / class */
+        if (!rd_cu(b, n, o, &cu)) return NULL;
+        uint32_t kind = cu & 3, row = cu >> 2;
+        if (kind == 0) return row ? mk_type_token(vm, rt, row, (uint8_t)img) : NULL;
+        if (kind == 1) {
+            uint32_t r2 = 0;
+            int i2 = img;
+            char why[96];
+            why[0] = 0;
+            if (!type_row_of_typeref(vm, row, &r2, &i2, why, sizeof why) || !r2) return NULL;
+            return mk_type_token(vm, rt, r2, (uint8_t)i2);
+        }
+        return NULL;                                     /* spec-in-sig: not in this grammar */
+    }
+    if (e == 0x15) {                                     /* GENERICINST */
+        uint8_t form = 0;
+        uint32_t krow = 0, argc = 0;
+        int kimg = img;
+        if (*o >= n) return NULL;
+        form = b[(*o)++];
+        if (form != 0x11 && form != 0x12) return NULL;
+        if (!rd_cu(b, n, o, &cu)) return NULL;
+        krow = cu >> 2;
+        if ((cu & 3) == 1) {
+            uint32_t r2 = 0;
+            int i2 = img;
+            char why[96];
+            why[0] = 0;
+            if (!type_row_of_typeref(vm, krow, &r2, &i2, why, sizeof why) || !r2) return NULL;
+            krow = r2;
+            kimg = i2;
+        } else if ((cu & 3) != 0) {
+            return NULL;
+        }
+        if (!rd_cu(b, n, o, &argc) || argc == 0 || argc > 4) return NULL;
+        uint32_t ar[4];
+        int8_t ai[4];
+        for (uint32_t i = 0; i < argc; i++)
+            if (!sig_arg_def(vm, rt, b, n, o, img, depth, &ar[i], &ai[i])) return NULL;
+        return mk_type_token_inst(vm, rt, krow, kimg, ar, ai, (int)argc);
+    }
+    {
+        /* A primitive. The Type the desktop hands back for `int x` is typeof(int), a RuntimeType of
+         * System.Int32, not a magic value: a parameter type has to be a real type. */
+        const char *full = NULL;
+        switch (e) {
+        case 0x02: full = "System.Boolean"; break;
+        case 0x03: full = "System.Char"; break;
+        case 0x04: full = "System.SByte"; break;
+        case 0x05: full = "System.Byte"; break;
+        case 0x06: full = "System.Int16"; break;
+        case 0x07: full = "System.UInt16"; break;
+        case 0x08: full = "System.Int32"; break;
+        case 0x09: full = "System.UInt32"; break;
+        case 0x0A: full = "System.Int64"; break;
+        case 0x0B: full = "System.UInt64"; break;
+        case 0x0C: full = "System.Single"; break;
+        case 0x0D: full = "System.Double"; break;
+        case 0x0E: full = "System.String"; break;
+        case 0x18: full = "System.IntPtr"; break;
+        case 0x19: full = "System.UIntPtr"; break;
+        case 0x1C: full = "System.Object"; break;
+        default: return NULL;
+        }
+        uint32_t row = prim_typedef_row(vm, full, &img);
+        if (!row) return NULL;
+        return mk_type_token(vm, rt, row, (uint8_t)img);
+    }
+}
+
+/* Consume one Type from a signature without interpreting it. */
+static int sig_skip_type(const uint8_t *b, size_t n, size_t *o) {
+    if (*o >= n) return 0;
+    uint8_t e = b[(*o)++];
+    uint32_t cu = 0;
+    switch (e) {
+    case 0x01: case 0x02: case 0x03: case 0x04: case 0x05: case 0x06: case 0x07: case 0x08:
+    case 0x09: case 0x0A: case 0x0B: case 0x0C: case 0x0D: case 0x0E: case 0x16: case 0x18:
+    case 0x19: case 0x1C:
+        return 1;
+    case 0x0F: case 0x10: case 0x1D:                     /* PTR BYREF SZARRAY */
+        return sig_skip_type(b, n, o);
+    case 0x11: case 0x12: case 0x13: case 0x1E:
+        return rd_cu(b, n, o, &cu);
+    case 0x14: {
+        uint32_t rank = 0, k = 0;
+        if (!sig_skip_type(b, n, o) || !rd_cu(b, n, o, &rank) || rank > 32) return 0;
+        for (k = 0; k < rank; k++) if (!rd_cu(b, n, o, &cu)) return 0;
+        if (!rd_cu(b, n, o, &cu) || cu > 32) return 0;
+        for (k = 0; k < cu; k++) if (!rd_cu(b, n, o, &cu)) return 0;
+        return 1;
+    }
+    case 0x15: {
+        uint8_t form = 0;
+        uint32_t argc = 0, k = 0;
+        if (*o >= n) return 0;
+        form = b[(*o)++];
+        if (form != 0x11 && form != 0x12) return 0;
+        if (!rd_cu(b, n, o, &cu) || !rd_cu(b, n, o, &argc) || argc > 16) return 0;
+        for (k = 0; k < argc; k++) if (!sig_skip_type(b, n, o)) return 0;
+        return 1;
+    }
+    default:
+        return 0;
+    }
+}
+
 static int i_param_ptype(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     if (n < 1) { fail(vm, "get_ParameterType with no receiver"); return 0; }
     wobj *pp = obj_of(&a[0]);
@@ -4392,6 +4533,33 @@ static int i_param_ptype(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *o
             if (!th) { fail(vm, "out of memory"); return 0; }
             *out = ref_of(th);
             return 1;
+        }
+    }
+    /* The name path is exhausted. A parameter type written IN the signature -- `Func`2<int,string>`
+     * -- is not a token anywhere, so `sig_type_name` could only spell it `class#2<int32,string>`;
+     * the Type those bytes name can be built directly. Reached only where the old code refused. */
+    if (oks && blob && blen) {
+        size_t so = 1;                                   /* calling convention */
+        uint32_t gcnt = 0, np = 0;
+        int okw = 1;
+        if (blob[0] & 0x10) okw = rd_cu(blob, blen, &so, &gcnt);
+        if (okw) okw = rd_cu(blob, blen, &so, &np);
+        if (okw) okw = sig_skip_type(blob, blen, &so);      /* the return type */
+        for (uint32_t i = 0; okw && i < np; i++) {
+            if ((int)i + 1 == seq) break;
+            if (!sig_skip_type(blob, blen, &so)) { okw = 0; break; }
+        }
+        if (okw && seq >= 1 && (uint32_t)seq <= np) {
+            int save2 = (int)vm->cur;
+            int sw2 = 0;
+            wobj *tt;
+            if ((int)pp->img != save2) {
+                vm->img[save2].rt = vm->rt;
+                if (img_switch(vm, (int)pp->img)) sw2 = 1;
+            }
+            tt = type_obj_of_sig(vm, rt, blob, blen, &so, (int)pp->img, 0);
+            if (sw2) { vm->img[(int)pp->img].rt = vm->rt; img_switch(vm, save2); }
+            if (tt) { *out = ref_of(tt); return 1; }
         }
     }
     if (!oks || !nm[0]) {
