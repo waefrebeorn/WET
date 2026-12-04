@@ -6903,3 +6903,33 @@ Also measured on the same run: `[throw] row=14466 il=22 exc=System.ArgumentNullE
 `Hashtable.get_Item(null)` inside `PermissionTokenFactory::GetToken`) — that one is a **correct**
 framework throw, and it is caught; it was not the escaping exception even though `exc_row` reported
 14466 at first. The escaping throw is the *second* one, at row 7736.
+
+### The `decimal?` refusal is nullable modelling, measured
+
+`gtest-435`/`gtest-644` refuse in `Decimal.FCallCompare`. The instrumented compare prints, after
+dereferencing both `ILV_ADDR` arguments:
+
+```
+[deccmp-deref] v0.kind=4 v0.i=0 d0=-1 d0n=-1 | v1.kind=4 d1=5 d1n=4
+```
+
+- `v1` is a real decimal: `WOBJ_VAL` with 4 slots. Correct.
+- `v0` is a **null reference** (`kind=4 ILV_REF`, `i=0`).
+
+The source explains it -- the program is a nullable value-type test, not an arithmetic one:
+
+```csharp
+DateTime? dt = null;
+decimal? D1 = null;
+```
+
+So a `Nullable<decimal>` with `HasValue == false` is handing a **null reference** where the
+comparison needs `default(decimal)`. `wetdec_read` refuses, and refusing is right: comparing a
+decimal against null as if it were zero would be a wrong value.
+
+Rule: for a value-type argument the NULL REFERENCE case means `default(T)` of the declared type, not
+"no object". Fix the representation at the nullable unwrap, not in `Decimal`.
+
+Also measured on the same path: `FCallCompare(ref decimal, ref decimal)` really is by-ref -- both
+arguments arrive as `kind=5 ILV_ADDR` -- so the dereference added before `wetdec_read` is required
+regardless of the nullable fix.
