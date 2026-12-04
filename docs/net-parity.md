@@ -5601,3 +5601,19 @@ string. So the binding has to be applied where the reader knows the receiver -- 
 by resolving the field's signature `!n`/`!!n` against the object's instantiation and answering the
 zero of THAT type for an unwritten slot. That is the next change, and it is the same shape as the
 `mtype[]` note in this file: `!T` belongs to the type the member is DECLARED in.
+
+#### The generic-field zero, tried: it fixes `gtest-220` and costs `dtest-007`
+
+Resolving the field's `!n` against the receiver's instantiation (`objgen_of`, already recorded on
+each object as `gin`) and answering the zero of the BOUND type for an unwritten slot does what it
+should: `gtest-220` prints `System.Boolean` / `System.Char` instead of throwing on a null.
+
+Measured cost: corpus 406 same / 8 differ / 131 refused -- `dtest-007` moved DIFFER -> REFUSED. So the
+binding is not simply "the receiver's own arguments": `A<T1>.B<T2> : A<T2>` maps the field's `!0`
+through a BASE chain, and `objgen_of` returns the object's own arguments in declaration order, which
+is the right list for its own type, not for an inherited field's declaring type. Reading it directly
+answered the wrong zero for at least one program's Console path.
+
+The change is therefore held back with the rest, and the next attempt must map the index through the
+declaring type (`rt->fdecl[frow]` -> the instantiation's position for THAT type), not use argument
+`vi` as-is. That mapping is the same one `mtype[]` uses for `!T` inside a method.
