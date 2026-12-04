@@ -829,6 +829,33 @@ int wet_netmeta_param_owner(const uint8_t *buf, size_t len, uint32_t param_row, 
     const deftables *d = &img->d;
     if (!d->nrows[T_METHODDEF] || !d->rowsize[T_METHODDEF]) return 0;
     if (param_row > d->nrows[T_PARAM]) return 0;
+    /* ECMA-335 II.22.33: a Param row is `Flags(2) Sequence(2) Name(String) Owner(MethodDef)`.
+     * `Owner` IS the answer -- asking the MethodDef table instead ("the row with the largest
+     * ParamList <= param_row") picks arbitrarily among the several methods that share a ParamList
+     * when the earlier one declares no parameters. Param 18901 of `EventSource::GetName`
+     * (MethodDef 13437) was attributed to MethodDef 1625 that way, and every parameter type read
+     * from that handle came out of a different method's signature. */
+    {
+        size_t o = d->off[T_PARAM] + (size_t)(param_row - 1) * d->rowsize[T_PARAM];
+        uint32_t sq = 0;
+        if (rd_u16(img->tbl, img->tblsz, o + 2, &sq) && seq) *seq = (int)sq;
+        size_t strwid = d->wide_str ? 4u : 2u;
+        int mwide = (d->nrows[T_METHODDEF] >= 65536u) ? 1 : 0;
+        int ok2 = 1;
+        uint32_t own = rd_idx(img->tbl, img->tblsz, o + 4 + strwid, mwide, &ok2);
+        if (getenv("WET_POWN")) {
+            fprintf(stderr, "[pown] row=%u o=%zu strwid=%zu mwide=%d ok=%d own=%u nm=%u rs=%zu bytes:",
+                    param_row, o, strwid, mwide, ok2, own, (unsigned)d->nrows[T_METHODDEF],
+                    (size_t)d->rowsize[T_PARAM]);
+            for (size_t bi = 0; bi < 14 && o + bi < img->tblsz; bi++)
+                fprintf(stderr, " %02x", img->tbl[o + bi]);
+            fprintf(stderr, "\n");
+        }
+        if (ok2 && own && own <= d->nrows[T_METHODDEF]) {
+            if (method_row) *method_row = own;
+            return 1;
+        }
+    }
     size_t rs = d->rowsize[T_METHODDEF];
     int widx = codedsz(d, &CODED_TYPEREF_OR_DEF);   /* unused; index sizes are constant here */
     (void)widx;
