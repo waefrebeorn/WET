@@ -70,6 +70,7 @@ typedef struct {
 
 /* A static message buffer: one interpreter per process here, and the string is read
  * immediately by the caller. This is what lets a refusal name its own opcode. */
+
 static char g_msg[128];
 
 /* The first refusal wins, and it is COPIED. Storing the caller's pointer looked harmless and
@@ -2829,6 +2830,7 @@ static int32_t rtype_slots(wet_ilvm *vm) {
     return nsl;
 }
 
+extern char __ImageBase[];
 static wobj *mk_type_token(wet_ilvm *vm, wet_rt *rt, uint32_t row, int img) {
     /* ek 0xFF marks a type token; the slots are the ones every RuntimeType member touches. */
     wobj *tt = obj_new(vm, rt, WOBJ_BOX, row, (uint16_t)rtype_slots(vm), 0xFF);
@@ -6471,6 +6473,28 @@ static int i_type_op_eq(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *ou
             fprintf(stderr, "[typeeq] x row=%u img=%d  y row=%u img=%d\n",
                     x->type_row, (int)x->img, y->type_row, (int)y->img);
     }
+    out->kind = ILV_I4;
+    out->i = eq;
+    out->d = 0;
+    return 1;
+}
+
+/* `Type.Equals(object)`: the CLR's answer for two handles to the SAME type is true, and this runtime
+ * answered FALSE -- measured: `typeof(object).Equals(typeof(object))` was False while
+ * `typeof(object) == typeof(object)` was True, because `==` is this runtime's row/image test and
+ * Equals was mscorlib IL comparing something a handle here does not carry. The binder's
+ * `existingType.IsEquivalentTo(newType)` sits on that answer, and a false "not the same type" makes
+ * Microsoft.CSharp throw ResetBindException and start again with an EMPTY symbol table -- which is
+ * why every `dynamic` member access reported "Predefined type 'System.Object' is not defined or
+ * imported". */
+static int i_type_equals(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)rt;
+    if (n < 2) { fail(vm, "Type.Equals with fewer than two arguments"); return 0; }
+    wobj *x = obj_of(&a[0]), *y = obj_of(&a[1]);
+    int eq = 0;
+    if (x && y && x->ek == 0xFF && y->ek == 0xFF)
+        eq = (x->type_row == y->type_row && x->img == y->img);
+    /* `obj is RuntimeType` is false for a non-handle, which the CLR answers false -- not a failure. */
     out->kind = ILV_I4;
     out->i = eq;
     out->d = 0;
@@ -16531,6 +16555,8 @@ static const wet_intrin g_intrin[] = {
     {"System.Reflection.MethodInfo", "get_Name", 0, 0, i_type_name, 1},
     {"System.Reflection.MethodBase", "get_Name", 0, 0, i_type_name, 1},
     {"System.Type", "op_Equality", 2, 0, i_type_op_eq, 0},
+    {"System.Type", "Equals", 1, 1, i_type_equals, 0},
+    {"System.RuntimeType", "Equals", 1, 1, i_type_equals, 0},
     {"System.Type", "op_Inequality", 2, 0, i_type_op_ne, 0},
     {"System.Type", "IsAssignableFrom", 1, 1, i_type_isassignable, 1},
     {"System.String", "InternalUseRandomizedHashing", 0, 0, i_string_randhash, 1},
@@ -25772,6 +25798,21 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                                     break;
                                 }
                             }
+                        } else if (tbl == 0x01) {
+                            /* A TypeRef target (`is Type`, `castclass RuntimeAssembly`) is spelled in
+                             * THIS image's TypeRef table, and `type_name_of_token` reads TypeDef and
+                             * TypeSpec shapes -- so the name came back empty, the "a type token IS a
+                             * Type" rule below never ran, and `o is Type` answered FALSE for a real
+                             * type handle (measured while chasing the C# binder, whose
+                             * `if (!(obj is RuntimeType)) return false;` then made every type
+                             * compare fail). Read the TypeRef's own namespace and name. */
+                            char ns5[WET_NET_NAME_MAX], nm5[WET_NET_NAME_MAX];
+                            fq2[0] = 0;
+                            if (wet_netmeta_typeref_name(vm->buf, vm->len, r, ns5, sizeof ns5,
+                                                         nm5, sizeof nm5))
+                                snprintf(fq2, sizeof fq2, "%s%s%s", ns5, ns5[0] ? "." : "", nm5);
+                            if (!fq2[0] && !type_name_of_token(vm, in.token, fq2, sizeof fq2))
+                                fq2[0] = 0;
                         } else if (!type_name_of_token(vm, in.token, fq2, sizeof fq2)) fq2[0] = 0;
                         vf = -1;
                         if (fq2[0]) {
@@ -25790,13 +25831,6 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                          * exactly what `if (source is Iterator<TSource> iterator)` in
                          * Enumerable.Where needs when the source is a List. `castclass` keeps
                          * throwing, because a wrong castclass is a real program error. */
-                        if (!bfit && fq2[0] && op == 0x75) {
-                            wet_ilv nv;
-                            memset(&nv, 0, sizeof nv);
-                            nv.kind = ILV_REF;
-                            f.st[f.sp - 1] = nv;
-                            break;
-                        }
                         if (!bfit && bo->kind == WOBJ_BOX &&
                             (bo->ek == 0xFDu || bo->ek == 0xFCu || bo->ek == 0xFFu) && fq2[0]) {
                             /* A member object IS the interface the framework gives it: a method
@@ -25835,6 +25869,13 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                                                     : (bo->ek == 0xFCu) ? pi_names : ty_names;
                             for (int q2 = 0; set[q2]; q2++)
                                 if (!strcmp(fq2, set[q2])) { bfit = 1; break; }
+                        }
+                        if (!bfit && fq2[0] && op == 0x75) {
+                            wet_ilv nv;
+                            memset(&nv, 0, sizeof nv);
+                            nv.kind = ILV_REF;
+                            f.st[f.sp - 1] = nv;
+                            break;
                         }
                         if (!bfit) {
                             /* A definite NO from the variance rule is an InvalidCastException,
@@ -27152,7 +27193,15 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                                     ok = 0;
                                     break;
                                 }
-                                wobj *ttg = mk_type_token_inst(vm, rt, g_grec[gi2].klass,
+                                /* `klass` is the ENCODED token (0x02xxxxxx), not a row: handing
+                                 * it to mk_type_token_inst whole made a Type object whose type_row
+                                 * was the token, so `typeof(object) == typeof(object)` was FALSE
+                                 * for handles that came through this path -- measured with a
+                                 * [typeeq] trace: x row=0x02000061 img=1 vs y row=180 img=1. That
+                                 * false equality is what Microsoft.CSharp's ResetBindException
+                                 * reacts to, and every `dynamic` access died as "Predefined type
+                                 * 'System.Object' is not defined or imported". */
+                                wobj *ttg = mk_type_token_inst(vm, rt, g_grec[gi2].klass & 0x00FFFFFFu,
                                                                g_grec[gi2].kimg, g_grec[gi2].a,
                                                                g_grec[gi2].aimg, g_grec[gi2].n);
                                 if (!ttg) { fail(vm, "out of memory"); ok = 0; break; }

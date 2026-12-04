@@ -6293,3 +6293,50 @@ no body" -- a cache internal, not a type question, and the next thing to answer.
             still stands between it and a working symbol table)
     suite   92/92
 
+### `o is Type` was false, and that is what killed the C# binder
+
+After the nil-`Extends` and RuntimeType-slot fixes the binder still said "Predefined type 'System.Object'
+is not defined or imported", with no refusal anywhere. A probe over `typeof(object)` found the shape of it:
+
+    CLR:  notnull=True  is=True   is2=True   castok=System.Object
+    WET:  notnull=True  is=False  is2=False  castok=System.Object
+
+`(Type)o` succeeded and `o is Type` did not -- the cast and the `is` disagreeing is the tell.
+
+Three defects, in the order they were measured:
+
+1. **`Type.Equals` answered false for the same type.** `typeof(object).Equals(typeof(object))` was
+   False while `==` was True: `==` is this runtime's (row, image) test, and `Equals` was mscorlib IL
+   comparing something a handle here does not carry. `RuntimeType.IsEquivalentTo` sits on it, and the
+   binder's `if (!existingType.IsEquivalentTo(newType)) throw new ResetBindException();` reacts to a
+   false "different type" by clearing its symbol table and starting again. `Type.Equals` is now the
+   same row/image answer as `==` (non-handle arguments answer false, as `obj is RuntimeType` does).
+
+2. **A type-literal in a TypeSpec kept its whole TOKEN as the row.** `ldtoken !T` where the binding is a
+   cornered instantiation passed `g_grec[gi].klass` (an encoded token like `0x02000061`) straight into
+   `mk_type_token_inst`, so a handle's `type_row` was a token, and every identity test against it failed
+   ([typeeq] showed `x row=0x02000061 img=1  y row=180 img=1`). Masked.
+
+3. **`isinst` against a TypeRef had no name, and the "no" shortcut ran before the "a type token IS a
+   Type" rule.** A TypeRef target (`is Type`) is spelled in the image's TypeRef table, which
+   `type_name_of_token` does not read, so `fq2` was empty; and even with a name, the `isinst` branch
+   pushed null *before* the rule that a type/method/parameter token IS a `Type`/`MemberInfo`/
+   `ParameterInfo`. The rule now runs first, and a TypeRef's namespace and name are read from its own
+   row.
+
+    `is2`: CLR `notnull=True is=True is2=True` -- WET the same.
+    corpus 428 same / 6 differ / 111 refused -> 427 same / 6 differ / 112 refused
+      dtest-007  DIFFER -> SAME      (the binder finally runs)
+      test-async-21  SAME -> REFUSED (see below -- a newly reached, honest refusal)
+      test-async-20  SAME -> DIFFER
+
+That net `-1 same` is not a step back in truth: the binder now runs far enough to refuse one program
+that used to pass, on a case this runtime genuinely cannot answer yet --
+
+    REFUSED: castclass/isinst of an array to 'System.Collections.Generic.ICollection`1[...CType]'
+      (token 0x1B00000B): an array here records only its element kind (ek=0x04)
+
+T[] implements `IList<T>`/`ICollection<T>`/`IEnumerable<T>`, and eight programs now reach that question.
+The next change is to record an array's ELEMENT TYPE (row and image) at `newarr` and answer those
+interfaces from it, instead of refusing.
+
