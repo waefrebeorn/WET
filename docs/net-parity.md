@@ -5289,3 +5289,26 @@ runtime never loads, so it is refused BY NAME rather than quietly answering the 
 - `net_parse(buf, len, img, NULL)` segfaulted: it wrote the reason string through an optional
   pointer. The interpreter always parses with a real buffer, so the FIRST parse of an image -- which
   is what a tool does -- was the one that crashed.
+
+## Constructors are methods named `.ctor`, and the unhandled exception now says which one
+
+`Type.GetConstructor` reached `RuntimeType.get_Cache` and refused on `ldflda m_cache`: mscorlib answers
+constructors through `RuntimeTypeCache`/`MemberInfoCache`, a mscorlib-internal cache that exists to
+avoid walking metadata. This runtime walks metadata anyway, and it already answers `GetMethod` by
+name and parameter types, so `GetConstructorImpl` is that lookup with the name `.ctor`.
+
+The arity was MEASURED, not read from the documentation: `System.Type::GetConstructorImpl` takes
+**5** parameters and is declared on `Type` (not `RuntimeType`), so a 6-parameter registration matched
+nothing and mscorlib's own body ran -- which is exactly where `get_Cache` came from. A registration
+key is `(declaring type, name, nparams)`, and all three parts have to come from the trace.
+
+`ldflda`'s refusal now names everything that decides it:
+
+    ldflda outside the object's field slots: field 1615 'm_cache' (slot 2) on an object of type 2
+    '<>f__AnonymousType0`1' (kind 4) that carries 0 slot(s); cur=1 o.img=0 field_decl=System.RuntimeType
+
+which is how the receiver was identified as a TYPE object (its `type_row` names the type it
+represents, its `img` is where that row lives) being addressed as a `RuntimeType` instance.
+
+`runmain` prints the exception's message and the frames it escaped through under `WET_TRACE`; the
+type name alone cannot say which of `ArgumentException`'s raises this was.

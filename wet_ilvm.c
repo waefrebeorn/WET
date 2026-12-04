@@ -4183,6 +4183,35 @@ static int elem_same(wet_ilvm *vm, uint32_t ta, int ia, uint32_t tb, int ib) {
     return 0;
 }
 
+static int i_type_getmethodimpl(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out);
+
+/* Type.GetConstructorImpl / GetConstructor: a constructor IS a method named ".ctor", and this
+ * runtime already answers method lookups by name and parameter types. mscorlib's own GetConstructor
+ * goes on to RuntimeType.get_Cache and RuntimeTypeCache's MemberInfoCache -- a mscorlib-internal
+ * cache this interpreter has no reason to build, since the metadata answers directly.
+ *
+ *   GetConstructorImpl(BindingFlags, Binder, CallingConventions, Type[] types, ParameterModifier[])
+ *   GetConstructor(BindingFlags, Type[] types)
+ * both reduce to the method lookup with the name ".ctor". */
+static int i_type_getctorimpl(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    if (n < 1) { fail(vm, "GetConstructorImpl with no receiver"); return 0; }
+    wobj *tt = type_token(a[0], 0xFF);
+    if (!tt) {
+        /* `.ctor` can also be asked of a type HANDLE held in a box (a RuntimeType object). */
+        wobj *o2 = obj_of(&a[0]);
+        if (o2 && (o2->ek == 0xFF || o2->type_row)) tt = o2;
+    }
+    if (!tt) { fail(vm, "GetConstructorImpl on a receiver that is not a type handle"); return 0; }
+    wet_ilv synth[4];
+    memset(synth, 0, sizeof synth);
+    synth[0] = a[0];
+    if (!mk_str_u8(vm, rt, ".ctor", &synth[1])) return 0;
+    synth[2] = (n >= 2) ? a[1] : synth[2];                 /* BindingFlags */
+    if (n >= 5 && a[4].kind != ILV_VOID) synth[3] = a[4];   /* the Type[] of parameter types */
+    else if (n >= 3 && a[2].kind != ILV_VOID) synth[3] = a[2]; /* GetConstructor(flags, types) */
+    return i_type_getmethodimpl(vm, rt, synth, 4, out);
+}
+
 static int i_type_getmethodimpl(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     if (n < 2) { fail(vm, "GetMethodImpl with fewer than two arguments"); return 0; }
     wobj *tt = type_token(a[0], 0xFF);
@@ -15128,6 +15157,13 @@ static const wet_intrin g_intrin[] = {
      * System.Type (RuntimeType only overrides it), and the method/parameter getters on
      * MemberInfo/MethodBase, so every declaration has to be listed. */
     {"System.Type", "GetMethodImpl", 6, 0, i_type_getmethodimpl, 1},
+    /* MEASURED arity: `System.Type::GetConstructorImpl` takes 5 (bindingAttr, binder,
+     * callConvention, types, modifiers) -- registering 6 matched nothing and mscorlib's own body
+     * ran, which is where RuntimeType.get_Cache appeared. */
+    {"System.Type", "GetConstructorImpl", 5, 0, i_type_getctorimpl, 1},
+    {"System.Type", "GetConstructorImpl", 6, 0, i_type_getctorimpl, 1},
+    {"System.RuntimeType", "GetConstructorImpl", 5, 0, i_type_getctorimpl, 1},
+    {"System.Type", "GetConstructor", 3, 0, i_type_getctorimpl, 1},
     {"System.Type", "GetFields", 0, 1, i_type_getfields, 0},
     {"System.Type", "GetFields", 1, 1, i_type_getfields, 0},
     {"System.Type", "GetField", 1, 1, i_type_getfields, 0},
@@ -23744,7 +23780,29 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                         }
                     }
                 }
-                if (slot >= o->n) { fail(vm, "ldflda outside the object's field slots"); ok = 0; break; }
+                if (slot >= o->n) {
+                    char fn2[96], tn2[192];
+                    fn2[0] = tn2[0] = 0;
+                    uint32_t fr2 = in.token & 0x00FFFFFFu;
+                    wet_netmeta_field_name(vm->buf, vm->len, fr2, fn2, sizeof fn2);
+                    if (o->type_row) wet_netmeta_type_full_name(vm->buf, vm->len, o->type_row, tn2, sizeof tn2);
+                    char w2[480];
+                    snprintf(w2, sizeof w2, "ldflda outside the object's field slots: field %u '%s' "
+                             "(slot %d) on an object of type %u '%s' (kind %d) that carries %d slot(s)",
+                             (unsigned)fr2, fn2, slot, (unsigned)o->type_row, tn2, o->kind, o->n);
+                    {
+                        char t3[192];
+                        t3[0] = 0;
+                        if (fr2 <= rt->nfields && rt->fdecl[fr2])
+                            wet_netmeta_type_full_name(vm->buf, vm->len, rt->fdecl[fr2], t3, sizeof t3);
+                        size_t l2 = strlen(w2);
+                        snprintf(w2 + l2, sizeof w2 - l2, "; cur=%d o.img=%d field_decl=%.*s",
+                                 (int)vm->cur, (int)o->img, 180, t3);
+                    }
+                    fail(vm, w2);
+                    ok = 0;
+                    break;
+                }
                 f.st[f.sp - 1] = addr_of(&o->v[slot]);
                 break;
             }

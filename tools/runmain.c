@@ -208,7 +208,19 @@ static int run_one(const char *asm_path, const char *ref_path, const char *want_
     if (rr && vm.exc_escaped) {
         /* An unhandled exception left Main. The CLR prints it and exits non-zero; calling that
          * success would let a program that produced no output look like a program that agreed. */
+        /* The exception's own message and the frames it was thrown through: "UNHANDLED:" alone
+         * names the type and leaves the reader to guess which of its raises this was. */
         fprintf(stderr, "UNHANDLED: %s\n", vm.exc_name[0] ? vm.exc_name : "(unnamed)");
+        if (vm.exc_msg[0]) fprintf(stderr, "  message: %s\n", vm.exc_msg);
+        if (getenv("WET_TRACE")) {
+            fprintf(stderr, "  frames:");
+            for (int i = 0; i < vm.callringn && i < 8; i++) {
+                int k = (vm.callringn - 1 - i) % 16;
+                if (k < 0) k += 16;
+                fprintf(stderr, " %u(img%d)", (unsigned)vm.callring[k], (int)vm.callringimg[k]);
+            }
+            fprintf(stderr, "\n");
+        }
         rc = 1;
     } else if (!rr) {
         fprintf(stderr, "REFUSED: %s\n", vm.error ? vm.error : "(no reason)");
