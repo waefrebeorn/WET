@@ -5557,3 +5557,21 @@ That is the third hypothesis in this area to be killed by measurement, and the c
 one: find which `box` (or unbox) produces a `WOBJ_BOX` with `ek=0x0E` over a null reference. The
 `ldnull`, Invoke and dispatcher changes are all correct on their own and are held back only because
 this one program measures worse under "differ beats refused".
+
+#### Boxing a null is identity -- correct, and it exposes a wrong null elsewhere
+
+ECMA-335 III.4.1: a box on a reference type does nothing, so boxing a null reference answers the same
+null. The opcode only applied that rule to a bare TypeDef token; a TypeRef to `System.String` skipped
+it and built a real box around the null, which is the object `gtest-261` complained about. Adding the
+identity rule for a null reference made `gtest-261` print again (`(3.)`).
+
+Measured cost, though: `gtest-220` went SAME -> REFUSED with `NullReferenceException (GetType on
+null)`. The CLI raises there too, so the reference output would have to be an exception for that to be
+parity -- it is not. That means the null `gtest-220` boxes is a WRONG VALUE produced somewhere else,
+which the illegal box used to wrap into something printable. Fixing the box turned a masked wrong
+value into a refusal, which is the right direction for the runtime but a "same -> refused" move under
+the rule that governs this corpus, so it is held back with the rest.
+
+Everything in this family now waits on one question: which value should not be null. `gtest-220`
+(`GetType` on a boxed null) and `gtest-261` (a box over a null string) are the same symptom from two
+directions.
