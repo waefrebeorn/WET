@@ -3896,6 +3896,126 @@ static int i_type_isclass(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *
     return 1;
 }
 
+/* `RuntimeTypeHandle.GetAttributes()` -- CoreCLR answers the TypeDef's own Flags column
+ * (RuntimeTypeHandle_GetAttributes -> MethodTable::GetAttrClass -> Class::m_dwAttrClass), and
+ * tdPublic for a TypeDesc, which has no row. The C# binder asks it for every type it imports into
+ * its symbol table, so this method having no body stopped every `dynamic` program at
+ * "method row 4574 (GetAttributes) has no body". */
+/* ---- GCHandle ---------------------------------------------------------------------------
+ * `RuntimeType.Cache` (mscorlib, rttype.cs) is an IntPtr GCHandle: it asks
+ * `new RuntimeTypeHandle(this).GetGCHandle(GCHandleType.WeakTrackResurrection)`, publishes it
+ * through `Interlocked.CompareExchange(ref m_cache, ...)`, then reads the cache back with
+ * `GCHandle.InternalGet(m_cache) as RuntimeTypeCache`, creating one with
+ * `GCHandle.InternalCompareExchange` when the read gives something else. None of that can run
+ * without the five InternalCalls, and their absence stopped the C# binder at
+ * "method row 4587 (GetGCHandle) has no body".
+ *
+ * This runtime has no GC, so a handle is an index into a table that HOLDS the object -- the same
+ * guarantee a normal (non-weak) GCHandle gives, and the reason nothing here is ever collected.
+ * A stored IntPtr is the index itself, so it round-trips through mscorlib's own IntPtr fields. */
+#define WET_GCH_MAX 8192
+static wobj *g_gch[WET_GCH_MAX];
+
+static uint32_t gch_alloc(wobj *o) {
+    for (uint32_t i = 1; i < WET_GCH_MAX; i++)
+        if (!g_gch[i]) { g_gch[i] = o; return i; }
+    return 0;
+}
+
+static uint32_t gch_id(wet_ilv *v) {
+    wet_ilv *cell = cell_of(v);
+    const wet_ilv *p = cell ? cell : v;
+    if (p->kind == ILV_ADDR) {
+        const wet_ilv *q = (const wet_ilv *)(intptr_t)p->i;
+        if (q) return (uint32_t)as_i(q);
+    }
+    return (uint32_t)as_i(p);
+}
+
+static int i_gch_alloc(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)rt;
+    if (n < 1) { fail(vm, "GCHandle.InternalAlloc without a value"); return 0; }
+    uint32_t id = gch_alloc(obj_of(&a[0]));
+    if (!id) { fail(vm, "GCHandle.InternalAlloc: out of handles"); return 0; }
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_I8;
+    out->i = (int64_t)id;
+    return 1;
+}
+
+static int i_gch_free(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)rt; (void)out;
+    if (n < 1) { fail(vm, "GCHandle.InternalFree without a handle"); return 0; }
+    uint32_t id = gch_id(&a[0]);
+    if (id && id < WET_GCH_MAX) g_gch[id] = NULL;
+    return 1;
+}
+
+static int i_gch_get(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)rt;
+    if (n < 1) { fail(vm, "GCHandle.InternalGet without a handle"); return 0; }
+    uint32_t id = gch_id(&a[0]);
+    wobj *o = (id && id < WET_GCH_MAX) ? g_gch[id] : NULL;
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_REF;
+    if (o) *out = ref_of(o);
+    return 1;
+}
+
+static int i_gch_set(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)rt; (void)out;
+    if (n < 2) { fail(vm, "GCHandle.InternalSet without a handle and a value"); return 0; }
+    uint32_t id = gch_id(&a[0]);
+    if (!id || id >= WET_GCH_MAX) { fail(vm, "GCHandle.InternalSet on a free handle"); return 0; }
+    g_gch[id] = obj_of(&a[1]);
+    return 1;
+}
+
+static int i_gch_cas(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)rt;
+    if (n < 3) { fail(vm, "GCHandle.InternalCompareExchange without a handle, value and old value"); return 0; }
+    uint32_t id = gch_id(&a[0]);
+    wobj *old = (id && id < WET_GCH_MAX) ? g_gch[id] : NULL;
+    if (old == obj_of(&a[2])) {
+        if (id && id < WET_GCH_MAX) g_gch[id] = obj_of(&a[1]);
+    }
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_REF;
+    if (old) *out = ref_of(old);
+    return 1;
+}
+
+/* `new RuntimeTypeHandle(type).GetGCHandle(GCHandleType.X)`: the handle's TARGET is the type
+ * object itself -- mscorlib then finds a RuntimeTypeCache behind it, or makes one. */
+static int i_rth_getgchandle(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)rt;
+    if (n < 1) { fail(vm, "RuntimeTypeHandle.GetGCHandle without a receiver"); return 0; }
+    uint32_t id = gch_alloc(obj_of(&a[0]));
+    if (!id) { fail(vm, "RuntimeTypeHandle.GetGCHandle: out of handles"); return 0; }
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_I8;
+    out->i = (int64_t)id;
+    return 1;
+}
+
+static int i_rth_getattributes(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)rt;
+    if (n < 1) { fail(vm, "RuntimeTypeHandle.GetAttributes with no receiver"); return 0; }
+    uint32_t row = 0;
+    wet_rt *r2 = NULL;
+    int save = 0, sw = 0;
+    if (!type_marker_row(vm, a, &row, &r2, &save, &sw)) {
+        fail(vm, "RuntimeTypeHandle.GetAttributes on something that is not a type handle");
+        return 0;
+    }
+    uint32_t flags = row ? wet_netmeta_type_flags(vm->buf, vm->len, row) : 1u;
+    type_marker_done(vm, save, sw);
+    out->kind = ILV_I4;
+    out->i = (int32_t)flags;
+    out->d = 0;
+    return 1;
+}
+
 static int i_type_basetype(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     (void)rt;
     if (n < 1) { fail(vm, "Type.get_BaseType with no receiver"); return 0; }
@@ -16628,6 +16748,13 @@ static const wet_intrin g_intrin[] = {
     /* The same body, issued by the framework as a static InternalCall on the handle whose single
      * argument is the RuntimeType -- which is exactly what `i_type_basetype` reads from `a[0]`. */
     {"System.RuntimeTypeHandle", "GetBaseType", 1, 0, i_type_basetype, 1},
+    {"System.RuntimeTypeHandle", "GetAttributes", 1, 0, i_rth_getattributes, 1},
+    {"System.RuntimeTypeHandle", "GetGCHandle", 2, 0, i_rth_getgchandle, 0},
+    {"System.Runtime.InteropServices.GCHandle", "InternalAlloc", 2, 0, i_gch_alloc, 0},
+    {"System.Runtime.InteropServices.GCHandle", "InternalFree", 1, 0, i_gch_free, 0},
+    {"System.Runtime.InteropServices.GCHandle", "InternalGet", 1, 0, i_gch_get, 0},
+    {"System.Runtime.InteropServices.GCHandle", "InternalSet", 2, 0, i_gch_set, 0},
+    {"System.Runtime.InteropServices.GCHandle", "InternalCompareExchange", 4, 0, i_gch_cas, 0},
     {"System.RuntimeType", "GetBaseType", 0, 1, i_type_basetype, 1},
     {"System.Type", "GetEnumNames", 0, 1, i_type_getenumnames, 1},
     {"System.Enum", "GetNames", 1, 0, i_enum_getnames, 1},

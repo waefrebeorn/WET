@@ -2452,6 +2452,26 @@ int wet_netmeta_class_layout(const uint8_t *buf, size_t len, uint32_t typedef_ro
 /* The Extends coded index as a full token, so a caller can tell a base defined in this image
  * (0x02) from one that lives in another assembly (0x01) -- which is exactly how a value type
  * is recognised: it extends System.ValueType or System.Enum from outside. */
+/* The TypeDef's own Flags column (II.22.1: Flags | Name | Namespace | Extends | FieldList |
+ * MethodList). `RuntimeTypeHandle.GetAttributes` answers exactly this: CoreCLR's
+ * RuntimeTypeHandle_GetAttributes (src/coreclr/vm/runtimehandles.cpp) returns
+ * `typeHandle.GetMethodTable()->GetAttrClass()`, and Class::GetAttrClass (vm/class.h) returns
+ * `m_dwAttrClass` -- the flags as loaded from the row, visibility bits included. A TypeDesc (an
+ * array, pointer or byref -- no TypeDef row here) answers tdPublic (1), which is the `IsTypeDesc`
+ * branch of that same function. */
+uint32_t wet_netmeta_type_flags(const uint8_t *buf, size_t len, uint32_t typedef_row) {
+    const netimg *img = NULL;
+    const char *why = "ok";
+    if (!(img = net_load(buf, len, &why))) return 0;
+    const deftables *d = &img->d;
+    if (!typedef_row || typedef_row > d->nrows[T_TYPEDEF] || !d->rowsize[T_TYPEDEF]) return 1;
+    size_t rs = d->rowsize[T_TYPEDEF];
+    size_t o = d->off[T_TYPEDEF] + (size_t)(typedef_row - 1) * rs;
+    uint32_t v = 0;
+    if (!rd_u32(img->tbl, img->tblsz, o, &v)) return 0;
+    return v;
+}
+
 uint32_t wet_netmeta_type_extends_token(const uint8_t *buf, size_t len, uint32_t typedef_row) {
     const netimg *img = NULL;
     const char *why = "ok";

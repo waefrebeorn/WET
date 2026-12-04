@@ -311,6 +311,7 @@ int wet_netmeta_class_layout(const uint8_t *buf, size_t len, uint32_t typedef_ro
 /* Extends as a full token (table << 24 | row): 0x02 is a base in this image, 0x01 one in
  * another assembly. 0 when the type extends nothing. */
 uint32_t wet_netmeta_type_extends_token(const uint8_t *buf, size_t len, uint32_t typedef_row);
+uint32_t wet_netmeta_type_flags(const uint8_t *buf, size_t len, uint32_t typedef_row);
 
 /* A TypeRef row's namespace and name (II.22.38: ResolutionScope, Name, Namespace).
  * Returns 1 on success. */

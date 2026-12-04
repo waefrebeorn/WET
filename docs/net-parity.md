@@ -6383,3 +6383,25 @@ the blob, in the image that owns the blob (`typespec_blob_img`), with no row/ima
 
 Corpus 427 same / 6 differ / 112 refused, suite 92/92.
 
+### `RuntimeTypeHandle.GetAttributes` and the GCHandle four
+
+Two InternalCalls in a row, both answered from what the metadata already says:
+
+* **`GetAttributes`** (row 4574). CoreCLR's `RuntimeTypeHandle_GetAttributes`
+  (src/coreclr/vm/runtimehandles.cpp) returns `MethodTable::GetAttrClass()`, which is
+  `Class::m_dwAttrClass` -- the TypeDef's own Flags column, visibility bits included -- and
+  `tdPublic` for a TypeDesc. `wet_netmeta_type_flags` reads that column.
+
+* **`GetGCHandle`** (row 4587) plus the four `GCHandle.Internal*`. `RuntimeType.Cache`
+  (referencesource, rttype.cs) is an IntPtr GCHandle: `new RuntimeTypeHandle(this).GetGCHandle(
+  GCHandleType.WeakTrackResurrection)` published through `Interlocked.CompareExchange(ref m_cache,
+  ...)`, read back with `GCHandle.InternalGet(m_cache) as RuntimeTypeCache`, and replaced with
+  `GCHandle.InternalCompareExchange` when the read gives something else. Nothing in that path can run
+  without the InternalCalls, and there is no GC here -- so a handle is an index into a table that
+  holds the object, which is exactly the guarantee a non-weak GCHandle gives. The IntPtr is the
+  index, so it round-trips through mscorlib's own `m_cache` field.
+
+`d5m` now gets through the type's own cache and refuses one call further on,
+`method row 4571 (GetModule)`. Corpus unchanged at 427/6/112 -- the `dynamic` cluster needs the
+whole chain, and this is two walls nearer the binder's first real bind.
+
