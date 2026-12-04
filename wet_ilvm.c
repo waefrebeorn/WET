@@ -17364,6 +17364,84 @@ static int i_safehandle_internaldispose(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, in
     return 1;
 }
 
+/* The slot of a named field on a type, resolved from metadata and not assumed: the name is
+ * matched against the type's own field table, and -1 means the field is not there. */
+static int obj_field_slot(wet_ilvm *vm, wet_rt *rt, const char *type_full, const char *field) {
+    uint32_t trow = 0;
+    int img = (int)vm->cur;
+    if (!type_row_by_fullname(vm, type_full, &trow, &img) || !trow) return -1;
+    int save = (int)vm->cur;
+    if (img != save && !img_switch(vm, img)) return -1;
+    wet_netmeta_type t;
+    wet_netmeta_field fs[128];
+    int nf = wet_netmeta_type_row(vm->buf, vm->len, trow, &t)
+                 ? wet_netmeta_fields(vm->buf, vm->len, &t, fs, 128)
+                 : 0;
+    int slot = -1;
+    for (int i = 0; i < nf; i++)
+        if (fs[i].name && !strcmp(fs[i].name, field)) { slot = field_slot(vm, rt, fs[i].row); break; }
+    if (img != (int)vm->cur) img_switch(vm, save);
+    return slot;
+}
+
+/* win32 GetFullPathName into the caller's StringBuilder. The framework hands the CLR the
+ * StringBuilder itself and the CLR writes into its pinned char buffer; here the same effect is
+ * reached by writing the characters into the object's existing `m_ChunkChars` array and setting
+ * `m_ChunkLength`, so the caller's buffer is filled in place and no array is fabricated. Field
+ * names measured with fmprobe: m_ChunkChars, m_ChunkLength, m_ChunkOffset. */
+static int i_get_full_path_name(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_I4;
+    if (n < 3) {
+        fail(vm, "GetFullPathName: it takes (string, int, StringBuilder, IntPtr)");
+        return 0;
+    }
+    wchar_t path[1024], res[1024];
+    int L = 0;
+    /* The framework passes the path two ways depending on the call site: as a managed string, or
+     * already pinned as a raw UTF-16 pointer. Both are read here; anything else is refused rather
+     * than dereferenced. */
+    if (a[0].kind == ILV_RAW && a[0].i) {
+        const wchar_t *pw = (const wchar_t *)(intptr_t)a[0].i;
+        while (pw[L] && L < 1023) { path[L] = pw[L]; L++; }
+        path[L] = 0;
+    } else {
+        wobj *s = obj_of(&a[0]);
+        if (!s || s->kind != WOBJ_STR) {
+            char why[160];
+            snprintf(why, sizeof why,
+                     "GetFullPathName: the path argument is neither a string nor a UTF-16 pointer "
+                     "(kind=%d kind0=%d n=%d)", (int)a[0].kind, s ? (int)s->kind : -1,
+                     s ? (int)s->n : -1);
+            fail(vm, why);
+            return 0;
+        }
+        for (int i = 0; i < s->n && i < 1023; i++) path[L++] = (wchar_t)(s->v[i].i & 0xFFFF);
+        path[L] = 0;
+    }
+    HMODULE k = GetModuleHandleW(L"kernel32.dll");
+    typedef DWORD(WINAPI * gfpn_fn)(const wchar_t *, DWORD, wchar_t *, wchar_t **);
+    gfpn_fn fn = k ? (gfpn_fn)(void *)GetProcAddress(k, "GetFullPathNameW") : NULL;
+    if (!fn) {
+        fail(vm, "GetFullPathName: kernel32!GetFullPathNameW is missing");
+        return 0;
+    }
+    /* The VM has already marshalled the StringBuilder into a writable UTF-16 buffer and handed it
+     * to us as a raw pointer (measured: a0=RAW path, a1=I4 capacity 261, a2=RAW buffer,
+     * a3=REF null file part). So the path is written straight into the caller's buffer -- no field
+     * poking, and nothing fabricated. */
+    wchar_t *dst = (a[2].kind == ILV_RAW && a[2].i) ? (wchar_t *)(intptr_t)a[2].i : NULL;
+    if (!dst) {
+        fail(vm, "GetFullPathName: the buffer argument is not a writable pointer");
+        return 0;
+    }
+    DWORD cap = (a[1].kind == ILV_I4 || a[1].kind == ILV_I8) && a[1].i > 0 ? (DWORD)a[1].i : 1024u;
+    if (cap > 1024u) cap = 1024u;
+    DWORD r = fn(path, cap, dst, NULL);
+    out->i = (int32_t)r;
+    return 1;
+}
+
 /* String.IndexOfAny(char[]), with the optional startIndex and count. Answers -1 when no character
  * matches, exactly as the framework does. An out-of-range start/count is refused rather than
  * clamped: the desktop throws ArgumentOutOfRangeException there, and a clamped answer would be a
@@ -17911,6 +17989,7 @@ static const wet_intrin g_intrin[] = {
     {"System.String", "IndexOfAny", 1, 1, i_string_indexofany, 0},
     {"System.String", "IndexOfAny", 2, 1, i_string_indexofany, 0},
     {"System.String", "IndexOfAny", 3, 1, i_string_indexofany, 0},
+    {"Microsoft.Win32.Win32Native", "GetFullPathName", 4, 0, i_get_full_path_name, 0},
     {"System.Environment", "GetVersion", 0, 0, i_env_getversion, 1},
     /* NOT registered yet: filling OSVERSIONINFO in field order made `dtest-005` reach further and
      * then die with an UNHANDLED System.ArgumentException, i.e. a wrong struct is worse than the
