@@ -18038,6 +18038,41 @@ static wobj *zero_value(wet_ilvm *vm, wet_rt *rt, uint32_t row, int img, int dep
      * empty -- silently, because an empty slot reads as zero almost everywhere. bcl_obj_make
      * switches the image for exactly this reason. */
     int save_img = (int)vm->cur;
+    /* The TypeSpec TOKEN belongs to the caller's image, and this function is about to switch to the
+     * type's own image -- reading the blob afterwards reads whatever TypeSpec that ROW means there
+     * (measured: token 0x1B000001 is Nullable`1<decimal> in the guest but IComparer`1 in mscorlib).
+     * So the generic arguments are parsed HERE, before the switch. */
+    uint32_t gargs[16];
+    int ngargs = 0;
+    if ((spec >> 24) == 0x1B && spec) {
+        const uint8_t *sb = NULL;
+        size_t sn = 0;
+        if (wet_netmeta_typespec_blob(vm->buf, vm->len, spec & 0x00FFFFFFu, &sb, &sn) && sn > 3 &&
+            sb[0] == 0x15) {
+            size_t op = 1;
+            if (sb[op] == 0x11 || sb[op] == 0x12) {
+                op++;
+                uint32_t bt = sb[op];
+                if (!(bt & 0x80)) op += 1;
+                else if ((bt & 0xC0) == 0x80 && op + 1 < sn) op += 2;
+                else if ((bt & 0xE0) == 0xC0 && op + 3 < sn) op += 4;
+                if (op < sn) {
+                    uint32_t cnt = sb[op++];
+                    for (uint32_t ai = 0; ai < cnt && ai < 16 && op < sn; ai++) {
+                        uint8_t ae = sb[op++];
+                        uint32_t atok = 0;
+                        if (ae == 0x11 || ae == 0x12) {
+                            uint32_t b2 = sb[op];
+                            if (!(b2 & 0x80)) { atok = b2; op += 1; }
+                            else if ((b2 & 0xC0) == 0x80 && op + 1 < sn) { atok = (uint32_t)(b2 & 0x3F) << 8 | sb[op+1]; op += 2; }
+                            else if ((b2 & 0xE0) == 0xC0 && op + 3 < sn) { atok = (uint32_t)(b2 & 0x1F) << 24 | (uint32_t)sb[op+1] << 16 | (uint32_t)sb[op+2] << 8 | sb[op+3]; op += 4; }
+                        } else if (ae == 0xFF) { atok = 0xFF000000u | sb[op++]; }
+                        gargs[ngargs++] = atok;
+                    }
+                }
+            }
+        }
+    }
     if (img >= 0 && img != save_img && !img_switch(vm, (uint8_t)img)) return z;
     wet_netmeta_type t;
     wet_netmeta_field fs[128];
@@ -18055,8 +18090,11 @@ static wobj *zero_value(wet_ilvm *vm, wet_rt *rt, uint32_t row, int img, int dep
             el = b[1];
         memset(&z->v[slot], 0, sizeof z->v[slot]);
         if (wet_tr())
-            fprintf(stderr, "[zero] row=%u field=%s slot=%d el=0x%02X bn=%d\n", (unsigned)row,
-                    fs[i].name ? fs[i].name : "?", slot, (unsigned)el, (int)bn);
+            fprintf(stderr, "[zero] row=%u field=%s slot=%d el=0x%02X bn=%d spec=0x%08X ngargs=%d\n",
+                    (unsigned)row, fs[i].name ? fs[i].name : "?", slot, (unsigned)el, (int)bn,
+                    (unsigned)spec, ngargs);
+            if (wet_tr() && ngargs > 0)
+                fprintf(stderr, "[zero-args] gargs[0]=0x%08X\n", (unsigned)gargs[0]);
         if (el == 0x11 && bn >= 3) {                        /* VALUETYPE <TypeDefOrRef> */
             uint32_t v = b[2], used = 1;
             if (v & 0x80) {                                  /* compressed unsigned (II.23.2) */
@@ -18076,50 +18114,25 @@ static wobj *zero_value(wet_ilvm *vm, wet_rt *rt, uint32_t row, int img, int dep
             z->v[slot] = (wet_ilv){ILV_REF, 0, 0};
             continue;
         }
-        if ((el == 0x13 || el == 0x1E) && bn >= 3 && (spec >> 24) == 0x1B) {
-            /* `!0` / `!!0` -- the field's type is the generic ARGUMENT, which only the TypeSpec
-             * blob spells out. Without this, `Nullable<decimal>`'s `value` field fell through to
-             * the scalar branch and held an I4 zero (measured: [ldfldb] frow=1875 slot=1
-             * cellkind=1), so GetValueOrDefault handed back an int where a Decimal belongs. */
-            const uint8_t *sb = NULL;
-            size_t sn = 0;
+        if ((el == 0x13 || el == 0x1E) && bn >= 3) {
             uint32_t vi = b[2];
-            if (vi < 16 && wet_netmeta_typespec_blob(vm->buf, vm->len, spec & 0x00FFFFFFu, &sb, &sn) &&
-                sn > 3 && sb[0] == 0x15) {
-                size_t op = 1;
-                if (sb[op] == 0x11 || sb[op] == 0x12) {
-                    op++;
-                    uint32_t tv = 0;                       /* compressed TypeDefOrRef */
-                    uint32_t bt = sb[op];
-                    if (!(bt & 0x80)) { tv = bt; op += 1; }
-                    else if ((bt & 0xC0) == 0x80 && op + 1 < sn) { tv = (uint32_t)(bt & 0x3F) << 8 | sb[op + 1]; op += 2; }
-                    else if ((bt & 0xE0) == 0xC0 && op + 3 < sn) { tv = (uint32_t)(bt & 0x1F) << 24 | (uint32_t)sb[op+1] << 16 | (uint32_t)sb[op+2] << 8 | sb[op+3]; op += 4; }
-                    if (op < sn) {
-                        uint32_t cnt = sb[op++];           /* small counts only: < 0x80 */
-                        for (uint32_t ai = 0; ai < cnt && op < sn; ai++) {
-                            uint8_t ae = sb[op++];
-                            uint32_t atok = 0;
-                            if (ae == 0x11 || ae == 0x12) {
-                                uint32_t bt2 = sb[op];
-                                if (!(bt2 & 0x80)) { atok = bt2; op += 1; }
-                                else if ((bt2 & 0xC0) == 0x80 && op + 1 < sn) { atok = (uint32_t)(bt2 & 0x3F) << 8 | sb[op+1]; op += 2; }
-                                else if ((bt2 & 0xE0) == 0xC0 && op + 3 < sn) { atok = (uint32_t)(bt2 & 0x1F) << 24 | (uint32_t)sb[op+1] << 16 | (uint32_t)sb[op+2] << 8 | sb[op+3]; op += 4; }
-                            }
-                            if (ai == vi && atok) {
-                                uint32_t atag = atok & 3, ar = atok >> 2;
-                                uint32_t at = (atag == 0 ? 0x02000000u : atag == 1 ? 0x01000000u : 0x1B000000u) | ar;
-                                uint32_t arow = 0;
-                                int aimg = img;
-                                if (type_row_any(vm, at, &arow, &aimg) && arow) {
-                                    wobj *az = zero_value(vm, r2, arow, aimg, depth + 1, 0);
-                                    if (az) z->v[slot] = ref_of(az);
-                                }
-                            }
-                        }
-                    }
+            if (vi < (uint32_t)ngargs && gargs[vi]) {
+                uint32_t atok = gargs[vi];
+                uint32_t arow = 0;
+                int aimg = img;      /* the argument's type lives in the type's own image */
+                if ((atok >> 24) == 0xFF) {
+                    uint8_t ek5 = (uint8_t)(atok & 0xFFu);
+                    if (ek5 == 0x0A) z->v[slot] = (wet_ilv){ILV_I8, 0, 0};
+                    else if (ek5 == 0x0C || ek5 == 0x0D) z->v[slot] = (wet_ilv){ILV_R8, 0, 0};
+                    else z->v[slot] = (wet_ilv){ILV_I4, 0, 0};
+                    continue;
+                }
+                if (type_row_any(vm, atok, &arow, &aimg) && arow) {
+                    wobj *az = zero_value(vm, r2, arow, aimg, depth + 1, 0);
+                    if (az) { z->v[slot] = ref_of(az); continue; }
                 }
             }
-            if (z->v[slot].kind == ILV_VOID) z->v[slot] = (wet_ilv){ILV_I4, 0, 0};
+            z->v[slot] = (wet_ilv){ILV_I4, 0, 0};
             continue;
         }
         if (el == 0x0A) z->v[slot] = (wet_ilv){ILV_I8, 0, 0};
