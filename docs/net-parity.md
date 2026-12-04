@@ -4968,3 +4968,36 @@ Registered on `MethodInfo`/`MethodBase` as well as `Type`: the call site's STATI
 intrinsic, and ten corpus programs were stopping at `dispatch: 'GetGenericArguments' ... type 'B`2'
 declares 0 method(s)` because the MethodInfo record's MethodDef row was being read as a TypeDef row.
 Corpus after: 398 same, 7 differ, 140 refused -- `dtest-055` and `gtest-564` are same.
+
+## The intrinsic table's third column is `nargs`, and a wrong entry fails SILENTLY
+
+`MethodBase.GetMethodFromHandle` was registered as `(0, 1, ...)`: nargs 0, hasthis 1. The reference
+source says `GetMethodFromHandle(RuntimeMethodHandle)` -- ONE declared parameter, static -- so the
+entry could never match, and every attempt fell through to mscorlib's own IL, which calls
+`RuntimeMethodHandle.IsNullHandle` and `RuntimeType.GetMethodBase`. Nothing refused; the wrong
+registration simply made the intrinsic invisible. The table columns are
+`type, method, nargs, hasthis, fn, replace_il`, `nargs` is the DECLARED parameter count, and
+`replace_il = 1` is required for any method that HAS IL, because an intrinsic otherwise only claims a
+body it can see is missing.
+
+## What the expression-tree builder actually asks, measured one refusal at a time
+
+`Expression<Func<int>>` is built by emitting calls into `System.Linq.Expressions`, and the chain of
+bodies it needs is long. Each step below was the FIRST refusal after the previous one was answered,
+so the list is the measured order, not a guess at the shape:
+
+1. `ldtoken` of a **MemberRef** (0x0A) -- the handle is the MethodDef row marked 0xFD, resolved
+   through the same `resolve_call` a call uses.
+2. `is ConstructorInfo` on that handle -- a `.ctor`/`.cctor` row is a ConstructorInfo and NOT a
+   MethodInfo; the member-object rule had one name list for every method handle.
+3. `Type.IsGenericTypeDefinition` -- `token_type_info` already counts the TypeDef's GenericParam rows
+   and `pri` says whether an instantiation is attached, so the answer is those two.
+4. `RuntimeTypeHandle.ContainsGenericVariables(handle)` -- the RuntimeType method delegates to the
+   HANDLE's static, so the intrinsic belongs on `System.RuntimeTypeHandle`, and the argument is a
+   handle one level down inside a one-slot struct.
+5. `GetHashCode` on a `RuntimeTypeHandle` value -- still refused; this is where the chain stands.
+
+Corpus: 399 same, 9 differ, 137 refused (was 398/7/140). Two programs moved REFUSED->DIFFER
+(`gtest-039`, `gtest-261`) and one REFUSED->same (`gtest-065`); no program moved backwards. A
+REFUSED->DIFFER move counts as progress here by the standing policy -- a value the CLR and this
+runtime both compute, disagreeing on a number, is nearer the goal than a refusal.

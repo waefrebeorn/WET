@@ -3505,6 +3505,22 @@ static const char *sig_name_norm(const char *n) {
 
 static int pri_of_elem(uint8_t e);
 
+/* `MethodBase.GetMethodFromHandle(RuntimeMethodHandle)` is `RuntimeType.GetMethodBase(
+ * handle.GetMethodInfo())` in the reference source: the handle already names (row, image), and
+ * this runtime's method handle IS that pair, so the conversion is the identity. Expression trees
+ * are built exactly this way -- `ldtoken <method>`, then this call -- and without it the builder
+ * stopped one step past the handle. */
+static int i_getmethodfromhandle(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    if (n < 1) { fail(vm, "GetMethodFromHandle with no handle"); return 0; }
+    wobj *h = obj_of(&a[0]);
+    if (!h || h->ek != 0xFD || !h->type_row) {
+        fail(vm, "GetMethodFromHandle on a value that is not a method handle");
+        return 0;
+    }
+    *out = a[0];
+    return 1;
+}
+
 /* ---- generic PARAMETERS as Type objects ------------------------------------------------
  * A parameter has no TypeDef row, so a Type object for one cannot be a row: `etok`/`eimg` carry
  * the GenericParam ROW and its image -- the two fields already used for exactly this job (a table
@@ -4637,6 +4653,102 @@ static int i_type_isgeneric(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv
     out->kind = ILV_I4;
     out->i = (tt->pri || np > 0);
     out->d = 0;
+    return 1;
+}
+
+/* The generic-record table, hoisted here because the type predicates above need to walk it: an
+ * instantiation's arguments are recorded as 0xF0|index into this table. */
+#define GRECMAX 32
+static struct { uint32_t klass; int8_t kimg; uint32_t a[4]; int8_t aimg[4]; int n; } g_grec[GRECMAX];
+static int g_ngrec;
+
+/* Does this type still contain generic VARIABLES? True for an open definition, for an array of one,
+ * and for an instantiation whose arguments still name parameters (`List<!0>`). Read off the same
+ * handle: `np` counts the TypeDef's parameters, an argument token is a variable when its top byte
+ * is 0x13/0x1E (VAR/MVAR), and a 0xF0 record is walked through its arguments. */
+static int type_has_gvars(wet_ilvm *vm, wobj *tt, int depth) {
+    if (!tt || tt->ek != 0xFF || depth > 4) return 0;
+    if (tt->etok > 0 && !tt->type_row) return 1;         /* the parameter itself */
+    uint32_t row = 0;
+    int img = 0, np = 0;
+    if (tt->type_row && token_type_info(vm, tt, &row, &img, &np) && np > 0) return 1;
+    if (tt->pri == 1 && tt->n >= 2) {
+        for (int i = 0; i + 1 < tt->n; i += 2) {
+            uint32_t at = (uint32_t)as_i(&tt->v[i]);
+            if ((at >> 24) == 0x13u || (at >> 24) == 0x1Eu) return 1;
+            if ((at >> 24) == 0xF0u) {
+                int gi = (int)(at & 0x00FFFFFFu);
+                if (gi >= 0 && gi < g_ngrec)
+                    for (int q = 0; q < g_grec[gi].n; q++) {
+                        uint32_t at2 = g_grec[gi].a[q];
+                        if ((at2 >> 24) == 0x13u || (at2 >> 24) == 0x1Eu) return 1;
+                    }
+            }
+        }
+    }
+    if (tt->pri == 2 && tt->type_row) {                   /* `ldtoken int32[]`: the ELEMENT */
+        wobj *el = mk_type_token(vm, rt_get(vm), tt->type_row, (int)tt->img);
+        return type_has_gvars(vm, el, depth + 1);
+    }
+    return 0;
+}
+
+/* A RuntimeTypeHandle VALUE wraps the same handle a Type object holds, sometimes one level down (a
+ * one-slot struct or box). Unwrap to the type token or answer nothing. */
+static wobj *handle_token_of(wet_ilv v) {
+    wobj *o = obj_of(&v);
+    if (!o) {
+        wet_ilv *c = cell_of(&v);
+        if (c) o = obj_of(c);
+    }
+    for (int hop = 0; hop < 3 && o && (o->kind == WOBJ_VAL || o->kind == WOBJ_BOX) && o->n == 1; hop++) {
+        wobj *in = obj_of(&o->v[0]);
+        if (!in) break;
+        o = in;
+    }
+    return (o && o->ek == 0xFF) ? o : NULL;
+}
+
+/* `RuntimeTypeHandle.ContainsGenericVariables(handle)`: mscorlib's RuntimeType delegates here, and
+ * the answer is the same predicate the Type object gets. */
+static int i_rth_containsgvars(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)rt;
+    if (n < 1) { fail(vm, "RuntimeTypeHandle.ContainsGenericVariables with no handle"); return 0; }
+    wobj *t = handle_token_of(a[0]);
+    if (!t) { fail(vm, "RuntimeTypeHandle.ContainsGenericVariables: the argument is not a type handle"); return 0; }
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_I4;
+    out->i = type_has_gvars(vm, t, 0);
+    return 1;
+}
+
+static int i_type_containsgvars(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)rt;
+    if (n < 1) { fail(vm, "ContainsGenericVariables with no receiver"); return 0; }
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_I4;
+    out->i = type_has_gvars(vm, obj_of(&a[0]), 0);
+    return 1;
+}
+
+/* Type.get_IsGenericTypeDefinition: an OPEN definition -- it declares parameters AND carries no
+ * instantiation. `token_type_info` already answers the first half (it counts the TypeDef's
+ * GenericParam rows), and `pri` answers the second, so this is the two of them and nothing else.
+ * Expression trees ask it on every handle they mint (`System.Reflection.Emit`'s body does), and
+ * without it a built tree refused with "IsGenericTypeDefinition has no body". */
+static int i_type_isgenericdef(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)rt;
+    if (n < 1) { fail(vm, "get_IsGenericTypeDefinition with no receiver"); return 0; }
+    wobj *tt = obj_of(&a[0]);
+    uint32_t row = 0;
+    int img = 0, np = 0;
+    if (!token_type_info(vm, tt, &row, &img, &np)) {
+        fail(vm, "get_IsGenericTypeDefinition on something that is not a type handle");
+        return 0;
+    }
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_I4;
+    out->i = (np > 0 && !tt->pri);
     return 1;
 }
 
@@ -12665,6 +12777,22 @@ static int i_obj_tostring(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *
         }
     }
     if (o->kind == WOBJ_BOX && o->pri) return fmt_prim(vm, rt, o->pri, o->v[0], out);
+    /* A boxed PRIMITIVE that did not record a `pri`: `box int8` fills one slot of kind I4 and sets
+     * the element code, but a box built on a path that never went through the boxing intrinsic
+     * (a struct copy, an array element, a `Nullable<T>` unwrap) has ek and no pri. Its element code
+     * says everything fmt_prim needs, and refusing here printed nothing where the CLR prints the
+     * value -- the object is a double, so it is a double. */
+    if (o->kind == WOBJ_BOX && !o->pri && !o->type_row && o->n == 1 && o->ek == 0x0E) {
+        /* a box around a reference: `box string` is legal IL (a generic instantiation over object
+         * emits it), and the value inside IS the string -- there is no conversion to do. */
+        wobj *in = obj_of(&o->v[0]);
+        if (in && in->kind == WOBJ_STR) { *out = o->v[0]; return 1; }
+    }
+    if (o->kind == WOBJ_BOX && !o->pri && !o->type_row && o->n == 1 && o->ek >= 0x02 && o->ek <= 0x19 &&
+        o->ek != 0x16 && o->ek != 0x17) {
+        int pr = pri_of_elem((uint8_t)o->ek);
+        if (pr && fmt_prim(vm, rt, pr, o->v[0], out)) return 1;
+    }
     {
         uint32_t erow = 0;
         if (box_enum_row(vm, o, &erow))
@@ -12863,9 +12991,7 @@ static int i_str_compareordinal(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet
  * push an EMPTY type argument and the generic call inside it refuse for want of a binding.
  * So the record is kept here and the token 0xF0|index stands for it, which is the same kind of
  * handle the CLI would hand out for an instantiation. */
-#define GRECMAX 32
-static struct { uint32_t klass; int8_t kimg; uint32_t a[4]; int8_t aimg[4]; int n; } g_grec[GRECMAX];
-static int g_ngrec;
+
 
 static int grec_index(uint32_t tok) {
     return ((tok >> 28) == 0xFu) ? (int)(tok & 0x0FFFFFFFu) : -1;
@@ -14172,11 +14298,23 @@ static const wet_intrin g_intrin[] = {
     {"System.RuntimeType", "MakeGenericType", 1, 1, i_type_makegeneric, 1},
     {"System.Type", "get_IsGenericType", 0, 1, i_type_isgeneric, 1},
     {"System.RuntimeType", "get_IsGenericType", 0, 1, i_type_isgeneric, 1},
+    {"System.Type", "get_IsGenericTypeDefinition", 0, 1, i_type_isgenericdef, 1},
+    {"System.RuntimeType", "get_IsGenericTypeDefinition", 0, 1, i_type_isgenericdef, 1},
+    {"System.RuntimeType", "ContainsGenericVariables", 0, 1, i_type_containsgvars, 1},
+    {"System.Type", "ContainsGenericVariables", 0, 1, i_type_containsgvars, 1},
+    {"System.RuntimeTypeHandle", "ContainsGenericVariables", 1, 0, i_rth_containsgvars, 1},
+    {"System.RuntimeTypeHandle", "ContainsGenericVariables", 0, 1, i_rth_containsgvars, 1},
+    {"System.RuntimeType", "get_IsGenericType", 0, 1, i_type_isgeneric, 1},
     {"System.Type", "GetGenericTypeDefinition", 0, 1, i_type_getgenericdef, 1},
     {"System.RuntimeType", "GetGenericTypeDefinition", 0, 1, i_type_getgenericdef, 1},
     /* The call site's STATIC type picks the entry: `m.GetGenericArguments()` on a MethodInfo never
      * looks at System.Type, which is why ten corpus programs stopped at "type 'B`2' declares 0
      * method(s) of that name" -- dispatch walked the RECORD's row as if it were a type row. */
+    /* nargs is the DECLARED parameter count and hasthis is separate: written as (0,1) this entry
+     * never matched a real call and the reference-source body ran instead. */
+    {"System.Reflection.MethodBase", "GetMethodFromHandle", 1, 0, i_getmethodfromhandle, 1},
+    /* The two-argument form names the declaring type explicitly; expression trees use THIS one. */
+    {"System.Reflection.MethodBase", "GetMethodFromHandle", 2, 0, i_getmethodfromhandle, 1},
     {"System.Reflection.MethodInfo", "GetGenericArguments", 0, 1, i_member_getgenericargs, 1},
     {"System.Reflection.MethodBase", "GetGenericArguments", 0, 1, i_member_getgenericargs, 1},
     {"System.Type", "GetGenericParameterConstraints", 0, 1, i_gparam_constraints, 1},
@@ -14758,7 +14896,23 @@ static uint32_t decode_type_arg(wet_ilvm *vm, const uint8_t *tb, size_t tn, size
         }
         return 0xF0000000u | (uint32_t)gi;
     }
-    case 0x0F: case 0x1D: {                                    /* PTR / SZARRAY: skip the element */
+    case 0x1D: {                                               /* SZARRAY as a TYPE ARGUMENT */
+        /* `Foo<int?>.TestB()` instantiates over `0A 01 1D 08` -- one argument, int[]. An array
+         * names no TypeDef row, so it is recorded the way every other tokenless type here is: as a
+         * generic record. `klass` 0x1D marks the record as an ARRAY of `a[0]`, because a record
+         * whose klass is a type token is a constructed generic and the two must not be confused. */
+        int8_t eim = (int8_t)vm->cur;
+        uint32_t et = decode_type_arg(vm, tb, tn, o, &eim);
+        if (!et || g_ngrec >= GRECMAX) return 0;
+        int gi = g_ngrec++;
+        g_grec[gi].klass = 0x1D000000u;
+        g_grec[gi].kimg = eim;
+        g_grec[gi].n = 1;
+        g_grec[gi].a[0] = et;
+        g_grec[gi].aimg[0] = eim;
+        return 0xF0000000u | (uint32_t)gi;
+    }
+    case 0x0F: {                                               /* PTR: skip the element */
         int8_t dummy2 = 0;
         (void)decode_type_arg(vm, tb, tn, o, &dummy2);
         return 0;
@@ -16386,7 +16540,11 @@ static int parse_geninst(wet_ilvm *vm, const uint8_t *b, size_t n, uint32_t *out
             out[k++] = (e == 0x13 ? 0xFE000000u : 0xFD000000u) | (vi & 0x00FFFFFFu);
             continue;
         }
-        if (e == 0x15) {
+        if (e == 0x15 || e == 0x1D || e == 0x14) {
+            /* An ARRAY as a generic argument: `Foo<int?>.TestB()` instantiates TestB over
+             * `0A 01 1D 08` -- one argument, SZARRAY I4, i.e. int[]. An array type has no token of
+             * its own any more than an instantiation does, so it is decoded the same way: as a
+             * generic record, named 0xF0|index, and substituted at the call site. */
             /* A generic INSTANTIATION as a generic argument: `Interlocked.CompareExchange<
              * Action<int>>` binds a MethodSpec whose single argument is written `15 12 09 01 08`.
              * The instantiation has no token of its own, so it is recorded and named 0xF0|index
@@ -22713,12 +22871,30 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                                 "System.Object", "System.Reflection.MemberInfo",
                                 "System.Reflection.MethodBase", "System.Reflection.MethodInfo",
                                 "System.Reflection.RuntimeMethodInfo", 0 };
+                            /* A CONSTRUCTOR is a MethodBase but NOT a MethodInfo, and it is a
+                             * ConstructorInfo. Asking the row's own NAME is the only thing that
+                             * separates the two: `.ctor`/`.cctor` versus everything else. Without
+                             * it `ldtoken <ctor>` then `is ConstructorInfo` refused, which is the
+                             * first thing every expression tree does with a constructor handle. */
+                            static const char *const ctor_names[] = {
+                                "System.Object", "System.Reflection.MemberInfo",
+                                "System.Reflection.MethodBase", "System.Reflection.ConstructorInfo",
+                                "System.Reflection.RuntimeConstructorInfo", 0 };
                             static const char *const pi_names[] = {
                                 "System.Object", "System.Reflection.ParameterInfo", 0 };
                             static const char *const ty_names[] = {
                                 "System.Object", "System.Reflection.MemberInfo", "System.Type",
                                 "System.RuntimeType", "System.Reflection.IReflect", 0 };
-                            const char *const *set = (bo->ek == 0xFDu) ? mi_names
+                            int is_ctor = 0;
+                            if (bo->ek == 0xFDu && bo->type_row) {
+                                wet_netmeta_method mm2;
+                                int sv2 = vm->cur, sw2 = ((int)bo->img != sv2);
+                                if (sw2) { vm->img[sv2].rt = vm->rt; if (!img_switch(vm, (int)bo->img)) sw2 = 0; }
+                                if (method_by_row(vm, bo->type_row, &mm2))
+                                    is_ctor = !strcmp(mm2.name, ".ctor") || !strcmp(mm2.name, ".cctor");
+                                if (sw2) { vm->img[(int)bo->img].rt = vm->rt; img_switch(vm, sv2); }
+                            }
+                            const char *const *set = (bo->ek == 0xFDu) ? (is_ctor ? ctor_names : mi_names)
                                                     : (bo->ek == 0xFCu) ? pi_names : ty_names;
                             for (int q2 = 0; set[q2]; q2++)
                                 if (!strcmp(fq2, set[q2])) { bfit = 1; break; }
@@ -23744,6 +23920,29 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                     int timg = vm->cur;
                     char why2[200];
                     why2[0] = 0;
+                    if (tk == 0x0A) {
+                        /* `ldtoken` of a MemberRef: the reference names a METHOD, and the handle
+                         * for a method is the one `ldftn` pushes -- the MethodDef row marked
+                         * 0xFD. Expression trees are written entirely this way. Resolving goes
+                         * through the same path a call does, so a MemberRef that lands on an
+                         * intrinsic has no row to name and refuses rather than inventing one. */
+                        call_t mc;
+                        memset(&mc, 0, sizeof mc);
+                        if (!resolve_call(vm, rt, in.token, &mc)) { ok = 0; break; }
+                        if (!mc.row || mc.intrin) {
+                            snprintf(why2, sizeof why2, "ldtoken of MemberRef '%s': it resolves "
+                                     "to a runtime intrinsic, which has no MethodDef row to name",
+                                     mc.name);
+                            fail(vm, why2);
+                            ok = 0;
+                            break;
+                        }
+                        wobj *mh = obj_new(vm, rt, WOBJ_BOX, mc.row, 0, 0xFD);
+                        if (!mh) { fail(vm, "out of memory"); ok = 0; break; }
+                        mh->img = (uint8_t)(mc.img >= 0 ? mc.img : vm->cur);
+                        f.st[f.sp++] = ref_of(mh);
+                        break;
+                    }
                     if (tk == 0x02) {                                  /* TypeDef: this image */
                         trow = tr;
                     } else if (tk == 0x01) {                           /* TypeRef: its own image */
