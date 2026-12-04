@@ -1144,8 +1144,11 @@ static int field_var_kind(wet_ilvm *vm, const wobj *o, uint32_t vi, uint32_t dro
     int8_t ai[8];
     int n = objgen_of(o, a, ai);
     if (n > 8) n = 8;
+    int fvk_tr = getenv("WET_FVK") != NULL;
     for (int depth = 0; depth < 16 && t; depth++) {
         if (t == drow && img == dimg) {
+            if (fvk_tr)
+                fprintf(stderr, "[fvk] match t=%u vi=%u n=%d first=%u\n", t, vi, n, n ? a[0] : 0u);
             if ((int)vi >= n) return 0;
             uint32_t at2 = a[vi];
             if ((at2 >> 24) == 0xFF) {
@@ -1167,6 +1170,7 @@ static int field_var_kind(wet_ilvm *vm, const wobj *o, uint32_t vi, uint32_t dro
         uint32_t tok = wet_netmeta_type_extends_tok(ib, il, t);
         if (!tok) return 0;
         uint32_t tag = tok & 3u, row = tok >> 2;
+        if (fvk_tr) fprintf(stderr, "[fvk] walk t=%u -> tok=0x%08X tag=%u\n", t, tok, tag);
         if (tag == 0) { t = row; n = 0; continue; }
         if (tag != 2) return 0;
         const uint8_t *tb = NULL;
