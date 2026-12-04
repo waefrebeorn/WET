@@ -257,6 +257,11 @@ int wet_netmeta_fields(const uint8_t *buf, size_t len, const wet_netmeta_type *t
  * image. Only the TypeDef tag resolves: an external base would need another assembly. */
 uint32_t wet_netmeta_type_extends(const uint8_t *buf, size_t len, uint32_t typedef_row);
 uint32_t wet_netmeta_type_extends_open(const uint8_t *buf, size_t len, uint32_t typedef_row);
+/* The Extends column as written, TAG INCLUDED (0=TypeDef row, 1=TypeRef, 2=TypeSpec), so a
+ * generic base (`class B<T2> : A<T2>`) can be followed with the arguments it was instantiated
+ * with. `wet_netmeta_type_extends` answers 0 for that case on purpose (it wants a TypeDef row);
+ * a base-chain walk that must SUBSTITUTE `!n` needs the TypeSpec, and nothing else exposes it. */
+uint32_t wet_netmeta_type_extends_tok(const uint8_t *buf, size_t len, uint32_t typedef_row);
 
 /* One TypeDef row by number (the list form reads every row; an enum's literal table needs one). */
 int wet_netmeta_type_row(const uint8_t *buf, size_t len, uint32_t row, wet_netmeta_type *out);

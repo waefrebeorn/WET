@@ -5617,3 +5617,23 @@ answered the wrong zero for at least one program's Console path.
 The change is therefore held back with the rest, and the next attempt must map the index through the
 declaring type (`rt->fdecl[frow]` -> the instantiation's position for THAT type), not use argument
 `vi` as-is. That mapping is the same one `mtype[]` uses for `!T` inside a method.
+
+#### The missing primitive: the Extends column WITH its tag
+
+Following a generic base needs the Extends column exactly as written, tag included -- `0x5` is a
+TypeRef, `0x6` (tag 2) is a TypeSpec, and only the TypeSpec carries the arguments that replace `!n`.
+`wet_netmeta_type_extends` answers 0 for anything that is not a TypeDef and `_extends_open` answers
+the OPEN row but not the arguments, so the argument list could not be substituted and the field-kind
+walk stopped at the first generic base.
+
+`wet_netmeta_type_extends_tok` now returns the raw coded index. Measured on `gtest-220` itself:
+
+    type 1 extends tok=0x00000000 def=0 open=0
+    type 2 extends tok=0x00000005 def=0 open=0      <- tag 1: a TypeRef (System.Object)
+    type 3 extends tok=0x00000006 def=0 open=2      <- tag 2: a TYPESPEC, open row 2 (`A<T1>`)
+    type 4 extends tok=0x0000000A def=0 open=3
+
+Type 3 is `B\`1`, whose base is `A<T2>` written as a TypeSpec -- the exact shape that made the naive
+`objgen_of` answer wrong. With the tag in hand the walk is mechanical: read the TypeSpec's
+GENERICINST, substitute each `VAR i` from the current argument list, step to the open row, and when
+the walk reaches the field's declaring type the substituted list is the one `!n` means.

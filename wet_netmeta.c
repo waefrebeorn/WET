@@ -2264,6 +2264,20 @@ int wet_netmeta_fields(const uint8_t *buf, size_t len, const wet_netmeta_type *t
     return n;
 }
 
+uint32_t wet_netmeta_type_extends_tok(const uint8_t *buf, size_t len, uint32_t typedef_row) {
+    const netimg *img = NULL;
+    const char *why = "ok";
+    if (!(img = net_load(buf, len, &why))) return 0;
+    const deftables *d = &img->d;
+    if (!typedef_row || typedef_row > d->nrows[T_TYPEDEF] || !d->rowsize[T_TYPEDEF]) return 0;
+    size_t rs = d->rowsize[T_TYPEDEF];
+    size_t strwid = d->wide_str ? 4u : 2u;
+    size_t codewid = codedsz(d, &CODED_TYPEREF_OR_DEF);
+    size_t o = d->off[T_TYPEDEF] + (size_t)(typedef_row - 1) * rs + 4 + 2 * strwid;
+    int ok = 1;
+    return rd_idx(img->tbl, img->tblsz, o, codewid == 4, &ok);
+}
+
 uint32_t wet_netmeta_type_extends(const uint8_t *buf, size_t len, uint32_t typedef_row) {
     const netimg *img = NULL;
     const char *why = "ok";
