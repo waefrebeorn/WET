@@ -4469,3 +4469,21 @@ and it starts matching the moment objects carry their instantiation.
 
 Reproducer: `tools/probe-generic-method-select.cs` (not in the suite -- a known differ in the suite
 hides new ones).
+
+### Progress on that fix (verified green, not yet sufficient)
+
+Three pieces are in and the suite is unchanged (`86 same / 0 differ / 0 refused`):
+
+- `targ_push_owned` now RESOLVES an argument that is written as the caller's own parameter
+  (`new EnumerableSorter`2<!0,!1>(...)` forwards its instantiation), up to four hops, and leaves
+  an argument that does not resolve exactly as written.
+- an object built from a TypeSpec records WHICH class its arguments belong to
+  (`objgen_record_class`), not just the arguments.
+- a call whose body lives in a different type than the call site named binds the body against the
+  receiver's own instantiation (`objgen_klass_of(receiver) == the body's declaring type`).
+
+The next stopper, measured with the same trace: the sorter's `newobj` arrives with
+`owner=348 nta=2 ta0=0xFF00000E ta1=0x00000000` -- `!1` was already DROPPED at TypeSpec-decode
+time, one layer below this fix. `EnumerableSorter`2<string,string>`'s second argument never reaches
+the frame because decoding the TypeSpec of a type instantiated inside a generic type resolves `!1`
+against a binding stack that has no 2-argument frame at that moment.

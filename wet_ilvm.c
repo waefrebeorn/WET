@@ -615,6 +615,37 @@ static int objgen_record(const uint32_t *t, const int8_t *img, int n) {
     return ++g_nobjgen;                    /* 1-based: 0 in a wobj means "none" */
 }
 
+/* The same record, but stamped with the class it instantiates. An object built from a TypeSpec
+ * knows BOTH facts, and they belong together: `!T` read out of an object's arguments is only the
+ * right answer for a method of THAT class, and a virtual call whose token names a base class picks
+ * a body in a derived one -- see the `EnumerableSorter`2<string,string>` trace in
+ * docs/net-parity.md. Dedupe includes the class, so two classes closed over the same arguments do
+ * not share an entry. */
+static int objgen_record_class(uint32_t klass, int8_t kimg, const uint32_t *t, const int8_t *img,
+                               int n) {
+    if (n <= 0 || n > 4) return 0;
+    for (int i = 0; i < g_nobjgen; i++) {
+        if (g_objgen[i].n != n || g_objgen[i].klass != klass) continue;
+        int same = 1;
+        for (int j = 0; j < n; j++)
+            if (g_objgen[i].t[j] != t[j] || g_objgen[i].img[j] != img[j]) { same = 0; break; }
+        if (same) return i + 1;
+    }
+    if (g_nobjgen >= OBJGEN_MAX) return 0;
+    objgen *g = &g_objgen[g_nobjgen];
+    g->klass = klass;
+    g->kimg = kimg;
+    g->n = n;
+    for (int j = 0; j < n; j++) { g->t[j] = t[j]; g->img[j] = img[j]; }
+    return ++g_nobjgen;
+}
+
+/* Which class an object's recorded arguments belong to (0 = unknown). */
+static uint32_t objgen_klass_of(const wobj *o) {
+    if (!o || o->gin <= 0 || o->gin > g_nobjgen) return 0;
+    return g_objgen[o->gin - 1].klass;
+}
+
 static int objgen_of(const wobj *o, uint32_t *t, int8_t *img) {
     if (!o || o->gin <= 0 || o->gin > g_nobjgen) return 0;
     const objgen *g = &g_objgen[o->gin - 1];
@@ -15222,10 +15253,34 @@ static int targ_push_owned(wet_ilvm *vm, const uint32_t *t, const int8_t *img, i
     for (int i = 0; i < n && i < 4; i++) {
         res[i] = t[i];
         rimg[i] = img[i];
-        /* NOTHING IS REWRITTEN HERE. 0xF0 is decode_type_arg's GENERIC-RECORD encoding
-         * (`0xF0000000 | index into g_grec`), not a variable's index -- treating it as `!<idx>`
-         * would replace a real instantiation with an unrelated argument. A VAR that cannot be
-         * resolved comes back as 0, so there is nothing to substitute. */
+        /* A call site INSIDE a generic type names the callee's arguments as its own parameters:
+         * `new EnumerableSorter`2<!0,!1>(...)`. Pushed unresolved, such a frame answers `!1` with
+         * the token for `!1` instead of the type it stands for, which is how
+         * `EnumerableSorter`2<string,string>`'s keys array was allocated as int[].
+         *
+         * 0xF0 is decode_type_arg's GENERIC-RECORD encoding (`0xF0000000 | index into g_grec`),
+         * not a variable's index, and is left exactly as it is. A VAR/MVAR that resolves to
+         * another VAR is resolved again, up to four hops, because an instantiation can be
+         * forwarded through a chain of generic types. An argument that does not resolve stays
+         * as written. */
+        for (int hop = 0; hop < 4; hop++) {
+            uint8_t e = (uint8_t)(res[i] >> 24);
+            if (e != 0x13 && e != 0x1E) break;
+            uint32_t idx = res[i] & 0x00FFFFFFu;
+            int nfr = (e == 0x13) ? vm->ntarg : vm->ngbind;
+            int hit = 0;
+            for (int fr = nfr - 1; fr >= 0 && !hit; fr--) {
+                int nn = (e == 0x13) ? vm->targ[fr].n : vm->gbind[fr].n;
+                if ((int)idx >= nn) continue;
+                uint32_t nt = (e == 0x13) ? (uint32_t)vm->targ[fr].t[idx] : vm->gbind[fr].t[idx];
+                int8_t ni = (e == 0x13) ? vm->targ[fr].img[idx] : vm->gbind[fr].img[idx];
+                if (!nt) continue;
+                res[i] = nt;
+                rimg[i] = ni;
+                hit = 1;
+            }
+            if (!hit) break;
+        }
     }
     vm->targ[vm->ntarg].n = n;
     for (int i = 0; i < n && i < 4; i++) {
@@ -18014,6 +18069,19 @@ static int do_call(wet_ilvm *vm, frame *f, uint32_t token, wet_ilv *out) {
     }
     int pushed = gen_push(vm, c.mv, c.mimg, c.nmv); /* a MethodSpec call binds the callee's !!T's */
     int tpushed = 0;
+    /* Which type is the body DECLARED in? A virtual call names the base (`sorter.Sort`), and
+     * `Sort` then calls `ComputeKeys`, whose body lives in the DERIVED instantiation. Binding that
+     * body against the base's arguments is one argument short of what its `!1` needs -- measured:
+     * `EnumerableSorter`2<string,string>` allocated its `TKey[]` keys as int[] because the only
+     * frame on the stack was `Sel<string,int>`'s. The object knows its own instantiation, so when
+     * the body's declaring type is not the type the call named, the receiver's record is the
+     * binding. */
+    uint32_t brow = 0;
+    int bimg = dimg;
+    {
+        wet_rt *brt = rt_for(vm, dimg);
+        if (brt && row && row <= brt->nmethods) brow = brt->mtype[row];
+    }
     if (c.nta > 0) tpushed = targ_push_owned(vm, c.ta, c.taimg, c.nta, c.owner, c.img);
     else if (np > 0) {
         /* The call site names no instantiation (`grouped.GetEnumerator()` -- an interface
@@ -18021,8 +18089,15 @@ static int do_call(wet_ilvm *vm, frame *f, uint32_t token, wet_ilv *out) {
          * carries the arguments of that TypeSpec. */
         uint32_t ot[4];
         int8_t oi[4];
-        int on = objgen_of(obj_of(argv), ot, oi);
-        if (on > 0) tpushed = targ_push_owned(vm, ot, oi, on, c.owner, c.img);
+        wobj *robj = obj_of(argv);
+        int on = objgen_of(robj, ot, oi);
+        uint32_t own = c.owner;
+        int ownimg = c.img;
+        if (brow && brow != c.owner && objgen_klass_of(robj) == brow) {
+            own = brow;
+            ownimg = bimg;
+        }
+        if (on > 0) tpushed = targ_push_owned(vm, ot, oi, on, own, ownimg);
     }
     int rr = run_in_image(vm, dimg, row, argv, np, &rv);
     if (tpushed) targ_pop(vm);
@@ -20513,8 +20588,12 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                 uint32_t ctor = c.row;
                 int cimg = dimg;
                 if (!ctor && !dispatch_method(vm, trt, &c, c.owner, &ctor, &cimg)) { ok = 0; break; }
-                /* The instantiation this object was built from: `!0`/`!1` inside its methods. */
-                if (c.nta > 0) o->gin = (int16_t)objgen_record(c.ta, c.taimg, c.nta);
+                /* The instantiation this object was built from: `!0`/`!1` inside its methods.
+                 * The CLASS is recorded with the arguments, because a body reached through a base
+                 * class token must be read against the derived instantiation's arguments. */
+                if (c.nta > 0)
+                    o->gin = (int16_t)objgen_record_class(c.owner, (int8_t)c.img, c.ta, c.taimg,
+                                                          c.nta);
                 wet_ilv argv[17];
                 wet_ilv self = ref_of(o);          /* lives until the ctor returns */
                 argv[0] = isval ? addr_of(&self) : ref_of(o);
