@@ -17015,6 +17015,86 @@ static int i_deleg_target(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *
     return 1;
 }
 
+/* ---- building a framework object from C ----------------------------------
+ * An intrinsic that must answer an instance of a framework type cannot run that type's
+ * constructor, so the object is built directly: the type is found by name, its instance fields
+ * sit in metadata order (the order an object's slots follow), and the named values are written
+ * into their slots. A name the type does not declare is left unset and the caller can tell,
+ * because every caller passes the names it requires.
+ */
+static wobj *bcl_obj_make(wet_ilvm *vm, wet_rt *rt, const char *full, const char *const *names,
+                          const wet_ilv *vals, int nv) {
+    uint32_t row = 0;
+    int img = (int)vm->cur;
+    if (!type_row_by_fullname(vm, full, &row, &img) || !row) return NULL;
+    int save = (int)vm->cur;
+    if (img != save && !img_switch(vm, img)) return NULL;
+    wet_netmeta_type t;
+    wet_netmeta_field fs[256];
+    int nf = 0, ni = 0;
+    if (wet_netmeta_type_row(vm->buf, vm->len, row, &t))
+        nf = wet_netmeta_fields(vm->buf, vm->len, &t, fs, 256);
+    for (int i = 0; i < nf; i++)
+        if (!(fs[i].flags & 0x0010) && !(fs[i].flags & 0x0040)) ni++;
+    wobj *o = ni ? obj_new(vm, rt, WOBJ_OBJ, row, ni, 0) : NULL;
+    if (o) {
+        o->img = (uint8_t)img;
+        int slot = 0;
+        for (int i = 0; i < nf; i++) {
+            if (fs[i].flags & 0x0010) continue;
+            if (fs[i].flags & 0x0040) continue;
+            for (int v = 0; v < nv; v++)
+                if (names[v] && !strcmp(fs[i].name, names[v])) {
+                    o->v[slot] = vals[v];
+                    break;
+                }
+            slot++;
+        }
+    }
+    if (save != img) img_switch(vm, save);
+    return o;
+}
+
+/* Environment.GetVersion: the OS version as a `System.Version`, from the only API that reports it
+ * without the version-lie shims (ntdll!RtlGetVersion), with kernel32!GetVersionExW as the fallback. */
+typedef LONG (WINAPI *rtlget_fn)(LPVOID);
+static int i_env_getversion(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)a; (void)n;
+    uint8_t buf[284];
+    memset(buf, 0, sizeof buf);
+    *(uint32_t *)buf = 276;                       /* dwOSVersionInfoSize */
+    int got = 0;
+    HMODULE nt = GetModuleHandleW(L"ntdll.dll");
+    rtlget_fn rtl = nt ? (rtlget_fn)(void *)GetProcAddress(nt, "RtlGetVersion") : NULL;
+    if (rtl && rtl(buf) == 0) got = 1;
+    if (!got) {
+        HMODULE k = GetModuleHandleW(L"kernel32.dll");
+        rtlget_fn gve = k ? (rtlget_fn)(void *)GetProcAddress(k, "GetVersionExW") : NULL;
+        if (gve && gve(buf)) got = 1;
+    }
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_REF;
+    if (!got) {
+        fail(vm, "Environment.GetVersion: neither RtlGetVersion nor GetVersionExW answered");
+        return 0;
+    }
+    uint32_t major = ((uint32_t *)buf)[1], minor = ((uint32_t *)buf)[2], build = ((uint32_t *)buf)[3];
+    wet_ilv vals[4];
+    const char *names[4] = {"m_major", "m_minor", "m_build", "m_revision"};
+    for (int i = 0; i < 4; i++) { memset(&vals[i], 0, sizeof vals[i]); vals[i].kind = ILV_I4; }
+    vals[0].i = (int32_t)major;
+    vals[1].i = (int32_t)minor;
+    vals[2].i = (int32_t)build;
+    vals[3].i = 0;
+    wobj *v = bcl_obj_make(vm, rt, "System.Version", names, vals, 4);
+    if (!v) {
+        fail(vm, "Environment.GetVersion: System.Version has no such fields");
+        return 0;
+    }
+    *out = ref_of(v);
+    return 1;
+}
+
 /* ---- kernel32!GetTimeZoneInformation ------------------------------------
  * `Microsoft.Win32.UnsafeNativeMethods.GetTimeZoneInformation` is a P/Invoke that fills a
  * TIME_ZONE_INFORMATION. The struct arrives as a managed pointer to a byte-laid-out object
@@ -17368,6 +17448,7 @@ static const wet_intrin g_intrin[] = {
      * which fires when the process ends -- this interpreter has no shutdown-notification path, so
      * the subscription is accepted and never raised. A refusal here stopped seven dynamic-dispatch
      * and collection-initialiser programs, whose own code was correct. */
+    {"System.Environment", "GetVersion", 0, 0, i_env_getversion, 1},
     {"Microsoft.Win32.UnsafeNativeMethods", "GetTimeZoneInformation", 1, 0,
      i_get_timezone_information, 1},
     {"System.Runtime.InteropServices.Marshal", "SizeOfHelper", 2, 0, i_marshal_sizeof_helper, 1},
@@ -17851,6 +17932,9 @@ static int intrin_self_contained(const wet_intrin *e) {
 
 static int intrin_find(const char *type, const char *method, int nparams) {
     for (size_t i = 0; i < sizeof g_intrin / sizeof g_intrin[0]; i++) {
+        if (getenv("WET_INTR") && !strcmp(method, "GetVersion"))
+            fprintf(stderr, "[intr] want type='%s' method='%s' n=%d | try type='%s' m='%s' n=%d\n",
+                    type, method, nparams, g_intrin[i].type, g_intrin[i].method, g_intrin[i].nargs);
         if (strcmp(g_intrin[i].type, type) || strcmp(g_intrin[i].method, method)) continue;
         if (g_intrin[i].nargs != nparams) continue;
         return (int)i + 2;                     /* 0 = none, 1 = Object::.ctor no-op */
