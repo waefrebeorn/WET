@@ -14598,6 +14598,21 @@ static int i_sb_append(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out
             return 1;
         }
         if (!o) return 1;                                    /* null appends nothing */
+        /* Anything else appends its ToString(), which is what `StringBuilder.Append(object)`
+         * means: an anonymous type, a delegate, a boxed value. Refusing here stopped four
+         * programs whose only offence was appending a non-string object. */
+        {
+            wet_ilv vv = ref_of(o), tv;
+            memset(&tv, 0, sizeof tv);
+            if (i_obj_tostring(vm, rt, &vv, 1, &tv)) {
+                wobj *ts = obj_of(&tv);
+                if (ts && ts->kind == WOBJ_STR) {
+                    for (int r = 0; r < reps; r++)
+                        if (!sb_append_str(vm, rt, sb, ts)) return 0;
+                    return 1;
+                }
+            }
+        }
         fail(vm, "StringBuilder.Append of a reference this runtime cannot lay out as characters");
         return 0;
     }
@@ -26992,14 +27007,71 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                         if ((in.token >> 24) == 0x1B) {
                             uint32_t tr2 = 0;
                             int ti2 = (int)vm->cur;
-                            if (open_type_of_token(vm, in.token, &tr2, &ti2) && tr2) {
+                            int ok2 = open_type_of_token(vm, in.token, &tr2, &ti2);
+                            if (getenv("WET_TS"))
+                                fprintf(stderr, "[ts2] tok=0x%08X ok=%d tr=%u ti=%d cur=%d\n",
+                                        (unsigned)in.token, ok2, tr2, ti2, (int)vm->cur);
+                            if (ok2 && tr2) {
                                 int save2 = vm->cur;
-                                if (ti2 >= 0 && ti2 < vm->nimg && img_switch(vm, ti2))
-                                    wet_netmeta_token_name(vm->buf, vm->len, 0x02000000u | tr2, fq2,
-                                                           sizeof fq2);
+                                /* `img_switch` to the image already current is not a switch and
+                                 * answers 0, so the name was never read and fq2 stayed empty --
+                                 * every TypeSpec cast inside the program's own image refused with
+                                 * `-> ''` while its row was right there. */
+                                if (ti2 == save2 ||
+                                    (ti2 >= 0 && ti2 < (int)vm->nimg && img_switch(vm, ti2)))
+                                {
+                                    /* `wet_netmeta_token_name` answers nothing for a compiler-
+                                     * generated name (`<>f__AnonymousType0`2`), so read the type
+                                     * row directly -- through the same table ildump prints. */
+                                    static wet_netmeta_type t3s[2048];
+                                    int nt3 = wet_netmeta_types(vm->buf, vm->len, t3s, 2048);
+                                    if (tr2 >= 1 && (int)tr2 <= nt3)
+                                        snprintf(fq2, sizeof fq2, "%s%s%s", t3s[tr2 - 1].ns,
+                                                 t3s[tr2 - 1].ns[0] ? "." : "", t3s[tr2 - 1].name);
+                                    if (getenv("WET_TS"))
+                                        fprintf(stderr, "[ts3] tr=%u nt=%d fq='%s'\n",
+                                                (unsigned)tr2, nt3, fq2);
+                                }
                                 if (save2 != vm->cur) img_switch(vm, save2);
                             } else {
                                 fq2[0] = 0;
+                                /* A GENERICINST TypeSpec (`castclass AnonymousType1`2<int,string>`)
+                                 * names an instantiation of a TypeDef, and the cast question the
+                                 * framework actually asks is about the DEFINITION: the name below
+                                 * is the open type's, and `variance_fits`/`obj_fits_name` take it
+                                 * from there. Without it the name came back empty and a cast of an
+                                 * anonymous type refused where the object's own type row was the
+                                 * very row the instantiation names. */
+                                {
+                                    const uint8_t *sb4 = NULL;
+                                    size_t sl4 = 0;
+                                    int okb4 = wet_netmeta_typespec_blob(vm->buf, vm->len,
+                                                                        in.token & 0x00FFFFFFu, &sb4,
+                                                                        &sl4);
+                                    if (getenv("WET_TS"))
+                                        fprintf(stderr, "[ts] tok=0x%08X tbl=0x%02X r=%u ok=%d len=%zu b0=0x%02X cur=%d\n",
+                                                (unsigned)in.token, tbl, r, okb4, sl4,
+                                                okb4 && sl4 ? sb4[0] : 0, (int)vm->cur);
+                                    if (okb4 && sl4 >= 2 && sb4[0] == 0x15) {
+                                        size_t z4 = 1;
+                                        uint32_t code4 = 0;
+                                        if (rd_cu(sb4, sl4, &z4, &code4)) {
+                                            uint32_t t4 = code4 & 3u, row4 = code4 >> 2;
+                                            if (t4 == 0 && row4)
+                                                wet_netmeta_token_name(vm->buf, vm->len,
+                                                                       0x02000000u | row4, fq2,
+                                                                       sizeof fq2);
+                                            else if (t4 == 1 && row4) {
+                                                char ns4[WET_NET_NAME_MAX], nm4[WET_NET_NAME_MAX];
+                                                if (wet_netmeta_typeref_name(vm->buf, vm->len, row4,
+                                                                             ns4, sizeof ns4, nm4,
+                                                                             sizeof nm4))
+                                                    snprintf(fq2, sizeof fq2, "%s%s%s", ns4,
+                                                             ns4[0] ? "." : "", nm4);
+                                            }
+                                        }
+                                    }
+                                }
                                 /* A cast to `TSource[]` -- SZARRAY (0x1D) of a generic parameter.
                                  * The element cannot be compared yet, but one answer needs no
                                  * element at all: something that is not an array is not an array of
@@ -27040,8 +27112,12 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                         } else if (!type_name_of_token(vm, in.token, fq2, sizeof fq2)) fq2[0] = 0;
                         vf = -1;
                         if (fq2[0]) {
+                            /* Strip the generic argument list to compare the definition -- but a
+                             * COMPILER-GENERATED name starts with '<' (`<>f__AnonymousType0`2`), so
+                             * truncating at the first '<' erased the whole name and every cast to
+                             * such a type became "answerless" and refused, printing `-> ''`. */
                             char *lt = strchr(fq2, '<');
-                            if (lt) *lt = 0;
+                            if (lt && lt != fq2) *lt = 0;
                             /* A generic instantiation is not answered by its open name: its
                              * arguments and their variance decide. -1 means this is not such a
                              * question, and the name walk answers it as it always did. */
