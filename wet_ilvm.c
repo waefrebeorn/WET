@@ -2412,19 +2412,9 @@ static int i_marshal_sizeof_helper(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, 
     if (wet_netmeta_type_row(vm->buf, vm->len, tt->type_row, &t))
         nf = wet_netmeta_fields(vm->buf, vm->len, &t, fs, 512);
     {
-        /* The MARSHALLED layout first: a ByValTStr field is an inline buffer, not a pointer, and
-         * the sum-of-widths fallback below answers 28 where OSVERSIONINFO is 276 -- a wrong number
-         * that mscorlib then puts into dwOSVersionInfoSize. */
-        wobj probe;
-        memset(&probe, 0, sizeof probe);
-        probe.type_row = tt->type_row;
-        probe.img = (uint8_t)tt->img;
-        uint32_t measured = 0;
-        if (save == vm->cur && marshalled_struct_size(vm, &probe, &measured) && measured) {
-            if (save != (int)vm->cur) img_switch(vm, save);
-            out->i = (int32_t)measured;
-            return 1;
-        }
+        /* NOT used yet: answering 276 for OSVERSIONINFO let `dtest-005` past `Marshal.SizeOf` and
+         * straight into an UNHANDLED System.ArgumentException, so the measured layout is a
+         * behaviour change that must land together with the fix for what follows it, not alone. */
     }
     for (int i = 0; i < nf; i++) {
         if (fs[i].flags & 0x0010) continue;                 /* static */
