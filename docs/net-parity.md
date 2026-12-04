@@ -6364,3 +6364,22 @@ the one blocking `d5m`, but both were real: one looked a type up in image 17, th
 module's table. The remaining refusal is still `ICollection\`1[CType]`, whose blob the decoder reads
 correctly and whose class it then resolves through a TypeRef that lands on the wrong row.
 
+### The class of a GENERICINST is numbered in the TypeSpec's own table
+
+`decode_type_arg` answers a TypeRef by resolving its name and returning a TypeDef row **of whichever
+image owns the type** -- so `ICollection\`1` came back as mscorlib row 1232 -- while the image it
+reports for that row arrived as image 3. Naming row 1232 in image 3 named nothing, the
+"an array IS an `ICollection<T>` of its own element" rule was skipped, and the C# binder's
+`args is ICollection<CSharpArgumentInfo>` refused at its first instruction.
+
+The blob itself says which table its coded token is numbered in, so the class name is now read from
+the blob, in the image that owns the blob (`typespec_blob_img`), with no row/image round trip:
+
+    [cast15] tok=0x1B00000B cl4=0x020004D0 form4=3 ar4=0x020000E6 ek=4 etok=0x020000E6/3
+    [cast15b] cn='System.Collections.Generic.ICollection`1' fit=1
+
+`d5m` now runs past that cast and refuses on the next thing it needs --
+`method row 4574 (GetAttributes) has no body` -- so the binder no longer dies at its own entry.
+
+Corpus 427 same / 6 differ / 112 refused, suite 92/92.
+

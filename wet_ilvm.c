@@ -17921,6 +17921,22 @@ static int name_across_images(wet_ilvm *vm, uint32_t tok, char *out, size_t cap)
  * `name_across_images` answers from `cur`, and a cast's TypeSpec is spelled in the method's own
  * image; when that row ALSO exists in another image with a different name the search gives up and
  * `ICollection`1` came back nameless for `0x1B00000B` while naming fine for `0x1B000005`. */
+/* A name resolved in a NAMED image: `decode_type_arg` answers a TypeRef by looking the type up and
+ * returning a TypeDef row of the image that OWNS it, and that image rides out in its `img`
+ * out-parameter. Naming the returned row in the running image instead asks a different module what
+ * row 1232 is -- Microsoft.CSharp's `0x1B00000B` class decoded to mscorlib row 1232 and was looked
+ * up in System.dll, where that row is `EventLogPermission`, so `ICollection`1` had no name. */
+static int name_mine(wet_ilvm *vm, uint32_t tok, char *out, size_t cap);
+
+static int name_in_image(wet_ilvm *vm, uint32_t tok, int img, char *out, size_t cap) {
+    if (img >= 0 && img < vm->nimg) {
+        const uint8_t *bb = (img == (int)vm->cur) ? vm->buf : vm->img[img].buf;
+        size_t bl = (img == (int)vm->cur) ? vm->len : vm->img[img].len;
+        if (bb && wet_netmeta_token_name(bb, bl, tok, out, cap)) return 1;
+    }
+    return name_mine(vm, tok, out, cap);
+}
+
 static int name_mine(wet_ilvm *vm, uint32_t tok, char *out, size_t cap) {
     int mi = (int)vm->mimg;
     if (mi >= 0 && mi < vm->nimg && vm->img[mi].buf &&
@@ -17962,12 +17978,21 @@ static int typespec_blob_any(wet_ilvm *vm, uint32_t row, const uint8_t **out, si
  * measured on `0x1B00000B`, where the blob read back `15 12 ...`, entirely different, with the
  * decoder consuming 7 of 7 bytes, and the C# binder's own argument-array cast refused. Read the
  * method's own image first; only fall back to the search when that image has no such row. */
-static int typespec_blob_mine(wet_ilvm *vm, uint32_t row, const uint8_t **out, size_t *outlen) {
+static int typespec_blob_img(wet_ilvm *vm, uint32_t row, const uint8_t **out, size_t *outlen,
+                            int *img) {
     int mi = (int)vm->mimg;
+    if (img) *img = (int)vm->cur;
     if (mi >= 0 && mi < vm->nimg && vm->img[mi].buf &&
-        wet_netmeta_typespec_blob(vm->img[mi].buf, vm->img[mi].len, row, out, outlen))
+        wet_netmeta_typespec_blob(vm->img[mi].buf, vm->img[mi].len, row, out, outlen)) {
+        if (img) *img = mi;
         return 1;
+    }
+    if (img) *img = -1;
     return typespec_blob_any(vm, row, out, outlen);
+}
+
+static int typespec_blob_mine(wet_ilvm *vm, uint32_t row, const uint8_t **out, size_t *outlen) {
+    return typespec_blob_img(vm, row, out, outlen, NULL);
 }
 
 /* Interface (1) or class (0) for the type a TypeDef token names -- read from the RUNNING image
@@ -25945,8 +25970,9 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                          * InvalidCastException for castclass). */
                         int ano4 = 0;
                         uint32_t et4 = 0;                 /* the target's element token, for the message */
+                        int bimg4 = -1;
                         if (tbl4 == 0x1B && bo->rank <= 1 &&
-                            typespec_blob_mine(vm, r4, &sb4, &sl4) &&
+                            typespec_blob_img(vm, r4, &sb4, &sl4, &bimg4) &&
                             sl4 >= 3 && sb4[0] == 0x15) {
                             /* GENERICINST: `T[] as ICollection<T>` and its siblings. The class is
                              * a full type (0x11|0x12 then the coded token), the argument after
@@ -25972,7 +25998,38 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                             if (!ar4 && varidx4 >= 0) ar4 = 0xFF00001Eu;
                             char cn4[2 * WET_NET_NAME_MAX + 2];
                             cn4[0] = 0;
-                            if (cl4 && name_mine(vm, cl4, cn4, sizeof cn4)) {
+                            /* The class NAME comes out of the blob this branch just decoded, read
+                             * in the image that owns it: `decode_type_arg` answers a TypeRef by
+                             * looking the type up and returning a TypeDef row of whichever image
+                             * owns it, and that image came back as 3 while the row was mscorlib's
+                             * 1232 -- so naming the row in image 3 named nothing and the whole
+                             * `ICollection`1[CType]` rule was skipped. The TypeSpec says which table
+                             * its coded token numbers; read it there. */
+                            {
+                                size_t oo7 = 2;                  /* past 0x15 and the 0x11/0x12 */
+                                uint32_t cod7 = 0;
+                                cn4[0] = 0;
+                                if (sl4 > 2 && rd_cu(sb4, sl4, &oo7, &cod7)) {
+                                    uint32_t k7 = cod7 & 3u, rw7 = cod7 >> 2;
+                                    const uint8_t *bb7 = (bimg4 == (int)vm->cur) ? vm->buf
+                                                      : (bimg4 >= 0 ? vm->img[bimg4].buf : vm->buf);
+                                    size_t bl7 = (bimg4 == (int)vm->cur) ? vm->len
+                                               : (bimg4 >= 0 ? vm->img[bimg4].len : vm->len);
+                                    if (bb7 && k7 == 1) {
+                                        char ns7[WET_NET_NAME_MAX], nm7[WET_NET_NAME_MAX];
+                                        if (wet_netmeta_typeref_name(bb7, bl7, rw7, ns7, sizeof ns7,
+                                                                     nm7, sizeof nm7))
+                                            snprintf(cn4, sizeof cn4, "%s%s%s", ns7,
+                                                     ns7[0] ? "." : "", nm7);
+                                    } else if (bb7 && k7 == 0) {
+                                        char t7[2 * WET_NET_NAME_MAX + 2];
+                                        if (wet_netmeta_token_name(bb7, bl7, 0x02000000u | rw7, t7,
+                                                                   sizeof t7))
+                                            snprintf(cn4, sizeof cn4, "%s", t7);
+                                    }
+                                }
+                            }
+                            if (cn4[0]) {
                                 /* The argument's IMAGE, not the form byte it was written with.
                                  * `form4` is the 0x11/0x12 byte that precedes the class token, and
                                  * it was being handed to `array_fits_iface` as an image index --
