@@ -6933,3 +6933,29 @@ Rule: for a value-type argument the NULL REFERENCE case means `default(T)` of th
 Also measured on the same path: `FCallCompare(ref decimal, ref decimal)` really is by-ref -- both
 arguments arrive as `kind=5 ILV_ADDR` -- so the dereference added before `wetdec_read` is required
 regardless of the nullable fix.
+
+### The 8-program `ldfld … 0 slot(s)` group, identified
+
+Measured on `gtest-optional-01`:
+
+```
+REFUSED: ldfld of field slot 13 on an object of kind 0xFC with 0 slot(s)
+         [row=18493 img=1 type_row=1 frow=7677]
+Field row=7677 owner='System.Reflection.RuntimeParameterInfo' flags=0x102100 name='m_noMetadata'
+method row=18493 = System.Reflection.RuntimeParameterInfo::GetDefaultValue
+```
+
+So the group is **ParameterInfo**: the receiver is an `ek == 0xFC` proxy from `mk_row_token`
+(with no slots), and `RuntimeParameterInfo.GetDefaultValue` reads `m_noMetadata` off it. The proxy
+is a token carrier, not an instance, so every declared field read on it refuses -- correctly, since
+inventing `false` for `m_noMetadata` would claim metadata exists for every parameter.
+
+**The enabling primitive is a Param Row Constant lookup**, which this metadata layer does not have:
+`wet_netmeta_field_constant` reads table 0x0B for FIELD rows, and `CODED_HASCONSTANT` already
+covers `{Field, Param, Property}` -- so the HasConstant tag 1 path is the missing branch, not a new
+table walk. With it, `GetDefaultValue` is: HasDefault (Param Flags 0x1000) clear -> DBNull.Value,
+otherwise the table 0x0B value boxed per its element type.
+
+Order: add `wet_netmeta_param_constant` beside `wet_netmeta_field_constant` -> verify with a probe on
+a parameter that HAS a default (`optional-01` exists for exactly this) -> then either give the proxy
+a real payload or make the parameter accessors intrinsics. Do not answer `m_noMetadata = false`.
