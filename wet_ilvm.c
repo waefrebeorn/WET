@@ -3800,7 +3800,7 @@ static int i_asm_executing(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv 
     if (wet_tr()) {
         fprintf(stderr, "[asmexec] cur=%d ring(%d):", (int)vm->cur, vm->callringn);
         for (int i = 0; i < vm->callringn && i < 12; i++) {
-            int k = (vm->callringn - 1 - i) % 16;
+            int k = (vm->callringn - 1 - i) % WET_CRING;
             if (k < 0) k += 16;
             fprintf(stderr, " %u(img%d)", (unsigned)vm->callring[k], (int)vm->callringimg[k]);
         }
@@ -16240,7 +16240,7 @@ static int i_buffer_memmove(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv
     if (wet_tr()) {
         fprintf(stderr, "[memmove] stack:");
         for (int i = 0; i < vm->callringn && i < 10; i++) {
-            int k = (vm->callringn - 1 - i) % 16;
+            int k = (vm->callringn - 1 - i) % WET_CRING;
             if (k < 0) k += 16;
             fprintf(stderr, " %u(img%d)", (unsigned)vm->callring[k], (int)vm->callringimg[k]);
         }
@@ -23365,7 +23365,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
         size_t off = (size_t)snprintf(why, sizeof why, "call depth exceeded at row %u; last:",
                                       (unsigned)row);
         for (int i = 0; i < vm->callringn && i < 14 && off < sizeof why - 80; i++) {
-            int k = (vm->callringn - 1 - i) % 16;
+            int k = (vm->callringn - 1 - i) % WET_CRING;
             if (k < 0) k += 16;
             uint32_t fr = vm->callring[k];
             char nm[WET_NET_NAME_MAX * 2];
@@ -23385,8 +23385,8 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
         fprintf(stderr, "[depth %d] row=%u %s img=%d\n", vm->depth, (unsigned)row,
                 dn[0] ? dn : "?", (int)vm->cur);
     }
-    vm->callring[vm->callringn % 16] = row;
-    vm->callringimg[vm->callringn % 16] = (uint8_t)(vm ? vm->cur : 0);
+    vm->callring[vm->callringn % WET_CRING] = row;
+    vm->callringimg[vm->callringn % WET_CRING] = (uint8_t)(vm ? vm->cur : 0);
     vm->callringn++;
     vm->depth++;
     wet_rt *rt = rt_get(vm);
@@ -23439,8 +23439,8 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                             vm->cur, row, m.name, vm->depth, vm->ntarg, vm->ngbind);
     if (getenv("WET_ESRC") && m.name && strstr(m.name, "EventSource")) {
         fprintf(stderr, "[esrc] enter %s row=%u img=%d ring:", m.name, row, (int)vm->cur);
-        for (int ci = 1; ci < 12 && ci <= vm->callringn; ci++) {
-            int k = (vm->callringn - ci) % 16;
+        for (int ci = 1; ci < 48 && ci <= vm->callringn; ci++) {
+            int k = (vm->callringn - ci) % WET_CRING;
             if (k < 0) k += 16;
             char cn[WET_NET_NAME_MAX * 2];
             cn[0] = 0;
@@ -23652,8 +23652,8 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                     fprintf(stderr, "[throw] %s from method row=%u il=%u img=%d exc=%s; callers:",
                             vm->error ? vm->error : "?", m.row, (unsigned)(pc - 1), (int)vm->cur,
                             vm->exc_name[0] ? vm->exc_name : "?");
-                    for (int ci = 1; ci < 16 && ci <= vm->callringn; ci++) {
-                        int k = (vm->callringn - ci) % 16;
+                    for (int ci = 1; ci < 48 && ci <= vm->callringn; ci++) {
+                        int k = (vm->callringn - ci) % WET_CRING;
                         if (k < 0) k += 16;
                         char cn[WET_NET_NAME_MAX * 2];
                         cn[0] = 0;
@@ -25662,8 +25662,8 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                     if (strstr(tn, "Exception")) {
                         fprintf(stderr, "[newobj] %s.%s row=%u img=%d; ring:", rt->types[c.owner - 1].ns,
                                 tn, (unsigned)c.owner, (int)vm->cur);
-                        for (int ci = 1; ci < 16 && ci <= vm->callringn; ci++) {
-                            int k = (vm->callringn - ci) % 16;
+                        for (int ci = 1; ci < 48 && ci <= vm->callringn; ci++) {
+                            int k = (vm->callringn - ci) % WET_CRING;
                             if (k < 0) k += 16;
                             char cn[WET_NET_NAME_MAX * 2];
                             cn[0] = 0;

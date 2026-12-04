@@ -114,8 +114,11 @@ typedef struct {
     int depth;              /* call depth, for recursion guard */
     /* The last few bodies entered, so a depth or recursion refusal can name them instead of
      * saying only that depth was reached. */
-    uint32_t callring[16];
-    uint8_t callringimg[16];
+    /* 128 deep: the ring is what names a failing call path, and 16 entries only reached the
+     * exception-construction frames -- the caller that STARTED the construction was cut off. */
+#define WET_CRING 128
+    uint32_t callring[WET_CRING];
+    uint8_t callringimg[WET_CRING];
     int callringn;
     int budget;             /* instructions remaining, so a loop cannot hang a test */
     const char *error;      /* set when the run stops; always points at errbuf */
