@@ -26,7 +26,10 @@
 
 #define STACKMAX 64
 #define LOCALMAX 32
-#define CALLMAX 24
+/* A guard against a body that calls itself forever, not a budget: the binder's resource-string path
+ * is 30+ calls deep and every one of them is legitimate. The number is bounded by the STACK, so the
+ * link line asks for 16 MB (Makefile) and this is what fits in it. */
+#define CALLMAX 512
 
 /* ---- exception handling state (ECMA-335 II.25.4.6 + III.3.41) -------------------
  * One unwind in progress per frame: either a `leave` (with a target) or a `throw` (with an
@@ -3418,6 +3421,75 @@ static int method_row_of_token(wet_ilv v, wobj **out) {
 /* wet_sig_parse_method prints a primitive parameter by its IL name ("int32"), and a Type[] gives
  * the framework name ("System.Int32"). Both name the same type; the table is the identity between
  * them, not a guess. Anything not in it is already a full type name on both sides. */
+/* `RuntimeHelpers.Equals` and `Object.InternalEquals` are the SAME native function: SSCLI's
+ * clr/src/vm/ecall.cpp binds FCFuncElement("InternalEquals", ObjectNative::Equals), and
+ * comobject.cpp:210-249 is its whole body, in this order:
+ *   1. the same reference                    -> true
+ *   2. either reference null                 -> false
+ *   3. the type is not a value class         -> false   (so two refs are NEVER equal here)
+ *   4. different method tables               -> false
+ *   5. otherwise the value's BYTES memcmp    -> equal iff identical
+ * Rule 5 is bytes, not fields: a struct whose field is a reference is equal only when the two
+ * references are the same object. */
+static int val_bytes_same(wobj *x, wobj *y) {
+    if (x->kind != y->kind) return 0;
+    if (x->xb || y->xb) {
+        if (!x->xb || !y->xb || x->xn != y->xn) return 0;
+        return !memcmp(x->xb, y->xb, x->xn);
+    }
+    if (x->n != y->n) return 0;
+    for (int i = 0; i < x->n; i++) {
+        wet_ilv *p1 = &x->v[i], *p2 = &y->v[i];
+        if (p1->kind != p2->kind) return 0;
+        switch (p1->kind) {
+        case ILV_I4:
+        case ILV_I8:
+        case ILV_REF:
+        case ILV_ADDR:
+            if (p1->i != p2->i) return 0;
+            break;
+        case ILV_R8:
+            if (memcmp(&p1->d, &p2->d, sizeof p1->d)) return 0;
+            break;
+        default:
+            break;
+        }
+    }
+    return 1;
+}
+
+/* `JitHelpers.UnsafeCastToStackPointer(ref T)` is a JIT intrinsic whose IL body is
+ * `throw new InvalidOperationException()` (referencesource, jithelpers.cs:147) -- exactly what this
+ * interpreter hit while the binder was looking up a resource string. Its only callers build the
+ * StringHandleOnStack / ObjectHandleOnStack wrappers that a QCall reads a reference out of, and the
+ * pointer IS the argument: return the managed pointer unchanged rather than die in a stub. Anything
+ * that then consults the QCall refuses by name, which is a reason and not a wrong value. */
+static int i_jit_unsafe_cast_ptr(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)rt;
+    if (n < 1) { fail(vm, "JitHelpers.UnsafeCastToStackPointer needs a managed pointer"); return 0; }
+    *out = a[0];
+    return 1;
+}
+
+static int i_rt_equals(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)rt;
+    int eq;
+    if (n < 2) { fail(vm, "RuntimeHelpers.Equals needs two arguments"); return 0; }
+    wobj *x = obj_of(&a[0]), *y = obj_of(&a[1]);
+    if (x == y) eq = 1;
+    else if (!x || !y) eq = 0;
+    /* rule 3: a reference type is equal only to itself, which was rule 1 */
+    else if (x->kind != WOBJ_VAL && x->kind != WOBJ_BOX) eq = 0;
+    else if (y->kind != WOBJ_VAL && y->kind != WOBJ_BOX) eq = 0;
+    /* rule 4: the method tables have to match */
+    else if (x->type_row != y->type_row || x->img != y->img) eq = 0;
+    else eq = val_bytes_same(x, y);
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_I4;
+    out->i = eq ? 1 : 0;
+    return 1;
+}
+
 static const char *sig_name_norm(const char *n) {
     static const struct { const char *il, *fx; } m[] = {
         {"int8", "System.SByte"}, {"uint8", "System.Byte"}, {"int16", "System.Int16"},
@@ -13781,6 +13853,8 @@ static const wet_intrin g_intrin[] = {
      * every ordinary GetMethod call refused with "dispatch: 'GetMethod' has no body". */
     /* The table's arity counts DECLARED arguments (the intrinsic receives the receiver as a[0]),
      * which is why the first attempt at 2..5 matched nothing: GetMethod("Func") declares one. */
+    {"System.Runtime.CompilerServices.RuntimeHelpers", "Equals", 2, 1, i_rt_equals, 0},
+    {"System.Runtime.CompilerServices.JitHelpers", "UnsafeCastToStackPointer", 1, 1, i_jit_unsafe_cast_ptr, 1},
     {"System.Type", "GetMethod", 1, 1, i_type_getmethodimpl, 0},
     {"System.Type", "GetMethod", 2, 1, i_type_getmethodimpl, 0},
     {"System.Type", "GetMethod", 3, 1, i_type_getmethodimpl, 0},
@@ -19329,6 +19403,13 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
         fail(vm, why);
         return 0;
     }
+    if (wet_tr() && vm->depth > 24 && !(vm->depth % 100)) {
+        char dn[WET_NET_NAME_MAX * 2];
+        dn[0] = 0;
+        if (!name_in_image9(vm, 0x06000000u | row, (int)vm->cur, dn, sizeof dn)) dn[0] = 0;
+        fprintf(stderr, "[depth %d] row=%u %s img=%d\n", vm->depth, (unsigned)row,
+                dn[0] ? dn : "?", (int)vm->cur);
+    }
     vm->callring[vm->callringn % 16] = row;
     vm->callringimg[vm->callringn % 16] = (uint8_t)(vm ? vm->cur : 0);
     vm->callringn++;
@@ -19547,9 +19628,22 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                 wet_ilv exc = f.st[--f.sp];
                 if (!obj_of(&exc)) { fail(vm, "throw of a value that is not an exception object"); ok = 0; break; }
                 set_exc_name_from_obj(vm, obj_of(&exc));
-                if (wet_tr())
-                    fprintf(stderr, "[throw] %s from method row=%u il=%u\n",
+                if (wet_tr()) {
+                    fprintf(stderr, "[throw] %s from method row=%u il=%u; callers:",
                             vm->error ? vm->error : "?", m.row, (unsigned)(pc - 1));
+                    for (int ci = 1; ci < 8 && ci <= vm->callringn; ci++) {
+                        int k = (vm->callringn - ci) % 16;
+                        if (k < 0) k += 16;
+                        char cn[WET_NET_NAME_MAX * 2];
+                        cn[0] = 0;
+                        if (!name_in_image9(vm, 0x06000000u | vm->callring[k],
+                                            (int)vm->callringimg[k], cn, sizeof cn))
+                            cn[0] = 0;
+                        fprintf(stderr, " %s/%u(img%d)", cn[0] ? cn : "?",
+                                (unsigned)vm->callring[k], (int)vm->callringimg[k]);
+                    }
+                    fprintf(stderr, "\n");
+                }
                 uint32_t npc = pc;
                 int h = eh_throw(vm, rt, &f, pc, exc, &npc);
                 if (h < 0) { ok = 0; break; }
@@ -20250,6 +20344,9 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                                 ok = 0;
                                 break;
                             }
+                            if (wet_tr() && !strcmp(c.name, "Equals"))
+                                fprintf(stderr, "[constr] vtok=0x%08X cellkind=%d npr=%d sp=%d\n",
+                                        vtok, (int)cell->kind, npr, (int)f.sp);
                             if ((vtok >> 24) == 0xFFu) {
                                 uint8_t pe = (uint8_t)(vtok & 0xFF);
                                 if (pe == 0x0E || pe == 0x1C || pe == 0x18 || pe == 0x19) {
@@ -20289,7 +20386,21 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                                  * box has to remember which image its row belongs to. */
                                 crow = vtok & 0xFFFFFFu;
                                 crow_img = (int)vimg;
-                                if ((int)vimg != vm->cur) {
+                                /* `constrained.` may name a REFERENCE type, and then the prefix is
+                                 * a no-op: the address on the stack is dereferenced and the call is an
+                                 * ordinary virtual dispatch on the value it holds (ECMA-335 III.2.1).
+                                 * Reading every TypeDef as a value type made the binder's own
+                                 * `Key::Equals` -- `constrained. Key callvirt Object::Equals` -- dispatch
+                                 * on Key itself, so the comparison called itself until the depth guard. */
+                                {
+                                    wet_rt *crt = rt_for(vm, (int)vimg);
+                                    if (crt && crow && crow <= (uint32_t)crt->ntypes &&
+                                        !crt->isval[crow]) {
+                                        *rslot = *cell;
+                                        crow = 0;
+                                    }
+                                }
+                                if (crow && crow_img != vm->cur) {
                                     int npq = (int)c.sig.nparams;
                                     uint32_t xrow = 0;
                                     int ximg = (int)vimg;
@@ -21401,7 +21512,27 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                 }
                 uint32_t target = 0;
                 int timg = o->img;
-                if (!dispatch_in_image(vm, &c, o->type_row, o->img, &target, &timg)) { ok = 0; break; }
+                /* Same rule as the `call` path: a type token is a System.Type OBJECT, so a callvirt
+                 * on one dispatches through RuntimeType. Dispatching through the DESCRIBED type
+                 * found the described type's own members: `this._type == other._type` inside the
+                 * binder's `Key::Equals` (the fields hold typeof(Key)) landed on Key::Equals itself,
+                 * which then re-ran the same comparison -- the loop that ended in the depth guard.
+                 * A type handle is never an instance of the type it describes. */
+                uint32_t drowv = o->type_row;
+                int dimgv = (int)o->img;
+                if (o->ek == 0xFF) {
+                    uint32_t rtr2 = 0;
+                    int rti2 = dimgv;
+                    if (type_row_of_name(vm, "System", "RuntimeType", &rtr2, &rti2, NULL, 0)) {
+                        drowv = rtr2;
+                        dimgv = rti2;
+                    }
+                }
+                if (!dispatch_in_image(vm, &c, drowv, dimgv, &target, &timg)) { ok = 0; break; }
+                if (wet_tr())
+                    fprintf(stderr, "[cv] %.40s kind=%d ek=0x%02X row=%u img=%u -> drow=%u dimg=%d tgt=%u\n",
+                            c.name, (int)o->kind, (unsigned)o->ek, (unsigned)o->type_row,
+                            (unsigned)o->img, (unsigned)drowv, dimgv, (unsigned)target);
                 wet_ilv argv[17];
                 for (int i = 0; i < np + 1; i++) argv[i] = f.st[f.sp - np - 1 + i];
                 f.sp -= np + 1;
@@ -21437,6 +21568,12 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
             case 0x73: {                                                       /* newobj */
                 call_t c;
                 if (!resolve_call(vm, rt, in.token, &c)) { ok = 0; break; }
+                if (wet_tr() && c.owner && c.owner <= (uint32_t)rt->ntypes) {
+                    const char *tn = rt->types[c.owner - 1].name;
+                    if (strstr(tn, "Exception"))
+                        fprintf(stderr, "[newobj] %s.%s row=%u img=%d\n",
+                                rt->types[c.owner - 1].ns, tn, (unsigned)c.owner, (int)vm->cur);
+                }
                 if (c.arr) {
                     /* `new int[2,3]` -- one argument per dimension, allocates a zeroed array
                      * whose shape Rank/GetLength answer. A negative or absurd dimension is the

@@ -17,6 +17,15 @@ CC      ?= cc
 CFLAGS  ?= -O2 -g -std=c11 -D_POSIX_C_SOURCE=200809L -Wall -Wextra
 LDLIBS  ?= -lm
 
+# The interpreter runs a callee's frame on the C stack, and one frame is ~3 KB (64 evaluation slots,
+# 32 locals, 32 arguments, 16 handlers). The binder's resource-string path needs well over the 24
+# calls that fit in the 1 MB stack Windows gives a process by default, so the limit was never about
+# recursion depth -- it was about stack size. Ask the linker for 16 MB and let CALLMAX be the real
+# guard. Measured: with 1 MB the guard trips at depth 24; with 16 MB the same run continues.
+ifeq ($(OS),Windows_NT)
+LDLIBS  += -Wl,--stack,16777216
+endif
+
 # MinGW's gcc appends .exe to -o build/test_wet; ELF gcc does not. Name the
 # targets the way the compiler will, or make can never find what it built and
 # the run step fails with CreateProcess.
