@@ -3607,7 +3607,138 @@ static int method_gparam_count(wet_ilvm *vm, wobj *m) {
     return n > 0;
 }
 
-/* ValueType.GetHashCode: a native with no IL body. ECMA does not pin the value -- the desktop
+static void sig_type_name(wet_ilvm *vm, int img, const char *in, char *out, size_t cap);
+static int attrs_build(wet_ilvm *vm, wet_rt *rt, uint32_t ptag, uint32_t prow, int timg,
+                       wet_ilv *out);
+
+/* ParameterInfo.ParameterType: the parameter's own signature entry. A Param ROW carries no type --
+ * the MethodDef's signature does -- so the row is traced back to its method (`ParamList` names the
+ * first Param row of the block) and the Sequence number picks the entry. The name is then resolved
+ * the way every other signature name is (`sig_type_name` for tokens, `sig_name_norm` for the IL
+ * primitive spellings), and the answer is a Type handle. */
+static int i_param_ptype(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    if (n < 1) { fail(vm, "get_ParameterType with no receiver"); return 0; }
+    wobj *pp = obj_of(&a[0]);
+    if (!pp || pp->ek != 0xFC || !pp->type_row) {
+        fail(vm, "get_ParameterType on something that is not a parameter handle");
+        return 0;
+    }
+    int save = vm->cur, sw = ((int)pp->img != save);
+    if (sw) {
+        vm->img[save].rt = vm->rt;
+        if (!img_switch(vm, (int)pp->img)) { fail(vm, "get_ParameterType: cannot switch image"); return 0; }
+    }
+    uint32_t mrow = 0;
+    int seq = 0;
+    int okp = wet_netmeta_param_owner(vm->buf, vm->len, pp->type_row, &mrow, &seq);
+    wet_netmeta_method md;
+    const uint8_t *blob = NULL;
+    size_t blen = 0;
+    wet_sig_method sg;
+    int oks = 0;
+    if (okp && method_by_row(vm, mrow, &md) &&
+        wet_netmeta_blob(vm->buf, vm->len, md.sig_idx, &blob, &blen) &&
+        wet_sig_parse_method(blob, blen, &sg) && seq >= 1 && (uint32_t)seq <= sg.nparams)
+        oks = 1;
+    char nm[WET_SIG_NAME_MAX * 2];
+    nm[0] = 0;
+    if (oks) sig_type_name(vm, (int)pp->img, sg.params[seq - 1], nm, sizeof nm);
+    if (sw) { vm->img[(int)pp->img].rt = vm->rt; img_switch(vm, save); }
+    if (!oks || !nm[0]) {
+        fail(vm, "get_ParameterType: the parameter's method signature does not name this position");
+        return 0;
+    }
+    const char *full = nm;
+    /* `sig_type_name` answers with the IL spelling, which keeps the element prefix
+     * ("class System.Object", "valuetype System.Int32"). The prefix is the SIGNATURE's way of
+     * saying which grammar form it used, not part of the name. */
+    if (!strncmp(full, "class ", 6)) full += 6;
+    else if (!strncmp(full, "valuetype ", 10)) full += 10;
+    full = sig_name_norm(full);
+    uint32_t row = 0;
+    int rimg = (int)pp->img;
+    if (!type_row_by_fullname(vm, full, &row, &rimg)) {
+        char w[300];
+        snprintf(w, sizeof w, "get_ParameterType: the parameter type '%s' is not a type any loaded "
+                 "image declares", full);
+        fail(vm, w);
+        return 0;
+    }
+    wobj *th = mk_type_token(vm, rt, row, rimg);
+    if (!th) { fail(vm, "out of memory"); return 0; }
+    *out = ref_of(th);
+    return 1;
+}
+
+static int i_grovel_nrlang(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out);
+
+/* Assembly.GetNeutralResourcesLanguageAttribute: an InternalCall that answers the assembly's
+ * NeutralResourcesLanguageAttribute, or null when it has none. The attribute lives in the
+ * manifest's CustomAttribute rows (parent = Assembly, HasCustomAttribute tag 14, row 1), which
+ * `attrs_build` already knows how to turn into instances -- so the honest answer is to build them
+ * and look. A null here is a FACT about the metadata, not a default. */
+static int i_asm_nrlang(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    if (n < 1) { fail(vm, "GetNeutralResourcesLanguageAttribute with no receiver"); return 0; }
+    wet_ilv v0 = a[0];
+    wet_ilv *c0 = cell_of(&v0);
+    wobj *as = obj_of(c0 ? c0 : &v0);
+    int aimg = as ? (int)as->img : (int)vm->cur;
+    if (aimg < 0) aimg = (int)vm->cur;
+    wet_ilv arrv;
+    if (!attrs_build(vm, rt, 14u, 1u, aimg, &arrv)) return 0;
+    wobj *arr = obj_of(&arrv);
+    if (!arr || arr->kind != WOBJ_ARR) {
+        fail(vm, "GetNeutralResourcesLanguageAttribute: the manifest attributes did not build an array");
+        return 0;
+    }
+    for (int i = 0; i < arr->n; i++) {
+        wobj *el = obj_of(&arr->v[i]);
+        if (!el || !el->type_row) continue;
+        wet_rt *ert = rt_for(vm, (int)el->img);
+        if (!ert || el->type_row > (uint32_t)ert->ntypes) continue;
+        if (!strcmp(ert->types[el->type_row - 1].name, "NeutralResourcesLanguageAttribute")) {
+            *out = arr->v[i];
+            return 1;
+        }
+    }
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_REF;             /* the assembly declares no such attribute: the reference returns null */
+    return 1;
+}
+
+/* `IsEquivalentTo`: SSCLI's IsTypeEquivalent answers whether two types have the same COM identity.
+ * This runtime models no COM identities at all, so the only equivalence it can honestly report is
+ * identity of the type itself -- row, image, and the instantiation's arguments. Anything else is
+ * "not equivalent", which is what the desktop runtime says for two different managed types. */
+static int handle_same_type(wobj *a, wobj *b) {
+    if (!a || !b) return 0;
+    if (a == b) return 1;
+    if (a->ek != b->ek || a->type_row != b->type_row || a->img != b->img) return 0;
+    if (a->n != b->n) return 0;
+    for (int i = 0; i < a->n; i++)
+        if (as_i(&a->v[i]) != as_i(&b->v[i])) return 0;
+    return 1;
+}
+
+static int i_type_isequiv(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)rt;
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_I4;
+    if (n < 2) { fail(vm, "IsEquivalentTo with fewer than two types"); return 0; }
+    /* A type handle travels as either the box itself or a struct holding it (`RuntimeTypeHandle`
+     * is one reference field). `obj_of` on the cell is the same unwrap the cast path uses. */
+    wet_ilv v1 = a[n - 2], v2 = a[n - 1];
+    wet_ilv *c1 = cell_of(&v1), *c2 = cell_of(&v2);
+    wobj *l = obj_of(c1 ? c1 : &v1);
+    wobj *r = obj_of(c2 ? c2 : &v2);
+    if (l && l->kind == WOBJ_VAL && l->n == 1) l = obj_of(&l->v[0]);
+    if (r && r->kind == WOBJ_VAL && r->n == 1) r = obj_of(&r->v[0]);
+    if (!l || !r) { fail(vm, "IsEquivalentTo on a value that is not a type handle"); return 0; }
+    out->i = handle_same_type(l, r);
+    return 1;
+}
+
+/* ValueType.GetHashCode: a native with no IL body./* ValueType.GetHashCode: a native with no IL body. ECMA does not pin the value -- the desktop
  * runtime hashes the first non-null field, Mono hashes the fields in order -- and this runtime
  * hashes its own slot layout (`wet_val_hash`), which is the same function `callvirt
  * object::GetHashCode` already answers with for a struct that has no override. `base.GetHashCode()`
@@ -14416,6 +14547,15 @@ static const wet_intrin g_intrin[] = {
     /* The two-argument form names the declaring type explicitly; expression trees use THIS one. */
     {"System.Reflection.MethodBase", "GetMethodFromHandle", 2, 0, i_getmethodfromhandle, 1},
     {"System.Reflection.MethodInfo", "GetGenericArguments", 0, 1, i_member_getgenericargs, 1},
+    {"System.Resources.ManifestBasedResourceGroveler", "GetNeutralResourcesLanguageAttribute", 3, 0,
+     i_grovel_nrlang, 1},
+    {"System.Reflection.Assembly", "GetNeutralResourcesLanguageAttribute", 0, 1, i_asm_nrlang, 1},
+    /* The desktop runtime's instance is a `RuntimeAssembly`: the call site's static type picks the
+     * entry, and mscorlib calls it on the concrete type. */
+    {"System.Reflection.RuntimeAssembly", "GetNeutralResourcesLanguageAttribute", 0, 1, i_asm_nrlang, 1},
+    {"System.RuntimeType", "IsEquivalentTo", 1, 1, i_type_isequiv, 1},
+    {"System.RuntimeTypeHandle", "IsEquivalentTo", 2, 0, i_type_isequiv, 1},
+    {"System.Reflection.ParameterInfo", "get_ParameterType", 0, 1, i_param_ptype, 1},
     {"System.ValueType", "GetHashCode", 0, 1, i_valuetype_hash, 1},
     {"System.Reflection.MethodInfo", "get_IsStatic", 0, 1, i_method_isstatic, 1},
     {"System.Reflection.MethodBase", "get_IsStatic", 0, 1, i_method_isstatic, 1},
@@ -19452,6 +19592,72 @@ static int i_field_getmods(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv 
     }
     if (sw) img_switch(vm, save_cur);
     *out = ref_of(arr);
+    return 1;
+}
+
+/* `ManifestBasedResourceGroveler.GetNeutralResourcesLanguageAttribute(Assembly, out CultureInfo,
+ * out UltimateResourceFallbackLocation)` -- the InternalCall the resource manager really reaches
+ * (mscorlib row 11523). Same name as the Assembly property, three arguments, static. Its answer for
+ * an assembly with no such attribute is exactly documented: null language, null culture, and
+ * UltimateResourceFallbackLocation.MainAssembly (0). When the attribute IS present the answer
+ * depends on constructing a CultureInfo and on the attribute's fallback-location argument, which
+ * this runtime does not model -- so that case refuses instead of inventing either. */
+/* Which TypeDef declares the method a CustomAttribute's constructor token names -- by NAME, so the
+ * manifest can be scanned without BUILDING any attribute instance (an attribute this runtime does
+ * not need may carry an argument the decoder cannot read, and that must not become a refusal). */
+static int ca_ctor_typename(wet_ilvm *vm, wet_rt *rt, uint32_t tok, const char *nm, size_t cap,
+                            int *out_img) {
+    call_t cc;
+    memset(&cc, 0, sizeof cc);
+    if (!resolve_call(vm, rt, tok, &cc) || !cc.row) return 0;
+    wet_rt *trt = rt_for(vm, cc.img);
+    if (!trt) return 0;
+    for (uint32_t r = 1; r <= (uint32_t)trt->ntypes; r++) {
+        if (!trt->types[r - 1].methods_last) continue;
+        if (cc.row >= trt->types[r - 1].methods_first && cc.row <= trt->types[r - 1].methods_last) {
+            snprintf((char *)nm, cap, "%s", trt->types[r - 1].name);
+            if (out_img) *out_img = cc.img;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int i_grovel_nrlang(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    if (n < 3) { fail(vm, "GetNeutralResourcesLanguageAttribute needs (assembly, out culture, out location)"); return 0; }
+    wet_ilv v0 = a[0];
+    wet_ilv *c0 = cell_of(&v0);
+    wobj *as = obj_of(c0 ? c0 : &v0);
+    int aimg = as ? (int)as->img : (int)vm->cur;
+    if (wet_tr())
+        fprintf(stderr, "[nrlang] assembly obj=%p kind=%d row=%u img=%d -> aimg=%d\n",
+                (void *)as, as ? (int)as->kind : -1, as ? (unsigned)as->type_row : 0,
+                as ? (int)as->img : -1, aimg);
+    int save = (int)vm->cur;
+    int sw = (aimg != save);
+    if (sw && !img_switch(vm, aimg)) { fail(vm, "GetNeutralResourcesLanguageAttribute: cannot switch image"); return 0; }
+    wet_netmeta_ca cas[64];
+    int nca = wet_netmeta_customattrs_of(vm->buf, vm->len, 14u, 1u, cas, 64);
+    int found = 0;
+    for (int i = 0; i < nca && !found; i++) {
+        char nm[128];
+        nm[0] = 0;
+        if (!ca_ctor_typename(vm, rt, cas[i].ctor_tok, nm, sizeof nm, NULL)) continue;
+        if (!strcmp(nm, "NeutralResourcesLanguageAttribute")) found = 1;
+    }
+    if (sw) img_switch(vm, save);
+    if (found) {
+        fail(vm, "GetNeutralResourcesLanguageAttribute: this assembly DOES declare a "
+             "NeutralResourcesLanguageAttribute, and its answer needs a CultureInfo and the "
+             "attribute's fallback-location argument, which this runtime does not model yet");
+        return 0;
+    }
+    wet_ilv *pc = cell_of(&a[1]);
+    wet_ilv *pl = cell_of(&a[2]);
+    if (pc) { memset(pc, 0, sizeof *pc); pc->kind = ILV_REF; }
+    if (pl) { memset(pl, 0, sizeof *pl); pl->kind = ILV_I4; pl->i = 0; }
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_REF;             /* null: no neutral language declared */
     return 1;
 }
 

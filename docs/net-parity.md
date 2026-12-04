@@ -5040,3 +5040,32 @@ registered. `ldobj` on a value that is already a WOBJ_VAL (a struct passed as a 
 how `ldarg.0` inside a struct method arrives) is a copy, not a refusal.
 
 The chain now stops at `ParameterInfo.get_ParameterType` on a parameter handle -- next step.
+
+## Parameter rows carry no type; the MethodDef's signature does
+
+`ParameterInfo.ParameterType` had no answer because a Param row (II.22.33: Flags, Sequence, Name) is
+just a name and a position -- the TYPE lives in the owning method's signature. Param rows also carry
+no owner: `MethodDef.ParamList` names the FIRST row of the method's block, so the row is traced back
+to the method that covers it and its own `Sequence` picks the signature entry. The answer is a Type
+handle built from the resolved name, and the IL spelling keeps its element prefix
+(`class System.Object`, `valuetype System.Int32`) which is the signature's grammar, not part of the
+name.
+
+## Natives the resource manager reaches, and one that had to keep refusing
+
+`ManifestBasedResourceGroveler.GetNeutralResourcesLanguageAttribute(Assembly, out CultureInfo, out
+UltimateResourceFallbackLocation)` is the InternalCall behind the same-named Assembly property. For
+an assembly that declares no `NeutralResourcesLanguageAttribute` the reference answer is exact and
+cheap: null language, null culture, `UltimateResourceFallbackLocation.MainAssembly` (0). It scans
+the manifest's CustomAttribute rows (parent tag 14, row 1) for the constructor's declaring type
+NAME, deliberately without building any attribute instance -- an unrelated attribute may carry an
+argument shape the CA decoder cannot read (a `string[]` is element type 0x11), and that must not
+turn into a refusal. If the attribute IS declared, the answer needs a `CultureInfo` and the
+attribute's fallback argument, so it still refuses, with that reason written down.
+
+Also added on the way: `RuntimeType.IsEquivalentTo` (SSCLI's `IsTypeEquivalent` compares COM
+identities, and this runtime has none, so equivalence here is identity of row, image and
+instantiation), and `MethodInfo.IsStatic` straight from MethodAttributes 0x0010.
+
+Corpus after all of it: **545 / 399 same / 9 differ / 137 refused**, unchanged program for program --
+these were wrong-value and missing-native fixes the corpus does not reach yet.

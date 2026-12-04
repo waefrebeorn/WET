@@ -179,6 +179,12 @@ int wet_netmeta_generic_params(const uint8_t *buf, size_t len, int kind, uint32_
 int wet_netmeta_generic_constraints(const uint8_t *buf, size_t len, uint32_t gpr,
                                     uint32_t *toks, int cap);
 
+/* Which METHOD owns a Param row, and that parameter's Sequence number (0 = the return value).
+ * Param rows carry no owner: the MethodDef's ParamList names the FIRST row of its block, and the
+ * block runs to the next method's ParamList. Returns 1 on success. */
+int wet_netmeta_param_owner(const uint8_t *buf, size_t len, uint32_t param_row, uint32_t *method_row,
+                            int *seq);
+
 /* One generic parameter, read by the GenericParam ROW -- the identity a Type object for a
  * parameter carries, because a parameter has no TypeDef row to be named by. */
 int wet_netmeta_gparam_row(const uint8_t *buf, size_t len, uint32_t row, wet_netmeta_gparam *out);

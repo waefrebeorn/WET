@@ -706,6 +706,39 @@ int wet_netmeta_generic_params(const uint8_t *buf, size_t len, int kind, uint32_
     return n;
 }
 
+int wet_netmeta_param_owner(const uint8_t *buf, size_t len, uint32_t param_row, uint32_t *method_row,
+                            int *seq) {
+    const char *why = "ok";
+    const netimg *img = NULL;
+    if (!param_row || !(img = net_load(buf, len, &why))) return 0;
+    const deftables *d = &img->d;
+    if (!d->nrows[T_METHODDEF] || !d->rowsize[T_METHODDEF]) return 0;
+    if (param_row > d->nrows[T_PARAM]) return 0;
+    size_t rs = d->rowsize[T_METHODDEF];
+    int widx = codedsz(d, &CODED_TYPEREF_OR_DEF);   /* unused; index sizes are constant here */
+    (void)widx;
+    uint32_t best = 0, best_start = 0;
+    for (uint32_t r = 1; r <= d->nrows[T_METHODDEF]; r++) {
+        size_t o = d->off[T_METHODDEF] + (size_t)(r - 1) * rs;
+        /* RVA(4) ImplFlags(2) Flags(2) Name(str idx) Signature(blob idx) ParamList(T_PARAM) */
+        if (o + 14 > img->tblsz) break;
+        uint32_t plist = (uint32_t)img->tbl[o + 12] | ((uint32_t)img->tbl[o + 13] << 8);
+        if (!plist) continue;
+        if (plist <= param_row && plist >= best_start) {
+            best = r;
+            best_start = plist;
+        }
+    }
+    if (!best) return 0;
+    size_t prs = d->rowsize[T_PARAM];
+    size_t po = d->off[T_PARAM] + (size_t)(param_row - 1) * prs;
+    if (po + 4 > img->tblsz) return 0;
+    int sq = (int)((uint32_t)img->tbl[po + 2] | ((uint32_t)img->tbl[po + 3] << 8));
+    if (method_row) *method_row = best;
+    if (seq) *seq = sq;
+    return 1;
+}
+
 int wet_netmeta_gparam_row(const uint8_t *buf, size_t len, uint32_t row, wet_netmeta_gparam *out) {
     const char *why = "ok";
     const netimg *img = NULL;
