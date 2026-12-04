@@ -4417,28 +4417,55 @@ numeric cell (`int[]` joined, no box at all) has no type to ask and is formatted
 Asking `format_any` for those refused `NullReferenceException (ToString on null)` in seven suite
 programs; the suite caught it in one run.
 
-## Open: a generic METHOD whose result type is a value type loses the order
+## Open: `!T` read from the wrong generic frame -- an OBJECT does not record its instantiation
 
-Measured, and narrowed to one construct -- this is the next work item, not a guess:
+Measured, then traced to the instruction that gets it wrong. The symptom:
 
 ```
-foreach (var s in src.OrderBy(x => x))                      "a,b,c"   correct
-src.OrderBy(x => x).Select(x => x).ToArray()                "a,b,c"   correct
-src.OrderBy(x => x).Select(x => (int)x[0]).ToArray()        "99,97,98"  WRONG (source order)
-new It<int>(ord, x => (int)x[0]).ToArray()                  "97,98,99"  correct  (class type param)
-Sel(ord, x => (int)x[0]).ToArray()   // static IEnumerable<R> Sel<A,R>(...) with yield return
-                                                            "99,97,98"  WRONG (method type param)
-Sel(src, x => (int)x[0]).ToArray()   // same shape, source NOT sorted                   correct
+src.OrderBy(x => x).Select(x => x).ToArray()              "a,b,c"     correct
+src.OrderBy(x => x).Select(x => (int)x[0]).ToArray()      "99,97,98"  WRONG (source order)
+Sel(ord, x => (int)x[0])   // static IEnumerable<R> Sel<A,R>(...)          WRONG
+Sel(ord, x => x)           // same method, result string                  correct
+Sel(ordN, x => x * 2)      // source OrderedEnumerable<int,int>            correct
+new It<int>(ord, f)        // generic CLASS iterator                      correct
 ```
 
-Both sides construct `WhereSelectEnumerableIterator`2` with the same source, and the trace shows the
-same call graph (`CompareKeys` plus `Compare` per pair) on both sides -- so the sort runs and the
-difference is downstream of it. What separates the failing case from the passing ones is not
-"value type" alone: `It<int>` (a generic CLASS, argument `!0`) is right, and `Sel<A,R>` (a generic
-METHOD, result `!!1`) is wrong. The compiler-generated state machine of a generic METHOD is a
-generic TYPE instantiated from the METHOD's type parameters, so the missing piece is MVAR
-substitution when such a nested type is instantiated; `Enumerable.Select`'s iterator is the same
-shape (`WhereSelectEnumerableIterator`2<string,int>` reached from `Select<TSource,TResult>`).
+The pattern, once written out, says exactly one thing: the answer is wrong when the caller's `!1`
+differs from the callee's `!1`. `OrderedEnumerable<string,string>`'s sorter inside
+`Sel<string,int>` is wrong; `Sel<int,int>` over `OrderedEnumerable<int,int>` agrees by luck, and
+`Sel<string,string>` agrees by luck.
 
-The reproducer lives at `tools/probe-generic-method-select.cs`; it is not in the suite because a
-known differ in the suite hides new ones.
+`WET_TRACE` at the failing instruction, `newarr` of `keys` in `EnumerableSorter`2::ComputeKeys`:
+
+```
+[newarr-var] mrow=3113 own=348 own_img=2 nfr=6
+   fr=0 owner=335 n=2 t0=0x0E t1=0x08      <- Sel<string,int>   !1 = int
+   fr=1 owner=349 n=1 t0=0x08
+   fr=2 owner=0   n=2
+   fr=3 owner=0   n=1
+   fr=4 owner=347 n=1 t0=0x0E              <- EnumerableSorter<string>
+   fr=5 owner=347 n=1 t0=0x0E
+[newarr] tok=0x1B0000B7 eff=0xFF000008 ek=1 esz=4 len=3    <- keys allocated as INT[]
+```
+
+The array that must hold string KEYS is allocated as an int[] with element size 4, because a plain
+top-down scan of the binding frames stops at `Sel<string,int>`'s `!1` -- and no frame in the stack
+has `owner = 348`, the type the running method is declared in.
+
+That last fact is the real obstacle, and it is not a lookup bug: an object here does not RECORD
+which instantiation it is (`get_FullName` on a generic instantiation refuses with exactly that
+sentence -- "this runtime stores the open type"). `sorter` is an `EnumerableSorter`2<string,string>`
+whose `ComputeKeys` body was reached by a `callvirt` whose token names the BASE
+`EnumerableSorter`1<string>`, so the only binding pushed is the base's one argument. The fix is
+therefore upstream of the frame scan: an object created from a generic instantiation has to carry
+its type arguments, and dispatching an instance method on it has to push them with
+`owner = the body's declaring type`.
+
+Two things are already in place and verified harmless (suite 86 same / 0 differ / 0 refused):
+`rt->mtype` (MethodDef -> declaring TypeDef, one array fill at load) and a two-pass frame scan that
+prefers a frame whose `owner` IS the running method's declaring type and falls back to the old
+answer. The first pass matches nothing today for the reason above; it is the rule the CLI asks for,
+and it starts matching the moment objects carry their instantiation.
+
+Reproducer: `tools/probe-generic-method-select.cs` (not in the suite -- a known differ in the suite
+hides new ones).

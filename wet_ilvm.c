@@ -230,7 +230,7 @@ typedef struct {                 /* one generic instantiation's static storage f
 } wet_staticblk;
 
 typedef struct {
-    uint32_t ntypes, nfields;
+    uint32_t ntypes, nfields, nmethods;
     wet_netmeta_type *types;    /* [ntypes]           */
     uint32_t *ext;              /* [ntypes+1] base TypeDef row, 0 when none/external */
     int32_t  *ninst;            /* [ntypes+1] own instance field count */
@@ -238,6 +238,13 @@ typedef struct {
     int32_t  *bslot;            /* [ntypes+1] inherited slot base, -1 = not computed */
     int16_t  *fslot;            /* [nfields+1] slot inside its declaring type */
     uint32_t *fdecl;            /* [nfields+1] declaring TypeDef row */
+    uint32_t *mtype;            /* [nmethods+1] declaring TypeDef row of a MethodDef: `!T` is
+                                 * relative to the type a method is DECLARED in, so resolving it
+                                 * against whichever generic frame happens to be on top reads the
+                                 * caller's argument. Measured on
+                                 * `OrderedEnumerable<string,string>` sorted inside
+                                 * `Sel<string,int>`: the sorter allocated its `TKey[]` keys as an
+                                 * int[] (esz=4) because the caller's `!1` was int. */
     uint8_t  *fstatic;          /* [nfields+1] 1 = static */
     uint64_t *finst;            /* [nfields+1] which generic instantiation owns a static field's
                                  * cell: 0 = no instantiation has claimed it. The CLI gives each
@@ -360,7 +367,9 @@ static int rt_build(wet_ilvm *vm, wet_rt *rt) {
     if (!wet_netmeta_parse(vm->buf, vm->len, &m)) return 0;
     rt->ntypes = m.nrows_typedef;
     rt->nfields = m.nrows_field;
+    rt->nmethods = m.nrows_methoddef;
     size_t nt = (size_t)rt->ntypes + 1, nf = (size_t)rt->nfields + 1;
+    size_t nm2 = (size_t)rt->nmethods + 1;
     rt->types = (wet_netmeta_type *)calloc(nt, sizeof *rt->types);
     rt->ext = (uint32_t *)calloc(nt, sizeof *rt->ext);
     rt->ninst = (int32_t *)calloc(nt, sizeof *rt->ninst);
@@ -368,6 +377,7 @@ static int rt_build(wet_ilvm *vm, wet_rt *rt) {
     rt->bslot = (int32_t *)malloc(nt * sizeof *rt->bslot);
     rt->fslot = (int16_t *)calloc(nf, sizeof *rt->fslot);
     rt->fdecl = (uint32_t *)calloc(nf, sizeof *rt->fdecl);
+    rt->mtype = (uint32_t *)calloc(nm2, sizeof *rt->mtype);
     rt->fstatic = (uint8_t *)calloc(nf, sizeof *rt->fstatic);
     rt->fkind = (uint8_t *)calloc(nf, sizeof *rt->fkind);
     rt->fsig = (uint32_t *)calloc(nf, sizeof *rt->fsig);
@@ -377,7 +387,7 @@ static int rt_build(wet_ilvm *vm, wet_rt *rt) {
     rt->cinit_busy = (uint8_t *)calloc(nt, sizeof *rt->cinit_busy);
     rt->statics = (wet_ilv **)calloc(nt, sizeof *rt->statics);
     if (!rt->types || !rt->ext || !rt->ninst || !rt->nstat || !rt->bslot || !rt->fslot ||
-        !rt->fdecl || !rt->fstatic || !rt->fkind || !rt->finst || !rt->isval || !rt->statics ||
+        !rt->fdecl || !rt->mtype || !rt->fstatic || !rt->fkind || !rt->finst || !rt->isval || !rt->statics ||
         !rt->cinited || !rt->cinit_busy)
         return 0;
     for (size_t i = 0; i < nt; i++) rt->bslot[i] = -1;
@@ -415,6 +425,10 @@ static int rt_build(wet_ilvm *vm, wet_rt *rt) {
         }
         rt->ninst[row] = inst;
         rt->nstat[row] = stat;
+        /* MethodDef -> declaring type, from the range the TypeDef already carries. */
+        for (uint32_t mrow = rt->types[i].methods_first;
+             mrow && mrow <= rt->types[i].methods_last && mrow <= rt->nmethods; mrow++)
+            rt->mtype[mrow] = row;
     }
 
     /* Value types: anything that extends System.ValueType or System.Enum, whether that base is
@@ -21994,7 +22008,27 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                     if (vt == 0x13 || vt == 0x1E) {
                         uint32_t vi = vtok & 0x00FFFFFFu;
                         int nfr = (vt == 0x13) ? vm->ntarg : vm->ngbind;
+                        /* `!n` belongs to the type the running method is DECLARED in, so the
+                         * binding for it is the frame that instantiated THAT type -- not the frame
+                         * of a nested caller, which is what a plain top-down scan finds first.
+                         * Measured: `OrderedEnumerable<string,string>` sorted from inside
+                         * `Sel<string,int>` built its `TKey[]` keys as int[] and the sort then
+                         * answered in source order. Second pass keeps the old answer when no frame
+                         * claims this method's declaring type, so nothing that resolved before can
+                         * stop resolving. */
+                        uint32_t own_now = 0;
+                        int own_img_now = -1;
+                        if (vm->mrow && vm->mrow <= rt->nmethods) {
+                            own_now = rt->mtype[vm->mrow];
+                            own_img_now = vm->mimg;
+                        }
+                        for (int pass = 0; pass < 2 && etok_eff == in.token; pass++)
                         for (int fr = nfr - 1; fr >= 0; fr--) {
+                            if (pass == 0) {
+                                if (vt != 0x13 || !own_now) continue;
+                                if (vm->targ[fr].owner != own_now ||
+                                    vm->targ[fr].owner_img != own_img_now) continue;
+                            }
                             const int32_t *tn = (vt == 0x13) ? vm->targ[fr].t : vm->gbind[fr].t;
                             const int8_t *ti = (vt == 0x13) ? vm->targ[fr].img : vm->gbind[fr].img;
                             int nn = (vt == 0x13) ? vm->targ[fr].n : vm->gbind[fr].n;
