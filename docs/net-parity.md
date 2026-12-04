@@ -6340,3 +6340,27 @@ T[] implements `IList<T>`/`ICollection<T>`/`IEnumerable<T>`, and eight programs 
 The next change is to record an array's ELEMENT TYPE (row and image) at `newarr` and answer those
 interfaces from it, instead of refusing.
 
+### A form byte is not an image, and a row number is not a type
+
+Two more defects on the array-cast path, both found by asking where a token's number means
+something:
+
+1. `array_fits_iface` was handed `form4` -- the `0x11`/`0x12` byte that precedes a GENERICINST's
+   class token -- as the *image* of the generic argument. The identity test then looked the
+   argument up in image 17 and failed, so every `CSharpArgumentInfo[] is ICollection<CSharpArgumentInfo>`
+   refused. The image now comes from `genericinst_args`, which decodes each argument with the image
+   it was spelled in: `[iface] ICollection\`1 elem=0x07/3 arg=0x07/3 -> yes`.
+
+2. `typespec_blob_any` prefers the RUNNING image and otherwise searches the others, refusing only
+   when two of them number the same row. A cast's TypeSpec lives in the image the executing METHOD
+   came from, which is not always `cur` while the binder is running: for `0x1B00000B` the search
+   returned a DIFFERENT image's row 11, whose blob happened to start `15 12` as well, so the class
+   decoded to TypeDef 1232 -- `System.Diagnostics.EventLogPermission` in that image -- and the cast
+   could not make sense of it. `typespec_blob_mine` and `name_mine` now read the method's own image
+   first.
+
+Measured: corpus unchanged at 427 same / 6 differ / 112 refused, suite 92/92 -- neither defect was
+the one blocking `d5m`, but both were real: one looked a type up in image 17, the other in the wrong
+module's table. The remaining refusal is still `ICollection\`1[CType]`, whose blob the decoder reads
+correctly and whose class it then resolves through a TypeRef that lands on the wrong row.
+

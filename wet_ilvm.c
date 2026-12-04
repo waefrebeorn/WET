@@ -17917,12 +17917,26 @@ static int name_across_images(wet_ilvm *vm, uint32_t tok, char *out, size_t cap)
     return hits > 0;
 }
 
+/* A name resolved in the image the executing METHOD came from, before the ambiguous search.
+ * `name_across_images` answers from `cur`, and a cast's TypeSpec is spelled in the method's own
+ * image; when that row ALSO exists in another image with a different name the search gives up and
+ * `ICollection`1` came back nameless for `0x1B00000B` while naming fine for `0x1B000005`. */
+static int name_mine(wet_ilvm *vm, uint32_t tok, char *out, size_t cap) {
+    int mi = (int)vm->mimg;
+    if (mi >= 0 && mi < vm->nimg && vm->img[mi].buf &&
+        wet_netmeta_token_name(vm->img[mi].buf, vm->img[mi].len, tok, out, cap))
+        return 1;
+    return name_across_images(vm, tok, out, cap);
+}
+
 /* The TypeSpec blob for a row, preferring the RUNNING image. A token names a row in the table it
  * was written in, and the interpreter is not always standing there: `tok=0x1B0001DD` read against
  * the running image found nothing, the generic branch was skipped, and the refusal then printed the
  * PREVIOUS iteration's blob as its evidence. So: read where the code is, and only when that image
  * has no such row look elsewhere -- and then only if exactly ONE other image has it. Two images
  * defining the same row is ambiguity, and an ambiguous decode is a forbidden failure, not a guess. */
+static int typespec_blob_any(wet_ilvm *vm, uint32_t row, const uint8_t **out, size_t *outlen);
+
 static int typespec_blob_any(wet_ilvm *vm, uint32_t row, const uint8_t **out, size_t *outlen) {
     if (wet_netmeta_typespec_blob(vm->buf, vm->len, row, out, outlen)) return 1;
     int hit = -1;
@@ -17940,6 +17954,20 @@ static int typespec_blob_any(wet_ilvm *vm, uint32_t row, const uint8_t **out, si
         *outlen = sl;
     }
     return hit >= 0;
+}
+
+/* The TypeSpec a CAST instruction names lives in the image the executing METHOD came from, which
+ * is not always `cur`: while the binder runs, `cur` is whichever image the last call switched to.
+ * Searching the other images as a fallback then finds a same-numbered row in the WRONG image --
+ * measured on `0x1B00000B`, where the blob read back `15 12 ...`, entirely different, with the
+ * decoder consuming 7 of 7 bytes, and the C# binder's own argument-array cast refused. Read the
+ * method's own image first; only fall back to the search when that image has no such row. */
+static int typespec_blob_mine(wet_ilvm *vm, uint32_t row, const uint8_t **out, size_t *outlen) {
+    int mi = (int)vm->mimg;
+    if (mi >= 0 && mi < vm->nimg && vm->img[mi].buf &&
+        wet_netmeta_typespec_blob(vm->img[mi].buf, vm->img[mi].len, row, out, outlen))
+        return 1;
+    return typespec_blob_any(vm, row, out, outlen);
 }
 
 /* Interface (1) or class (0) for the type a TypeDef token names -- read from the RUNNING image
@@ -25918,7 +25946,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                         int ano4 = 0;
                         uint32_t et4 = 0;                 /* the target's element token, for the message */
                         if (tbl4 == 0x1B && bo->rank <= 1 &&
-                            typespec_blob_any(vm, r4, &sb4, &sl4) &&
+                            typespec_blob_mine(vm, r4, &sb4, &sl4) &&
                             sl4 >= 3 && sb4[0] == 0x15) {
                             /* GENERICINST: `T[] as ICollection<T>` and its siblings. The class is
                              * a full type (0x11|0x12 then the coded token), the argument after
@@ -25943,10 +25971,25 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                              * the binding in flight"; the index travels in varidx4. */
                             if (!ar4 && varidx4 >= 0) ar4 = 0xFF00001Eu;
                             char cn4[2 * WET_NET_NAME_MAX + 2];
-                            if (cl4 && name_across_images(vm, cl4, cn4, sizeof cn4)) {
+                            cn4[0] = 0;
+                            if (cl4 && name_mine(vm, cl4, cn4, sizeof cn4)) {
+                                /* The argument's IMAGE, not the form byte it was written with.
+                                 * `form4` is the 0x11/0x12 byte that precedes the class token, and
+                                 * it was being handed to `array_fits_iface` as an image index --
+                                 * so the identity test looked the argument up in image 17, failed,
+                                 * and every `CSharpArgumentInfo[] is ICollection<CSharpArgumentInfo>`
+                                 * refused at the binder's first instruction. `genericinst_args`
+                                 * decodes each argument with the image it was spelled in. */
+                                uint32_t at5[4];
+                                int8_t ai5[4];
+                                int an5 = 0;
+                                int aimg5 = -1;
+                                if (genericinst_args(vm, sb4, sl4, at5, ai5, 4, &an5) && an5 >= 1 &&
+                                    at5[0] == ar4)
+                                    aimg5 = ai5[0];
                                 int fit = array_fits_iface(vm, cn4, ar4, ar4 != 0, bo->ek, varidx4,
                                                            (uint32_t)bo->etok, (int)bo->eimg,
-                                                           (int)form4);
+                                                           aimg5);
                                 if (fit < 0 && !strncmp(cn4, "System.Collections.", 18) &&
                                     !strstr(cn4, "Generic"))
                                     fit = 1;                    /* the erased interfaces */
@@ -25963,7 +26006,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                                 else if (fit == 0) ano4 = 1;    /* a comparison was made, and it fails */
                             }
                         } else if (tbl4 == 0x1B && bo->rank <= 1 &&
-                            typespec_blob_any(vm, r4, &sb4, &sl4) &&
+                            typespec_blob_mine(vm, r4, &sb4, &sl4) &&
                             sl4 >= 2 && sb4[0] == 0x1D) {
                             size_t o4 = 1;
                             int8_t ei4 = 0;
