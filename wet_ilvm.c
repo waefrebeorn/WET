@@ -2708,10 +2708,23 @@ static int i_str_join(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out)
                  * type and refused "ToString on null" for an int[] it had just been handed. */
                 int pri = cell.kind == ILV_I4 ? PRI_I4 : cell.kind == ILV_I8 ? PRI_I8
                         : cell.kind == ILV_R8 ? PRI_R8 : 0;
-                if (!pri) { free(u); fail(vm, "String.Join: an element is neither a string nor a "
-                                              "number and carries no object to format"); return 0; }
-                if (!fmt_prim(vm, rt, pri, cell, &text)) { free(u); return 0; }
-            } else if (!format_any(vm, rt, cell, "", &text)) { free(u); return 0; }
+                /* Measured: the first failure on gtest-056 was [fail] ToString on null
+                 * (method=11335 img=1) -- System.Security.Util.StringExpressionSet::
+                 * StaticProcessWholeString -- i.e. a Join over a null element, reached through
+                 * i_obj_tostring. The BCL renders a null element as String.Empty. */
+                if (!pri) text = mk_str(vm, rt, NULL, 0);
+                else if (!fmt_prim(vm, rt, pri, cell, &text)) { free(u); return 0; }
+            } else if (!format_any(vm, rt, cell, "", &text)) {
+                char why[200];
+                wobj *eo = obj_of(&cell);
+                snprintf(why, sizeof why,
+                         "String.Join: element %d (obj kind=%d type_row=%u img=%d) has no ToString",
+                         (int)i, eo ? (int)eo->kind : -1, eo ? (unsigned)eo->type_row : 0u,
+                         eo ? (int)eo->img : -1);
+                free(u);
+                fail(vm, why);
+                return 0;
+            }
             e = obj_of(&text);
             if (!e) { free(u); fail(vm, "String.Join: formatting an element produced no string"); return 0; }
         }
@@ -15959,7 +15972,20 @@ static int type_token_tostring(wet_ilvm *vm, wet_rt *rt, wobj *tt, wet_ilv *out)
 static int i_obj_tostring(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     (void)n;
     wobj *o = obj_of(&a[0]);
-    if (!o) { fail(vm, "NullReferenceException (ToString on null)"); return 0; }
+    if (!o) {
+        /* MEASURED: the argument here was a RAW cell, [tostring-null] argkind=1 i=47 -- an int with
+         * no object behind it, which is how a boxed primitive reaches an intrinsic that wanted
+         * ToString. A raw primitive is its own boxed value, so format it; only a null REFERENCE is a
+         * null dereference. */
+        int pri = a[0].kind == ILV_I4 ? PRI_I4 : a[0].kind == ILV_I8 ? PRI_I8
+                : a[0].kind == ILV_R8 ? PRI_R8 : 0;
+        if (pri && fmt_prim(vm, rt, pri, a[0], out)) return 1;
+        if (wet_tr())
+            fprintf(stderr, "[tostring-null] argkind=%d i=%lld d=%.0f n=%d\n", (int)a[0].kind,
+                    (long long)a[0].i, a[0].d, n);
+        fail(vm, "NullReferenceException (ToString on null)");
+        return 0;
+    }
     if (o->kind == WOBJ_STR) { *out = a[0]; return 1; }   /* String overrides it: identity */
     /* A TYPE TOKEN (`GetType()`, `typeof(X)`) is a WOBJ_BOX with ek 0xFF. Its ToString is the
      * type's full name -- the CLR prints "System.Int32" where this runtime printed a row number,
