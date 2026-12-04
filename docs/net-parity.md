@@ -6685,3 +6685,60 @@ takes. The ring entry therefore came from an EARLIER, completed call.
 Rule for later work: a ring entry is evidence that a body ran recently, never that it is on the
 stack now. Stack attribution needs a real stack walk, or a trace inside the suspect body.
 
+## An intrinsic cannot yet build a framework object
+
+Three refusals keep surfacing in different clothes, and they are one gap:
+
+- `System.AppDomain::get_SetupInformation` (3 programs) must answer an `AppDomainSetup`
+  instance filled from the host, not a name.
+- `System.Environment::GetVersion` (behind the eleven `dynamic` programs) must answer a
+  `System.Version`.
+- `Microsoft.Win32.UnsafeNativeMethods::GetTimeZoneInformation` (3 programs) must fill a
+  `TimeZoneInformation` whose fields are **not** a flat blob.
+
+`raise_bcl` shows why this bites: an exception raised from C is an object with `type_row=0`
+and `img=255` carrying only a name, because there is no way for an intrinsic to run a managed
+constructor. `obj_new` can allocate, but nothing maps "the type named `X`" to its field table
+and slot numbers, so a C-side caller cannot fill one either. Until that helper exists
+(`alloc_bcl_object(vm, rt, "System.AppDomainSetup", &row, &img)` plus a set-field-by-name),
+every InternalCall that answers an object stays refused, one program group at a time.
+
+### `TimeZoneInformation` is marshalled, not memcpy'd
+
+Checked against referencesource (`microsoft/win32/win32native.cs`): .NET Framework declares
+
+```csharp
+[StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+internal struct TimeZoneInformation {
+    [MarshalAs(UnmanagedType.I4)] public Int32 Bias;
+    [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string StandardName;
+    public SystemTime StandardDate;
+    [MarshalAs(UnmanagedType.I4)] public Int32 StandardBias;
+    [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string DaylightName;
+    public SystemTime DaylightDate;
+    [MarshalAs(UnmanagedType.I4)] public Int32 DaylightBias;
+}
+```
+
+`StandardName` is a **managed string** marshalled inline as `WCHAR[32]`, so the managed object
+and the Win32 buffer do not share a layout: passing `o->xb` at kernel32 would write a
+`WCHAR[32]` where the runtime holds a reference. The call must go into a local 172-byte buffer
+and then be unpacked field by field (Bias @0, StandardName @4, StandardDate @68,
+StandardBias @84, DaylightName @88, DaylightDate @152, DaylightBias @168).
+
+### Sequential layout has no offset table
+
+`ExplicitLayout` types carry a FieldLayout row per field, which `wet_netmeta_field_layout_offset`
+reads. `SequentialLayout` carries only field ORDER: offsets must be computed (each field aligned
+to its own size, nested value types sized recursively, `ByValTStr`/`ByValArray` counted at their
+declared size, the whole padded to the largest alignment). `Marshal.SizeOfHelper` currently
+approximates this by summing field widths; the exact computation is the same piece of work.
+
+### A reflection proxy is not a `RuntimeMethodInfo`
+
+`RuntimeMethodInfo::get_Signature` is real IL that reads `m_signature` (slot 8). A method handle
+here is a `WOBJ_BOX` with `ek=0xFD`, zero slots and the declaring type row, so the read refuses
+with `kind 0xFD with 0 slot(s)` (6 programs: `gtest-etree-05/20`, `test-562`,
+`test-async-14/18/56`, the latter three on builders, `kind 0xE6`). Either the proxy must carry
+the field-table size of the type it stands for, with its payload kept out of band, or the
+accessors (`get_Signature`, `GetParameters`, ...) must be answered from metadata directly.
