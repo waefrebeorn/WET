@@ -15254,7 +15254,24 @@ static int i_num_tostring_fmt2(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_
  * and the call fell into mscorlib's dispatch. It is the same three decisions as a format field:
  * the value picks the formatter, the provider picks the culture. */
 static int i_iformattable_tostring(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
-    if (n < 3) { fail(vm, "IFormattable.ToString without a format and a provider"); return 0; }
+    /* MEASURED: the call arrives with only (this) or (this, format) -- gtest-398 -- because the
+     * omitted provider is a null reference in IL, not a missing argument. Fill it in rather than
+     * refusing: a null format means an empty spec and a null provider means the current culture,
+     * which is exactly what IFormattable.ToString(null, null) asks for. */
+    wet_ilv pad[3];
+    if (n < 3) {
+        int have = n < 0 ? 0 : n;
+        if (have > 3) have = 3;
+        for (int i = 0; i < have; i++) pad[i] = a[i];
+        for (int i = have; i < 3; i++) {
+            memset(&pad[i], 0, sizeof pad[i]);
+            pad[i].kind = ILV_REF;
+            pad[i].i = 0;
+        }
+        if (have < 2) pad[1] = mk_str(vm, rt, NULL, 0);      /* no format == "" */
+        a = pad;
+        n = 3;
+    }
     char spec[24] = {0};
     int sl = str_len(&a[1]);
     const wobj *fs = obj_of(&a[1]);
