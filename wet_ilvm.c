@@ -24271,8 +24271,28 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
             case 0x7B: {                                                       /* ldfld */
                 NEED(1);
                 int fok = 1;
-                uint32_t frow = field_row_of_token(vm, rt, in.token, &fok, NULL);
+                uint64_t fkey0 = 0;
+                int fimg0 = (int)vm->cur;
+                /* The row a token resolves to is only meaningful INSIDE the image that declares
+                 * it: `ldsfld` below already takes the declaring image into account
+                 * (`field_row_any`), and `ldfld` did not -- measured on the console path, where a
+                 * field row that does not exist in mscorlib (13682) was read with cur=1, and then
+                 * `rt->fdecl[frow]` named a type that is not the field's. A field table read in
+                 * the wrong image is a wrong value, so the mismatched case refuses here by name
+                 * until it is wired through the switch the way `ldsfld` is. */
+                uint32_t frow = field_row_any(vm, rt, in.token, &fok, &fkey0, &fimg0);
                 if (!fok) { ok = 0; break; }
+                if (fimg0 != (int)vm->cur) {
+                    char w[220];
+                    snprintf(w, sizeof w,
+                             "ldfld: field row %u belongs to image %d but the running IL is image "
+                             "%d; the field tables are per image and reading this one as the "
+                             "running image's would answer a different field",
+                             (unsigned)frow, fimg0, (int)vm->cur);
+                    fail(vm, w);
+                    ok = 0;
+                    break;
+                }
                 int slot = field_slot(vm, rt, frow);
                 if (slot < 0) { ok = 0; break; }
                 wobj *o = NULL;
