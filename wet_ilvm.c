@@ -6385,6 +6385,17 @@ static int i_conv_parse_radix(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_i
  * identity and no WinRT activation, which is the zero flag set; the CLR returns the same on an
  * ordinary desktop run of the same program, and the differential gate is what keeps that claim
  * honest rather than this comment. */
+/* AppDomain.IsHomogenous / IsFullyTrusted: measured True on the desktop CLR for a plain .NET
+ * Framework 4 executable, and true here for the same reason -- one domain, fully trusted local
+ * assemblies only. Kept separate from i_appx_flags, which answers nGetAppXFlags (0). */
+static int i_appdomain_true(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)vm; (void)rt; (void)a; (void)n;
+    out->kind = ILV_I4;
+    out->i = 1;
+    out->d = 0;
+    return 1;
+}
+
 static int i_appx_flags(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     (void)vm; (void)rt; (void)a; (void)n;
     out->kind = ILV_I4;
@@ -13024,6 +13035,13 @@ static const wet_intrin g_intrin[] = {
     {"System.Decimal", "TryParse", 3, 0, i_dec_tryparse, 1},
     {"System.Globalization.CultureInfo", "get_InvariantCulture", 0, 0, i_culture_invariant, 1},
     {"System.DateTime", "IsLeapSecondsSupportedSystem", 0, 0, i_datetime_leapseconds, 1},
+    /* AppDomain.IsHomogenous / IsFullyTrusted are InternalCall properties the C# binder reads
+     * before it dispatches anything. MEASURED on the desktop CLR for a plain .NET Framework 4
+     * executable: IsHomogenous = True, IsFullyTrusted = True. Both are true for the same reason
+     * here -- this runtime only ever loads fully trusted local assemblies into one domain -- so the
+     * answer is the environment's, not a placeholder. */
+    {"System.AppDomain", "get_IsHomogenous", 0, 0, i_appdomain_true, 1},
+    {"System.AppDomain", "get_IsFullyTrusted", 0, 0, i_appdomain_true, 1},
     {"System.AppDomain", "nGetAppXFlags", 0, 0, i_appx_flags, 1},
     {"System.Environment", "nGetAppXFlags", 0, 0, i_appx_flags, 1},
     {"System.Environment", "WinRTSupported", 0, 0, i_winrt_supported, 1},
@@ -13268,6 +13286,12 @@ static const wet_intrin g_intrin[] = {
     {"System.Type", "GetMethod", 2, 1, i_type_getmethodimpl, 0},
     {"System.Type", "GetMethod", 3, 1, i_type_getmethodimpl, 0},
     {"System.Type", "GetMethod", 4, 1, i_type_getmethodimpl, 0},
+    /* GetMethod(name, bindingAttr, binder, types, modifiers): the overload the C# binder itself
+     * calls. It was missing, so the call fell into mscorlib's managed wrapper and the binder's
+     * type initializer died with ArgumentNullException before dispatching anything. The parameter
+     * types are not modelled yet -- selection is by NAME -- which is stated here rather than
+     * silently: a name with several overloads would take the first. */
+    {"System.Type", "GetMethod", 5, 1, i_type_getmethodimpl, 0},
     {"System.RuntimeType", "GetMethodImpl", 6, 0, i_type_getmethodimpl, 1},
     {"System.Reflection.MethodBase", "GetParameters", 0, 0, i_method_getparameters, 1},
     {"System.Reflection.MethodInfo", "GetParameters", 0, 0, i_method_getparameters, 1},
@@ -15463,6 +15487,14 @@ static int run_in_image(wet_ilvm *vm, int idx, uint32_t row, const wet_ilv *argv
     vm->mimg = (int8_t)idx;
     if (idx == vm->cur) {
         int rr0 = run(vm, row, argv, np, rv);
+        /* A body that returns 0 without naming an obstacle leaves the CALLER to invent a reason,
+         * and "run failed" is not a reason. Name the callee here, where its row is still known. */
+        if (!rr0 && !vm->error) {
+            char why[160];
+            snprintf(why, sizeof why, "row %u returned without a value and without a reason (image "
+                     "%d, %d argument(s))", row, idx, np);
+            fail(vm, why);
+        }
         vm->mrow = save_row;
         vm->mimg = save_img;
         return rr0;
@@ -15476,6 +15508,12 @@ static int run_in_image(wet_ilvm *vm, int idx, uint32_t row, const wet_ilv *argv
         return 0;
     }
     int rr = run(vm, row, argv, np, rv);
+    if (!rr && !vm->error) {
+        char why[160];
+        snprintf(why, sizeof why, "row %u returned without a value and without a reason (image %d, "
+                 "%d argument(s))", row, idx, np);
+        fail(vm, why);
+    }
     vm->img[idx].rt = vm->rt;
     img_switch(vm, save);
     vm->mrow = save_row;
@@ -17431,6 +17469,17 @@ static int cctor_run_once(wet_ilvm *vm, wet_rt *rt, uint32_t trow) {
         int rr = run_in_image(vm, vm->cur, ms[k].row, NULL, 0, &rv);
         if (tpushed) targ_pop(vm);
         rt->cinit_busy[trow] = 0;
+        if (rr == 2) {
+            /* A type initializer that THROWS is not a refusal, and the exception it threw is the
+             * only useful thing to say. Without this the whole binder failure read "nothing said
+             * why". */
+            char why[192];
+            snprintf(why, sizeof why, "the static constructor of type row %u threw an exception "
+                     "(Encountered a %s exception)", trow,
+                     vm->exc_name[0] ? vm->exc_name : "an unnamed");
+            fail(vm, why);
+            return 0;
+        }
         if (rr != 1) return 0;               /* refused, or threw: the reason is in vm->error */
         return 1;
     }
@@ -17442,7 +17491,15 @@ static int cctor_run_once(wet_ilvm *vm, wet_rt *rt, uint32_t trow) {
 static int ensure_type_init(wet_ilvm *vm, wet_rt *rt, uint32_t trow) {
     if (!trow || trow > rt->ntypes) return 1;
     if (rt->cinited[trow]) return 1;
-    if (!cctor_run_once(vm, rt, trow)) return 0;
+    if (!cctor_run_once(vm, rt, trow)) {
+        if (!vm->error) {
+            char why[160];
+            snprintf(why, sizeof why, "the static constructor of type row %u failed and nothing "
+                     "said why", trow);
+            fail(vm, why);
+        }
+        return 0;
+    }
     rt->cinited[trow] = 1;
     return 1;
 }
@@ -20636,7 +20693,9 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                                         (int)vm->mimg, (int)vm->cur, (unsigned)pc, (unsigned)np,
                                         (int)self.kind, (long long)self.i);
                             snprintf(why2, sizeof why2,
-                                     "callvirt on a string: no intrinsic covers %s::%s/%u",
+                                     "callvirt on a %s receiver (token 0x%08X, kind %d): no intrinsic "
+                                     "covers %s::%s/%u", own2[0] ? own2 : "System.String",
+                                     (unsigned)in.token, (int)self.kind,
                                      own2[0] ? own2 : "System.String", c.name,
                                      (unsigned)c.sig.nparams);
                             fail(vm, why2);
@@ -20828,6 +20887,8 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                     const wet_netmeta_type *ty = &rt->types[c.owner - 1];
                     if (!(ty->flags & 0x0080) && !(ty->flags & 0x0020) &&
                         !ensure_type_init(vm, rt, c.owner)) {
+                        if (!vm->error) fail(vm, "newobj: the type's static constructor could not run "
+                                                 "and nothing said why");
                         ok = 0;
                         break;
                     }
@@ -21048,7 +21109,16 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                 o->img = (uint8_t)dimg;
                 uint32_t ctor = c.row;
                 int cimg = dimg;
-                if (!ctor && !dispatch_method(vm, trt, &c, c.owner, &ctor, &cimg)) { ok = 0; break; }
+                if (!ctor && !dispatch_method(vm, trt, &c, c.owner, &ctor, &cimg)) {
+                    if (!vm->error) {
+                        char why[160];
+                        snprintf(why, sizeof why, "newobj '%s' on type row %u: the constructor could "
+                                 "not be chosen and nothing said why", c.name, c.owner);
+                        fail(vm, why);
+                    }
+                    ok = 0;
+                    break;
+                }
                 /* The instantiation this object was built from: `!0`/`!1` inside its methods.
                  * The CLASS is recorded with the arguments, because a body reached through a base
                  * class token must be read against the derived instantiation's arguments. */
@@ -23256,7 +23326,16 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
         vm->exc_value = esc;
         return 2;
     }
-    if (ok != 1 && ok != 2 && !vm->error) { fail(vm, "run failed"); return 0; }
+    if (ok != 1 && ok != 2 && !vm->error) {
+        /* "run failed" with no reason is the least useful answer this interpreter can give, and it
+         * is what `dynamic d = 1; d + 2;` produced: an inner run returned 0 without naming an
+         * obstacle. Say WHERE, so the next reader does not have to guess. */
+        char why[160];
+        snprintf(why, sizeof why, "run failed: the body of row %u stopped at il_%04X without a reason "
+                 "(ok=%d, depth=%d)", row, (unsigned)pc, ok, vm->depth);
+        fail(vm, why);
+        return 0;
+    }
     /* a body may also end by falling off the end; CIL requires ret, so treat that as an
      * error rather than inventing a value */
     if (!have_ret) { fail(vm, "body ended without ret"); return 0; }

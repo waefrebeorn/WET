@@ -4750,3 +4750,31 @@ registered against the abstract declarations too:
 
 `get_Attributes` on a method record defers to the MethodDef flags reader, so the same intrinsic
 answers for `MethodInfo` and for `Type`.
+
+## "run failed" is not a reason
+
+`dynamic d = 1; d + 2;` used to end in three words and nothing else: `REFUSED: run failed`. Every
+layer that could return 0 without naming an obstacle was silent, so the message named the outermost
+body and no cause. Each of those returns now says what stopped it, and the chain is what turned the
+binder from a 30 s timeout into a list of work items:
+
+```
+run failed: the body of row 165 stopped at il_008D without a reason (ok=0, depth=5)   [before]
+newobj: the type's static constructor could not run and nothing said why
+the static constructor of type row 35 threw an exception (System.ArgumentNullException)
+callvirt on a System.AppDomain receiver (token 0x0A00015D, kind 4):
+    no intrinsic covers System.AppDomain::get_IsHomogenous/0
+dispatch: 'CreateDelegate' with 1 argument(s) has no body ...                       [now]
+```
+
+Two real gaps came out of it and are fixed:
+
+- `Type.GetMethod(name, bindingAttr, binder, types, modifiers)` -- the overload the C# binder itself
+  calls -- had no intrinsic, so the call fell into mscorlib's managed wrapper and the binder's own
+  type initializer died in `ArgumentNullException` before dispatching anything. Selection is still
+  by NAME; that is stated in the table, not hidden.
+- `AppDomain.IsHomogenous` / `IsFullyTrusted` are InternalCall properties the binder reads first.
+  MEASURED on the desktop CLR for a plain .NET Framework 4 executable: both True -- one domain,
+  fully trusted local assemblies -- which is this runtime's situation as well.
+
+The next obstacle is `MethodInfo.CreateDelegate(Type)`, which is where this work stops for now.
