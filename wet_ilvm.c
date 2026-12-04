@@ -113,6 +113,9 @@ static void push_r8(frame *f, double d) {
 /* Row to MethodDef. The per-type method buffer is sized from the type's own span: the fixed 256
  * this used to pass meant a type with more methods than that reported "method row not found"
  * for methods it really has, which is a silent lie rather than a limit. */
+/* Row to MethodDef. The per-type method buffer is sized from the type's own span: the fixed 256
+ * this used to pass meant a type with more methods than that reported "method row not found"
+ * for methods it really has, which is a silent lie rather than a limit. */
 static int method_by_row(wet_ilvm *vm, uint32_t row, wet_netmeta_method *m) {
     wet_netmeta meta;
     if (!wet_netmeta_parse(vm->buf, vm->len, &meta)) return 0;
@@ -174,6 +177,16 @@ static int methods_of(wet_ilvm *vm, const wet_netmeta_type *ty, wet_netmeta_meth
  * scope of this slice: a struct-typed field cannot be represented, so a type whose layout
  * needs one is refused by name instead of being laid out wrongly.
  */
+
+/* getenv() is a search of the whole environment block on Windows, and these two flags are read
+ * inside the dispatch path -- several times per call. Measured: dtest-005 resolved 21,273
+ * dispatches in 30 seconds (about 1.4 ms each) with the environment consulted on every candidate.
+ * Read once, here, and never again. */
+static int wet_tr(void)  { static int v = -1; if (v < 0) v = getenv("WET_TRACE") ? 1 : 0; return v; }
+static int wet_pil(void) { static int v = -1; if (v < 0) v = getenv("WET_PREFER_IL") ? 1 : 0; return v; }
+
+volatile unsigned long wet_g_ndisp = 0, wet_g_nenter = 0, wet_g_nins = 0, wet_g_nobj = 0;
+volatile unsigned long long wet_g_nbytes = 0;
 
 enum { WOBJ_OBJ = 1, WOBJ_ARR, WOBJ_STR, WOBJ_BOX, WOBJ_VAL, WOBJ_DELEGATE, WOBJ_CMP };
 /* A delegate is the (target, method) pair and nothing else: the CLR's Delegate::.ctor is
@@ -686,6 +699,8 @@ static wobj *obj_new(wet_ilvm *vm, wet_rt *rt, int kind, uint32_t type_row, int3
      * NUL in front. Allocation size and length are different questions. */
     int32_t alloc_n = n < 1 ? 1 : n;
     size_t bytes = sizeof(wobj) + ((size_t)alloc_n - 1) * sizeof(wet_ilv);
+    wet_g_nobj++;
+    wet_g_nbytes += bytes;
     wobj *o = (wobj *)calloc(1, bytes);
     if (!o) return NULL;
     o->kind = (uint8_t)kind;
@@ -986,7 +1001,7 @@ static int img_switch(wet_ilvm *vm, int idx);
  * was called per entry. */
 static int trace_on(void) {
     static int on = -1;
-    if (on < 0) on = getenv("WET_TRACE") != NULL;
+    if (on < 0) on = wet_tr();
     return on;
 }
 
@@ -1147,7 +1162,7 @@ static wet_ilv mk_str_c(wet_ilvm *vm, wet_rt *rt, const char *z) {
  * explicitly still refuses, by name, at the culture API. */
 static int i_str_compareto(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     (void)rt;
-    if (getenv("WET_TRACE")) fprintf(stderr, "[compareto] hit n=%d\n", n);
+    if (wet_tr()) fprintf(stderr, "[compareto] hit n=%d\n", n);
     if (n < 2 || !is_str(&a[0])) {
         fail(vm, "String.CompareTo called on a null string");
         return 0;
@@ -1191,7 +1206,7 @@ static int i_str_compareto(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv 
 static int i_str_length(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     (void)rt; (void)n;
     if (!is_str(&a[0])) {
-        if (getenv("WET_TRACE"))
+        if (wet_tr())
             fprintf(stderr, "[str.length] null: kind=%d n=%d obj=%p\n", (int)a[0].kind, n,
                     (void *)obj_of(&a[0]));
         fail(vm, "NullReferenceException (String.Length on a null string)");
@@ -1589,7 +1604,7 @@ static int i_str_index_of(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *
     const wobj *s = obj_of(&a[0]);
     int32_t startIndex = 0, count = s->n;
     int ordinal_ignore_case = 0;
-    if (getenv("WET_TRACE")) {
+    if (wet_tr()) {
         fprintf(stderr, "[indexof] n=%d ncparam=%d", n, vm->ncparam);
         for (int k = 0; k < vm->ncparam && k < 4; k++) fprintf(stderr, " p%d='%s'", k, vm->cparam[k]);
         fprintf(stderr, "\n");
@@ -1738,7 +1753,7 @@ static int i_str_ends(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out)
  * rather than hidden. */
 static int i_str_compare(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     (void)rt;
-    if (getenv("WET_TRACE")) fprintf(stderr, "[strcompare] hit n=%d\n", n);
+    if (wet_tr()) fprintf(stderr, "[strcompare] hit n=%d\n", n);
     if (n < 2 || !is_str(&a[0]) || !is_str(&a[1])) { fail(vm, "String.CompareTo needs two strings"); return 0; }
     const wobj *s = obj_of(&a[0]), *t = obj_of(&a[1]);
     /* String.Compare(string, string) is CULTURE-SENSITIVE in the reference: "a" sorts before "A",
@@ -2189,7 +2204,7 @@ static int type_identity9(wet_ilvm *vm, uint32_t tok, int img, uint32_t *row, in
         int i2 = img;
         char why[128]; why[0] = 0;
         if (!type_row_of_name(vm, ns, simple, &r2, &i2, why, sizeof why) || !r2) {
-            if (getenv("WET_TRACE"))
+            if (wet_tr())
                 fprintf(stderr, "[ident9] tok=0x%08X img=%d name='%s' ns='%s' simple='%s' r2=%u why='%s'\n",
                         tok, img, nm, ns, simple, r2, why);
             return 0;
@@ -2373,7 +2388,7 @@ static int i_arr_get(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int nargs, wet_ilv *o
     int64_t k = mdarr_index(vm, arr, &a[1], rank);
     if (k < 0) return intrin_raise(vm, rt, "System.IndexOutOfRangeException");
     *out = arr->v[k];
-    if (getenv("WET_TRACE"))
+    if (wet_tr())
         fprintf(stderr, "[arrget] ek=0x%02X rank=%d k=%lld slotkind=%d slotrow=%u\n",
                 (unsigned)arr->ek, rank, (long long)k, (int)out->kind,
                 obj_of(out) ? obj_of(out)->type_row : 0);
@@ -2389,7 +2404,7 @@ static int i_arr_set(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int nargs, wet_ilv *o
     int64_t k = mdarr_index(vm, arr, &a[1], rank);
     if (k < 0) return intrin_raise(vm, rt, "System.IndexOutOfRangeException");
     arr->v[k] = a[nargs - 1];
-    if (getenv("WET_TRACE"))
+    if (wet_tr())
         fprintf(stderr, "[arrset] ek=0x%02X rank=%d k=%lld valkind=%d valrow=%u valn=%d\n",
                 (unsigned)arr->ek, rank, (long long)k, (int)arr->v[k].kind,
                 obj_of(&arr->v[k]) ? obj_of(&arr->v[k])->type_row : 0,
@@ -2665,19 +2680,17 @@ static int type_row_of_name(wet_ilvm *vm, const char *tns, const char *tnm, uint
         }
         wet_netmeta m;
         if (wet_netmeta_parse(vm->buf, vm->len, &m)) {
-            int cap = (int)m.nrows_typedef + 4;
-            wet_netmeta_type *ts = (wet_netmeta_type *)calloc((size_t)cap, sizeof *ts);
-            int nt = ts ? wet_netmeta_types(vm->buf, vm->len, ts, cap) : 0;
+            const wet_netmeta_type *ts = wet_netmeta_types_get(vm->buf, vm->len);
+            int nt = ts ? wet_netmeta_types_cached(vm->buf, vm->len, NULL) : 0;
             for (int i = 0; i < nt; i++) {
                 if (strcmp(ts[i].name, tnm) || strcmp(ts[i].ns, tns)) continue;
                 hits++;
-                if (getenv("WET_TRACE"))
+                if (wet_tr())
                     fprintf(stderr, "[typename] '%s.%s' hit img=%d row=%u flags=0x%08X\n", tns, tnm,
                             k, ts[i].row, ts[i].flags);
                 *row_out = ts[i].row;
                 *img_out = k;
             }
-            free(ts);
         }
         if (k != save) {
             vm->img[k].rt = vm->rt;
@@ -2717,7 +2730,7 @@ static int asm_load_once(wet_ilvm *vm, uint32_t tr) {
     int k = wet_ilvm_add_image(vm, b, len);
     if (k < 0) { free(b); return 0; }
     vm->loaded[vm->nloaded++] = b;
-    if (getenv("WET_TRACE"))
+    if (wet_tr())
         fprintf(stderr, "[asm] loaded '%s' from its TypeRef scope as img=%d (%zu bytes)\n", an, k, len);
     return 1;
 }
@@ -3967,7 +3980,7 @@ static int assignable_walk(wet_ilvm *vm, wobj *to, uint32_t row, int img, int de
         int8_t iaimgs[4];
         int iimg = vm->cur, ina = 0;
         if (!iface_target(vm, toks[i], &irow, &iimg, iargs, iaimgs, &ina)) {
-            if (getenv("WET_TRACE"))
+            if (wet_tr())
                 fprintf(stderr, "[assign] cannot name interface token 0x%08X of type row %u (img %d)\n",
                         (unsigned)toks[i], (unsigned)row, img);
             rc = -1;
@@ -4060,7 +4073,7 @@ static int array_assign_to_iface(wet_ilvm *vm, wet_rt *rt, wobj *to, wobj *from)
     }
     if (timg != save) { vm->img[timg].rt = vm->rt; img_switch(vm, save); }
     if (!got || !arow) {
-        if (getenv("WET_TRACE"))
+        if (wet_tr())
             fprintf(stderr, "[assign] an array against '%s': the argument cannot be named (%s)\n",
                     arr_ifaces[0], why);
         return -1;
@@ -4068,7 +4081,7 @@ static int array_assign_to_iface(wet_ilvm *vm, wet_rt *rt, wobj *to, wobj *from)
     wobj *argh = mk_type_token(vm, rt, arow, aim);
     if (!argh) return -1;
     int rc = assignable_walk(vm, argh, from->type_row, (int)from->img, 0, NULL, NULL, 0);
-    if (getenv("WET_TRACE"))
+    if (wet_tr())
         fprintf(stderr, "[assign] %s[] against '%s' -> %d\n", "S", open, rc);
     return rc;
 }
@@ -4136,7 +4149,7 @@ static int i_type_op_eq(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *ou
             return 0;
         }
         eq = (x->type_row == y->type_row && x->img == y->img);
-        if (!eq && getenv("WET_TRACE"))
+        if (!eq && wet_tr())
             fprintf(stderr, "[typeeq] x row=%u img=%d  y row=%u img=%d\n",
                     x->type_row, (int)x->img, y->type_row, (int)y->img);
     }
@@ -4223,6 +4236,7 @@ static int intrin_raise(wet_ilvm *vm, wet_rt *rt, const char *name) {
     e->type_row = 0;
     e->img = 255;
     {
+    wet_g_nenter++;
         uint32_t erow = 0;
         int eimg = 255;
         if (type_row_by_fullname(vm, name, &erow, &eimg) && erow) {
@@ -5336,7 +5350,7 @@ static int i_timespan_tostring_c(wet_ilvm *vm, wet_rt *rt, wet_ilv recv, const c
     }
     wobj *o = obj_of(&recv);
     if (!o || (o->kind != WOBJ_VAL && o->kind != WOBJ_BOX) || o->n < 1) {
-        if (getenv("WET_TRACE"))
+        if (wet_tr())
             fprintf(stderr, "[ts] recv kind=%d obj=%p o_n=%d\n", (int)recv.kind, (void *)o,
                     o ? (int)o->n : -1);
         fail(vm, "TimeSpan.ToString on something that is not a TimeSpan");
@@ -7565,7 +7579,7 @@ static int dt_parse_text(wet_ilvm *vm, const char *text, dt_fields *f) {
                 f->utc = 1;
             return 1;
         }
-    if (getenv("WET_TRACE")) fprintf(stderr, "[dtparse] no shape matched [%s]\n", t);
+    if (wet_tr()) fprintf(stderr, "[dtparse] no shape matched [%s]\n", t);
     return 0;
 }
 
@@ -8996,7 +9010,7 @@ static int os_collate(const int64_t *s, int sn, const int64_t *t, int tn) {
             if (kb) g_cmpexw = (cmpexw_fn)(void *)GetProcAddress(kb, "CompareStringEx");
         }
         if (!g_cmpexw) {
-            if (getenv("WET_TRACE"))
+            if (wet_tr())
                 fprintf(stderr, "[collate] unresolved: k32=%p kb=%p err=%lu\n",
                         (void *)GetModuleHandleW(L"kernel32.dll"),
                         (void *)GetModuleHandleW(L"KernelBase.dll"),
@@ -9013,11 +9027,11 @@ static int os_collate(const int64_t *s, int sn, const int64_t *t, int tn) {
     free(ws);
     free(wt);
     if (!r) {
-        if (getenv("WET_TRACE")) fprintf(stderr, "[collate] CompareStringEx failed err=%lu\n",
+        if (wet_tr()) fprintf(stderr, "[collate] CompareStringEx failed err=%lu\n",
                                          (unsigned long)GetLastError());
         return INT32_MIN;                          /* the caller keeps its ordinal answer */
     }
-    if (getenv("WET_TRACE")) fprintf(stderr, "[collate] sn=%d tn=%d -> %d\n", sn, tn, r - 2);
+    if (wet_tr()) fprintf(stderr, "[collate] sn=%d tn=%d -> %d\n", sn, tn, r - 2);
     return r - 2;                                  /* CSTR_LESS_THAN..CSTR_GREATER_THAN -> -1..1 */
 }
 #else
@@ -11905,7 +11919,7 @@ static int i_stringcomparer_ordinal(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n,
         if (!g_ordinal_cmp) { fail(vm, "out of memory"); return 0; }
     }
     *out = ref_of(g_ordinal_cmp);
-    if (getenv("WET_TRACE")) fprintf(stderr, "[ordinal] comparer handed out\n");
+    if (wet_tr()) fprintf(stderr, "[ordinal] comparer handed out\n");
     return 1;
 }
 
@@ -12087,7 +12101,7 @@ static int i_comparer_default(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_i
     if (!c) return 0;
     c->img = (int16_t)tok_img;
     *out = ref_of(c);
-    if (getenv("WET_TRACE")) fprintf(stderr, "[comparer] default tok=0x%08X pri=%d\n", tok, pri);
+    if (wet_tr()) fprintf(stderr, "[comparer] default tok=0x%08X pri=%d\n", tok, pri);
     return 1;
 }
 
@@ -12162,7 +12176,7 @@ static wobj *array_holding(wet_ilvm *vm, wet_rt *rt, const wet_ilv *addr, int64_
 static int i_buffer_memmove(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     (void)out;
     if (n != 3) { fail(vm, "Buffer.__Memmove(dest, src, len) takes three arguments"); return 0; }
-    if (getenv("WET_TRACE"))
+    if (wet_tr())
         fprintf(stderr, "[memmove] ntarg=%d tok=0x%08X nbind=%d\n", vm->ntarg,
                 vm->ntarg > 0 ? vm->targ[vm->ntarg - 1].t[0] : 0u, vm->ngbind);
     int esz = targ_elem_bytes(vm);
@@ -12174,7 +12188,7 @@ static int i_buffer_memmove(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv
         int64_t di0 = 0, si0 = 0;
         wobj *d0 = array_holding(vm, rt, &a[0], &di0);
         wobj *s0 = array_holding(vm, rt, &a[1], &si0);
-        if (getenv("WET_TRACE"))
+        if (wet_tr())
             fprintf(stderr, "[memmove] d0=%p esz=%d n=%d / s0=%p esz=%d n=%d\n", (void *)d0,
                     d0 ? d0->esz : -1, d0 ? d0->n : -1, (void *)s0, s0 ? s0->esz : -1,
                     s0 ? s0->n : -1);
@@ -12203,7 +12217,7 @@ static int i_buffer_memmove(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv
         fail(vm, "Buffer.__Memmove: an address does not point into an array this runtime holds");
         return 0;
     }
-    if (getenv("WET_TRACE"))
+    if (wet_tr())
         fprintf(stderr, "[memmove] ek dest=0x%02X src=0x%02X len=%lld ndest=%d nsrc=%d\n",
                 d->ek, s->ek, (long long)len, d->n, s->n);
     /* The destination of StringBuilder.ToString is not an array at all: the framework allocates
@@ -12232,7 +12246,7 @@ static int i_buffer_memmove(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv
         return 0;
     }
     memmove(&d->v[didx], &s->v[sidx], (size_t)count * sizeof(wet_ilv));
-    if (getenv("WET_TRACE"))
+    if (wet_tr())
         fprintf(stderr, "[memmove] %lld elements: dest[%lld] <- src[%lld]\n",
                 (long long)count, (long long)didx, (long long)sidx);
     return 1;
@@ -12578,7 +12592,7 @@ static int i_bld_create(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *ou
 static int i_bld_gettask(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     (void)n;
     wobj *t = bld_task(vm, rt, a);
-    if (getenv("WET_TRACE")) fprintf(stderr, "[gettask] recv_kind=%d t=%p\n", a[0].kind, (void*)t);
+    if (wet_tr()) fprintf(stderr, "[gettask] recv_kind=%d t=%p\n", a[0].kind, (void*)t);
     if (!t) return 0;
     *out = ref_of(t);
     return 1;
@@ -13352,7 +13366,7 @@ static int write_object_tostring(wet_ilvm *vm, wet_rt *rt, wet_ilv v) {
                 return 1;
             }
         }
-        if (getenv("WET_TRACE"))
+        if (wet_tr())
             fprintf(stderr, "[write] kind=%d pri=%u row=%u n=%d img=%u ek=0x%02X vkind=%d vref=%d\n",
                     (int)o->kind, (unsigned)o->pri, o->type_row, o->n, (unsigned)o->img,
                     (unsigned)o->ek, (int)o->v[0].kind, obj_of(&o->v[0]) ? 1 : 0);
@@ -13809,9 +13823,8 @@ static int own_method_in_image(wet_ilvm *vm, int idx, uint32_t tyrow, const char
     int found = 0;
     wet_netmeta m;
     if (wet_netmeta_parse(vm->buf, vm->len, &m)) {
-        int cap = (int)m.nrows_typedef + 4;
-        wet_netmeta_type *ts = (wet_netmeta_type *)calloc((size_t)cap, sizeof *ts);
-        int nt = ts ? wet_netmeta_types(vm->buf, vm->len, ts, cap) : 0;
+        const wet_netmeta_type *ts = wet_netmeta_types_get(vm->buf, vm->len);
+        int nt = ts ? wet_netmeta_types_cached(vm->buf, vm->len, NULL) : 0;
         for (int i = 0; i < nt && !found; i++) {
             if (ts[i].row != tyrow) continue;
             /* The list is as long as the type's method range, and NO LONGER CAPPED. A fixed 256
@@ -13830,7 +13843,7 @@ static int own_method_in_image(wet_ilvm *vm, int idx, uint32_t tyrow, const char
                 wet_sig_method sg;
                 if (!wet_netmeta_blob(vm->buf, vm->len, ms[k].sig_idx, &blob, &blen) ||
                     !wet_sig_parse_method(blob, blen, &sg)) {
-                    if (getenv("WET_TRACE"))
+                    if (wet_tr())
                         fprintf(stderr, "[sigskip] %s row=%u sig_idx=%u: signature did not parse\n",
                                 mname, (unsigned)ms[k].row, (unsigned)ms[k].sig_idx);
                     continue;
@@ -13841,7 +13854,6 @@ static int own_method_in_image(wet_ilvm *vm, int idx, uint32_t tyrow, const char
                 break;
             }
         }
-        free(ts);
     }
     if (idx != save) {
         vm->img[idx].rt = vm->rt;
@@ -13861,12 +13873,10 @@ static int count_types_named_in_image(wet_ilvm *vm, int idx, const char *ns, con
     int n = 0;
     wet_netmeta m;
     if (wet_netmeta_parse(vm->buf, vm->len, &m)) {
-        int cap = (int)m.nrows_typedef + 4;
-        wet_netmeta_type *ts = (wet_netmeta_type *)calloc((size_t)cap, sizeof *ts);
-        int nt = ts ? wet_netmeta_types(vm->buf, vm->len, ts, cap) : 0;
+        const wet_netmeta_type *ts = wet_netmeta_types_get(vm->buf, vm->len);
+        int nt = ts ? wet_netmeta_types_cached(vm->buf, vm->len, NULL) : 0;
         for (int i = 0; i < nt; i++)
             if (!strcmp(ts[i].name, name) && !strcmp(ts[i].ns, ns)) n++;
-        free(ts);
     }
     vm->img[idx].rt = vm->rt;
     img_switch(vm, save);
@@ -13885,43 +13895,41 @@ static int method_on_row_in_image(wet_ilvm *vm, int idx, uint32_t tyrow, const c
         vm->img[save].rt = vm->rt;
         if (!img_switch(vm, idx)) return 0;
     }
-    wet_netmeta m;
-    if (wet_netmeta_parse(vm->buf, vm->len, &m)) {
-        int cap = (int)m.nrows_typedef + 4;
-        wet_netmeta_type *ts = (wet_netmeta_type *)calloc((size_t)cap, sizeof *ts);
-        int nt = ts ? wet_netmeta_types(vm->buf, vm->len, ts, cap) : 0;
-        for (int i = 0; i < nt && cands < 2; i++) {
-            if (ts[i].row != tyrow) continue;
-            wet_netmeta_method ms_small[256];
-            wet_netmeta_method *ms = NULL;
-            int nm = methods_of(vm, &ts[i], ms_small, &ms);
-            if (!ms) continue;
-            for (int k = 0; k < nm; k++) {
-                if (strcmp(ms[k].name, mname)) continue;
-                const uint8_t *blob = NULL;
-                size_t blen = 0;
-                wet_sig_method sg;
-                if (!wet_netmeta_blob(vm->buf, vm->len, ms[k].sig_idx, &blob, &blen) ||
-                    !wet_sig_parse_method(blob, blen, &sg))
-                    continue;
-                if ((int)sg.nparams != nparams) continue;
-                /* The call site's own signature says which parameters are references, and a
-                 * generic declaration's `!0` matches either kind. That is what tells
-                 * `List`1::.ctor(IEnumerable`1<!0>)` from `List`1::.ctor(int capacity)` when the
-                 * argument is a reference. */
-                if (!ms[k].rva) {
-                    if (why && whycap)
-                        snprintf(why, whycap, "%s.%s row %u is declared native (InternalCall/"
-                                 "abstract) in image %d: there is no IL to run", ts[i].ns,
-                                 ts[i].name, tyrow, idx);
-                    continue;
-                }
-                cands++;
-                *row_out = ms[k].row;
+    /* ONE type row -- the one the caller already knows -- not the whole TypeDef table. This used
+     * to enumerate all ~3360 rows of the image (`wet_netmeta_types` into a calloc'd array, then
+     * free it) on every lookup. Measured with gdb on dtest-005, the sample sat in
+     * `type_row_fill <- wet_netmeta_types <- method_on_row_in_image <- explicit_iface_impl <-
+     * dispatch_method`, and dispatch accounted for 14 of the programme's 30 seconds at about
+     * 0.6 ms a call. */
+    wet_netmeta_type t1;
+    if (wet_netmeta_type_row(vm->buf, vm->len, tyrow, &t1)) {
+        wet_netmeta_method ms_small[256];
+        wet_netmeta_method *ms = NULL;
+        int nm = methods_of(vm, &t1, ms_small, &ms);
+        for (int k = 0; ms && k < nm && cands < 2; k++) {
+            if (strcmp(ms[k].name, mname)) continue;
+            const uint8_t *blob = NULL;
+            size_t blen = 0;
+            wet_sig_method sg;
+            if (!wet_netmeta_blob(vm->buf, vm->len, ms[k].sig_idx, &blob, &blen) ||
+                !wet_sig_parse_method(blob, blen, &sg))
+                continue;
+            if ((int)sg.nparams != nparams) continue;
+            /* The call site's own signature says which parameters are references, and a
+             * generic declaration's `!0` matches either kind. That is what tells
+             * `List`1::.ctor(IEnumerable`1<!0>)` from `List`1::.ctor(int capacity)` when the
+             * argument is a reference. */
+            if (!ms[k].rva) {
+                if (why && whycap)
+                    snprintf(why, whycap, "%s.%s row %u is declared native (InternalCall/"
+                             "abstract) in image %d: there is no IL to run", t1.ns,
+                             t1.name, tyrow, idx);
+                continue;
             }
-            if (ms != ms_small) free(ms);
+            cands++;
+            *row_out = ms[k].row;
         }
-        free(ts);
+        if (ms && ms != ms_small) free(ms);
     }
     found = (cands == 1);
     if (cands > 1 && why && whycap)
@@ -14383,7 +14391,7 @@ static int array_fits_iface(wet_ilvm *vm, const char *iname, uint32_t arg, int h
             ((arg >> 24) == 0x01u || (arg >> 24) == 0x02u) &&
             type_identity9(vm, aetok, aeimg, &er, &ei) &&
             type_identity9(vm, arg, argimg, &ar, &ai)) {
-            if (getenv("WET_TRACE"))
+            if (wet_tr())
                 fprintf(stderr, "[iface] %s elem=0x%08X/%d arg=0x%08X/%d -> %s\n", iname,
                         (unsigned)er, ei, (unsigned)ar, ai,
                         (er == ar && ei == ai) ? "yes" : "no");
@@ -14543,7 +14551,7 @@ static int variance_fits(wet_ilvm *vm, wobj *bo, uint32_t token) {
         int nh = spec_split(vm, toks[i], have_open, sizeof have_open, hargs, 8, NULL, NULL);
         if (nh < 0 || strcmp(have_open, want_open)) continue;
         answer = 1;
-        if (getenv("WET_TRACE"))
+        if (wet_tr())
             fprintf(stderr, "[var] have '%s'<%s> want '%s'<%s> nh=%d nw=%d vrow=%u\n", have_open,
                     nh > 0 ? hargs[0] : "", want_open, nw > 0 ? wargs[0] : "", nh, nw, vrow);
         int n = nh < nw ? nh : nw;
@@ -14569,7 +14577,7 @@ static int variance_fits(wet_ilvm *vm, wobj *bo, uint32_t token) {
             else if (var == 1) fits = h2w;      /* out T: with the declaration */
             else if (var == 2) fits = w2h;      /* in T:  against it */
             else fits = 0;                      /* invariant: only the same argument */
-            if (getenv("WET_TRACE"))
+            if (wet_tr())
                 fprintf(stderr, "[var]   arg%d '%s' vs '%s' flags=%d var=%d fits=%d\n", k, hn, wn,
                         flags, var, fits);
             if (!fits) { answer = 0; break; }
@@ -14592,17 +14600,17 @@ static int type_implements(wet_ilvm *vm, int img, uint32_t row, const char *fq) 
         if (cur < 0 || cur >= vm->nimg || !img_switch(vm, cur)) break;
         uint32_t toks[64];
         int n = wet_netmeta_interfaces(vm->buf, vm->len, r, toks, 64);
-        if (getenv("WET_TRACE"))
+        if (wet_tr())
             fprintf(stderr, "[impl] type row %u in image %d declares %d interface(s) looking for '%s'\n",
                     (unsigned)r, cur, n, fq);
         for (int i = 0; i < n && !answer; i++) {
             char nm[2 * WET_NET_NAME_MAX + 2];
             if (!type_name_of_token(vm, toks[i], nm, sizeof nm)) {
-                if (getenv("WET_TRACE"))
+                if (wet_tr())
                     fprintf(stderr, "[impl]   token 0x%08X has no name\n", (unsigned)toks[i]);
                 continue;
             }
-            if (getenv("WET_TRACE")) fprintf(stderr, "[impl]   name '%s'\n", nm);
+            if (wet_tr()) fprintf(stderr, "[impl]   name '%s'\n", nm);
             char *lt = strchr(nm, '<');
             if (lt) *lt = 0;
             if (!strcmp(nm, fq)) answer = 1;
@@ -14724,16 +14732,15 @@ static int find_loose_in_image(wet_ilvm *vm, int idx, const char *ns, const char
     int bodyless = 0;
     wet_netmeta m;
     if (wet_netmeta_parse(vm->buf, vm->len, &m)) {
-        int cap = (int)m.nrows_typedef + 4;
-        wet_netmeta_type *ts = (wet_netmeta_type *)calloc((size_t)cap, sizeof *ts);
-        int nt = ts ? wet_netmeta_types(vm->buf, vm->len, ts, cap) : 0;
+        const wet_netmeta_type *ts = wet_netmeta_types_get(vm->buf, vm->len);
+        int nt = ts ? wet_netmeta_types_cached(vm->buf, vm->len, NULL) : 0;
         for (int i = 0; i < nt && cands < 2; i++) {
             if (strcmp(ts[i].name, name) || (ns[0] && strcmp(ts[i].ns, ns))) continue;
             wet_netmeta_method ms_small[256];
             wet_netmeta_method *ms = NULL;
             int nm = methods_of(vm, &ts[i], ms_small, &ms);
             if (!ms) continue;
-            if (getenv("WET_TRACE")) {
+            if (wet_tr()) {
                 fprintf(stderr, "[type] %s.%s row=%u ntype=%d methods=%d mrange=%u..%u\n", ts[i].ns,
                         ts[i].name, (unsigned)ts[i].row, nt, nm, (unsigned)ts[i].methods_first,
                         (unsigned)ts[i].methods_last);
@@ -14768,7 +14775,7 @@ static int find_loose_in_image(wet_ilvm *vm, int idx, const char *ns, const char
                  * reported "2 methods of that name and arity" and the call had no body, which is
                  * how every `TaskFactory.StartNew(...)` in an async method failed. */
                 if (vm->resolving_mspec && (int)sg.generic_arity != vm->mspec_arity) {
-                    if (getenv("WET_TRACE"))
+                    if (wet_tr())
                         fprintf(stderr, "[mspec] skip row=%u '%s' arity=%u want=%d\n",
                                 (unsigned)ms[k].row, mname, (unsigned)sg.generic_arity,
                                 vm->mspec_arity);
@@ -14781,7 +14788,7 @@ static int find_loose_in_image(wet_ilvm *vm, int idx, const char *ns, const char
                 if (p0 && p0[0] && nparams >= 1 && sg.params[0][0]) {
                     char cand[2 * WET_NET_NAME_MAX];
                     int known = gen_param_type_name(vm, sg.params[0], cand, sizeof cand);
-                    if (getenv("WET_TRACE"))
+                    if (wet_tr())
                         fprintf(stderr, "[loose] %s param0='%.60s' -> '%.60s' call='%.60s'\n",
                                 mname, sg.params[0], known ? cand : "(unresolved)", p0);
                     if (known && strcmp(cand, p0)) continue;
@@ -14805,14 +14812,13 @@ static int find_loose_in_image(wet_ilvm *vm, int idx, const char *ns, const char
             }
             if (ms != ms_small) free(ms);
         }
-        free(ts);
     }
     found = (cands == 1);
     if (!found && !cands && bodyless) {
         *owner = bowner;
         *row = brow;
         found = 1;
-        if (getenv("WET_TRACE"))
+        if (wet_tr())
             fprintf(stderr, "[loose] %s.%s: bodyless instance member row %u -> dispatch by name\n",
                     name, mname, brow);
     }
@@ -14965,7 +14971,7 @@ static uint64_t type_key_of(wet_ilvm *vm, uint32_t decl) {
         got++;
     }
     uint64_t kk = name_key(decl, nm, got);
-    if (getenv("WET_TRACE"))
+    if (wet_tr())
         fprintf(stderr, "[key] decl=%u src=%s args=%s,%s key=%llu\n", (unsigned)decl,
                 src == 1 ? "targ" : "gbind", got ? nm[0] : "-", got > 1 ? nm[1] : "-",
                 (unsigned long long)kk);
@@ -15136,9 +15142,8 @@ static int find_in_image(wet_ilvm *vm, int idx, const char *ns, const char *name
     int found = 0;
     wet_netmeta m;
     if (wet_netmeta_parse(vm->buf, vm->len, &m)) {
-        int cap = (int)m.nrows_typedef + 4;
-        wet_netmeta_type *ts = (wet_netmeta_type *)calloc((size_t)cap, sizeof *ts);
-        int nt = ts ? wet_netmeta_types(vm->buf, vm->len, ts, cap) : 0;
+        const wet_netmeta_type *ts = wet_netmeta_types_get(vm->buf, vm->len);
+        int nt = ts ? wet_netmeta_types_cached(vm->buf, vm->len, NULL) : 0;
         for (int i = 0; i < nt && !found; i++) {
             if (strcmp(ts[i].name, name) || (ns[0] && strcmp(ts[i].ns, ns))) continue;
             wet_netmeta_method ms_small[256];
@@ -15156,7 +15161,7 @@ static int find_in_image(wet_ilvm *vm, int idx, const char *ns, const char *name
                     continue;
                 sig_expand_sig(vm, (int)vm->cur, &sg);
                 if (!sig_same(&sg, sig)) {
-                    if (getenv("WET_TRACE"))
+                    if (wet_tr())
                         fprintf(stderr,
                                 "[sigmiss] %s: cand(%s %s,%s) vs call(%s %s,%s) np=%u/%u rva=%d\n",
                                 mname, sg.ret, sg.nparams > 0 ? sg.params[0] : "",
@@ -15192,7 +15197,6 @@ static int find_in_image(wet_ilvm *vm, int idx, const char *ns, const char *name
             }
             if (ms != ms_small) free(ms);
         }
-        free(ts);
     }
     vm->img[idx].rt = vm->rt;
     img_switch(vm, save);
@@ -15291,7 +15295,7 @@ static int parse_geninst(wet_ilvm *vm, const uint8_t *b, size_t n, uint32_t *out
     /* ELEMENT_TYPE_* values used here (II.23.1.16); wet_sig.h keeps its enum private. */
     enum { ET_VALUETYPE = 0x11, ET_CLASS = 0x12 };
     if (!b || !out || !nout) return 0;
-    if (getenv("WET_TRACE")) {
+    if (wet_tr()) {
         fprintf(stderr, "[geninst] blob len=%zu bytes=", n);
         for (size_t i = 0; i < n && i < 12; i++) fprintf(stderr, "%02X ", b[i]);
         fprintf(stderr, "\n");
@@ -15426,13 +15430,13 @@ static int gen_push(wet_ilvm *vm, const uint32_t *t, const int8_t *img, int n) {
     for (int i = 0; i < n && i < 4; i++)
         vm->gbind[vm->ngbind].img[i] = img ? img[i] : (int8_t)vm->cur;
     vm->ngbind++;
-    if (getenv("WET_TRACE")) fprintf(stderr, "[gbind] push n=%d depth now %d\n", n, vm->ngbind);
+    if (wet_tr()) fprintf(stderr, "[gbind] push n=%d depth now %d\n", n, vm->ngbind);
     return 1;
 }
 
 static void gen_pop(wet_ilvm *vm) {
     if (vm && vm->ngbind > 0) vm->ngbind--;
-    if (getenv("WET_TRACE") && vm) fprintf(stderr, "[gbind] pop depth now %d\n", vm->ngbind);
+    if (wet_tr() && vm) fprintf(stderr, "[gbind] pop depth now %d\n", vm->ngbind);
 }
 
 /* ---- tokens: resolving a call target, a field, an element type ------------------- */
@@ -15520,7 +15524,7 @@ static void sig_type_name(wet_ilvm *vm, int img, const char *in, char *out, size
     if (img != save) {
         vm->img[save].rt = vm->rt;
         if (!img_switch(vm, img)) {
-            if (getenv("WET_TRACE"))
+            if (wet_tr())
                 fprintf(stderr, "[sig] cannot switch to img=%d for '%s' (cur=%d nimg=%d)\n", img,
                         in, save, (int)vm->nimg);
             snprintf(out, cap, "%s", in);
@@ -15552,7 +15556,7 @@ static void sig_type_name(wet_ilvm *vm, int img, const char *in, char *out, size
         vm->rt = srt;
     }
     if (!ok) {
-        if (getenv("WET_TRACE"))
+        if (wet_tr())
             fprintf(stderr, "[sig] unresolved '%s' table=0x%02X row=%u img=%d cur=%d nrows=%u\n", in,
                     (unsigned)(table >> 24), (unsigned)row, img, (int)vm->cur,
                     (unsigned)0);
@@ -15632,7 +15636,7 @@ static void sig_expand_sig(wet_ilvm *vm, int img, wet_sig_method *sg) {
 static int resolve_call(wet_ilvm *vm, wet_rt *rt, uint32_t token, call_t *out);
 
 static int resolve_call_raw(wet_ilvm *vm, wet_rt *rt, uint32_t token, call_t *out) {
-    if (getenv("WET_TRACE"))
+    if (wet_tr())
         fprintf(stderr, "[rcall] token=0x%08X cur=%d\n", (unsigned)token, vm->cur);
     uint32_t table = (token >> 24) & 0xFF, row = token & 0x00FFFFFFu;
     memset(out, 0, sizeof *out);
@@ -15641,7 +15645,7 @@ static int resolve_call_raw(wet_ilvm *vm, wet_rt *rt, uint32_t token, call_t *ou
      * the current one -- not 0. Without this a MethodDef call inside mscorlib ran its row
      * number against the caller's image and reported "method row not found". */
     out->img = vm->cur;
-    int trace = getenv("WET_TRACE") != NULL;
+    int trace = wet_tr();
     if (table == 0x06) {
         wet_netmeta_method m;
         if (!method_by_row(vm, row, &m)) { fail(vm, "call target row not found"); return 0; }
@@ -15673,7 +15677,7 @@ static int resolve_call_raw(wet_ilvm *vm, wet_rt *rt, uint32_t token, call_t *ou
                 fprintf(stderr, "[resolve]   %s %s::%s/%d -> intrinsic %d (replace=%d)\n",
                         m.rva ? "body" : "bodyless", fulltype, m.name,
                         (int)out->sig.nparams, id, id >= 2 ? g_intrin[id - 2].replace_il : -1);
-            if (id && (!m.rva || g_intrin[id - 2].replace_il) && !getenv("WET_PREFER_IL")) {
+            if (id && (!m.rva || g_intrin[id - 2].replace_il) && !wet_pil()) {
                 out->intrin = id;
                 out->row = 0;
                 if (trace) fprintf(stderr, "[resolve]   intrinsic %s::%s (by MethodDef)\n",
@@ -15761,7 +15765,7 @@ static int resolve_call_raw(wet_ilvm *vm, wet_rt *rt, uint32_t token, call_t *ou
                  * and dispatch lands on the InternalCall. Key it by name and arity instead. */
                 if (!id && !strcmp(nm, "GetType") && out->sig.nparams == 0)
                     id = intrin_find("System.Object", "GetType", 0);
-                if (id && !getenv("WET_PREFER_IL")) {
+                if (id && !wet_pil()) {
                     out->intrin = id;
                     out->owner = 0;
                     if (trace) fprintf(stderr, "[resolve]   intrinsic %s::%s\n", fulltype, nm);
@@ -15858,7 +15862,7 @@ static int resolve_call_raw(wet_ilvm *vm, wet_rt *rt, uint32_t token, call_t *ou
                     uint32_t dummy_gp = 0;
                     if (!rd_cu(tb, tn, &ao2, &dummy_gp)) ao2 = 2;
                 }
-                if (getenv("WET_TRACE"))
+                if (wet_tr())
                     fprintf(stderr, "[resolve]   array parent: tb0=0x%02X tn=%zu eform=0x%02X nm='%s'\n",
                             (unsigned)tb[0], tn, (unsigned)eform, nm);
                 if (is_gp) {
@@ -15928,7 +15932,7 @@ static int resolve_call_raw(wet_ilvm *vm, wet_rt *rt, uint32_t token, call_t *ou
                             if (td->ns[0]) snprintf(full, sizeof full, "%s.%s", td->ns, td->name);
                             else snprintf(full, sizeof full, "%s", td->name);
                             int iid = intrin_find(full, nm, (int)out->sig.nparams);
-                            if (iid && !getenv("WET_PREFER_IL")) {
+                            if (iid && !wet_pil()) {
                                 out->intrin = iid;
                                 out->owner = grow;
                                 out->row = 0;
@@ -16117,7 +16121,7 @@ static int resolve_call_raw(wet_ilvm *vm, wet_rt *rt, uint32_t token, call_t *ou
                 uint8_t aesz = 0;
             if (typespec_array_kind(vm, class_tok & 0x00FFFFFFu, &aek, &arank, &aesz)) {
                 int id = intrin_find("<array>", nm, (int)out->sig.nparams);
-                if (id && !getenv("WET_PREFER_IL")) {
+                if (id && !wet_pil()) {
                     out->intrin = id;
                     out->owner = 0;
                     out->row = 0;
@@ -16317,7 +16321,7 @@ static int dispatch_once(wet_ilvm *vm, wet_rt *rt, const call_t *c, uint32_t rty
                          uint32_t *row, int *img, int fallback) {
     uint32_t t = rtype, last = 0;
     int guard = 0;
-    int trace = getenv("WET_TRACE") != NULL;
+    int trace = wet_tr();
     if (trace)
         fprintf(stderr, "[dispatch] rtype=%u name='%s' nparams=%u fallback=%d\n", rtype,
                 c->name, c->sig.nparams, fallback);
@@ -16511,7 +16515,7 @@ static uint32_t explicit_iface_impl(wet_ilvm *vm, int timg, uint32_t trow, const
     char why[WET_NET_NAME_MAX * 2];
     why[0] = 0;
     int hit = method_on_row_in_image(vm, timg, trow, want, (int)c->sig.nparams, &r, why, sizeof why);
-    if (getenv("WET_TRACE"))
+    if (wet_tr())
         fprintf(stderr, "[exp] iname='%s' name='%s' nta=%d want='%s' hit=%d why='%s'\n",
                 iname, c->name, (int)c->nta, want, hit, why);
     if (hit) return r;
@@ -16541,7 +16545,7 @@ static uint32_t explicit_iface_impl(wet_ilvm *vm, int timg, uint32_t trow, const
         }
         if (!at) return 0;
         snprintf(want, sizeof want, "%s<%s>.%s", base, ga, c->name);
-        if (getenv("WET_TRACE")) fprintf(stderr, "[exp] instantiated want='%s'\n", want);
+        if (wet_tr()) fprintf(stderr, "[exp] instantiated want='%s'\n", want);
         if (method_on_row_in_image(vm, timg, trow, want, (int)c->sig.nparams, &r, why, sizeof why))
             return r;
     }
@@ -16565,9 +16569,8 @@ static uint32_t explicit_any_impl(wet_ilvm *vm, int timg, uint32_t trow, const c
     }
     wet_netmeta m;
     if (wet_netmeta_parse(vm->buf, vm->len, &m)) {
-        int cap = (int)m.nrows_typedef + 4;
-        wet_netmeta_type *ts = (wet_netmeta_type *)calloc((size_t)cap, sizeof *ts);
-        int nt = ts ? wet_netmeta_types(vm->buf, vm->len, ts, cap) : 0;
+        const wet_netmeta_type *ts = wet_netmeta_types_get(vm->buf, vm->len);
+        int nt = ts ? wet_netmeta_types_cached(vm->buf, vm->len, NULL) : 0;
         for (int i = 0; i < nt && cands < 2; i++) {
             if (ts[i].row != trow) continue;
             wet_netmeta_method ms_small[256];
@@ -16592,7 +16595,6 @@ static uint32_t explicit_any_impl(wet_ilvm *vm, int timg, uint32_t trow, const c
             }
             if (ms != ms_small) free(ms);
         }
-        free(ts);
     }
     if (timg != save) {
         vm->img[timg].rt = vm->rt;
@@ -16720,7 +16722,7 @@ static int dispatch_up_chain(wet_ilvm *vm, const call_t *c, uint32_t rtype, int 
     if (nf == 1 && !intrin_wins) {
         *row = found;
         *out_img = found_img;
-        if (getenv("WET_TRACE"))
+        if (wet_tr())
             fprintf(stderr, "[disp]   %s found up the chain in image %d row %u\n", c->name,
                     found_img, found);
         return 1;
@@ -16730,6 +16732,7 @@ static int dispatch_up_chain(wet_ilvm *vm, const call_t *c, uint32_t rtype, int 
 
 static int dispatch_method(wet_ilvm *vm, wet_rt *rt, const call_t *c, uint32_t rtype,
                            uint32_t *row, int *img) {
+    wet_g_ndisp++;
     /* A call through an INTERFACE names the interface's member, and the body is the receiver's
      * implementation OF THAT MEMBER. When the implementation is explicit, C# writes it under the
      * dotted name `Ns.IFace.Method` and keeps the public `Method` as a different function --
@@ -16821,7 +16824,7 @@ static int dispatch_method(wet_ilvm *vm, wet_rt *rt, const call_t *c, uint32_t r
                             if (!wet_netmeta_blob(vm->buf, vm->len, ms[k].sig_idx, &blob, &blen) ||
                                 !wet_sig_parse_method(blob, blen, &sg)) continue;
                             if (sg.nparams != c->sig.nparams || !ms[k].rva) continue;
-                            if (getenv("WET_TRACE"))
+                            if (wet_tr())
                                 fprintf(stderr,
                                         "[impl] %s: type %u lists '%s' -> %s row %u\n",
                                         pass == 2 ? "implicit" : "explicit", (unsigned)t, wn,
@@ -16858,14 +16861,14 @@ static int dispatch_method(wet_ilvm *vm, wet_rt *rt, const call_t *c, uint32_t r
         if (ifx) {
             *row = ifx;
             if (img) *img = (int)vm->cur;
-            if (getenv("WET_TRACE"))
+            if (wet_tr())
                 fprintf(stderr, "[disp] %s np=%d rtype=%u -> explicit implementation row=%u\n",
                         c->name, (int)c->sig.nparams, rtype, ifx);
             return 1;
         }
     }
     if (dispatch_once(vm, rt, c, rtype, row, img, 0)) {
-        if (getenv("WET_TRACE"))
+        if (wet_tr())
             fprintf(stderr, "[disp] %s np=%d rtype=%u -> row=%u img=%d\n", c->name,
                     (int)c->sig.nparams, rtype, *row, *img);
         return 1;
@@ -16939,7 +16942,7 @@ static int dispatch_method(wet_ilvm *vm, wet_rt *rt, const call_t *c, uint32_t r
             return 1;
         }
     }
-    if (getenv("WET_TRACE"))
+    if (wet_tr())
         fprintf(stderr, "[dispatch] miss name=%s arity=%d row=%u rtype=%u\n",
                 c->name, (int)c->sig.nparams, c->row, rtype);
     /* An EXPLICIT interface implementation (`IEnumerable<int>.GetEnumerator`) is private with a
@@ -16961,7 +16964,7 @@ static int dispatch_method(wet_ilvm *vm, wet_rt *rt, const call_t *c, uint32_t r
         if (wet_netmeta_methodimpl_body(vm->buf, vm->len, rtype, (0x06000000u | c->row), &body) &&
             (body >> 24) == 0x06 && wet_netmeta_parse(vm->buf, vm->len, &md) &&
             (body & 0xFFFFFFu) <= md.nrows_methoddef) {
-            if (getenv("WET_TRACE"))
+            if (wet_tr())
                 fprintf(stderr, "[impl] iface method row %u on type %u -> body row %u\n",
                         c->row, rtype, body & 0xFFFFFFu);
             *row = body & 0xFFFFFFu;
@@ -16997,7 +17000,7 @@ static int dispatch_method(wet_ilvm *vm, wet_rt *rt, const call_t *c, uint32_t r
                         fail(vm, "explicit interface implementation has no IL body");
                         return 0;
                     }
-                    if (getenv("WET_TRACE"))
+                    if (wet_tr())
                         fprintf(stderr, "[impl] '%s' -> row %u\n", want, ms[k].row);
                     *row = ms[k].row;
                     *img = vm->cur;
@@ -17053,6 +17056,8 @@ static int dispatch_method(wet_ilvm *vm, wet_rt *rt, const call_t *c, uint32_t r
  * handed a byte count. Only the primitives have a size that can be stated without a layout
  * engine; a reference is a pointer (8) and everything else answers 0, which the caller must treat
  * as "cannot copy exactly". */
+
+
 static uint8_t elem_size(wet_ilvm *vm, uint32_t token) {
     char nm[WET_NET_NAME_MAX];
     if (!wet_netmeta_token_name(vm->buf, vm->len, token, nm, sizeof nm)) return 0;
@@ -17374,12 +17379,12 @@ static int eh_throw(wet_ilvm *vm, wet_rt *rt, frame *f, uint32_t from, wet_ilv e
      * search found no handler and nothing advanced: re-searching cannot find one either, it just
      * spins (measured: mscorlib's FormatHelper looped forever here). Once per frame is enough. */
     if (f->uw_active && f->uw_kind == 1 && f->uw_from == from) {
-        if (getenv("WET_TRACE"))
+        if (wet_tr())
             fprintf(stderr, "[eh] il_%04X raised twice in this frame with no handler: escaping\n",
                     from);
         return 0;
     }
-    if (getenv("WET_TRACE")) {
+    if (wet_tr()) {
         fprintf(stderr, "[eh] from il_%04X frame.uw_from=%u active=%d kind=%d clauses=%d\n", from,
                 f->uw_from, f->uw_active, f->uw_kind, f->neh);
         for (int q = 0; q < f->neh; q++)
@@ -17931,10 +17936,10 @@ static int attrs_build(wet_ilvm *vm, wet_rt *rt, uint32_t ptag, uint32_t prow, i
             uint8_t retk = 0;
             if (!sig_skip_elem(cb, cbn, &po, &retk)) { bad = 1; argk = retk; }
         }
-        if (getenv("WET_TRACE"))
+        if (wet_tr())
             fprintf(stderr, "[ca] row=%u ctor=0x%08X sig(%u)=", cas[i2].row, (unsigned)cas[i2].ctor_tok,
                     (unsigned)cbn);
-        if (getenv("WET_TRACE")) {
+        if (wet_tr()) {
             for (size_t q = 0; q < cbn && q < 6; q++) fprintf(stderr, " %02X", cb[q]);
             fprintf(stderr, " | blob(%u)=", (unsigned)vbn);
             for (size_t q = 0; q < vbn && q < 8; q++) fprintf(stderr, " %02X", vb[q]);
@@ -18168,13 +18173,13 @@ static int do_call(wet_ilvm *vm, frame *f, uint32_t token, wet_ilv *out) {
             return 1;
         }
     }
-    if (getenv("WET_TRACE") && c.name[0] &&
+    if (wet_tr() && c.name[0] &&
         (!strcmp(c.name, "Set") || !strcmp(c.name, "Get") || !strcmp(c.name, "get_Item") ||
          !strcmp(c.name, "set_Item") || !strcmp(c.name, "ToString")))
         fprintf(stderr, "[call] %s row=%u owner=%u intrin=%d np=%d recvkind=%d arr=%d\n",
                 c.name, row, c.owner, c.intrin, np, (int)argv[0].kind,
                 obj_of(&argv[0]) ? (int)obj_of(&argv[0])->kind : -1);
-    if (getenv("WET_TRACE") && c.prim)
+    if (wet_tr() && c.prim)
         fprintf(stderr, "[call] prim=%d row=%u intrin=%d np=%d recvkind=%d obj=%p name=%s\n",
                 (int)c.prim, row, c.intrin, np, (int)argv[0].kind, (void *)obj_of(&argv[0]), c.name);
     if (c.intrin >= 2) {                       /* a native method the runtime owns */
@@ -18213,7 +18218,7 @@ static int do_call(wet_ilvm *vm, frame *f, uint32_t token, wet_ilv *out) {
             if (aid >= 2) {
                 const wet_intrin *it2 = &g_intrin[aid - 2];
                 set_cparams(vm, &sg);
-                if (getenv("WET_TRACE"))
+                if (wet_tr())
                     fprintf(stderr, "[call] <array> %s by receiver kind, arity %d\n", c.name, np - 1);
                 int ir2 = it2->fn(vm, rt, argv, np, &rv);
                 if (ir2 == 2) return 2;
@@ -18421,9 +18426,9 @@ static int decl_type_full_name(wet_ilvm *vm, uint32_t row, char *fq, size_t cap)
     if (!wet_netmeta_parse(vm->buf, vm->len, &m)) return 0;
     int cap2 = (int)m.nrows_typedef + 4;
     if (cap2 < 1) return 0;
-    wet_netmeta_type *ts = (wet_netmeta_type *)calloc((size_t)cap2, sizeof *ts);
+    const wet_netmeta_type *ts = wet_netmeta_types_get(vm->buf, vm->len);
     if (!ts) return 0;
-    int nt = wet_netmeta_types(vm->buf, vm->len, ts, cap2);
+    int nt = wet_netmeta_types_cached(vm->buf, vm->len, NULL);
     int ok = 0;
     for (int i = 0; i < nt; i++) {
         if (row < ts[i].methods_first || row > ts[i].methods_last) continue;
@@ -18432,7 +18437,6 @@ static int decl_type_full_name(wet_ilvm *vm, uint32_t row, char *fq, size_t cap)
         ok = 1;
         break;
     }
-    free(ts);
     return ok;
 }
 
@@ -18464,7 +18468,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
         fq9[0] = 0;
         if (decl_type_full_name(vm, row, fq9, sizeof fq9) && fq9[0]) {
             int sid9 = intrin_find(fq9, m.name, nargs);
-            if (getenv("WET_TRACE"))
+            if (wet_tr())
                 fprintf(stderr, "[nobody] row=%u fq='%s' name='%s' nargs=%d sid=%d\n", (unsigned)row,
                         fq9, m.name, nargs, sid9);
             if (sid9 >= 2) {
@@ -18569,6 +18573,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
      * stack" was reporting, and what turned every unhandled raise into a loop (String.Format,
      * the fixture harness, cstack-shaped programs). Escaping has to be a loop exit. */
     while (pc < body.code_size && ok == 1) {
+        wet_g_nins++;
         if (--vm->budget <= 0) { fail(vm, "instruction budget exhausted"); ok = 0; break; }
         wet_cil_ins in;
         int sz = wet_cil_decode(vm->buf, vm->len, &body, pc, &in);
@@ -18663,7 +18668,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                 wet_ilv exc = f.st[--f.sp];
                 if (!obj_of(&exc)) { fail(vm, "throw of a value that is not an exception object"); ok = 0; break; }
                 set_exc_name_from_obj(vm, obj_of(&exc));
-                if (getenv("WET_TRACE"))
+                if (wet_tr())
                     fprintf(stderr, "[throw] %s from method row=%u il=%u\n",
                             vm->error ? vm->error : "?", m.row, (unsigned)(pc - 1));
                 uint32_t npc = pc;
@@ -19328,7 +19333,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                                                        sizeof w2)) {
                                 c_ximg = timg;
                                 c_xrow = mrow2;
-                                if (getenv("WET_TRACE"))
+                                if (wet_tr())
                                     fprintf(stderr, "[constrained] generic value type row %u in "
                                             "image %d: '%s' row %u\n", trow, timg, c.name, mrow2);
                             } else if (w2[0]) {
@@ -19417,7 +19422,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                                         c_ximg = ximg;
                                         c_xrow = xrow;
                                         crow = 0;
-                                        if (getenv("WET_TRACE"))
+                                        if (wet_tr())
                                             fprintf(stderr, "[constrained] value type row %u in "
                                                     "image %d declares '%s' row %u\n", (unsigned)
                                                     (vtok & 0xFFFFFFu), (int)vimg, c.name, xrow);
@@ -19474,7 +19479,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                                 cprim = pri_of_elem((uint8_t)pcell);
                                 crow = 0;
                             }
-                            if (getenv("WET_TRACE"))
+                            if (wet_tr())
                                 fprintf(stderr, "[constrained] !%d tok=0x%08X crow=%u cprim=%d "
                                         "off=%u\n",
                                         (tbn >= 2) ? tb[1] : 0, vtok, crow, cprim, (unsigned)pc);
@@ -19514,7 +19519,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                             ok = 0;
                             break;
                         }
-                        if (getenv("WET_TRACE"))
+                        if (wet_tr())
                             fprintf(stderr, "[constrained] !!%u -> token 0x%08X row=%u\n",
                                     midx, btok, crow);
                         }
@@ -19551,7 +19556,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                         cimg = c_ximg;
                         c.img = c_ximg;
                     }
-                    if (getenv("WET_TRACE"))
+                    if (wet_tr())
                         fprintf(stderr, "[constrained] type_tok=0x%08X row=%u cur=%d cfound=%d "
                                 "cimg=%d ctarget=%u method=%s owner=%u row(of method)=%u off=%u\n",
                                 ctype, crow, vm->cur, cfound, cimg, ctarget, c.name, c.owner, c.row,
@@ -19580,7 +19585,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                          * helpers this interpreter does not model, and the answer was 35 NULs.
                          * The intrinsic is the definition here, so it wins. */
                         int iid = 0;
-                        if (!getenv("WET_PREFER_IL")) {
+                        if (!wet_pil()) {
                             wet_rt *crt = rt_for(vm, cimg >= 0 ? cimg : (int)c.img);
                             if (crt && crow >= 1 && crow <= (uint32_t)crt->ntypes) {
                                 const wet_netmeta_type *td = &crt->types[crow - 1];
@@ -19677,7 +19682,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                 wet_ilv self = f.st[f.sp - np - 1];
                 wobj *o = obj_of(&self);
                 if (!o) {
-                    if (getenv("WET_TRACE"))
+                    if (wet_tr())
                         fprintf(stderr, "[callvirt] null receiver for '%s' np=%d kind=%d i=%lld off=%u\n",
                                 c.name, np, (int)self.kind, (long long)self.i, (unsigned)pc);
                     /* a null receiver is a MANAGED exception, not a refusal: C# catches it */
@@ -19985,7 +19990,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                     int got2 = wet_netmeta_field_name(vm->buf, vm->len, o->type_row, fnm, sizeof fnm);
                     if (sw2) img_switch(vm, save_c2);
                     if (!got2) {
-                        if (getenv("WET_TRACE"))
+                        if (wet_tr())
                             fprintf(stderr, "[fname] row=%u img=%d cur=%d kind=%d ek=0x%02X\n",
                                     o->type_row, (int)o->img, (int)vm->cur, (int)o->kind, (unsigned)o->ek);
                         fail(vm, "get_Name on a field handle whose FieldDef row names no string"); ok = 0; break;
@@ -20020,7 +20025,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                     o && o->type_row &&
                     own_method_in_image(vm, o->img, o->type_row, c.name, (int)c.sig.nparams,
                                         &ownrow)) {
-                    if (getenv("WET_TRACE"))
+                    if (wet_tr())
                         fprintf(stderr, "[callvirt] %s is virtual: dispatch to the runtime type\n",
                                 c.name);
                     c.intrin = 0;
@@ -20233,7 +20238,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                     if ((an == 1 || an == 2) && !strcmp(c.name, "GetValue")) {
                         wet_ilv idxs[2];
                         for (int i2 = 0; i2 < an; i2++) idxs[i2] = f.st[f.sp - an + i2];
-                        if (getenv("WET_TRACE"))
+                        if (wet_tr())
                             fprintf(stderr, "[getvalue] an=%d n=%d a0=%lld a1=%lld sp=%d\n", an, o->n,
                                     (long long)as_i(&idxs[0]), an > 1 ? (long long)as_i(&idxs[1]) : 0,
                                     f.sp);
@@ -20289,7 +20294,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                         f.st[f.sp - 1] = ref_of(dm);
                         break;
                     }
-                    if (getenv("WET_TRACE"))
+                    if (wet_tr())
                         fprintf(stderr, "[domain] asked '%s'/%d on ek=0x%02X\n", c.name,
                                 (int)c.sig.nparams, (unsigned)o->ek);
                 }
@@ -20375,7 +20380,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                                 if (ob) wet_netmeta_token_name(ob, ol, (0x02u << 24) | c.owner,
                                                               own2, sizeof own2);
                             }
-                            if (getenv("WET_TRACE"))
+                            if (wet_tr())
                                 fprintf(stderr, "[where] method_row=%u method_img=%d cur=%d pc=%u "
                                         "np=%u recv_kind=%d recv_i=%lld\n", (unsigned)vm->mrow,
                                         (int)vm->mimg, (int)vm->cur, (unsigned)pc, (unsigned)np,
@@ -20739,7 +20744,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                         ok = 0;
                         break;
                     }
-                    if (getenv("WET_TRACE"))
+                    if (wet_tr())
                         fprintf(stderr, "[newobj-delegate] frow=%u nonvirt=%d fimg=%d\n",
                                 frow, nonvirt, fimg);
                     /* ek 2 marks a delegate whose slot `ldftn` already named. It cannot ride in
@@ -20918,7 +20923,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                 wobj *o = NULL;
                 wet_ilv *direct = NULL;
                 if (!resolve_obj(vm, rt, &f.st[f.sp - 2], rt->fdecl[frow], &o, &direct)) {
-                    if (getenv("WET_TRACE"))
+                    if (wet_tr())
                     {
                         wet_netmeta_method mm;
                         method_by_row(vm, row, &mm);
@@ -20947,7 +20952,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                                 ok = 0;
                                 break;
                             }
-                            if (getenv("WET_TRACE"))
+                            if (wet_tr())
                                 fprintf(stderr, "[xset] off=%u w=%d kind=%d\n", xoff, w, (int)val.kind);
                             break;
                         }
@@ -21240,7 +21245,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
             }
             case 0x74: case 0x75: {                                            /* castclass, isinst */
                 uint32_t tbl = (in.token >> 24) & 0xFF, r = in.token & 0x00FFFFFFu;
-                if (getenv("WET_TRACE"))
+                if (wet_tr())
                     fprintf(stderr, "[cast] op=0x%02X token=0x%08X tbl=0x%02X r=%u\n", op,
                             (unsigned)in.token, (unsigned)tbl, (unsigned)r);
                 if (tbl != 0x02) {
@@ -21278,7 +21283,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                                 inner9[n9] = 0;
                                 *lt = 0;
                             }
-                            if (getenv("WET_TRACE"))
+                            if (wet_tr())
                                 fprintf(stderr, "[isinst] tok=0x%08X bn='%s' inner='%s' pri=%u\n",
                                         (unsigned)in.token, bn, inner9, (unsigned)bo->pri);
                             if (!strcmp(bn, "System.Object")) bfit = 1;
@@ -21289,7 +21294,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                                 uint32_t it9 = 0;
                                 int8_t ii9 = 0;
                                 int nsp9 = nullable_spec(vm, in.token, &it9, &ii9);
-                                if (getenv("WET_TRACE"))
+                                if (wet_tr())
                                     fprintf(stderr, "[isinst] nullable_spec=%d inner_tok=0x%08X\n",
                                             nsp9, (unsigned)it9);
                                 if (nsp9 && (it9 >> 24) == 0xFFu) {
@@ -21604,7 +21609,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                                     et4 = vm->targ[vm->ntarg - 1].t[ti4];
                                     ei4 = vm->targ[vm->ntarg - 1].img[ti4];
                                 }
-                                if (getenv("WET_TRACE"))
+                                if (wet_tr())
                                     fprintf(stderr, "[tvar] %s[%u] -> 0x%08X img=%d\n",
                                             sb4[1] == 0x1E ? "!!" : "!", (unsigned)ti4,
                                             (unsigned)et4, (int)ei4);
@@ -21637,7 +21642,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                                          pe4 == 0x19) want4 = ILV_I4;
                             } else {
                                 int gotn4 = et4 ? name_in_image9(vm, et4, ei4, en4, sizeof en4) : 0;
-                                if (getenv("WET_TRACE"))
+                                if (wet_tr())
                                     fprintf(stderr, "[elem] et4=0x%08X ei4=%d got=%d name='%s'\n",
                                             (unsigned)et4, (int)ei4, gotn4, en4);
                                 if (gotn4) {
@@ -21663,7 +21668,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                                 uint32_t br4 = 0;
                                 int bi4 = -1;
                                 if (type_identity9(vm, et4, ei4, &br4, &bi4)) {
-                                    if (getenv("WET_TRACE"))
+                                    if (wet_tr())
                                         fprintf(stderr, "[ident] bo=0x%08X/%d target=0x%08X/%d\n",
                                                 (unsigned)bo->etok, (int)bo->eimg,
                                                 (unsigned)(0x02000000u | br4), bi4);
@@ -21717,7 +21722,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                                             type_identity9(vm, at4[0], (int)ai4[0], &ae4, &ami4)) {
                                             if (le4 == ae4 && li4 == ami4) aok = 1;
                                             else ano4 = 1;
-                                            if (getenv("WET_TRACE"))
+                                            if (wet_tr())
                                                 fprintf(stderr, "[iface4] %s elem=0x%08X/%d "
                                                         "want=0x%08X/%d -> %s\n", onm4,
                                                         (unsigned)le4, li4, (unsigned)ae4, ami4,
@@ -21730,7 +21735,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                                 /* WHICH element fixed the expectation: a VAR that was never
                                  * substituted cannot tell `TKey[]` from `long[]`, and answering
                                  * "no" on that basis is what dict.cs paid for. */
-                                if (getenv("WET_TRACE"))
+                                if (wet_tr())
                                     fprintf(stderr, "[want] et4=0x%08X want4=%d ek=%d etok=%ld "
                                             "eimg=%d ei4=%d name='%s' method=%u pc=%u\n",
                                             (unsigned)et4, want4, (int)bo->ek, (long)bo->etok,
@@ -21758,7 +21763,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                                         etk4 = vm->targ[vm->ntarg - 1].t[ti4];
                                         eimg4 = vm->targ[vm->ntarg - 1].img[ti4];
                                     }
-                                    if (getenv("WET_TRACE")) {
+                                    if (wet_tr()) {
                                         char nm4[2 * WET_NET_NAME_MAX + 2] = "";
                                         if (etk4) name_in_image9(vm, etk4, eimg4, nm4, sizeof nm4);
                                         fprintf(stderr, "[tarr] etok=0x%08X eimg=%d bind=0x%08X "
@@ -21783,7 +21788,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                          * "nothing could be compared" is the whole bug class in this branch --
                          * `keys is TKey[]` inside KeyCollection.CopyTo is answered NO by a
                          * comparison whose element is an unbound type VARIABLE. */
-                        if ((ano4 || aok) && getenv("WET_TRACE"))
+                        if ((ano4 || aok) && wet_tr())
                             fprintf(stderr, "[ano] token=0x%08X method=%u img=%d pc=%u kind=%d "
                                     "row=%u arrimg=%u ek=%d blob0=0x%02X sl=%u ano=%d aok=%d\n",
                                     (unsigned)in.token, (unsigned)vm->mrow, (int)vm->mimg,
@@ -22128,7 +22133,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                  * `IEnumerable<T>` died in `MoveNext` and `Sum` spun forever. */
                 wobj *b = obj_new(vm, rt, WOBJ_BOX, brow, 1, elem_of_kind((uint8_t)v.kind));
                 if (!b) { fail(vm, "out of memory"); ok = 0; break; }
-                if (getenv("WET_TRACE"))
+                if (wet_tr())
                     fprintf(stderr, "[box] tok=0x%08X brow=%u kind=%d\n", (unsigned)in.token,
                             brow, (int)v.kind);
                 if (brow) b->img = (uint8_t)bimg;
@@ -22356,7 +22361,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                     esz = elem_size(vm, etok_eff);
                 }
                 if (vm->cur != save_cur) img_switch(vm, save_cur);
-                if (getenv("WET_TRACE"))
+                if (wet_tr())
                     fprintf(stderr, "[newarr] tok=0x%08X eff=0x%08X ek=%d esz=%d len=%ld ntarg=%d "
                             "ngbind=%d method=%u pc=%u\n", (unsigned)in.token, (unsigned)etok_eff,
                             (int)ek, (int)esz, (long)len, vm->ntarg, vm->ngbind, (unsigned)vm->mrow,
@@ -22674,7 +22679,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                             break;
                         }
                         if (sn2 < 2 || sb2[0] != 0x15) {
-                            if (getenv("WET_TRACE")) {
+                            if (wet_tr()) {
                                 fprintf(stderr, "[ldtoken] typespec %u bytes=", tr);
                                 for (size_t i = 0; i < sn2 && i < 8; i++)
                                     fprintf(stderr, "%02X ", sb2[i]);
@@ -22863,7 +22868,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                         }
                     }
                 }
-                if (getenv("WET_TRACE"))
+                if (wet_tr())
                     fprintf(stderr, "[initobj] token=0x%08X got=%d trow=%u cellkind=%d "
                             "ntarg=%d\n", (unsigned)in.token, got2, t, (int)cell->kind, vm->ntarg);
                 if (!got2 && ((in.token >> 24) == 0x13 || (in.token >> 24) == 0x1E)) {
@@ -22991,7 +22996,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
         if (ok == 2) { ok = 1; break; }
     }
 
-    if (ok == 0 && getenv("WET_TRACE"))
+    if (ok == 0 && wet_tr())
         fprintf(stderr, "[stop] method row=%u at il offset %u: %s\n", row, pc,
                 vm->error ? vm->error : "(no reason)");
     vm->depth--;

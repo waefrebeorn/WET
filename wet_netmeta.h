@@ -67,6 +67,9 @@ void wet_netmeta_cache_forget(const uint8_t *buf);
 
 /* Fill up to `max` TypeDef rows starting at 1. Returns the number written, or -1. */
 int wet_netmeta_types(const uint8_t *buf, size_t len, wet_netmeta_type *out, int max);
+/* The same table, computed once per buffer (see wet_netmeta.c). Never free the pointer. */
+int wet_netmeta_types_cached(const uint8_t *buf, size_t len, const wet_netmeta_type **out);
+const wet_netmeta_type *wet_netmeta_types_get(const uint8_t *buf, size_t len);
 
 /* Fill up to `max` MethodDef rows belonging to `type`. Returns the number written, or -1. */
 int wet_netmeta_methods(const uint8_t *buf, size_t len, const wet_netmeta_type *type,

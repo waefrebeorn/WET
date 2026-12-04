@@ -7,6 +7,8 @@
  *
  * Usage: runmain <assembly.exe> [Program] [Main]
  */
+extern volatile unsigned long wet_g_ndisp, wet_g_nenter, wet_g_nins, wet_g_nobj;
+extern volatile unsigned long long wet_g_nbytes;
 #include "wet_ilvm.h"
 #include "wet_netmeta.h"
 #include "wet_sig.h"
@@ -51,6 +53,8 @@ static uint8_t *asm_fetch_default(void *ud, const char *name, size_t *len) {
 static DWORD WINAPI watchdog(LPVOID arg) {
     DWORD ms = (DWORD)(uintptr_t)arg;
     Sleep(ms);
+    fprintf(stderr, "WETSTAT disp=%lu insns=%lu obj=%lu bytes=%llu\n",
+            wet_g_ndisp, wet_g_nins, wet_g_nobj, wet_g_nbytes);
     fprintf(stderr, "TIMEOUT: still running after %lu ms without finishing; the interpreter is "
                     "spinning (this is not the program taking a long time)\n", (unsigned long)ms);
     fflush(stderr);

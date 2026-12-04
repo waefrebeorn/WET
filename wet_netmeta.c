@@ -1332,6 +1332,55 @@ int wet_netmeta_types(const uint8_t *buf, size_t len, wet_netmeta_type *out, int
     return n;
 }
 
+/* The TypeDef table of one loaded image, filled ONCE per buffer.
+ *
+ * wet_netmeta_types() rebuilds every row on every call -- 3,360 rows for mscorlib, each one
+ * reading strings and decoding coded indexes. That is fine for a tool that asks once and fatal
+ * for a resolver that asks per call: measured with gdb on dtest-005, the sample sat in
+ * `type_row_fill <- wet_netmeta_types <- find_in_image <- resolve_call` on the way to
+ * `System.Object::Equals`, and dispatch took 14 of the programme's 30 seconds.
+ *
+ * Keyed by the buffer itself: a caller that reuses one buffer per assembly (which is what the
+ * batch runner does, precisely so wet_netmeta's own parse cache pays off) gets the table for the
+ * asking. */
+typedef struct {
+    const uint8_t *buf;
+    size_t len;
+    wet_netmeta_type *ts;
+    int n;
+} wet_typecache;
+
+static wet_typecache g_typecache[8];
+
+int wet_netmeta_types_cached(const uint8_t *buf, size_t len, const wet_netmeta_type **outunused) {
+    (void)outunused;
+    if (!buf) return -1;
+    for (int i = 0; i < 8; i++)
+        if (g_typecache[i].buf == buf && g_typecache[i].len == len) return g_typecache[i].n;
+    wet_netmeta m;
+    if (!wet_netmeta_parse(buf, len, &m)) return -1;
+    int cap = (int)m.nrows_typedef + 4;
+    wet_netmeta_type *ts = (wet_netmeta_type *)calloc((size_t)cap, sizeof *ts);
+    if (!ts) return -1;
+    int n = wet_netmeta_types(buf, len, ts, cap);
+    if (n < 0) { free(ts); return -1; }
+    int slot = -1;
+    for (int i = 0; i < 8; i++) if (!g_typecache[i].buf) { slot = i; break; }
+    if (slot < 0) { slot = 0; free(g_typecache[0].ts); }
+    g_typecache[slot].buf = buf;
+    g_typecache[slot].len = len;
+    g_typecache[slot].ts = ts;
+    g_typecache[slot].n = n;
+    return n;
+}
+
+const wet_netmeta_type *wet_netmeta_types_get(const uint8_t *buf, size_t len) {
+    if (wet_netmeta_types_cached(buf, len, NULL) < 0) return NULL;
+    for (int i = 0; i < 8; i++)
+        if (g_typecache[i].buf == buf && g_typecache[i].len == len) return g_typecache[i].ts;
+    return NULL;
+}
+
 
 /* A Field's constant (table 0x0B): Type(u1), Parent(HasConstant coded), Value(blob). An enum's
  * literal values live here and nowhere else -- a `[Flags]` enum's names are just static literal

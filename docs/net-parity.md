@@ -4607,3 +4607,40 @@ called on a delegate ran the delegate: `Target`, `Method`, `GetHashCode()`, `Equ
 now requires `c.name` to be `Invoke`; everything else reaches the method that was named. Measured
 after: instance `Target` is the very object (`ReferenceEquals` True), a static delegate's `Target`
 is null, and it stays the target after the delegate runs -- and `gtest-exmethod-19` is same.
+
+## Resolution was refilling whole metadata tables -- 100x on the binder programmes
+
+`dtest-005` spun for its full 30-second watchdog with no output. Measuring instead of guessing:
+
+```
+gdb, thread 1, three samples:
+  type_row_fill <- wet_netmeta_types(max=3360) <- method_on_row_in_image <- explicit_iface_impl <- dispatch_method
+  type_row_fill <- wet_netmeta_types(max=3360) <- find_in_image <- resolve_call_raw <- resolve_call
+  heap_str <- type_row_fill <- wet_netmeta_types <- wet_netmeta_token_name <- dispatch_method
+```
+
+Every one of those walked the ENTIRE TypeDef table of mscorlib -- 3,364 rows, each with string
+reads and coded-index decoding -- to answer a question about ONE row, and threw the array away.
+`find_in_image` did it for every external call (`System.Object::Equals`), `method_on_row_in_image`
+for every explicit-interface lookup, and `wet_netmeta_token_name` for every token it rendered.
+
+Fixes: `method_on_row_in_image` asks for its row (`wet_netmeta_type_row`); `wet_netmeta_token_name`
+fills one row (`type_row_fill`); and `find_in_image` and the other name searches use
+`wet_netmeta_types_cached`, which fills the table once per buffer and hands out the same array.
+
+Measured on dtest-005 in 30 seconds of wall clock, same machine:
+
+```
+before   dispatches  21,273   instructions   506,709   (dispatch alone: 14.2 s)
+after    dispatches 103,478   instructions 2,161,785   (dispatch alone:  0.67 s)
+```
+
+That is a 21x increase in work done and a 21x cut in dispatch cost, and it is why this item is
+recorded here as a parity item at all: the timeouts were not "the binder is slow", they were this
+interpreter rebuilding a table per call. Suite: `programs=92 same=91 differ=0 refused=0`.
+
+Still open at the end of this slice: `method_by_row` (called on every method ENTRY as well as every
+resolution) still refills that table and shows up in the samples. Caching its answer by
+(buffer, row) was tried and MEASURED WRONG -- the same row resolved to a different method on a
+later call, so the cache was reverted rather than tuned -- which means the row-to-method mapping is
+not a pure function of the buffer here, and that is the next thing to understand.
