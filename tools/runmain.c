@@ -213,7 +213,9 @@ static int run_one(const char *asm_path, const char *ref_path, const char *want_
          * names the type and leaves the reader to guess which of its raises this was. */
         fprintf(stderr, "UNHANDLED: %s\n", vm.exc_name[0] ? vm.exc_name : "(unnamed)");
         if (vm.exc_msg[0]) fprintf(stderr, "  message: %s\n", vm.exc_msg);
-        if (getenv("WET_TRACE")) {
+        {
+            /* Always: an unhandled exception with no message leaves these frames as the only
+             * witness, and requiring WET_TRACE meant the reader saw nothing to act on. */
             fprintf(stderr, "  frames:");
             for (int i = 0; i < vm.callringn && i < 8; i++) {
                 int k = (vm.callringn - 1 - i) % 16;
