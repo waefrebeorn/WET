@@ -120,6 +120,11 @@ typedef struct {
     uint32_t callring[WET_CRING];
     uint8_t callringimg[WET_CRING];
     int callringn;
+    /* The real stack, indexed by DEPTH: entering depth D writes slot D, and a return needs no pop
+     * because the next call at that depth overwrites it. `callring` is a log of entries and must
+     * not be read as a stack (it keeps bodies that already returned). */
+    uint32_t stkrow[WET_CRING];
+    uint8_t stkimg[WET_CRING];
     int budget;             /* instructions remaining, so a loop cannot hang a test */
     const char *error;      /* set when the run stops; always points at errbuf */
     char errbuf[768];       /* the message itself: a refusal must outlive the frame that named it */

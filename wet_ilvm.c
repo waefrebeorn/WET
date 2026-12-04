@@ -2381,21 +2381,35 @@ static int mname_in_image(wet_ilvm *vm, uint32_t row, int img, char *out, size_t
     return 0;
 }
 
+/* Accept a subscription whose event this runtime never raises (see the AppDomain entries). */
+static int i_event_add_noop(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)vm; (void)rt; (void)a; (void)n;
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_VOID;
+    return 1;
+}
+
 /* ---- ETW ----------------------------------------------------------------
  * `ManifestEtw.*` are the InternalCalls behind EventSource. No ETW session can be attached to this
- * interpreter (the same reason `Debugger.get_IsAttached` answers false), so a provider CANNOT be
- * registered: the honest answer is the Win32 failure code, which makes EventSource take its
- * "not enabled" path instead of pretending a provider exists and then writing nowhere. Registration
- * handles are cleared to 0 for the same reason. */
+ * interpreter, so no event is ever delivered -- but the REGISTRATION must still succeed. Reporting
+ * ERROR_NOT_SUPPORTED here does not give EventSource a "not enabled" path: `EventProvider.Register`
+ * reads the status, and on failure it throws `ArgumentException` from inside mscorlib. Because
+ * mscorlib builds that ArgumentException's message through `ResourceManager`, which touches
+ * `FrameworkEventSource`, the failure surfaced as an unhandled ArgumentException in ten unrelated
+ * programs (dynamic dispatch, collection initialisers) with nothing wrong in their own code.
+ *
+ * So registration is accepted with a handle no session can ever enable: `IsEnabled()` stays false,
+ * `WriteEvent` never runs, and the only difference from the desktop is that no events arrive --
+ * which is the truth about this runtime. */
 static int i_etw_register(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     (void)rt;
     if (n >= 4) {
         wet_ilv *ph = cell_of(&a[3]);
-        if (ph) { memset(ph, 0, sizeof *ph); ph->kind = ILV_I8; ph->i = 0; }
+        if (ph) { memset(ph, 0, sizeof *ph); ph->kind = ILV_I8; ph->i = 0x5745540000000001LL; }
     }
     memset(out, 0, sizeof *out);
     out->kind = ILV_I4;
-    out->i = 50;                     /* ERROR_NOT_SUPPORTED: there is no ETW here to register with */
+    out->i = 0;                      /* ERROR_SUCCESS: the provider is registered; no session enables it */
     (void)vm;
     return 1;
 }
@@ -16489,9 +16503,11 @@ static int i_task_iscompleted(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_i
         wobj *q2 = c9 ? obj_of(c9) : NULL;
         char m9[260];
         snprintf(m9, sizeof m9,
-                 "IsCompleted: recv kind=%d val=0x%llX cell=%d cellkind=%d cellek=0x%02X celln=%d",
+                 "IsCompleted: recv kind=%d val=0x%llX cell=%d cellkind=%d cellek=0x%02X celln=%d "
+                 "from row=%u img=%d",
                  a[0].kind, (unsigned long long)a[0].i, c9 ? 1 : 0,
-                 q2 ? q2->kind : -1, q2 ? (unsigned)q2->ek : 0u, q2 ? (int)q2->n : -1);
+                 q2 ? q2->kind : -1, q2 ? (unsigned)q2->ek : 0u, q2 ? (int)q2->n : -1,
+                 (unsigned)vm->mrow, (int)vm->mimg);
         fail(vm, m9);
         return 0;
     }
@@ -17180,6 +17196,16 @@ static const wet_intrin g_intrin[] = {
     {"System.String", "Replace", 2, 1, i_str_replace, 0},
     {"System.String", "Split", 1, 1, i_str_split, 0},
     {"System.String", "ToCharArray", 0, 1, i_str_tochararray, 1},
+    /* An AppDomain event is a subscription, and the only one these programs make is `ProcessExit`,
+     * which fires when the process ends -- this interpreter has no shutdown-notification path, so
+     * the subscription is accepted and never raised. A refusal here stopped seven dynamic-dispatch
+     * and collection-initialiser programs, whose own code was correct. */
+    {"System.AppDomain", "add_ProcessExit", 1, 1, i_event_add_noop, 1},
+    {"System.AppDomain", "add_DomainUnload", 1, 1, i_event_add_noop, 1},
+    {"System.AppDomain", "remove_DomainUnload", 1, 1, i_event_add_noop, 1},
+    {"System.AppDomain", "add_AssemblyLoad", 1, 1, i_event_add_noop, 1},
+    {"System.AppDomain", "remove_AssemblyLoad", 1, 1, i_event_add_noop, 1},
+    {"System.AppDomain", "remove_ProcessExit", 1, 1, i_event_add_noop, 1},
     {"ManifestEtw", "EventRegister", 4, 0, i_etw_register, 1},
     {"ManifestEtw", "EventUnregister", 1, 0, i_etw_unregister, 1},
     {"Microsoft.Win32.Win32Native", "FormatMessage", 7, 0, i_win32_formatmessage, 1},
@@ -23568,6 +23594,10 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
     vm->callringimg[vm->callringn % WET_CRING] = (uint8_t)(vm ? vm->cur : 0);
     vm->callringn++;
     vm->depth++;
+    if (vm->depth < WET_CRING) {
+        vm->stkrow[vm->depth] = row;
+        vm->stkimg[vm->depth] = (uint8_t)(vm->cur);
+    }
     wet_rt *rt = rt_get(vm);
     if (!rt) { fail(vm, "cannot build the field/type table for this assembly"); vm->depth--; return 0; }
 
@@ -25856,6 +25886,19 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                                     (unsigned)vm->callring[k], (int)vm->callringimg[k]);
                         }
                         fprintf(stderr, "\n");
+                            {   /* the REAL stack, depth-indexed */
+                                fprintf(stderr, "  [stack]");
+                                for (int d9 = vm->depth; d9 >= 0 && d9 > vm->depth - 26; d9--) {
+                                    if (d9 >= WET_CRING) continue;
+                                    char sn[WET_NET_NAME_MAX * 2];
+                                    sn[0] = 0;
+                                    if (!mname_in_image(vm, vm->stkrow[d9], (int)vm->stkimg[d9], sn,
+                                                        sizeof sn))
+                                        sn[0] = 0;
+                                    fprintf(stderr, " %s/", sn[0] ? sn : "?");
+                                }
+                                fprintf(stderr, "\n");
+                            }
                     }
                 }
                 if (c.arr) {
