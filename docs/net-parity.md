@@ -6204,3 +6204,32 @@ and nothing added the 1). One term, and the program prints `0` like the CLR.
     corpus  421 same / 6 differ / 118 refused  ->  422 same / 6 differ / 117 refused
     suite   92/92
 
+### `ArrayList.Add` refuses because one static got two instantiation keys
+
+`gtest-collectioninit-01` (and seven more) end in `NullReferenceException` inside mscorlib:
+
+    System.Collections.ArrayList::Add  row=14301
+      il_0000 ldarg.0 / ldfld _size / ldfld _items / ldlen     <- ldlen on null
+
+`_items` is null because `ArrayList::.ctor` sets it from the STATIC `ArrayList.emptyArray`, which is
+initialised in ArrayList's .cctor from `EmptyArray<object>.Value`, which that type's own .cctor sets to
+`new T[0]`. Traced with a per-row hook on the static slot, the same FieldDef gets **two different
+keys**, so the value written by the .cctor is not the value the reader looks at:
+
+    [stsfld] row=2 key=5424715753015577427     (inside EmptyArray`1::.cctor)
+    [ldsfld] row=2 key=9165206787610363357     (the read that finds null)
+
+Both keys come from the SAME generator, `name_key(decl, names, n)`, in the same fallback: `type_key_of`
+returned 0 both times (no binding in flight -- it prints when it does, and it never printed). The keys
+differ only in the NAMES fed to the hash: the .cctor's own `stsfld` names `EmptyArray`1<!0>`
+(the OPEN spec, so the parameter's own name), while the reader's token names `EmptyArray`1<object>`
+(the CLOSED spec, so "Object"). Same static, two blocks, one of them empty.
+
+The rule that would settle it is already written down twice in this runtime -- "the basing must be the
+CLOSED instantiation" (`newarr`'s comment, `bound_var_token`'s) -- but here nothing pushes the closed
+arguments into the .cctor's frame: the keyed read runs the .cctor because its block is absent, and the
+.cctor then mints a key from the open spec instead of the one it was run for. The fix is to carry the
+resolved argument list (not just its hash) into `cctor_run_once` for a generic type and push it as the
+binding, so `!0` inside the .cctor resolves to the instantiation that triggered the run. Not done this
+step: the tree is left working, the measurement is recorded, and the next change is named.
+
