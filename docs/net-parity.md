@@ -5825,3 +5825,37 @@ Matching this exactly means reproducing the framework's sort permutation, not im
 rule -- a large, brittle change for one line of one program. Left as DIFFER, which is the state the
 policy prefers over a refusal.
 
+### The two-stack defect, fixed: substitution on the METHOD stack, and the receiver's record wins
+
+The inversion was real but it was not in `decode_type_arg` -- that file's naming is just misleading:
+`targ` holds TYPE arguments and `gbind` holds METHOD arguments, consistently at every reader. The
+defect was one layer over, in two halves:
+
+1. **`gen_push` stored MethodSpec arguments RAW.** `new Monkey<T,U>(this, u)` inside
+   `Zoo<T>.GetTheMonkey<U>` is instantiated as `!0, !!0`; pushed unresolved, the frame answered
+   `!!0` with the token `0x1E000000` instead of the argument it stands for. `targ_push_owned` had
+   the four-hop substitution walk; the method stack did not. `gbind_push_owned` is that walk against
+   the frame it will be read from, and the six MethodSpec call sites now use it. Measured on
+   `gtest-039`, the constructed object's record went
+
+       [objgen] owner=4 nta=3 ta=FF00000E FF00000E FF00000E   (before: !!0 read as string)
+       [objgen] owner=4 nta=3 ta=FF00000E FF00000E FF00000C   (after: float, 0x0C = R4)
+
+2. **A call through an interface named the INTERFACE's instantiation only.** `monkey.Jump()` is
+   `IMonkey<float>::Jump` -- one argument -- while the body that runs is `Monkey<V,W>`'s, whose `!n`
+   mean ITS OWN parameters. The receiver's record is the only place those are written down, so the
+   `callvirt` path now prefers it whenever it carries more arguments than the token does, and falls
+   back to the token and then to the receiver exactly as before.
+
+Together they turn `gtest-039` from `3.14000010490417` into `3.14` -- the framework's G7 for a
+Single -- because the box finally sees `!2` as `float` instead of falling back to the widened `r8`.
+
+Corpus after both halves, with no program regressing:
+
+    407 same / 8 differ / 130 refused   ->   413 same / 6 differ / 126 refused
+
+The six movers, named: `dtest-007` and `gtest-039` (DIFFER -> SAME), and `gtest-linq-04`,
+`gtest-linq-05`, `gtest-linq-09`, `gtest-linq-17` (REFUSED -> SAME). The four LINQ programs are the
+forwarding case `targ_push_owned`'s comment describes -- an instantiation forwarded through a chain
+of generic types -- reaching the method stack for the first time.
+

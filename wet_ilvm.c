@@ -2779,6 +2779,8 @@ static int obj_full_name(wet_ilvm *vm, const wobj *o, char *out, size_t cap) {
 /* A type token: the object `GetType()` answers and `ldtoken` pushes. Its row and image name the
  * type; `Name`/`FullName`/`ToString` read them (see i_type_name). */
 static uint32_t decode_type_arg(wet_ilvm *vm, const uint8_t *tb, size_t tn, size_t *o, int8_t *img);
+static int gbind_push_owned(wet_ilvm *vm, const uint32_t *t, const int8_t *img, int n,
+                            uint32_t owner, int owner_img);
 
 /* A box of a STRUCT holds one slot: the struct itself, as a wet_ilv pointing at a WOBJ_VAL.
  * When a call hands this runtime a BOX where the CLI hands it an unboxed managed pointer (an
@@ -18526,6 +18528,51 @@ static int targ_push_owned(wet_ilvm *vm, const uint32_t *t, const int8_t *img, i
 }
 
 
+/* The METHOD-argument stack needs the substitution the TYPE-argument stack already does.
+ * `new Monkey<T,U>(this, u)` in `Zoo<T>.GetTheMonkey<U>` is a MethodSpec whose arguments are
+ * `!0, !!0`: pushed raw, the frame answers `!!0` with the TOKEN instead of the argument it stands
+ * for, so the object's record came out `[string, string, string]` where `[string, float]` belongs
+ * (measured on gtest-039). Same four-hop walk as targ_push_owned, against the frame it is read
+ * from; a gbind frame carries no owner, it is a pure argument list. */
+static int gbind_push_owned(wet_ilvm *vm, const uint32_t *t, const int8_t *img, int n,
+                            uint32_t owner, int owner_img) {
+    (void)owner;
+    (void)owner_img;
+    if (!vm || n <= 0 || vm->ngbind >= WET_ILVM_GENSTACK) return 0;
+    uint32_t res[4];
+    int8_t rimg[4];
+    for (int i = 0; i < n && i < 4; i++) {
+        res[i] = t[i];
+        rimg[i] = img ? img[i] : (int8_t)vm->cur;
+        for (int hop = 0; hop < 4; hop++) {
+            uint8_t e = (uint8_t)(res[i] >> 24);
+            if (e != 0x13 && e != 0x1E) break;
+            uint32_t idx = res[i] & 0x00FFFFFFu;
+            int nfr = (e == 0x13) ? vm->ntarg : vm->ngbind;
+            int hit = 0;
+            for (int fr = nfr - 1; fr >= 0 && !hit; fr--) {
+                int nn = (e == 0x13) ? vm->targ[fr].n : vm->gbind[fr].n;
+                if ((int)idx >= nn) continue;
+                uint32_t nt = (e == 0x13) ? (uint32_t)vm->targ[fr].t[idx] : vm->gbind[fr].t[idx];
+                int8_t ni = (e == 0x13) ? vm->targ[fr].img[idx] : vm->gbind[fr].img[idx];
+                if (!nt) continue;
+                res[i] = nt;
+                rimg[i] = ni;
+                hit = 1;
+            }
+            if (!hit) break;
+        }
+    }
+    vm->gbind[vm->ngbind].n = n;
+    memset(vm->gbind[vm->ngbind].t, 0, sizeof vm->gbind[vm->ngbind].t);
+    for (int i = 0; i < n && i < 4; i++) {
+        vm->gbind[vm->ngbind].t[i] = res[i];
+        vm->gbind[vm->ngbind].img[i] = rimg[i];
+    }
+    vm->ngbind++;
+    return 1;
+}
+
 static void targ_pop(wet_ilvm *vm) {
     if (vm && vm->ntarg > 0) vm->ntarg--;
 }
@@ -21605,7 +21652,7 @@ static int do_call(wet_ilvm *vm, frame *f, uint32_t token, wet_ilv *out) {
         recv_runtime_type(vm, ro, &drtype, &drimg);
         if (!dispatch_in_image(vm, &c, drtype, drimg, &row, &dimg)) return 0;
     }
-    int pushed = gen_push(vm, c.mv, c.mimg, c.nmv); /* a MethodSpec call binds the callee's !!T's */
+    int pushed = gbind_push_owned(vm, c.mv, c.mimg, c.nmv, c.owner, c.img); /* a MethodSpec call binds the callee's !!T's */
     int tpushed = 0;
     /* Which type is the body DECLARED in? A virtual call names the base (`sorter.Sort`), and
      * `Sort` then calls `ComputeKeys`, whose body lives in the DERIVED instantiation. Binding that
@@ -23053,7 +23100,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                         f.sp -= npc0 + 1;
                         wet_ilv crv;
                         memset(&crv, 0, sizeof crv);
-                        int pushed = gen_push(vm, c.mv, c.mimg, c.nmv);
+                        int pushed = gbind_push_owned(vm, c.mv, c.mimg, c.nmv, c.owner, c.img);
                         int tpushed2 = cnta ? targ_push_owned(vm, cta, ctaimg, cnta, c.owner, c.img) : 0;
                         /* A type whose formatting THIS runtime owns must not run mscorlib's IL:
                          * Guid.ToString's body builds a 36-character array through internal
@@ -23392,7 +23439,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                         if (obj_of(&d->v[0])) dargv[dn++] = d->v[0];
                         for (int i = 0; i < np; i++) dargv[dn + i] = f.st[f.sp - np + i];
                         dn += np;
-                        int pushed = gen_push(vm, c.mv, c.mimg, c.nmv);
+                        int pushed = gbind_push_owned(vm, c.mv, c.mimg, c.nmv, c.owner, c.img);
                         int rr = run_in_image(vm, (int)d->img, (uint32_t)d->n, dargv, dn, &lrv);
                         if (pushed) gen_pop(vm);
                         if (rr == 2) {
@@ -23438,7 +23485,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                     f.sp -= np + 1;
                     wet_ilv drv;
                     memset(&drv, 0, sizeof drv);
-                    int pushed = gen_push(vm, c.mv, c.mimg, c.nmv);
+                    int pushed = gbind_push_owned(vm, c.mv, c.mimg, c.nmv, c.owner, c.img);
                     int tpushed3 = push_receiver_bindings(vm, rt, vimg, vrow, recv_o);
                     int rr = run_in_image(vm, vimg, vrow, dargv, dn, &drv);
                     if (tpushed3) targ_pop(vm);
@@ -24029,17 +24076,23 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                 f.sp -= np + 1;
                 wet_ilv rv;
                 memset(&rv, 0, sizeof rv);
-                int pushed = gen_push(vm, c.mv, c.mimg, c.nmv);
+                int pushed = gbind_push_owned(vm, c.mv, c.mimg, c.nmv, c.owner, c.img);
                 int tpushed = 0;
-                if (c.nta > 0) tpushed = targ_push_owned(vm, c.ta, c.taimg, c.nta, c.owner, c.img);
-                else {
-                    /* `IW w = new W<int>(); w.Who()` -- the call site names an INTERFACE, so it
-                     * carries no instantiation and `typeof(T)` inside the body had nothing to
-                     * name. The receiver was built from a TypeSpec and remembers it. */
+                {
+                    /* `monkey.Jump()` names `IMonkey<float>::Jump`, but the body that runs is the
+                     * IMPLEMENTATION's, whose `!n` mean its own parameters -- the receiver's record
+                     * is where those live. Prefer it whenever it carries MORE arguments than the
+                     * token (gtest-039: the interface gave 1, the object held 3), and fall back to
+                     * the token, then to the receiver, exactly as before. */
                     uint32_t ot[4];
                     int8_t oi[4];
                     int on = objgen_of(o, ot, oi);
-                    if (on > 0) tpushed = targ_push_owned(vm, ot, oi, on, c.owner, c.img);
+                    if (on > 0 && on > c.nta)
+                        tpushed = targ_push_owned(vm, ot, oi, on, c.owner, c.img);
+                    else if (c.nta > 0)
+                        tpushed = targ_push_owned(vm, c.ta, c.taimg, c.nta, c.owner, c.img);
+                    else if (on > 0)
+                        tpushed = targ_push_owned(vm, ot, oi, on, c.owner, c.img);
                 }
                 int rr = run_in_image(vm, timg, target, argv, np + 1, &rv);
                 if (tpushed) targ_pop(vm);
@@ -24343,7 +24396,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                 memset(&rv, 0, sizeof rv);
                 /* The constructor runs under the SAME bindings a call would carry: the arguments
                  * of `new Dictionary<int,string>()` are what `!0` means inside its own IL. */
-                int npushed = gen_push(vm, c.mv, c.mimg, c.nmv);
+                int npushed = gbind_push_owned(vm, c.mv, c.mimg, c.nmv, c.owner, c.img);
                 int tps = targ_push_owned(vm, c.ta, c.taimg, c.nta, c.owner, c.img);
                 int rr = run_in_image(vm, cimg, ctor, argv, np + 1, &rv);
                 if (tps) targ_pop(vm);
