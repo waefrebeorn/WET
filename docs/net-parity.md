@@ -4417,21 +4417,28 @@ numeric cell (`int[]` joined, no box at all) has no type to ask and is formatted
 Asking `format_any` for those refused `NullReferenceException (ToString on null)` in seven suite
 programs; the suite caught it in one run.
 
-## Open: `Select` with a VALUE-type result loses `OrderBy`'s order
+## Open: a generic METHOD whose result type is a value type loses the order
 
-Measured, and it is the next work item, not a guess:
+Measured, and narrowed to one construct -- this is the next work item, not a guess:
 
 ```
-foreach (var s in src.OrderBy(x => x))                        "cab" -> "abc"   correct
-foreach (var b in src.OrderBy(x => x).Select(x => F(x)))      "cab"            UNSORTED
-foreach (var s in src.OrderBy(x => x).Select(x => H(x)))      "abc"            correct
+foreach (var s in src.OrderBy(x => x))                      "a,b,c"   correct
+src.OrderBy(x => x).Select(x => x).ToArray()                "a,b,c"   correct
+src.OrderBy(x => x).Select(x => (int)x[0]).ToArray()        "99,97,98"  WRONG (source order)
+new It<int>(ord, x => (int)x[0]).ToArray()                  "97,98,99"  correct  (class type param)
+Sel(ord, x => (int)x[0]).ToArray()   // static IEnumerable<R> Sel<A,R>(...) with yield return
+                                                            "99,97,98"  WRONG (method type param)
+Sel(src, x => (int)x[0]).ToArray()   // same shape, source NOT sorted                   correct
 ```
 
-`F` returns `bool`, `H` returns `string`; the source, the key and the sort are identical, so the
-difference is downstream of the sort. `Enumerable.Select`'s IL takes the fast path
-`if (source is Iterator<TSource> iterator) return iterator.Select(selector);`, and the ordered
-enumerable IS an `Iterator<T>` -- so this is `Iterator<T>.Select<TResult>` and its `Selector<TResult>`
-wrapper, a generic METHOD on a generic TYPE whose result type is a value type. `dispatch_up_chain`
-matches a method by name, arity and parameter SHAPE across instantiations, which is the prime
-suspect. The same shape in user code (a generic class with a value-type field, a generic method
-over `bool`/`int`/`string`) is byte-identical, so it is not generic layout in general.
+Both sides construct `WhereSelectEnumerableIterator`2` with the same source, and the trace shows the
+same call graph (`CompareKeys` plus `Compare` per pair) on both sides -- so the sort runs and the
+difference is downstream of it. What separates the failing case from the passing ones is not
+"value type" alone: `It<int>` (a generic CLASS, argument `!0`) is right, and `Sel<A,R>` (a generic
+METHOD, result `!!1`) is wrong. The compiler-generated state machine of a generic METHOD is a
+generic TYPE instantiated from the METHOD's type parameters, so the missing piece is MVAR
+substitution when such a nested type is instantiated; `Enumerable.Select`'s iterator is the same
+shape (`WhereSelectEnumerableIterator`2<string,int>` reached from `Select<TSource,TResult>`).
+
+The reproducer lives at `tools/probe-generic-method-select.cs`; it is not in the suite because a
+known differ in the suite hides new ones.
