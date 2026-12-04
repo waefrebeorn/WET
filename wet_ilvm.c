@@ -4802,9 +4802,6 @@ static int i_method_createdelegate(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, 
     return 1;
 }
 
-/* Assembly.GetType(string, bool, bool) -- the InternalCall behind Assembly.GetType(name). Answers from
- * the assembly's OWN TypeDef table (namespace.name, and nested types as Outer+Inner per the CLR's
- * naming), and returns null or raises TypeLoadException according to throwOnError. */
 /* Assembly.GetType(string, bool, bool) -- the InternalCall behind Assembly.GetType(name). It answers
  * from the assembly's OWN TypeDef table, and it answers with the SAME handle typeof(X) produces, so a
  * program can compare `a.GetType("System.Object") == typeof(object)` (measured: the CLR prints True
@@ -24742,6 +24739,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                              * delegate can carry the table index as well as it carries a row. */
                             wobj *di = obj_new(vm, rt, WOBJ_DELEGATE, 0, (int32_t)fc.intrin, 0);
                             if (!di) { fail(vm, "out of memory"); ok = 0; break; }
+                            di->type_row = (uint32_t)c.owner;
                             di->v[0] = f.st[f.sp - 2];
                             di->img = (uint8_t)vm->cur;
                             di->ek = 1;                   /* ek: this delegate targets an intrinsic */
@@ -24813,6 +24811,11 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                     wobj *d = obj_new(vm, rt, WOBJ_DELEGATE, 0, (int32_t)frow,
                                       (uint8_t)(nonvirt ? 2 : 0));
                     if (!d) { fail(vm, "out of memory"); ok = 0; break; }
+                    /* WHICH delegate type this is: the ctor's owner. A delegate used to carry
+                     * only its method row, so `(MyDelegate)d` compared row 0 against the program's
+                     * TypeDef row and raised InvalidCastException on a delegate of exactly that
+                     * type -- measured on test-27, nine programs in the Mono corpus. */
+                    d->type_row = (uint32_t)c.owner;
                     d->v[0] = f.st[f.sp - 2];        /* target; null for a static method */
                     d->img = (uint8_t)fimg;
                     f.sp -= 2;

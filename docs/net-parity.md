@@ -6171,3 +6171,21 @@ what forced the name fallback. Verified after: `Hello World` for gtest-052, suit
     corpus  414 same / 6 differ / 123 refused  ->  416 same / 6 differ / 123 refused
     moved   gtest-052 REFUSED -> SAME, gtest-567 REFUSED -> SAME
 
+### A delegate knew its method but not its type
+
+Nine programs ended in `InvalidCastException` on a cast of a delegate to its OWN type:
+
+    castclass: kind=6 ek=0x02 row=0 img=0 token=0x02000007 target='MyDelegate'
+
+The delegate object carried the method row (`n`) and the image, and `type_row` was left zero, so
+`(MyDelegate)d` compared 0 against the program's TypeDef row 7 and raised. The delegate's type is
+right there at construction: `newobj D::.ctor(object, native int)` names the type whose constructor is
+being run, so `d->type_row = c.owner` records it (both in the `ldftn`/MemberRef/MethodSpec path and in
+the intrinsic-target path).
+
+    corpus  416 same / 6 differ / 123 refused  ->  421 same / 6 differ / 118 refused
+    moved   test-216, test-27, test-344, test-578, test-anon-17  REFUSED -> SAME
+    suite   92/92
+
+test-27 prints `11 / 50 / 7` exactly as the CLR does.
+
