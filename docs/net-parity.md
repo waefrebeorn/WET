@@ -5743,3 +5743,23 @@ box falls back to the value's widened kind (`r8`), `pri` becomes Double, and .NE
 
 The same missing record is why `ldtoken !T` refuses four programs and `constrained.` has to guess.
 
+### The record is right; the FRAME is wrong
+
+One more measurement on `gtest-039`, and it moves the blame off the object:
+
+    [objgen] owner=4 nta=3 ta=0E 0E 0C        <- Monkey<V,W>: string, string, float
+    [boxvar] ix=2 ok=0 ntarg=1 [0 n=1 t0=0xFF00000C]
+
+The object that `Monkey<V,W>.Jump` runs on carries the right instantiation -- `[string, string,
+float]`, with `0x0C` = R4 in the third slot, which is the `3.14F` the program passed. The FRAME the
+body runs under carries only `[float]`, which is `IMonkey<float>`'s single argument. So the write
+happens somewhere the call-site edits do not reach: neither the `call` helper (21623) nor the
+`callvirt` helper (24034) is the site that dispatches this interface call, and patching both left the
+frame at `n=1`.
+
+That points at the frame ENTRY rather than the call site: `run_in_image` already knows the callee's
+declaring type row (`rt->mtype[row]`) and receives the receiver as its first argument, so the binding
+can be built there from the object instead of trusting whichever caller pushed a `targ` frame. Until
+that is done, `box !2` inside a generic type's method falls back to the value's widened kind and
+`Single.ToString`'s G7 becomes G15.
+
