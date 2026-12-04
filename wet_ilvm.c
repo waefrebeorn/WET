@@ -3503,6 +3503,41 @@ static const char *sig_name_norm(const char *n) {
     return n;
 }
 
+static int pri_of_elem(uint8_t e);
+
+/* Do two ELEMENT tokens name the same type? Rows are not comparable across images -- one side is
+ * a TypeRef of the program's image, the other a binding that decoded to a primitive element code --
+ * so the comparison is by name, which is the same identity the types themselves have. Used by
+ * `castclass` against `T[]`: the token is SZARRAY !0 and names no row at all, so the only thing the
+ * cast can ask is what the array holds. */
+static int elem_same(wet_ilvm *vm, uint32_t ta, int ia, uint32_t tb, int ib) {
+    char na[2 * WET_NET_NAME_MAX + 2], nb[2 * WET_NET_NAME_MAX + 2];
+    int save = vm->cur;
+    na[0] = nb[0] = 0;
+    if (ia >= 0 && ia != save) {
+        vm->img[save].rt = vm->rt;
+        if (!img_switch(vm, ia)) return 0;
+    }
+    int oka = ta ? type_name_of_token(vm, ta, na, sizeof na) : 0;
+    if (ia >= 0 && ia != save) { vm->img[ia].rt = vm->rt; img_switch(vm, save); }
+    if (ib >= 0 && ib != save) {
+        vm->img[save].rt = vm->rt;
+        if (!img_switch(vm, ib)) return 0;
+    }
+    int okb = tb ? type_name_of_token(vm, tb, nb, sizeof nb) : 0;
+    if (ib >= 0 && ib != save) { vm->img[ib].rt = vm->rt; img_switch(vm, save); }
+    if (oka && okb && na[0] && nb[0]) return !strcmp(na, nb);
+    /* One side may be a BINDING that decoded to a primitive element code (0xFF00000D for double)
+     * and the other a TypeRef of the program's image (`[mscorlib]System.Double`). Neither has a name
+     * on the first side, and both are the same type: compare the primitive identities instead. */
+    {
+        int pa = (ta >> 24) == 0xFFu ? pri_of_elem((uint8_t)(ta & 0xFF)) : prim_of_name(na);
+        int pb = (tb >> 24) == 0xFFu ? pri_of_elem((uint8_t)(tb & 0xFF)) : prim_of_name(nb);
+        if (pa && pb) return pa == pb;
+    }
+    return 0;
+}
+
 static int i_type_getmethodimpl(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     if (n < 2) { fail(vm, "GetMethodImpl with fewer than two arguments"); return 0; }
     wobj *tt = type_token(a[0], 0xFF);
@@ -22834,7 +22869,16 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                                     }
                                     if (etk4 && bo->etok > 0) {
                                         handled4 = 1;
-                                        if ((uint32_t)bo->etok == etk4 && (int)bo->eimg == eimg4)
+                                        /* Rows are not comparable across images and a BINDING decodes
+                                         * to a primitive element code (`0xFF00000D` for double) while
+                                         * the array records the program's TypeRef
+                                         * (`0x01000006`). Same type, different spelling -- asking by
+                                         * name/primitive identity is the comparison the cast means,
+                                         * and without it `(T[])o.Clone()` raised InvalidCastException
+                                         * for a double[] that fits. */
+                                        if (((uint32_t)bo->etok == etk4 && (int)bo->eimg == eimg4) ||
+                                            elem_same(vm, etk4, eimg4, (uint32_t)bo->etok,
+                                                      (int)bo->eimg))
                                             aok = 1;
                                         else ano4 = 1;
                                     }
