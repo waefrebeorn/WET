@@ -4560,6 +4560,18 @@ static int sig_skip_type(const uint8_t *b, size_t n, size_t *o) {
     }
 }
 
+/* The TypeDef row that declares a MethodDef row, from the method range it falls in. */
+static int type_of_method(const uint8_t *buf, size_t len, uint32_t mrow, uint32_t *trow) {
+    static wet_netmeta_type ts[4096];
+    int nt = wet_netmeta_types(buf, len, ts, 4096);
+    for (int i = 0; i < nt; i++)
+        if (ts[i].methods_last && mrow >= ts[i].methods_first && mrow <= ts[i].methods_last) {
+            if (trow) *trow = (uint32_t)(i + 1);
+            return 1;
+        }
+    return 0;
+}
+
 static int i_param_ptype(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     if (n < 1) { fail(vm, "get_ParameterType with no receiver"); return 0; }
     wobj *pp = obj_of(&a[0]);
@@ -4590,6 +4602,30 @@ static int i_param_ptype(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *o
     char nm[WET_SIG_NAME_MAX * 2];
     nm[0] = 0;
     if (oks) sig_type_name(vm, (int)pp->img, sg.params[seq - 1], nm, sizeof nm);
+    /* A generic parameter in a signature is a Type in its own right: `!0` is an argument of the
+     * declaring TYPE, `!!0` an argument of the METHOD (ECMA-335 II.23.2.12). Its GenericParam row
+     * is in the image the signature came from, and the desktop answers the parameter itself (a Type
+     * whose IsGenericParameter is true) -- not an error. Refusing here turned a correct owner fix
+     * into a wall on six programs. */
+    if (oks && nm[0] == '!') {
+        int ism = (nm[1] == '!');
+        uint32_t num = (uint32_t)strtoul(nm + (ism ? 2 : 1), NULL, 10);
+        uint32_t trow = 0, owner = 0;
+        if (ism) owner = mrow;
+        else if (type_of_method(vm->buf, vm->len, mrow, &trow)) owner = trow;
+        if (owner) {
+            wet_netmeta_gparam g[32];
+            int ng = wet_netmeta_generic_params(vm->buf, vm->len, ism ? 1 : 0, owner, g, 32);
+            for (int gi = 0; gi < ng; gi++)
+                if (g[gi].number == num) {
+                    wobj *g1 = mk_gparam_token(vm, rt, g[gi].row, (int)pp->img);
+                    if (!g1) { fail(vm, "out of memory"); return 0; }
+                    if (sw) { vm->img[(int)pp->img].rt = vm->rt; img_switch(vm, save); }
+                    *out = ref_of(g1);
+                    return 1;
+                }
+        }
+    }
     if (sw) { vm->img[(int)pp->img].rt = vm->rt; img_switch(vm, save); }
     if (oks && nm[0]) {
         const char *full = nm;
