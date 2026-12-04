@@ -5488,3 +5488,27 @@ program straight to `castclass of a non-reference value`, which is a WRONG VALUE
 different coat, so that patch was reverted: the defect is where the element was PRODUCED, not where
 it is read, and the next step is that array element path (a `bucket[]` load answering a null
 reference instead of the stored struct).
+
+### `bucket` is a struct, and what the console path actually answered
+
+referencesource (`mscorlib/system/collections/hashtable.cs`) settles it:
+
+    private struct bucket { public Object key; public Object val; public int hash_coll; }
+    private bucket[] buckets;
+
+Fields are contiguous: 13682 `key` (slot 0), 13683 `val`, 13684 `hash_coll`, owner type row 2999
+(`flags=0x10010B` = NestedPrivate|SequentialLayout|Sealed|BeforeFieldInit -- a struct). So a null
+`bucket` cannot exist in the CLR, and `newarr` giving every slot of a struct array a null REFERENCE
+was wrong: elements now materialise a zeroed struct on FIRST READ (and write it back, so `ldelema`
+keeps one identity), and a field slot never written answers a zero OF THE FIELD'S DECLARED KIND
+instead of whatever the void held.
+
+Neither change moved the gate (406 / 9 / 130, suite 92/92), and the refusal that replaced the
+NullReferenceException says why the next step is not in this area:
+
+    castclass of a non-reference value: kind=1 i=0 target row=2675 (il offset 167, method row 26671)
+
+`Encoding.GetEncoding` casts `Hashtable.get_Item`'s answer to `Encoding`, and the answer came back as
+an **int 0**, not a null reference. `get_Item` returns `bucket.val`, whose declared type is `Object`,
+so the value is wrong at the `ldfld` that reads it -- the field's declared kind is being lost, and
+that is the next thing to measure (print `fkind` for row 13683 rather than assume it).

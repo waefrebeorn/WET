@@ -24350,7 +24350,17 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                      * ILV_VOID pushed no value at all: the caller's stack lost one slot and the
                      * next three-argument Concat was refused for "too few arguments", two lines
                      * after the real mistake. The `direct` path above already did this. */
-                    wet_ilv dv = copy_val(vm, rt, o->v[slot]);
+                    wet_ilv dv;
+                    if (o->v[slot].kind == ILV_VOID) {
+                        /* A slot never written is a ZERO OF THE FIELD'S DECLARED TYPE: a zeroed struct's
+                         * `Object` field is null, its `int` field is 0. Reading it as whatever the void
+                         * happened to be turned a null `bucket.val` into an int, and the `castclass` that
+                         * followed refused on a non-reference (measured: kind=1 I4 0, declared Object). */
+                        memset(&dv, 0, sizeof dv);
+                        dv.kind = (frow <= (uint32_t)rt->nfields) ? rt->fkind[frow] : ILV_VOID;
+                        if (dv.kind == ILV_VOID) dv.kind = ILV_REF;
+                    } else
+                        dv = copy_val(vm, rt, o->v[slot]);
                     if (dv.kind == ILV_VOID) dv.kind = (uint8_t)rt->fkind[frow];
                     f.st[f.sp - 1] = dv;
                 }
@@ -24848,7 +24858,16 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                         }
                         bfit = 0;
                     } else if (!bo && bv.kind != ILV_REF) {
-                        fail(vm, "castclass of a non-reference value");
+                        /* A cast on a non-reference says nothing about WHICH value: name the kind,
+                         * the boxed type if there is one, and the target type. */
+                        char w[220];
+                        snprintf(w, sizeof w,
+                                 "castclass of a non-reference value: value kind=%d box=%s "
+                                 "row=%u img=%d target row=%u (il offset %u)",
+                                 (int)bv.kind, bo ? "yes" : "no",
+                                 bo ? (unsigned)bo->type_row : 0u, bo ? (int)bo->img : -1,
+                                 (unsigned)r, (unsigned)pc);
+                        fail(vm, w);
                         ok = 0;
                         break;
                     } else if (bo && (bo->kind == WOBJ_DELEGATE || dl_is_list(bo))) {
@@ -25465,7 +25484,17 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                         fits = 1;
                 }
                 if (op == 0x74) {
-                    if (!o && v.kind != ILV_REF) { fail(vm, "castclass of a non-reference value"); ok = 0; break; }
+                    if (!o && v.kind != ILV_REF) {
+                        char w[220];
+                        snprintf(w, sizeof w,
+                                 "castclass of a non-reference value: kind=%d i=%lld target row=%u "
+                                 "(il offset %u, method row %u)",
+                                 (int)v.kind, (long long)v.i, (unsigned)r, (unsigned)pc,
+                                 (unsigned)row);
+                        fail(vm, w);
+                        ok = 0;
+                        break;
+                    }
                     if (o && !fits) {
                         /* The CLR raises this CATCHABLY: `try { (IIn<object>)aString; }` must see
                          * an InvalidCastException, and a refusal is not one. The same call the
@@ -25998,6 +26027,28 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                     continue;
                 }
                 wet_ilv v = arr->v[idx];
+                /* An element of a STRUCT array is not a reference at all: the CLI gives every slot
+                 * of `bucket[]` its own storage, so a fresh array holds a ZEROED struct and
+                 * `ldfld bucket::key` answers null -- it does not raise. This runtime stores struct
+                 * values as objects, so a fresh slot is a null REFERENCE and reading it raised a
+                 * NullReferenceException the CLR never raises (measured on `Hashtable.get_Item`
+                 * at il_0078, field row 13682 = `bucket.key`). The zeroed struct is made on FIRST
+                 * READ and written back, so the slot keeps one identity for `ldelema`. */
+                if (op == 0xA3 && v.kind == ILV_REF && v.i == 0 && (arr->etok >> 24) == 0x02) {
+                    uint32_t etrow = (uint32_t)arr->etok & 0x00FFFFFFu;
+                    wet_rt *ert = rt_for(vm, arr->eimg);
+                    if (ert && etrow <= (uint32_t)ert->ntypes && ert->isval[etrow]) {
+                        wobj *z = obj_new(vm, ert, WOBJ_BOX, etrow,
+                                          base_slots(vm, ert, arr->eimg, etrow) +
+                                              ert->ninst[etrow],
+                                          0);
+                        if (z) {
+                            z->img = arr->eimg;
+                            arr->v[idx] = ref_of(z);
+                            v = arr->v[idx];
+                        }
+                    }
+                }
                 /* `{ Blue, Red, Green }` does not store Red: the compiler knows a fresh array is
                  * zeroed. An unwritten slot is a ZERO OF THE ELEMENT TYPE, not "nothing" and not
                  * a null reference. */
