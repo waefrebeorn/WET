@@ -3505,6 +3505,112 @@ static const char *sig_name_norm(const char *n) {
 
 static int pri_of_elem(uint8_t e);
 
+/* ---- generic PARAMETERS as Type objects ------------------------------------------------
+ * A parameter has no TypeDef row, so a Type object for one cannot be a row: `etok`/`eimg` carry
+ * the GenericParam ROW and its image -- the two fields already used for exactly this job (a table
+ * row that belongs to an image, not a TypeDef). Measured need: `m.GetGenericArguments()` on the
+ * MethodInfo of `Foo<U>`, whose answer is the parameter U itself, followed by
+ * `GetGenericParameterConstraints()`. */
+static wobj *mk_gparam_token(wet_ilvm *vm, wet_rt *rt, uint32_t gpr, int img) {
+    wobj *tt = obj_new(vm, rt, WOBJ_BOX, 0, 0, 0xFF);
+    if (!tt) return NULL;
+    tt->img = (uint8_t)img;
+    tt->pri = 0;
+    tt->etok = (int32_t)gpr;
+    tt->eimg = (uint8_t)img;
+    return tt;
+}
+
+static int is_gparam_token(wobj *o) {
+    return o && o->kind == WOBJ_BOX && o->ek == 0xFF && !o->type_row && o->etok > 0;
+}
+
+/* The generic parameters a member handle declares, as a Type[]: `MethodInfo.GetGenericArguments`
+ * asks this of a MethodDef row (kind 1) exactly as `Type.GetGenericArguments` asks it of an open
+ * TypeDef (kind 0). */
+static int gparams_to_array(wet_ilvm *vm, wet_rt *rt, int kind, uint32_t owner_row, int img,
+                            wet_ilv *out) {
+    int save = vm->cur;
+    wet_netmeta_gparam g[16];
+    wet_netmeta_gparam *gp = g;
+    int n = 0;
+    if (img != save) {
+        vm->img[save].rt = vm->rt;
+        if (!img_switch(vm, img)) {
+            fail(vm, "GetGenericArguments: cannot switch to the member's image");
+            return 0;
+        }
+    }
+    n = wet_netmeta_generic_params(vm->buf, vm->len, kind, owner_row, gp, 16);
+    wobj *arr = obj_new_mdarr(vm, rt, ILV_REF, 8, 1, (const int32_t[]){ n }, n);
+    if (img != save) { vm->img[img].rt = vm->rt; img_switch(vm, save); }
+    if (!arr) { fail(vm, "out of memory"); return 0; }
+    for (int i = 0; i < n; i++) {
+        wobj *gpobj = mk_gparam_token(vm, rt, gp[i].row, img);
+        if (!gpobj) { fail(vm, "out of memory"); return 0; }
+        arr->v[i] = ref_of(gpobj);
+    }
+    arr_elem_type(vm, arr, "System", "Type");
+    *out = ref_of(arr);
+    return 1;
+}
+
+static int i_member_getgenericargs(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    if (n < 1) { fail(vm, "GetGenericArguments with no receiver"); return 0; }
+    wobj *m = obj_of(&a[0]);
+    if (m && m->kind == WOBJ_BOX && m->ek == 0xFD && m->type_row)
+        return gparams_to_array(vm, rt, 1, m->type_row, (int)m->img, out);   /* a method's !!T */
+    if (m && m->ek == 0xFF && m->type_row)
+        return gparams_to_array(vm, rt, 0, m->type_row, (int)m->img, out);   /* an open type's !T */
+    if (m && m->ek == 0xFF)
+        return gparams_to_array(vm, rt, 0, 0, (int)m->img, out);             /* not generic: none */
+    fail(vm, "GetGenericArguments on a receiver that is neither a type nor a method");
+    return 0;
+}
+
+/* The constraints of one generic parameter, as Type[]. The table points at the GenericParam ROW,
+ * and the constraint itself is a TypeDefOrRef coded index -- 0x02, 0x01 or 0x1B. */
+static int iface_target(wet_ilvm *vm, uint32_t tok, uint32_t *row, int *img, uint32_t *args,
+                        int8_t *aimgs, int *nargs);
+
+static int i_gparam_constraints(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    if (n < 1) { fail(vm, "GetGenericParameterConstraints with no receiver"); return 0; }
+    wobj *m = obj_of(&a[0]);
+    if (!is_gparam_token(m)) {
+        fail(vm, "GetGenericParameterConstraints on something that is not a generic parameter");
+        return 0;
+    }
+    int img = (int)m->eimg;
+    int save = vm->cur;
+    if (img != save) {
+        vm->img[save].rt = vm->rt;
+        if (!img_switch(vm, img)) { fail(vm, "cannot switch to the parameter's image"); return 0; }
+    }
+    uint32_t toks[8];
+    int nt = wet_netmeta_generic_constraints(vm->buf, vm->len, (uint32_t)m->etok, toks, 8);
+    wobj *arr = obj_new_mdarr(vm, rt, ILV_REF, 8, 1, (const int32_t[]){ nt }, nt);
+    if (img != save) { vm->img[img].rt = vm->rt; img_switch(vm, save); }
+    if (!arr) { fail(vm, "out of memory"); return 0; }
+    for (int i = 0; i < nt; i++) {
+        uint32_t crow2 = 0;
+        int rimg2 = img;
+        uint32_t cargs[8];
+        int8_t caimgs[8];
+        int cnargs = 0;
+        if (!iface_target(vm, toks[i], &crow2, &rimg2, cargs, caimgs, &cnargs) || !crow2) {
+            fail(vm, "GetGenericParameterConstraints: a constraint this runtime cannot name");
+            return 0;
+        }
+        wobj *ch = cnargs ? mk_type_token_inst(vm, rt, crow2, rimg2, cargs, caimgs, cnargs)
+                          : mk_type_token(vm, rt, crow2, rimg2);
+        if (!ch) { fail(vm, "out of memory"); return 0; }
+        arr->v[i] = ref_of(ch);
+    }
+    arr_elem_type(vm, arr, "System", "Type");
+    *out = ref_of(arr);
+    return 1;
+}
+
 /* Do two ELEMENT tokens name the same type? Rows are not comparable across images -- one side is
  * a TypeRef of the program's image, the other a binding that decoded to a primitive element code --
  * so the comparison is by name, which is the same identity the types themselves have. Used by
@@ -4900,9 +5006,24 @@ static int i_type_op_ne(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *ou
 }
 
 static int i_method_name(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out);
+static int mk_str_u8(wet_ilvm *vm, wet_rt *rt, const char *s, wet_ilv *out);
 static int i_type_name(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     wobj *mo0 = obj_of(&a[0]);
     if (mo0 && mo0->kind == WOBJ_BOX && mo0->ek == 0xFD) return i_method_name(vm, rt, a, n, out);
+    if (mo0 && mo0->kind == WOBJ_BOX && mo0->ek == 0xFF && !mo0->type_row && mo0->etok > 0) {
+        /* a generic parameter: its NAME is the one the GenericParam row carries ("T", "TKey"). */
+        int gi = (int)mo0->eimg;
+        int gs = vm->cur;
+        if (gi != gs) {
+            vm->img[gs].rt = vm->rt;
+            if (!img_switch(vm, gi)) { fail(vm, "get_Name: cannot switch image"); return 0; }
+        }
+        wet_netmeta_gparam g;
+        int okg = wet_netmeta_gparam_row(vm->buf, vm->len, (uint32_t)mo0->etok, &g);
+        if (gi != gs) { vm->img[gi].rt = vm->rt; img_switch(vm, gs); }
+        if (!okg) { fail(vm, "get_Name: the parameter's row is not in this image's metadata"); return 0; }
+        return mk_str_u8(vm, rt, g.name, out);
+    }
     if (mo0 && mo0->kind == WOBJ_BOX && mo0->ek == 0xFC) return i_param_name(vm, rt, a, n, out);
     (void)n;
     wobj *tt = type_token(a[0], 0xFF);
@@ -14053,6 +14174,13 @@ static const wet_intrin g_intrin[] = {
     {"System.RuntimeType", "get_IsGenericType", 0, 1, i_type_isgeneric, 1},
     {"System.Type", "GetGenericTypeDefinition", 0, 1, i_type_getgenericdef, 1},
     {"System.RuntimeType", "GetGenericTypeDefinition", 0, 1, i_type_getgenericdef, 1},
+    /* The call site's STATIC type picks the entry: `m.GetGenericArguments()` on a MethodInfo never
+     * looks at System.Type, which is why ten corpus programs stopped at "type 'B`2' declares 0
+     * method(s) of that name" -- dispatch walked the RECORD's row as if it were a type row. */
+    {"System.Reflection.MethodInfo", "GetGenericArguments", 0, 1, i_member_getgenericargs, 1},
+    {"System.Reflection.MethodBase", "GetGenericArguments", 0, 1, i_member_getgenericargs, 1},
+    {"System.Type", "GetGenericParameterConstraints", 0, 1, i_gparam_constraints, 1},
+    {"System.RuntimeType", "GetGenericParameterConstraints", 0, 1, i_gparam_constraints, 1},
     {"System.Type", "GetGenericArguments", 0, 1, i_type_getgenericargs, 1},
     {"System.RuntimeType", "GetGenericArguments", 0, 1, i_type_getgenericargs, 1},
     {"System.RuntimeType", "IsAssignableFrom", 1, 1, i_type_isassignable, 1},

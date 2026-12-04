@@ -664,6 +664,99 @@ int wet_netmeta_asmrefs(const uint8_t *buf, size_t len, char names[][WET_NET_NAM
     return n;
 }
 
+int wet_netmeta_generic_params(const uint8_t *buf, size_t len, int kind, uint32_t owner_row,
+                               wet_netmeta_gparam *out, int cap) {
+    const char *why = "ok";
+    const netimg *img = NULL;
+    if (!owner_row || !(img = net_load(buf, len, &why))) return 0;
+    const deftables *d = &img->d;
+    if (!d->nrows[T_GENERICPARAM] || !d->rowsize[T_GENERICPARAM]) return 0;
+    size_t rs = d->rowsize[T_GENERICPARAM];
+    int wown = codedsz(d, &CODED_TYPEORMETHODDEF) == 4;
+    /* The table is read in full and sorted by Number: the rows are grouped by Owner and written in
+     * Number order by every compiler seen so far, and neither is guaranteed. */
+    wet_netmeta_gparam tmp[32];
+    int n = 0;
+    for (uint32_t r = 1; r <= d->nrows[T_GENERICPARAM] && n < 32; r++) {
+        size_t o = d->off[T_GENERICPARAM] + (size_t)(r - 1) * rs;
+        int ok = 1;
+        uint32_t own = rd_idx(img->tbl, img->tblsz, o + 4, wown, &ok);
+        if (!ok) break;
+        /* Owner is a TypeOrMethodDef coded index: ONE tag bit, so the tag says which table and
+         * `own >> 1` is the row. Reading two bits reported the wrong owner for every parameter. */
+        if ((int)(own & 1u) != kind || (own >> 1) != owner_row) continue;
+        uint16_t number = (uint16_t)((uint32_t)img->tbl[o] | ((uint32_t)img->tbl[o + 1] << 8));
+        uint16_t flags = (uint16_t)((uint32_t)img->tbl[o + 2] | ((uint32_t)img->tbl[o + 3] << 8));
+        size_t noff = o + 4 + (wown ? 4u : 2u);
+        if (noff + 2 > img->tblsz) break;
+        uint32_t sidx = (uint32_t)img->tbl[noff] | ((uint32_t)img->tbl[noff + 1] << 8);
+        copy_name(tmp[n].name, WET_NET_NAME_MAX, heap_str(img, sidx));
+        tmp[n].row = r;
+        tmp[n].number = number;
+        tmp[n].flags = flags;
+        n++;
+    }
+    for (int i = 1; i < n; i++) {
+        wet_netmeta_gparam g = tmp[i];
+        int j = i - 1;
+        while (j >= 0 && tmp[j].number > g.number) { tmp[j + 1] = tmp[j]; j--; }
+        tmp[j + 1] = g;
+    }
+    for (int i = 0; i < n && i < cap; i++) out[i] = tmp[i];
+    return n;
+}
+
+int wet_netmeta_gparam_row(const uint8_t *buf, size_t len, uint32_t row, wet_netmeta_gparam *out) {
+    const char *why = "ok";
+    const netimg *img = NULL;
+    if (!row || !out || !(img = net_load(buf, len, &why))) return 0;
+    const deftables *d = &img->d;
+    if (row > d->nrows[T_GENERICPARAM] || !d->rowsize[T_GENERICPARAM]) return 0;
+    size_t rs = d->rowsize[T_GENERICPARAM];
+    size_t o = d->off[T_GENERICPARAM] + (size_t)(row - 1) * rs;
+    int wown = codedsz(d, &CODED_TYPEORMETHODDEF) == 4;
+    if (o + 4 > img->tblsz) return 0;
+    out->row = row;
+    out->number = (uint16_t)((uint32_t)img->tbl[o] | ((uint32_t)img->tbl[o + 1] << 8));
+    out->flags = (uint16_t)((uint32_t)img->tbl[o + 2] | ((uint32_t)img->tbl[o + 3] << 8));
+    size_t noff = o + 4 + (wown ? 4u : 2u);
+    if (noff + 2 > img->tblsz) return 0;
+    uint32_t sidx = (uint32_t)img->tbl[noff] | ((uint32_t)img->tbl[noff + 1] << 8);
+    copy_name(out->name, WET_NET_NAME_MAX, heap_str(img, sidx));
+    return 1;
+}
+
+int wet_netmeta_generic_constraints(const uint8_t *buf, size_t len, uint32_t gpr,
+                                    uint32_t *toks, int cap) {
+    const char *why = "ok";
+    const netimg *img = NULL;
+    if (!gpr || !(img = net_load(buf, len, &why))) return 0;
+    const deftables *d = &img->d;
+    if (!d->nrows[T_GENERICPARAMCONSTRAINT] || !d->rowsize[T_GENERICPARAMCONSTRAINT]) return 0;
+    size_t rs = d->rowsize[T_GENERICPARAMCONSTRAINT];
+    int wc = codedsz(d, &CODED_TYPEREF_OR_DEF) == 4;
+    int n = 0;
+    for (uint32_t r = 1; r <= d->nrows[T_GENERICPARAMCONSTRAINT]; r++) {
+        size_t o = d->off[T_GENERICPARAMCONSTRAINT] + (size_t)(r - 1) * rs;
+        int ok = 1;
+        uint32_t own = rd_idx(img->tbl, img->tblsz, o, 0, &ok);   /* GenericParam: 2-byte index */
+        if (!ok) break;
+        if (own != gpr) continue;
+        uint32_t cxd = rd_idx(img->tbl, img->tblsz, o + 2, wc, &ok);
+        if (!ok) break;
+        /* TypeDefOrRef: TWO tag bits (0=TypeDef, 1=TypeRef, 2=TypeSpec). */
+        uint32_t tag = cxd & 3u, row = cxd >> 2;
+        uint32_t tok = 0;
+        if (tag == 0) tok = 0x02000000u | row;
+        else if (tag == 1) tok = 0x01000000u | row;
+        else if (tag == 2) tok = 0x1B000000u | row;
+        if (!tok) continue;
+        if (n < cap) toks[n] = tok;
+        n++;
+    }
+    return n;
+}
+
 int wet_netmeta_type_generic_params(const uint8_t *buf, size_t len, uint32_t typedef_row) {
     const netimg *img = NULL;
     const char *why = "ok";

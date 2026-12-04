@@ -157,6 +157,32 @@ int wet_netmeta_asmrefs(const uint8_t *buf, size_t len, char names[][WET_NET_NAM
  * non-generic type, N for `List`1`-style arity. This is what `Type.IsGenericType` turns on. */
 int wet_netmeta_type_generic_params(const uint8_t *buf, size_t len, uint32_t typedef_row);
 
+/* One generic parameter (0x2A GenericParam) as the reflection surface needs it: its NAME, the
+ * ROW it occupies (GenericParamConstraint points at the row, not at an index), its Number and its
+ * flags (variance in the low two bits, special constraints above). */
+typedef struct {
+    char     name[WET_NET_NAME_MAX];
+    uint32_t row;
+    uint16_t number;
+    uint16_t flags;
+} wet_netmeta_gparam;
+
+/* The generic parameters of a TypeDef (`kind` 0) or a MethodDef (`kind` 1), in Number order --
+ * row order is what the writer emitted, and that is an accident of one compiler, not of the
+ * format. Returns the count, filling up to `cap` entries. */
+int wet_netmeta_generic_params(const uint8_t *buf, size_t len, int kind, uint32_t owner_row,
+                               wet_netmeta_gparam *out, int cap);
+
+/* The constraints of the generic parameter at GenericParam row `gpr`, as metadata tokens (0x02
+ * TypeDef / 0x01 TypeRef / 0x1B TypeSpec). This is what
+ * `Type.GetGenericParameterConstraints()` answers with. */
+int wet_netmeta_generic_constraints(const uint8_t *buf, size_t len, uint32_t gpr,
+                                    uint32_t *toks, int cap);
+
+/* One generic parameter, read by the GenericParam ROW -- the identity a Type object for a
+ * parameter carries, because a parameter has no TypeDef row to be named by. */
+int wet_netmeta_gparam_row(const uint8_t *buf, size_t len, uint32_t row, wet_netmeta_gparam *out);
+
 /* The interfaces a TypeDef row (0x09 InterfaceImpl) declares, as raw metadata tokens
  * (0x02 TypeDef / 0x01 TypeRef / 0x1B TypeSpec -- an interface instantiation). Returns the count
  * and fills up to `cap` tokens; a count larger than `cap` means only `cap` were stored. */

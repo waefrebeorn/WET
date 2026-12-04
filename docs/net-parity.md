@@ -4949,3 +4949,22 @@ at `dispatch: 'GetGenericArguments' ... type 'B`2' declares 0 method(s)`, becaus
 registered for `System.Type` only, and the call site is `MethodInfo`. Answering it needs Type objects
 for generic PARAMETERS -- a (owner, index) pair this runtime has no representation for yet -- plus the
 GenericParamConstraint table, so the work is a representation decision rather than a lookup.
+
+## A generic parameter is a row in a table, and that is all a Type object needs
+
+`m.GetGenericArguments()` on the MethodInfo of `Foo<U>` answers the parameter U -- which has no
+TypeDef row at all, so the handle cannot be a row. Measured identity: the GenericParam ROW (and its
+image), carried in the same two fields an array uses for its element token, for the same reason.
+`etok`/`eimg` are "a row in a table that belongs to an image", not "an array's element".
+
+Two metadata readers were added for it: `wet_netmeta_generic_params(buf, len, kind, owner_row, ...)`
+with kind 0 = TypeDef and 1 = MethodDef (the owner is a TypeOrMethodDef coded index -- ONE tag bit,
+so the row is `own >> 1`), sorted by Number because row order is one compiler's accident; and
+`wet_netmeta_generic_constraints`, whose owner is a plain GenericParam row index and whose value is a
+TypeDefOrRef coded index (two tag bits). `GetGenericParameterConstraints` then resolves each
+constraint through the same `iface_target` an interface list uses.
+
+Registered on `MethodInfo`/`MethodBase` as well as `Type`: the call site's STATIC type picks the
+intrinsic, and ten corpus programs were stopping at `dispatch: 'GetGenericArguments' ... type 'B`2'
+declares 0 method(s)` because the MethodInfo record's MethodDef row was being read as a TypeDef row.
+Corpus after: 398 same, 7 differ, 140 refused -- `dtest-055` and `gtest-564` are same.
