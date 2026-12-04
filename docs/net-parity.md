@@ -5916,3 +5916,25 @@ is a stub: both read the same type handle the public getter reads.
 
 Corpus unchanged: 413 same / 6 differ / 126 refused, suite 92/92.
 
+### `GetToken` cannot be answered, because the Type it is handed carries nothing
+
+The next step after `GetBaseType` was `GetToken`, and it looked mechanical: a type handle here is an
+image plus a row, so the token is the row. Measured instead of assumed, and it is not mechanical:
+
+    [gettoken] n=1 kind=4 obj=000001d70d236aa0 okind=1 ek=0x0 trow=1459 img=1 pri=0
+    [gettoken]   nslots=0 v0(k=-1,i=0) v1(k=-1,i=0)
+
+The argument is a plain object whose TYPE is row 1459 -- a `RuntimeType` -- with **zero slots**. It
+carries no row, no image, no token: an empty shell. This runtime builds `RuntimeType` objects on the
+MSIL side (mscorlib's own `RuntimeType` code) without filling in the type they stand for, so every
+reflection entry point that receives one has nothing to read. That is why `GetToken` refuses, and it
+is the same reason `GetCustomAttributes` cannot get past the attribute filter that called it.
+
+So this is not another missing intrinsic: it is a REPRESENTATION gap. A `RuntimeType` instance has to
+carry (image, row) -- the way a boxed primitive carries its `pri` -- before the reflection surface can
+answer about it. The two intrinsics added for `IsGenericVariable` and `GetBaseType` stand (they read
+the handle the public getters read); `GetToken` was written, measured against this empty shell, and
+taken back out rather than left as a body that cannot answer.
+
+Nothing changed in the counts: 413 same / 6 differ / 126 refused, suite 92/92.
+
