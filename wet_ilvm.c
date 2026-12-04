@@ -24096,9 +24096,17 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
         {
             /* Name the CALLER too: "row 4571 (GetModule) has no body" sends the reader back through
              * the trace to guess which mscorlib method asked, and mscorlib is 18k methods wide. */
-            char cal[128] = "";
-            snprintf(cal, sizeof cal, " [called from row=%u img=%d]", (unsigned)vm->mrow,
-                     (int)vm->mimg);
+            char cal[160] = "";
+            /* `mrow`/`mimg` are THIS method, so the old text named the callee and read as a method
+             * calling itself ("row 168 ... called from row=168"). The caller is the frame below on
+             * the depth-indexed stack -- the ring is a log, not a stack. */
+            if (vm->depth >= 2) {
+                int ci = (int)vm->depth - 2;
+                snprintf(cal, sizeof cal, " [called from row=%u img=%d]", (unsigned)vm->stkrow[ci],
+                         (int)vm->stkimg[ci]);
+            } else {
+                snprintf(cal, sizeof cal, " [called from the entry point]");
+            }
             snprintf(why, sizeof why,
                      "method row %u (%s) has no body: it is abstract or native (InternalCall), so "
                      "there is no IL to run%s", row, m.name, cal);
