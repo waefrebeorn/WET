@@ -100,8 +100,12 @@ static int row_mode(const uint8_t *buf, size_t n, const char *what, uint32_t row
             int nf = wet_netmeta_fields(buf, n, &types[i], fs, 512);
             for (int k = 0; k < nf; k++)
                 if (fs[k].row == row) {
-                    printf("Field row=%u owner='%s%s%s' name='%s'\n", row,
-                           types[i].ns, types[i].ns[0] ? "." : "", types[i].name, fs[k].name);
+                    /* The OWNER's row and its base type decide whether a null is legal where the
+                     * field is read: a class field can be null, a struct field cannot (its storage
+                     * exists). Printing the base answers that from metadata instead of inference. */
+                    printf("Field row=%u owner='%s%s%s' type_row=%u flags=0x%X name='%s'\n",
+                           row, types[i].ns, types[i].ns[0] ? "." : "", types[i].name, types[i].row,
+                           types[i].flags, fs[k].name);
                     return 0;
                 }
         }
