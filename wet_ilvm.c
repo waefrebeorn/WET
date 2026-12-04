@@ -17272,8 +17272,64 @@ static int eh_advance(wet_ilvm *vm, wet_rt *rt, frame *f, uint32_t *pc) {
                  * runtime-raised one carries the name it was raised with. */
                 if (ex->type_row) set_exc_name_from_obj(vm, ex);
                 if (!bcl_catch_matches(vm, c->class_token)) continue;
+            } else if (tbl == 0x1B) {
+                /* `catch (T e)` inside a generic method: the clause names a TYPESPEC whose blob is
+                 * the type parameter (`13 00` = `!0`), so there is no TypeDef to walk and no name to
+                 * compare -- the binding in flight is the only thing that says which type the
+                 * handler catches. Resolved, it is matched exactly like the TypeDef/TypeRef forms.
+                 * Measured: test-anon-124 refused here ("catch clause names a token this
+                 * interpreter cannot match", token 0x1B000004 tbl=0x1B) where the reference runs
+                 * its Catch_2<ApplicationException>. If the parameter cannot be resolved the
+                 * refusal stays, because matching everything would catch what the reference lets
+                 * through. */
+                const uint8_t *tb9 = NULL;
+                size_t tl9 = 0;
+                uint32_t rtok9 = 0;
+                if (wet_netmeta_typespec_blob(vm->buf, vm->len, row, &tb9, &tl9) && tl9 > 0) {
+                    int8_t rimg9 = (int8_t)vm->cur;
+                    size_t off9 = 1;
+                    rtok9 = decode_type_arg(vm, tb9, tl9, &off9, &rimg9);
+                    if (tb9[0] == 0x13 || tb9[0] == 0x1E) {
+                        uint32_t vi9 = (tl9 >= 2) ? tb9[1] : 0;
+                        int nfr9 = (tb9[0] == 0x13) ? vm->ntarg : vm->ngbind;
+                        rtok9 = 0;
+                        for (int q9 = nfr9 - 1; q9 >= 0; q9--) {
+                            int nn9 = (tb9[0] == 0x13) ? vm->targ[q9].n : vm->gbind[q9].n;
+                            if ((int)vi9 >= nn9) continue;
+                            uint32_t t9 = (tb9[0] == 0x13) ? (uint32_t)vm->targ[q9].t[vi9]
+                                                           : vm->gbind[q9].t[vi9];
+                            if (!t9) continue;
+                            rtok9 = t9;
+                            break;
+                        }
+                    }
+                }
+                uint32_t rtbl9 = (rtok9 >> 24) & 0xFF, rrow9 = rtok9 & 0x00FFFFFFu;
+                int matched9 = 0;
+                if (rtbl9 == 0x02) {
+                    matched9 = (ex->img == (uint8_t)vm->cur && is_a(rt, ex->type_row, rrow9));
+                } else if (rtbl9 == 0x01) {
+                    if (ex->type_row) set_exc_name_from_obj(vm, ex);
+                    matched9 = bcl_catch_matches(vm, rtok9);
+                } else if (rtbl9 == 0xFF) {
+                    matched9 = ((uint8_t)(rtok9 & 0xFF) == 0x1C);   /* object: catches everything */
+                }
+                if (!matched9) {
+                    if (!rtok9) {
+                        fail(vm, "catch (T): the type parameter of this handler has no binding in "
+                                 "flight");
+                        return -1;
+                    }
+                    continue;
+                }
             } else {
-                fail(vm, "catch clause names a token this interpreter cannot match");
+                {
+                    char why9[200];
+                    snprintf(why9, sizeof why9, "catch clause names a token this interpreter cannot "
+                                               "match (token=0x%08X tbl=0x%02X row=%u)",
+                             (unsigned)c->class_token, (unsigned)tbl, (unsigned)row);
+                    fail(vm, why9);
+                }
                 return -1;
             }
             f->sp = 0;

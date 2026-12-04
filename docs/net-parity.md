@@ -4572,3 +4572,20 @@ a = 7 and a = 8 then hashed equal and `valhash.cs` answered `p_ne_r=False` where
 answers True. This runtime's `base_slots + ninst` is not the slot count of a program struct, so
 the box's slot count cannot be derived that way; the next step is to find what actually answers
 that call rather than to guess its arity.
+
+## `catch (T e)` -- a catch clause over a generic parameter
+
+`test-anon-124` (`static Func<T> Catch_2<T>(T t) where T : Exception`, with `catch (T e)`) refused:
+
+```
+REFUSED: catch clause names a token this interpreter cannot match (token=0x1B000004 tbl=0x1B)
+```
+
+The clause names a TYPESPEC whose blob is two bytes, `13 00` -- `!0`. There is no TypeDef to walk
+and no name to compare; the binding in flight is the only thing that says which type the handler
+catches. The vaue is resolved through the frames (top-down, first frame that has that index) and
+then matched exactly like the two forms the interpreter already handled: a TypeDef in the same image
+by `is_a`, a TypeRef by full name, and `object` catching everything. If the parameter has no binding
+the refusal stays, because a catch-all would catch what the reference lets through.
+
+Measured: `test-anon-124` same (it was a 30-second timeout two sweeps ago).
