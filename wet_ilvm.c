@@ -17799,13 +17799,89 @@ static int i_env_getversion(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv
  */
 typedef DWORD (WINAPI *gti_fn)(LPVOID);
 static gti_fn g_gti;
+static int fill_named_int(wet_ilvm *vm, wet_rt *rt, wobj *o, const char *name, int64_t val) {
+    if (!o || !o->type_row) return 0;
+    wet_netmeta_type t;
+    wet_netmeta_field fs[64];
+    int nf = wet_netmeta_type_row(vm->buf, vm->len, o->type_row, &t)
+                 ? wet_netmeta_fields(vm->buf, vm->len, &t, fs, 64)
+                 : 0;
+    for (int i = 0; i < nf; i++) {
+        if (!fs[i].name || strcmp(fs[i].name, name)) continue;
+        int slot = field_slot(vm, rt, fs[i].row);
+        if (slot < 0 || slot >= o->n) return 0;
+        memset(&o->v[slot], 0, sizeof o->v[slot]);
+        o->v[slot].kind = ILV_I4;
+        o->v[slot].i = val;
+        return 1;
+    }
+    return 0;
+}
+
+static int fill_named_str(wet_ilvm *vm, wet_rt *rt, wobj *o, const char *name, const wchar_t *w) {
+    if (!o || !o->type_row) return 0;
+    wet_netmeta_type t;
+    wet_netmeta_field fs[64];
+    int nf = wet_netmeta_type_row(vm->buf, vm->len, o->type_row, &t)
+                 ? wet_netmeta_fields(vm->buf, vm->len, &t, fs, 64)
+                 : 0;
+    int64_t u[64];
+    int L = 0;
+    while (w && w[L] && L < 64) { u[L] = (int64_t)(w[L] & 0xFFFF); L++; }
+    for (int i = 0; i < nf; i++) {
+        if (!fs[i].name || strcmp(fs[i].name, name)) continue;
+        int slot = field_slot(vm, rt, fs[i].row);
+        if (slot < 0 || slot >= o->n) return 0;
+        o->v[slot] = mk_str(vm, rt, u, L);
+        return 1;
+    }
+    return 0;
+}
+
+/* The nested SYSTEMTIME inside TIME_ZONE_INFORMATION: eight uint16 fields, filled by name on the
+ * value object the framework put there. Leaving it untouched left the caller dereferencing a null
+ * reference ("ldfld of field row 12211 (slot 1) on a null reference"). */
+static void fill_systemtime(wet_ilvm *vm, wet_rt *rt, wobj *parent, const char *name,
+                            const uint8_t *src) {
+    if (!parent || !parent->type_row) return;
+    wet_netmeta_type t;
+    wet_netmeta_field fs[64];
+    int nf = wet_netmeta_type_row(vm->buf, vm->len, parent->type_row, &t)
+                 ? wet_netmeta_fields(vm->buf, vm->len, &t, fs, 64)
+                 : 0;
+    for (int i = 0; i < nf; i++) {
+        if (!fs[i].name || strcmp(fs[i].name, name)) continue;
+        int slot = field_slot(vm, rt, fs[i].row);
+        if (slot < 0 || slot >= parent->n) return;
+        wobj *st = obj_of(&parent->v[slot]);
+        if (!st) return;                 /* nothing was allocated there to fill */
+        const uint16_t *w = (const uint16_t *)src;
+        fill_named_int(vm, rt, st, "wYear", w[0]);
+        fill_named_int(vm, rt, st, "wMonth", w[1]);
+        fill_named_int(vm, rt, st, "wDayOfWeek", w[2]);
+        fill_named_int(vm, rt, st, "wDay", w[3]);
+        fill_named_int(vm, rt, st, "wHour", w[4]);
+        fill_named_int(vm, rt, st, "wMinute", w[5]);
+        fill_named_int(vm, rt, st, "wSecond", w[6]);
+        fill_named_int(vm, rt, st, "wMilliseconds", w[7]);
+        return;
+    }
+}
+
 static int i_get_timezone_information(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
-    (void)rt; (void)n;
+    (void)n;
     memset(out, 0, sizeof *out);
     out->kind = ILV_I4;
     wobj *o = obj_of(&a[0]);
-    if (!o || !o->xb || o->xn < 172) {
-        fail(vm, "GetTimeZoneInformation: the TIME_ZONE_INFORMATION argument is not a byte image");
+    if (!o && a[0].kind == ILV_ADDR) {
+        wet_ilv *cell = cell_of(&a[0]);          /* a managed pointer to the struct */
+        if (cell) o = obj_of(cell);
+    }
+    if (!o) {
+        char why[140];
+        snprintf(why, sizeof why, "GetTimeZoneInformation: the TIME_ZONE_INFORMATION argument is not "
+                                  "an object (kind=%d)", (int)a[0].kind);
+        fail(vm, why);
         return 0;
     }
     if (!g_gti) {
@@ -17820,8 +17896,29 @@ static int i_get_timezone_information(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int 
         fail(vm, "GetTimeZoneInformation: no module exports it");
         return 0;
     }
-    DWORD r = g_gti(o->xb);
+    /* A byte-laid-out argument is passed through untouched; the CELL-based struct the framework
+     * actually hands us is filled by MEASURED FIELD NAME from a local native buffer. The offsets
+     * are the measured TIME_ZONE_INFORMATION layout (172 bytes): Bias@0, StandardName@4 (32 wide
+     * chars), StandardDate@68, StandardBias@84, DaylightName@88, DaylightDate@152, DaylightBias@168. */
+    uint8_t buf[172];
+    memset(buf, 0, sizeof buf);
+    DWORD r = g_gti(buf);
     out->i = (int32_t)r;
+    if (o->xb && o->xn >= 172) {
+        memcpy(o->xb, buf, 172);
+        return 1;
+    }
+    const int32_t *i32 = (const int32_t *)buf;
+    if (!fill_named_int(vm, rt, o, "Bias", i32[0])) {
+        fail(vm, "GetTimeZoneInformation: TIME_ZONE_INFORMATION has no Bias field");
+        return 0;
+    }
+    fill_named_str(vm, rt, o, "StandardName", (const wchar_t *)(buf + 4));
+    fill_named_str(vm, rt, o, "DaylightName", (const wchar_t *)(buf + 88));
+    fill_systemtime(vm, rt, o, "StandardDate", buf + 68);
+    fill_systemtime(vm, rt, o, "DaylightDate", buf + 152);
+    fill_named_int(vm, rt, o, "StandardBias", i32[84 / 4]);
+    fill_named_int(vm, rt, o, "DaylightBias", i32[168 / 4]);
     return 1;
 }
 
