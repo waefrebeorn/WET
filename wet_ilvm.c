@@ -8201,6 +8201,10 @@ static int i_dec_compare(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *o
     if (n < 2 || !wetdec_read(v0, &x, NULL) || !wetdec_read(v1, &y, NULL)) {
         if (wet_tr()) {
             wobj *o0 = obj_of(&a[0]), *o1 = obj_of(&a[1]);
+            wobj *d0 = obj_of(&v0), *d1 = obj_of(&v1);
+            fprintf(stderr, "[deccmp-deref] v0.kind=%d v0.i=%lld d0=%d d0n=%d | v1.kind=%d d1=%d d1n=%d\n",
+                    (int)v0.kind, (long long)v0.i, d0 ? (int)d0->kind : -1, d0 ? (int)d0->n : -1,
+                    (int)v1.kind, d1 ? (int)d1->kind : -1, d1 ? (int)d1->n : -1);
             fprintf(stderr, "[deccmp] n=%d k0=%d i0=%lld obj0=%d n0=%d | k1=%d i1=%lld obj1=%d n1=%d\n",
                     n, (int)a[0].kind, (long long)a[0].i, o0 ? (int)o0->kind : -1, o0 ? (int)o0->n : -1,
                     (int)a[1].kind, (long long)a[1].i, o1 ? (int)o1->kind : -1, o1 ? (int)o1->n : -1);
