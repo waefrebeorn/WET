@@ -19457,8 +19457,21 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                             vm->depth);
     if (trace_on() && getenv("WET_ARGS_TRACE")) {
         fprintf(stderr, "[args] row=%u nargs=%d:", row, nargs);
-        for (int i = 0; i < nargs && i < 8; i++)
-            fprintf(stderr, " %d/%lld", (int)args[i].kind, (long long)args[i].i);
+        for (int i = 0; i < nargs && i < 8; i++) {
+            wobj *so = obj_of(&args[i]);
+            if (so && so->kind == WOBJ_STR) {
+                char sb[66];
+                int q = 0;
+                for (; q < so->n && q < 64; q++) {
+                    uint32_t ch = (uint32_t)so->v[q].i & 0xFFFFu;
+                    sb[q] = (ch >= 32 && ch < 127) ? (char)ch : '?';
+                }
+                sb[q] = 0;
+                fprintf(stderr, " str'%s'", sb);
+            } else {
+                fprintf(stderr, " %d/%lld", (int)args[i].kind, (long long)args[i].i);
+            }
+        }
         fprintf(stderr, "\n");
     }
 
