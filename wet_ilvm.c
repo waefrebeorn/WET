@@ -5042,7 +5042,29 @@ static int i_prop_type(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out
 /* A property handle must carry the field slots RuntimePropertyInfo has, because once dispatch maps
  * ek 0xFE to that type, its own members (m_reflectedType, m_name, ...) are addressed as slots --
  * a one-slot handle refused with "field slot 8 on an object of kind 0xFE with 1 slot(s)". */
-static wobj *mk_prop_handle(wet_ilvm *vm, wet_rt *rt, uint32_t prow, int pimg) {
+/* A field of RuntimePropertyInfo, by NAME, in the image that declares it. Returns -1 when the type
+ * does not declare that field (an older/newer mscorlib, or a chain this model does not walk). */
+static int prop_field_slot(wet_ilvm *vm, int timg, uint32_t trow, const char *fname) {
+    int save = (int)vm->cur, sw = (timg != save);
+    if (sw && !img_switch(vm, timg)) return -1;
+    wet_rt *trt = rt_for(vm, timg);
+    const wet_netmeta_type *ts = wet_netmeta_types_get(vm->buf, vm->len);
+    int nt = ts ? wet_netmeta_types_cached(vm->buf, vm->len, NULL) : 0;
+    uint32_t frow = 0;
+    for (int i = 0; i < nt && !frow; i++) {
+        if (ts[i].row != trow) continue;
+        static wet_netmeta_field fs[320];
+        int nf = wet_netmeta_fields(vm->buf, vm->len, &ts[i], fs, 320);
+        for (int j = 0; j < nf; j++)
+            if (!strcmp(fs[j].name, fname)) { frow = fs[j].row; break; }
+    }
+    int slot = (frow && trt) ? field_slot(vm, trt, frow) : -1;
+    if (sw) img_switch(vm, save);
+    return slot;
+}
+
+static wobj *mk_prop_handle(wet_ilvm *vm, wet_rt *rt, uint32_t prow, int pimg,
+                            uint32_t owner_trow, const wet_netmeta_prop *pp) {
     /* RuntimePropertyInfo is declared in mscorlib, NOT in the image that owns the Property row: the
      * FIRST attempt looked it up in the type's own image (the program's) and read a program type's
      * field count as 0 -- one slot, and `ldfld slot 8` refused. Search every loaded image. */
@@ -5066,7 +5088,50 @@ static wobj *mk_prop_handle(wet_ilvm *vm, wet_rt *rt, uint32_t prow, int pimg) {
         if (slots < 1) slots = 1;
     }
     wobj *b = obj_new(vm, rt, WOBJ_BOX, prow, slots, 0xFE);
-    if (b) b->img = (uint8_t)pimg;
+    if (!b) return NULL;
+    b->img = (uint8_t)pimg;
+    /* mscorlib's OWN PropertyInfo members read these fields (GetRuntimeModule, DeclaringType,
+     * Equals, ToString). The intrinsics above answer from metadata, but a handle whose fields are
+     * all null sends any other member into a NullReferenceException -- a wrong answer, not a
+     * refusal. Fill what the Property row knows. */
+    if (timg >= 0 && trow) {
+        wet_ilv v;
+        int sl = prop_field_slot(vm, timg, trow, "m_token");
+        if (sl >= 0 && sl < b->n) {
+            memset(&v, 0, sizeof v);
+            v.kind = ILV_I4;
+            v.i = 0x17000000u | (int64_t)prow;
+            b->v[sl] = v;
+        }
+        sl = prop_field_slot(vm, timg, trow, "m_name");
+        if (sl >= 0 && sl < b->n && pp) {
+            if (mk_str_u8(vm, rt, pp->name, &v)) b->v[sl] = v;
+        }
+        sl = prop_field_slot(vm, timg, trow, "m_flags");
+        if (sl >= 0 && sl < b->n && pp) {
+            memset(&v, 0, sizeof v);
+            v.kind = ILV_I4;
+            v.i = pp->flags;
+            b->v[sl] = v;
+        }
+        sl = prop_field_slot(vm, timg, trow, "m_declaringType");
+        if (sl >= 0 && sl < b->n && owner_trow) {
+            wobj *tt = mk_type_token(vm, rt, owner_trow, pimg);
+            if (tt) b->v[sl] = ref_of(tt);
+        }
+        if (pp) {
+            sl = prop_field_slot(vm, timg, trow, "m_getterMethod");
+            if (sl >= 0 && sl < b->n && pp->getter) {
+                wobj *mh = mk_row_token(vm, rt, pp->getter, pimg, 0xFD);
+                if (mh) b->v[sl] = ref_of(mh);
+            }
+            sl = prop_field_slot(vm, timg, trow, "m_setterMethod");
+            if (sl >= 0 && sl < b->n && pp->setter) {
+                wobj *mh = mk_row_token(vm, rt, pp->setter, pimg, 0xFD);
+                if (mh) b->v[sl] = ref_of(mh);
+            }
+        }
+    }
     return b;
 }
 
@@ -5111,7 +5176,7 @@ static int i_type_getproperties(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet
         }
         for (int i2 = 0; i2 < np; i2++)
             if (!strcmp(ps[i2].name, want)) {
-                wobj *b = mk_prop_handle(vm, rt, ps[i2].row, timg);
+                wobj *b = mk_prop_handle(vm, rt, ps[i2].row, timg, tt->type_row, &ps[i2]);
                 if (!b) { if (sw) img_switch(vm, save_cur); fail(vm, "out of memory"); return 0; }
                 if (sw) img_switch(vm, save_cur);
                 *out = ref_of(b);
@@ -5127,7 +5192,7 @@ static int i_type_getproperties(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet
     int at = 0;
     for (int i2 = 0; i2 < np; i2++) {
         if (want && strcmp(ps[i2].name, want)) continue;
-        wobj *b = mk_prop_handle(vm, rt, ps[i2].row, timg);   /* 0xFE: a PropertyInfo handle */
+        wobj *b = mk_prop_handle(vm, rt, ps[i2].row, timg, tt->type_row, &ps[i2]);
         if (!b) { if (sw) img_switch(vm, save_cur); fail(vm, "out of memory"); return 0; }
         arr->v[at++] = ref_of(b);
     }

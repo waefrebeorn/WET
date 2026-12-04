@@ -5407,3 +5407,21 @@ addresses fields this model leaves null; `gtest-etree-27` reaches `ArgumentExcep
 expression-tree binder). That is progress of the measured kind -- the wall moved -- and the next
 step is to populate those fields (m_reflectedType, m_name, the metadata token) at handle creation
 instead of letting mscorlib's IL read zeros.
+
+### A handle whose fields are null is a wrong answer, not a refusal
+
+`RuntimePropertyInfo`'s own members do not go through the intrinsics: `GetRuntimeModule`,
+`DeclaringType`, `Equals` and `ToString` read the object's FIELDS. A handle built with slots but no
+values therefore produced a `NullReferenceException` in mscorlib's IL (test-397) -- a wrong answer
+rather than the refusal the rules prefer. The fields are now filled at creation, by NAME, from the
+Property row that already answered the intrinsics: `m_token` (0x17000000 | row), `m_name`,
+`m_flags`, `m_declaringType` (a type token for the OWNER TypeDef), `m_getterMethod`,
+`m_setterMethod` (method handles). The reference layout that decided the names:
+`private int m_token; private string m_name; private PropertyAttributes m_flags;
+private RuntimeTypeCache m_reflectedTypeCache; private RuntimeMethodInfo m_getterMethod/setterMethod;
+private MethodInfo[] m_otherMethod; private RuntimeType m_declaringType; ...`
+
+`m_reflectedTypeCache`/`m_parameters`/`m_signature` stay null: the first is mscorlib's own memo, and
+the other two are answered by the intrinsics. `test-397` now stops at
+`method row 4571 (GetModule) has no body: it is abstract or native (InternalCall)` -- a named gap
+(module objects), not a null dereference.
