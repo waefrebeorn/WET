@@ -13542,7 +13542,13 @@ static int make_instance_of_row(wet_ilvm *vm, wet_rt *rt, uint32_t row, int img,
         if (!img_switch(vm, img)) { fail(vm, "cannot switch image"); return 0; }
         rtx = rt_get(vm);
     }
-    wobj *o = obj_new(vm, rtx, WOBJ_OBJ, row, base_slots(vm, rtx, img, row), 0);
+    /* base_slots is the count of the TYPE'S BASE CHAIN only -- every other caller adds the type's
+     * own instance fields (`ninst[row]`) itself. Omitting that term allocated `new T()` with ZERO
+     * slots for a class whose base is fieldless, so the very next `t.X` refused: measured on
+     * gtest-316, where Foo has one field and its base is System.Object. */
+    int32_t nsl = base_slots(vm, rtx, img, row);
+    if (rtx && row && row <= (uint32_t)rtx->ntypes) nsl += rtx->ninst[row];
+    wobj *o = obj_new(vm, rtx, WOBJ_OBJ, row, nsl, 0);
     if (img != save) { vm->img[img].rt = vm->rt; img_switch(vm, save); }
     if (!o) { fail(vm, "out of memory"); return 0; }
     o->img = (uint8_t)img;

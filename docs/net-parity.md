@@ -6189,3 +6189,18 @@ the intrinsic-target path).
 
 test-27 prints `11 / 50 / 7` exactly as the CLR does.
 
+### `make_instance_of_row` allocated an object with none of its own fields
+
+`base_slots` counts a type's BASE CHAIN only -- every other caller in the runtime adds the type's own
+instance fields itself (`base_slots(...) + rt->ninst[row]`, four other call sites do exactly that).
+The allocate-and-run-default-ctor helper added for `new T()` called it alone, so a class whose base is
+fieldless came out with **zero slots** and the next `t.X` refused:
+
+    REFUSED: ldfld of field slot 0 on an object of kind 0x00 with 0 slot(s)
+
+Measured on gtest-316 (`class Foo { public int X; }` extends System.Object, so the base contributes 0
+and nothing added the 1). One term, and the program prints `0` like the CLR.
+
+    corpus  421 same / 6 differ / 118 refused  ->  422 same / 6 differ / 117 refused
+    suite   92/92
+
