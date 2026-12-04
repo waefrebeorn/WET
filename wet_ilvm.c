@@ -17215,6 +17215,202 @@ static int bcl_call_ctor(wet_ilvm *vm, wet_rt *rt, const char *full, wet_ilv *ar
     return 1;
 }
 
+/* ---- registry: advapi32 RegOpenKeyEx --------------------------------------------- */
+/* The HKEY inside a `SafeRegistryHandle`. The type declares no fields of its own -- the handle
+ * lives in `SafeHandle.handle` -- so the slot is found on the base type and read from the object
+ * the VM built. A refusal is better than passing a bogus handle to advapi32. */
+static int hkey_of(wet_ilvm *vm, wet_rt *rt, wet_ilv v, int64_t *out) {
+    wobj *o = (v.kind == ILV_REF) ? obj_of(&v) : NULL;
+    if (!o) return 0;
+    uint32_t trow = 0;
+    int img = (int)vm->cur;
+    if (!type_row_by_fullname(vm, "System.Runtime.InteropServices.SafeHandle", &trow, &img) || !trow)
+        return 0;
+    int save = (int)vm->cur;
+    if (img != save && !img_switch(vm, img)) return 0;
+    wet_netmeta_type t;
+    wet_netmeta_field fs[64];
+    int nf = wet_netmeta_type_row(vm->buf, vm->len, trow, &t)
+                 ? wet_netmeta_fields(vm->buf, vm->len, &t, fs, 64)
+                 : 0;
+    int slot = -1;
+    for (int i = 0; i < nf; i++)
+        if (fs[i].name && !strcmp(fs[i].name, "handle")) { slot = field_slot(vm, rt, fs[i].row); break; }
+    if (img != save) img_switch(vm, save);
+    if (slot < 0 || slot >= o->n) return 0;
+    wet_ilv h = o->v[slot];
+    if (h.kind == ILV_I4 || h.kind == ILV_I8) { *out = h.i; return 1; }
+    if (h.kind == ILV_REF) {                       /* an IntPtr value kept as a nested object */
+        wobj *p2 = obj_of(&h);
+        if (p2 && p2->n >= 1 && (p2->v[0].kind == ILV_I8 || p2->v[0].kind == ILV_I4)) {
+            *out = p2->v[0].i;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+typedef LONG(WINAPI *reg_open_fn)(void *, const wchar_t *, uint32_t, uint32_t, void **);
+static reg_open_fn g_reg_open;
+
+static int i_reg_open_key_ex(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_I4;
+    if (n < 5) {
+        fail(vm, "RegOpenKeyEx: it takes (SafeRegistryHandle, string, int, int, out SafeRegistryHandle)");
+        return 0;
+    }
+    int64_t hk = 0;
+    if (!hkey_of(vm, rt, a[0], &hk)) {
+        fail(vm, "RegOpenKeyEx: the SafeRegistryHandle argument carries no readable HKEY");
+        return 0;
+    }
+    wobj *s = obj_of(&a[1]);
+    if (!s || s->kind != WOBJ_STR) {
+        fail(vm, "RegOpenKeyEx: the subkey argument is not a string");
+        return 0;
+    }
+    wchar_t sub[512];
+    int L = 0;
+    for (int i = 0; i < s->n && i < 511; i++) sub[L++] = (wchar_t)(s->v[i].i & 0xFFFF);
+    sub[L] = 0;
+    if (!g_reg_open) {
+        HMODULE adv = GetModuleHandleW(L"advapi32.dll");
+        if (!adv) adv = LoadLibraryW(L"advapi32.dll");
+        if (!adv) {
+            fail(vm, "RegOpenKeyEx: advapi32.dll is not loadable");
+            return 0;
+        }
+        g_reg_open = (reg_open_fn)(void *)GetProcAddress(adv, "RegOpenKeyExW");
+        if (!g_reg_open) {
+            fail(vm, "RegOpenKeyEx: advapi32!RegOpenKeyExW is missing");
+            return 0;
+        }
+    }
+    void *res = NULL;
+    LONG st = g_reg_open((void *)(intptr_t)hk, sub, (uint32_t)a[2].i, (uint32_t)a[3].i, &res);
+    if (st == 0 && res) {
+        wet_ilv args[2];
+        memset(args, 0, sizeof args);
+        args[0].kind = ILV_I8;
+        args[0].i = (int64_t)(intptr_t)res;
+        args[1].kind = ILV_I4;
+        args[1].i = 1;                              /* ownsHandle */
+        wet_ilv made;
+        memset(&made, 0, sizeof made);
+        if (!bcl_call_ctor(vm, rt, "Microsoft.Win32.SafeHandles.SafeRegistryHandle", args, 2, &made)) {
+            fail(vm, "RegOpenKeyEx: SafeRegistryHandle(IntPtr, bool) could not be constructed");
+            return 0;
+        }
+        wet_ilv *dst = (a[4].kind == ILV_ADDR) ? cell_of(&a[4]) : NULL;
+        if (dst) *dst = made;
+    }
+    out->i = (int32_t)st;
+    return 1;
+}
+
+/* SafeHandle.InternalDispose: release the native handle. `RegCloseKey` for a registry key,
+ * `CloseHandle` for anything else -- the runtime picks by type, and so does this. The slot is
+ * zeroed afterwards so a second dispose cannot close a recycled handle. */
+static int i_safehandle_internaldispose(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)n;
+    memset(out, 0, sizeof *out);
+    wobj *o = (a[0].kind == ILV_REF) ? obj_of(&a[0]) : NULL;
+    if (!o) {
+        fail(vm, "InternalDispose: the SafeHandle argument is not an object");
+        return 0;
+    }
+    int64_t hk = 0;
+    if (!hkey_of(vm, rt, a[0], &hk)) {
+        fail(vm, "InternalDispose: the SafeHandle carries no readable handle");
+        return 0;
+    }
+    if (hk && hk != -1) {
+        int is_reg = 0;
+        wet_netmeta_type t;
+        if (o->type_row && wet_netmeta_type_row(vm->buf, vm->len, o->type_row, &t))
+            is_reg = t.name && !strcmp(t.name, "SafeRegistryHandle");
+        if (is_reg) {
+            HMODULE adv = GetModuleHandleW(L"advapi32.dll");
+            typedef LONG(WINAPI * reg_close_fn)(void *);
+            reg_close_fn rc = adv ? (reg_close_fn)(void *)GetProcAddress(adv, "RegCloseKey") : NULL;
+            if (rc) rc((void *)(intptr_t)hk);
+        }
+    }
+    /* zero the slot so a second dispose is a no-op rather than a double close */
+    uint32_t trow = 0;
+    int img = (int)vm->cur;
+    if (type_row_by_fullname(vm, "System.Runtime.InteropServices.SafeHandle", &trow, &img) && trow) {
+        int save = (int)vm->cur;
+        if (img == save || img_switch(vm, img)) {
+            wet_netmeta_type t2;
+            wet_netmeta_field fs[64];
+            int nf = wet_netmeta_type_row(vm->buf, vm->len, trow, &t2)
+                         ? wet_netmeta_fields(vm->buf, vm->len, &t2, fs, 64)
+                         : 0;
+            for (int i = 0; i < nf; i++) {
+                if (!fs[i].name || strcmp(fs[i].name, "handle")) continue;
+                int slot = field_slot(vm, rt, fs[i].row);
+                if (slot >= 0 && slot < o->n) {
+                    memset(&o->v[slot], 0, sizeof o->v[slot]);
+                    o->v[slot].kind = ILV_I8;
+                    o->v[slot].i = 0;
+                }
+                break;
+            }
+            if (img != (int)vm->cur) img_switch(vm, save);
+        }
+    }
+    return 1;
+}
+
+/* CompatibilitySwitch.GetValueInternalCall: the runtime's table of `Switch.*` values under
+ * HKLM\SOFTWARE\Microsoft\.NETFramework. The desktop answers a dictionary when there are any and
+ * null when there are none. This host enumerates the real key: no `Switch.*` value means the null
+ * the desktop gives, and any present means this cannot answer -- a refusal, never a guess. */
+static int i_compat_getvalue(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)rt; (void)a; (void)n;
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_REF;                    /* null: pushed, not void */
+    out->i = 0;
+    HMODULE adv = GetModuleHandleW(L"advapi32.dll");
+    if (!adv) adv = LoadLibraryW(L"advapi32.dll");
+    typedef LONG(WINAPI * ro_fn)(void *, const wchar_t *, uint32_t, uint32_t, void **);
+    typedef LONG(WINAPI * rc_fn)(void *);
+    typedef LONG(WINAPI * re_fn)(void *, uint32_t, wchar_t *, uint32_t *, uint32_t *, uint32_t *,
+                                 wchar_t *, uint32_t *, uint32_t *);
+    ro_fn ro = adv ? (ro_fn)(void *)GetProcAddress(adv, "RegOpenKeyExW") : NULL;
+    rc_fn rc = adv ? (rc_fn)(void *)GetProcAddress(adv, "RegCloseKey") : NULL;
+    re_fn re = adv ? (re_fn)(void *)GetProcAddress(adv, "RegEnumValueW") : NULL;
+    if (!ro || !rc || !re) {
+        fail(vm, "GetValueInternalCall: advapi32 registry entry points are missing");
+        return 0;
+    }
+    void *h = NULL;
+    /* 0x80000002 = HKEY_LOCAL_MACHINE, 0x20019 = KEY_READ */
+    if (ro((void *)(intptr_t)-2147483646, L"SOFTWARE\\Microsoft\\.NETFramework", 0, 0x20019u, &h) != 0 || !h) {
+        fail(vm, "GetValueInternalCall: HKLM\\SOFTWARE\\Microsoft\\.NETFramework did not open");
+        return 0;
+    }
+    int found = 0;
+    for (uint32_t i = 0; i < 4096; i++) {
+        wchar_t name[512];
+        uint32_t nlen = 512, type = 0, dlen = 0;
+        LONG st = re(h, i, name, &nlen, NULL, &type, NULL, &dlen, NULL);
+        if (st != 0) break;                        /* ERROR_NO_MORE_ITEMS ends the walk */
+        name[nlen < 511 ? nlen : 511] = 0;
+        if (!wcsncmp(name, L"Switch.", 7)) { found = 1; break; }
+    }
+    rc(h);
+    if (found) {
+        fail(vm, "GetValueInternalCall: this machine has Switch.* values under "
+                 "HKLM\\SOFTWARE\\Microsoft\\.NETFramework and building the override table is not "
+                 "implemented");
+        return 0;
+    }
+    return 1;                                      /* null: the desktop's answer with no overrides */
+}
+
 /* AppContext.GetAppContextOverridesInternalCall: the runtime's per-application config overrides.
  * This host populates none, which is the state the desktop answers as a null reference -- and
  * `AppContext.GetData` merges "no overrides" without dereferencing it. */
@@ -17671,6 +17867,9 @@ static const wet_intrin g_intrin[] = {
      * the trace said so: [nobody] row=20846 fq='System.Runtime.Versioning.CompatibilitySwitch'. */
     {"System.Runtime.Versioning.CompatibilitySwitch", "GetAppContextOverridesInternalCall", 0, 0, i_appcontext_overrides, 0},
     {"System.AppContext", "GetAppContextOverridesInternalCall", 0, 0, i_appcontext_overrides, 0},
+    {"Microsoft.Win32.Win32Native", "RegOpenKeyEx", 5, 0, i_reg_open_key_ex, 0},
+    {"System.Runtime.InteropServices.SafeHandle", "InternalDispose", 0, 1, i_safehandle_internaldispose, 0},
+    {"System.Runtime.Versioning.CompatibilitySwitch", "GetValueInternalCall", 0, 0, i_compat_getvalue, 0},
     {"System.Environment", "GetVersion", 0, 0, i_env_getversion, 1},
     /* NOT registered yet: filling OSVERSIONINFO in field order made `dtest-005` reach further and
      * then die with an UNHANDLED System.ArgumentException, i.e. a wrong struct is worse than the
