@@ -24020,6 +24020,9 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                     }
                 }
                 if (uns) { fail(vm, "unsupported branch form"); ok = 0; break; }
+                if (getenv("WET_CMP") && vm->mrow == 14076)
+                    fprintf(stderr, "[cmp] k=0x%02X v1=%lld v2=%lld take=%d ka=%d kb=%d sp=%d\n",
+                            k, (long long)as_i(&a), (long long)as_i(&b), take, a.kind, b.kind, f.sp);
                 pc = take ? in.target : next;
                 continue;
             }
