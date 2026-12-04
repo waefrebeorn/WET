@@ -5512,3 +5512,18 @@ NullReferenceException says why the next step is not in this area:
 an **int 0**, not a null reference. `get_Item` returns `bucket.val`, whose declared type is `Object`,
 so the value is wrong at the `ldfld` that reads it -- the field's declared kind is being lost, and
 that is the next thing to measure (print `fkind` for row 13683 rather than assume it).
+
+#### Follow-up measurement: what the string-shaped box actually holds
+
+With the two-line `ldnull` change applied and the string branch in place, `gtest-261` still refuses,
+and now says why:
+
+    ToString on an object whose type row is not in any loaded image's metadata
+    (kind=4 row=0 img=0 ek=0E n=1 elem_kind=4 elem_objkind=-1)
+
+`kind=4` is `WOBJ_BOX`, `ek=0x0E` says its element is a string, `elem_kind=4` says that element is a
+reference, and `elem_objkind=-1` says the reference is **null**. So the object is a box over a null
+string, and the CLI's answer is a `NullReferenceException`, not "0" and not a refusal. Intrinsics in
+this file cannot raise a managed exception (they only call `fail`), which is the real blocker for
+re-applying the `ldnull` change: the fix needs the intrinsic call sites to be able to raise
+`NullReferenceException` into the running frame, exactly as `ldelem` does for a null array.
