@@ -5637,3 +5637,32 @@ Type 3 is `B\`1`, whose base is `A<T2>` written as a TypeSpec -- the exact shape
 `objgen_of` answer wrong. With the tag in hand the walk is mechanical: read the TypeSpec's
 GENERICINST, substitute each `VAR i` from the current argument list, step to the open row, and when
 the walk reaches the field's declaring type the substituted list is the one `!n` means.
+
+### `brow=0` is not a resolution failure: it is the STRING convention
+
+The trace that named this looked like a bug and is not one:
+
+    [box] tok=0x1B000003 brow=0 kind=1
+    [box] tok=0x01000006 brow=0 kind=1
+    [box] tok=0x1B000004 brow=0 kind=4      <- kind 4 = ILV_REF
+
+`type_row_any` ends with
+
+    int prim = prim_of_name(full);
+    if (prim || !strcmp(full, "System.String") || !strcmp(full, "System.Object")) return 0;
+
+so a box of a STRING or of `System.Object` deliberately carries row 0 -- "row 0 is a string in this
+runtime", the rule the generic-enumerator comment states -- and `elem_of_kind(ILV_REF) = 0x0E` is the
+element type that goes with it. `0x01000006` is a TypeRef to `System.String`, resolved correctly and
+then thrown away on purpose.
+
+That means `gtest-261`'s refusal is the last link in a different chain: the box holds a NULL element
+(`elem_objkind=-1`), where the CLI holds a string. Nothing about the box or the resolver is wrong --
+the VALUE that was boxed is null, one more instance of the wrong-null family that `gtest-220` exposed
+from the other side. `ToString` on a box whose string element is null has no defensible answer: the
+CLI raises `NullReferenceException` (a box cannot hold a null), and printing "0" -- which is what
+`ldnull`-as-int produced, and why the baseline shows `(3.0)` -- is the wrong value the change removes.
+
+So `ldnull` + `Invoke` stay held back until the source of that null is found: it is the same hunt as
+`gtest-220`, now with two named witnesses (`box` over a null string, `GetType` on a boxed null) and
+one shared question -- which value should not be null.
