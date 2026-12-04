@@ -17173,6 +17173,48 @@ static int i_getversionex(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *
     return 1;
 }
 
+/* Call a managed constructor from an intrinsic and answer the new object. Some framework objects
+ * cannot be fabricated field-by-field -- `SafeRegistryHandle` declares no fields at all and keeps
+ * its HKEY in the inherited `SafeHandle.handle`, which only its own ctor sets. `nargs` selects the
+ * overload, because a type routinely has several. Answers 0 when no ctor of that arity exists, so a
+ * caller never gets a half-built object. */
+static int bcl_call_ctor(wet_ilvm *vm, wet_rt *rt, const char *full, wet_ilv *args, int nargs,
+                         wet_ilv *out) {
+    (void)rt;
+    uint32_t row = 0;
+    int img = (int)vm->cur;
+    if (!type_row_by_fullname(vm, full, &row, &img) || !row) return 0;
+    int save = (int)vm->cur;
+    if (img != save && !img_switch(vm, img)) return 0;
+    wet_netmeta_type t;
+    wet_netmeta_method ms[512];
+    int nm = 0;
+    if (wet_netmeta_type_row(vm->buf, vm->len, row, &t))
+        nm = wet_netmeta_methods(vm->buf, vm->len, &t, ms, 512);
+    uint32_t ctor = 0;
+    for (int i = 0; i < nm; i++) {
+        if (!ms[i].name || strcmp(ms[i].name, ".ctor")) continue;
+        int pc = (ms[i].param_last >= ms[i].param_first)
+                     ? (int)(ms[i].param_last - ms[i].param_first + 1)
+                     : 0;
+        if (pc != nargs) continue;
+        if (!ms[i].rva) continue;                /* no IL to run */
+        ctor = ms[i].row;
+        break;
+    }
+    if (!ctor) {
+        if (img != save) img_switch(vm, save);
+        return 0;
+    }
+    wet_ilv rv;
+    memset(&rv, 0, sizeof rv);
+    int ok = wet_ilvm_call(vm, ctor, args, nargs, &rv);
+    if (img != save) img_switch(vm, save);
+    if (!ok) return 0;
+    if (out) *out = rv;
+    return 1;
+}
+
 /* AppContext.GetAppContextOverridesInternalCall: the runtime's per-application config overrides.
  * This host populates none, which is the state the desktop answers as a null reference -- and
  * `AppContext.GetData` merges "no overrides" without dereferencing it. */
