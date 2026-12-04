@@ -2748,6 +2748,22 @@ static int i_obj_gettype(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *o
             o->img = (uint8_t)img2;
         }
     }
+    /* A TYPE HANDLE is an instance of System.RuntimeType on the desktop CLR (measured:
+     * typeof(string).GetType().FullName is System.RuntimeType), not of the type it names. Answering
+     * the named type here made `resourceSource is RuntimeType` false inside ResourceManager's own
+     * constructor, which threw ArgumentException -- and the binder's resource strings went with it. */
+    if (o->kind == WOBJ_BOX && o->ek == 0xFF) {
+        uint32_t rtrow = 0;
+        int rtimg = (int)vm->cur;
+        if (!type_row_by_fullname(vm, "System.RuntimeType", &rtrow, &rtimg)) {
+            fail(vm, "GetType on a type handle: System.RuntimeType is not in any loaded image");
+            return 0;
+        }
+        wobj *mk = mk_type_token(vm, rt, rtrow, rtimg);
+        if (!mk) { fail(vm, "out of memory"); return 0; }
+        *out = ref_of(mk);
+        return 1;
+    }
     if (!o->type_row && o->kind == WOBJ_STR) {
         uint32_t row3 = 0;
         int img3 = (int)vm->cur;
@@ -2757,7 +2773,11 @@ static int i_obj_gettype(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *o
         }
     }
     if (!o->type_row) {
-        fail(vm, "GetType on an object with no type row: this interpreter cannot name its type");
+        char w[256];
+        snprintf(w, sizeof w, "GetType on an object with no type row: this interpreter cannot name "
+                 "its type (kind=%d ek=0x%02X pri=%d img=%u exc_name='%s')",
+                 (int)o->kind, (unsigned)o->ek, (int)o->pri, (unsigned)o->img, vm->exc_name);
+        fail(vm, w);
         return 0;
     }
     /* An object of a GENERIC INSTANTIATION knows its arguments (they are recorded when it was
@@ -3081,6 +3101,65 @@ static int i_type_declaringtype(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet
     return 1;
 }
 
+/* Type.Assembly. There is no Assembly object in this runtime, and the binder asks for one the first
+ * time it touches a resource string type -- `typeof(SR).Assembly`. An assembly here IS an image, so
+ * the object carries the image index in the field every object already has for that purpose and its
+ * type row is mscorlib's System.Reflection.Assembly, which means a member asked of it walks the real
+ * Assembly chain and refuses by name if it is one this runtime cannot answer. That is an honest
+ * object with one known fact, not a stand-in that pretends to be more. */
+static wobj *asm_obj_for_image(wet_ilvm *vm, wet_rt *rt, int img) {
+    uint32_t row = 0;
+    int rimg = -1;
+    char why[64];
+    why[0] = 0;
+    /* RuntimeAssembly, not Assembly: on the desktop CLR the object an assembly reference points at
+     * IS a RuntimeAssembly (the internal subclass), and mscorlib's own ResourceManager constructor
+     * does `(RuntimeAssembly)Assembly.GetCallingAssembly()`. RuntimeAssembly derives from Assembly,
+     * so every member still resolves; the subclass is the accurate row, not a special case. */
+    if (!type_row_of_name(vm, "System.Reflection", "RuntimeAssembly", &row, &rimg, why, sizeof why)
+        || !row) {
+        if (wet_tr()) fprintf(stderr, "[asmobj] RuntimeAssembly unresolved: '%s'\n", why);
+        why[0] = 0;
+        if (!type_row_of_name(vm, "System.Reflection", "Assembly", &row, &rimg, why, sizeof why)
+            || !row) return NULL;
+    }
+    wobj *o = obj_new(vm, rt, WOBJ_OBJ, row, 0, 0);
+    if (!o) return NULL;
+    o->img = (uint8_t)img;
+    return o;
+}
+
+/* Assembly.GetManifestResourceStream: this runtime maps an image's metadata and IL, not its
+ * resource directory, so it refuses here and names the resource -- which is also the fastest way to
+ * see WHAT the caller wanted instead of watching a resource loader recurse. */
+static int i_asm_getresstream(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)rt; (void)n; (void)out;
+    char nmb[256];
+    nmb[0] = 0;
+    wobj *sarg = (n >= 2) ? obj_of(&a[1]) : NULL;
+    if (sarg && sarg->kind == WOBJ_STR) {
+        int k = 0;
+        for (int i = 0; i < sarg->n && k < (int)sizeof nmb - 1; i++)
+            nmb[k++] = (char)(unsigned char)sarg->v[i].i;
+        nmb[k] = 0;
+    }
+    char why[384];
+    snprintf(why, sizeof why, "Assembly.GetManifestResourceStream('%s'): embedded resources are not "
+             "read by this runtime -- an image's resource directory is not mapped", nmb);
+    fail(vm, why);
+    return 0;
+}
+
+static int i_type_assembly(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)n;
+    wobj *tt = type_token(a[0], 0xFF);
+    if (!tt) { fail(vm, "Type.get_Assembly on a receiver that is not a type token"); return 0; }
+    wobj *o = asm_obj_for_image(vm, rt, (int)tt->img);
+    if (!o) { fail(vm, "Type.get_Assembly: System.Reflection.Assembly is not in any loaded image"); return 0; }
+    *out = ref_of(o);
+    return 1;
+}
+
 /* Array.Clone: a shallow copy -- the same element kind, width, rank and dimensions, and the same
  * cells, which for a reference element kind means the same references (that is what "shallow"
  * means and the reference says so). A new object, never the same one. */
@@ -3096,6 +3175,11 @@ static int i_arr_clone(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out
                             src->dims ? src->dims : NULL, src->n);
     if (!d) { fail(vm, "out of memory"); return 0; }
     if (src->type_row) d->type_row = src->type_row;
+    /* The ELEMENT IDENTITY is part of what is being cloned: a clone that forgets its element
+     * token cannot answer `clone as MethodInfo[]`, and the binder does exactly that cast on the
+     * array it just cloned. */
+    d->etok = src->etok;
+    d->eimg = src->eimg;
     d->img = src->img;
     for (int64_t i = 0; i < src->n; i++) d->v[i] = src->v[i];
     *out = ref_of(d);
@@ -3427,6 +3511,7 @@ static int gm_collect(wet_ilvm *vm, wet_rt *rt, wobj *arr, int img, uint32_t tro
 }
 
 static int i_method_attributes(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out);
+static int intrin_find(const char *type, const char *method, int nparams);
 
 /* MemberType. MEASURED against the desktop CLR: a top-level type answers TypeInfo (32) and a nested
  * type answers NestedType (128) -- NOT the union a reader might expect -- while the member records
@@ -3528,6 +3613,50 @@ static int i_method_createdelegate(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, 
      * ek 3 marks it, so Invoke binds the first argument as the receiver instead of prepending a
      * target. The C# binder asks for exactly this delegate on `get_IsDynamicallyInvokable`. */
     int open_inst = !(mm.flags & 0x0010u);
+    /* If the method this handle names is one the intrinsic table answers, the delegate IS an
+     * intrinsic delegate (ek 1): that is how `MemberInfo.get_IsDynamicallyInvokable` -- whose IL
+     * body returns false where the CLR's answer for every method is true -- reaches the measured
+     * answer instead of its own body. The open-instance form still passes the receiver as argument
+     * 0, which is exactly what an intrinsic with a receiver expects. */
+    int iid = 0;
+    {
+        char owner[WET_NET_NAME_MAX * 2];
+        owner[0] = 0;
+        int save2 = vm->cur, sw2 = ((int)m->img != save2);
+        if (sw2 && !img_switch(vm, (int)m->img)) { fail(vm, "CreateDelegate: cannot switch image"); return 0; }
+        /* Which type DECLARES this method row: MethodDef rows are handed out in blocks per type,
+         * so the row is found by walking the TypeDef list rather than guessed from the row number. */
+        uint32_t orow = 0;
+        for (uint32_t t = 1; t <= (uint32_t)rt->ntypes && !orow; t++) {
+            wet_netmeta_method msx[512];
+            wet_netmeta_method *ms = msx;
+            int nmx = methods_of(vm, &rt->types[t - 1], msx, &ms);
+            if (!ms) continue;
+            for (int k = 0; k < nmx; k++) if (ms[k].row == m->type_row) { orow = t; break; }
+            if (ms != msx) free(ms);
+        }
+        if (orow) wet_netmeta_token_name(vm->buf, vm->len, 0x02000000u | orow, owner, sizeof owner);
+        int npar = -1;
+        {
+            const uint8_t *sb0 = NULL;
+            size_t sl0 = 0;
+            wet_sig_method sg0;
+            if (wet_netmeta_blob(vm->buf, vm->len, mm.sig_idx, &sb0, &sl0) &&
+                wet_sig_parse_method(sb0, sl0, &sg0)) npar = (int)sg0.nparams;
+        }
+        if (sw2) img_switch(vm, save2);
+        if (owner[0] && npar >= 0) {
+            int k = intrin_find(owner, mm.name, npar);
+            if (k) iid = k;
+        }
+    }
+    if (iid) {
+        wobj *di = obj_new(vm, rt, WOBJ_DELEGATE, 0, (int32_t)(iid), 1);
+        if (!di) { fail(vm, "out of memory"); return 0; }
+        di->img = m->img;
+        *out = ref_of(di);
+        return 1;
+    }
     wobj *d = obj_new(vm, rt, WOBJ_DELEGATE, 0, (int32_t)m->type_row, open_inst ? 3 : 2);
     if (!d) { fail(vm, "out of memory"); return 0; }
     d->v[0] = a[0];                     /* the target slot: a static method has none */
@@ -12899,6 +13028,14 @@ static int i_same_recv(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out
     return 1;
 }
 
+static int i_true_(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)vm; (void)rt; (void)a; (void)n;
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_I4;
+    out->i = 1;
+    return 1;
+}
+
 static int i_false_(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     (void)vm; (void)rt; (void)a; (void)n;
     memset(out, 0, sizeof *out);
@@ -13555,6 +13692,14 @@ static const wet_intrin g_intrin[] = {
     {"System.Type", "get_MemberType", 0, 0, i_type_membertype, 0},
     {"System.Type", "get_Attributes", 0, 0, i_type_attributes, 0},
     {"System.Type", "GetMethods", 0, 1, i_type_getmethods, 0},
+    /* MEASURED on the desktop CLR 4.x: `IsDynamicallyInvokable` is True for every MethodInfo -- a
+     * method declared in this very program, int.ToString, string.Trim -- and the property does not
+     * exist on Type at all. The CLR's own getter body answers false, which is why an open instance
+     * delegate over it made the C# binder take the "not invokable" path and raise an error for
+     * `1 + 2`. */
+    {"System.Reflection.MemberInfo", "get_IsDynamicallyInvokable", 0, 1, i_true_, 1},
+    {"System.Reflection.MethodBase", "get_IsDynamicallyInvokable", 0, 1, i_true_, 1},
+    {"System.Reflection.MethodInfo", "get_IsDynamicallyInvokable", 0, 1, i_true_, 1},
     {"System.Reflection.MethodInfo", "CreateDelegate", 1, 1, i_method_createdelegate, 0},
     {"System.Reflection.MethodBase", "Invoke", 2, 1, i_method_invoke, 0},
     {"System.Reflection.MethodBase", "Invoke", 3, 1, i_method_invoke, 0},
@@ -13590,6 +13735,9 @@ static const wet_intrin g_intrin[] = {
     {"System.RuntimeType", "get_HasElementType", 0, 1, i_type_haselement, 1},
     {"System.Type", "get_IsGenericParameter", 0, 1, i_type_isgenericparam, 1},
     {"System.Array", "Clone", 0, 1, i_arr_clone, 1},
+    {"System.Type", "get_Assembly", 0, 1, i_type_assembly, 1},
+    {"System.Reflection.Assembly", "GetManifestResourceStream", 1, 1, i_asm_getresstream, 0},
+    {"System.RuntimeType", "get_Assembly", 0, 1, i_type_assembly, 1},
     {"System.Type", "get_Namespace", 0, 1, i_type_namespace, 1},
     {"System.RuntimeType", "get_Namespace", 0, 1, i_type_namespace, 1},
     {"System.Type", "get_DeclaringType", 0, 1, i_type_declaringtype, 1},
@@ -18027,6 +18175,9 @@ static int raise_bcl(wet_ilvm *vm, wet_rt *rt, frame *f, const char *name, const
     e->type_row = 0;
     e->img = 255;
     set_exc_name(vm, name);
+    if (wet_tr())
+        fprintf(stderr, "[raise] %s: %.180s (method=%u img=%d pc=%u)\n", name, msg ? msg : "",
+                (unsigned)vm->mrow, (int)vm->mimg, (unsigned)*pc);
     wet_ilv ex = ref_of(e);
     uint32_t npc = *pc;
     int h = eh_throw(vm, rt, f, *pc, ex, &npc);
@@ -19024,7 +19175,33 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
         const char *e = getenv("WET_OP_TRACE");
         g_op_row = e && *e ? (int)strtol(e, NULL, 10) : 0;
     }
-    if (vm->depth >= CALLMAX) { fail(vm, "call depth exceeded"); return 0; }
+    if (vm->depth >= CALLMAX) {
+        /* Name the last bodies entered: "call depth exceeded" alone says nothing about WHICH
+         * recursion, and a legitimate deep program reads exactly like a runaway one. */
+        /* STATIC: a 640-byte buffer inside a function that recurses once per call level is 640 bytes
+         * of stack per level, which overflowed the C stack before CALLMAX was reached (segfault at
+         * the depth guard itself). The interpreter is single-threaded and the string is read at
+         * once, which is the same rule g_msg lives by. */
+        static char why[640];
+        size_t off = (size_t)snprintf(why, sizeof why, "call depth exceeded at row %u; last:",
+                                      (unsigned)row);
+        for (int i = 0; i < vm->callringn && i < 8 && off < sizeof why - 80; i++) {
+            int k = (vm->callringn - 1 - i) % 16;
+            if (k < 0) k += 16;
+            uint32_t fr = vm->callring[k];
+            char nm[WET_NET_NAME_MAX * 2];
+            nm[0] = 0;
+            if (!name_in_image9(vm, 0x06000000u | fr, (int)vm->callringimg[k], nm, sizeof nm))
+                nm[0] = 0;
+            off += (size_t)snprintf(why + off, sizeof why - off, " %s/%u(img%d)",
+                                    nm[0] ? nm : "?", (unsigned)fr, (int)vm->callringimg[k]);
+        }
+        fail(vm, why);
+        return 0;
+    }
+    vm->callring[vm->callringn % 16] = row;
+    vm->callringimg[vm->callringn % 16] = (uint8_t)(vm ? vm->cur : 0);
+    vm->callringn++;
     vm->depth++;
     wet_rt *rt = rt_get(vm);
     if (!rt) { fail(vm, "cannot build the field/type table for this assembly"); vm->depth--; return 0; }
@@ -21910,8 +22087,19 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                             } else bfit = (prim_of_name(bn) == (int)bo->pri);
                         }
                     } else if (!bo && as_i(&bv) == 0) {
-                        /* a null reference (ldnull pushes a zero, not an ILV_REF): isinst gives
-                         * null and castclass gives null. */
+                        /* A null reference (ldnull pushes a zero, not an ILV_REF). ECMA-335 III.4.3:
+                         * `castclass` on null succeeds and yields null -- it is not an
+                         * InvalidCastException. Leaving bfit = 0 fell into the "definite no" path and
+                         * raised an exception instead, which is what made
+                         * `(RuntimeAssembly)Assembly.GetCallingAssembly()` throw inside
+                         * ResourceManager's own constructor and send the binder into its error
+                         * strings for a program that had no error. */
+                        if (op == 0x74) {
+                            wet_ilv nv;
+                            memset(&nv, 0, sizeof nv);
+                            f.st[f.sp - 1] = nv;
+                            break;
+                        }
                         bfit = 0;
                     } else if (!bo && bv.kind != ILV_REF) {
                         fail(vm, "castclass of a non-reference value");
@@ -22402,7 +22590,15 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                                 f.st[f.sp - 1] = nv;
                                 break;
                             }
-                            int rzc2 = raise_bcl(vm, rt, &f, "System.InvalidCastException", "",
+                            char icm[220];
+                            {
+                                char tn[2 * WET_NET_NAME_MAX + 2];
+                                tn[0] = 0;
+                                type_name_of_token(vm, in.token, tn, sizeof tn);
+                                snprintf(icm, sizeof icm, "castclass to '%s' (token 0x%08X): the "
+                                         "value does not fit", tn[0] ? tn : "?", (unsigned)in.token);
+                            }
+                            int rzc2 = raise_bcl(vm, rt, &f, "System.InvalidCastException", icm,
                                                  &pc, &esc);
                             if (rzc2 < 0) { ok = 0; break; }
                             if (rzc2 == 0) { ok = 3; break; }
@@ -22496,7 +22692,12 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                         /* The CLR raises this CATCHABLY: `try { (IIn<object>)aString; }` must see
                          * an InvalidCastException, and a refusal is not one. The same call the
                          * unbox.any path makes. */
-                        int rz = raise_bcl(vm, rt, &f, "System.InvalidCastException", "", &pc,
+                        char icm2[220];
+                        snprintf(icm2, sizeof icm2, "castclass: kind=%d ek=0x%02X row=%u img=%u "
+                                 "token=0x%08X target='%s'", (int)o->kind, (unsigned)o->ek,
+                                 (unsigned)o->type_row, (unsigned)o->img, (unsigned)in.token,
+                                 (r && r <= rt->ntypes) ? rt->types[r - 1].name : "?");
+                        int rz = raise_bcl(vm, rt, &f, "System.InvalidCastException", icm2, &pc,
                                            &esc);
                         if (rz < 0) { ok = 0; break; }
                         if (rz == 0) { ok = 3; break; }

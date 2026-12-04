@@ -4840,3 +4840,34 @@ Nine refusals of the form `dispatch: 'get_X' with 0 argument(s) has no body ... 
 declares 0 method(s)` became answers in one pass. The next obstacle is `castclass` of an array of
 references to another reference array (token 0x1B00007A): the array records its element kind, not the
 element type, so the covariance question cannot be answered yet.
+
+## What an object IS, as opposed to what it names
+
+`castclass` is the instruction that turns a modelling choice into a wrong answer. Two of them were
+wrong, and both were found by following the binder into mscorlib's own resource machinery:
+
+- **A type handle is a `RuntimeType`.** MEASURED: `typeof(string).GetType().FullName` is
+  `System.RuntimeType` on the desktop CLR. Ours answered the type the handle NAMES, so
+  `resourceSource is RuntimeType` in `ResourceManager`'s constructor (referencesource,
+  `resourcemanager.cs:426`) was false, and the constructor threw `ArgumentException` -- which the C#
+  binder caught, turned into an error record, and then asked for a resource string to describe. The
+  resource string needed a loader, the loader a `ResourceManager`, and that constructor threw again:
+  `SetError -> SR.GetString -> SR.GetLoader -> ResourceManager..ctor -> ArgumentException` until the
+  call-depth guard stopped it.
+- **An assembly reference is a `RuntimeAssembly`.** MEASURED: `typeof(Z).Assembly.GetType().FullName`
+  is `System.Reflection.RuntimeAssembly`. `SetAppXConfiguration` does
+  `(RuntimeAssembly)_locationInfo.Assembly` and threw `InvalidCastException` while the object was
+  modelled as the base `Assembly` row. RuntimeAssembly derives from Assembly, so every member still
+  resolves; the subclass is the accurate row.
+- **`castclass` on null succeeds.** ECMA-335 III.4.3. The null case was left as "does not fit", so
+  `(RuntimeAssembly)Assembly.GetCallingAssembly()` -- null for a program with no caller -- raised a
+  real `InvalidCastException`. Also fixed: `Array.Clone` must carry the ELEMENT IDENTITY, because the
+  binder clones its argument array and then casts the clone to `CSharpArgumentInfo[]`.
+
+`IsDynamicallyInvokable` is the other measured constant: **True for every MethodInfo** -- a method
+declared in the test program itself, `int.ToString`, `string.Trim` -- and the property does not exist
+on `Type` at all. mscorlib's own getter body answers false, which is why an open instance delegate
+over it made the binder take the "not invokable" path and raise an error for `1 + 2`.
+
+Where this stops: `Assembly.GetManifestResourceStream` -- an image's resource directory is not
+mapped, so the refusal names the resource instead of recursing.

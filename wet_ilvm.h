@@ -112,6 +112,11 @@ typedef struct {
     const uint8_t *buf;
     size_t len;
     int depth;              /* call depth, for recursion guard */
+    /* The last few bodies entered, so a depth or recursion refusal can name them instead of
+     * saying only that depth was reached. */
+    uint32_t callring[16];
+    uint8_t callringimg[16];
+    int callringn;
     int budget;             /* instructions remaining, so a loop cannot hang a test */
     const char *error;      /* set when the run stops; always points at errbuf */
     char errbuf[768];       /* the message itself: a refusal must outlive the frame that named it */
