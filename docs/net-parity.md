@@ -4560,6 +4560,15 @@ CONTRACT as booleans and therefore compares equal on both runtimes).
 
 **The number itself remains different, and cannot be matched**: the reference mixes in the type's
 method-table hash, which belongs to its VM (empty struct 346948956, `{ int a; }` 1770249370 for
-a = 0). `gtest-iter-14` (`yield return base.GetHashCode()` from a struct) therefore still differs
--- but it now differs STABLY: `346948956` against our `-97567744`, where before it answered a new
-number on every run.
+a = 0).
+
+Still open, measured: `base.GetHashCode()` from inside a struct's ITERATOR answers a new number on
+every call (`zzit` measured 1256573936 then 1256573912, then different numbers again in a second
+run), so `gtest-iter-14` still differs and still moves. That call does not reach `wet_val_hash` at
+all: the struct arrives as the box the `constrained.` prefix builds from a copied local, and for a
+struct with no fields the local's single slot is uninitialised. Zeroing that slot at the boxing
+site was tried and REVERTED, because the same test zeroed a real slot of `{ int a; string b }` --
+a = 7 and a = 8 then hashed equal and `valhash.cs` answered `p_ne_r=False` where the reference
+answers True. This runtime's `base_slots + ninst` is not the slot count of a program struct, so
+the box's slot count cannot be derived that way; the next step is to find what actually answers
+that call rather than to guess its arity.

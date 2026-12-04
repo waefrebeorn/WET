@@ -2035,6 +2035,10 @@ static uint32_t wet_val_hash(wet_ilvm *vm, wet_rt *rt, const wobj *o, int depth)
             snprintf(nm, sizeof nm, "#%u/%d", (unsigned)o->type_row, (int)o->img);
         for (const char *q = nm; *q; q++) h = wet_val_mix(h, (uint8_t)*q);
     }
+    /* Every slot the value carries is hashed. Do NOT "clamp to the declared field count" here:
+     * this runtime's slot count for a program struct is not `base_slots + ninst`, and a clamp
+     * measured on `{int a; string b}` dropped the second slot and made a = 7 and a = 8 hash equal
+     * (`valhash.cs` p_ne_r answered False where the reference answers True). */
     for (int32_t i = 0; i < o->n; i++) {
         const wet_ilv *s = &o->v[i];
         if (s->kind == ILV_REF || s->kind == ILV_ADDR) {
@@ -20244,15 +20248,22 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                  * VALUE's hash (ValueType.GetHashCode), not the box's address. Only taken when the
                  * type really is a value type and declares no body of its own, so every
                  * program-defined override keeps the path it had. */
-                if ((o->kind == WOBJ_VAL || (o->kind == WOBJ_BOX && o->type_row)) && np == 0 &&
-                    !strcmp(c.name, "GetHashCode")) {
-                    wet_rt *vrt = rt_for(vm, (int)o->img);
-                    if (o->type_row && vrt && o->type_row <= (uint32_t)vrt->ntypes &&
-                        vrt->isval[o->type_row]) {
-                        uint32_t orow = 0;
-                        f.sp -= np + 1;
-                        push_i4(&f, (int32_t)wet_val_hash(vm, vrt, o, 0));
-                        break;
+                {
+                    /* A struct reached through a MANAGED POINTER (`ldflda this; constrained. E;
+                     * callvirt object::GetHashCode`, which is what `base.GetHashCode()` inside a
+                     * struct's iterator compiles to) is not an object yet: the stack holds the
+                     * ADDRESS of the field, so no box exists and the answer was the identity of a
+                     * stack address -- a new number on every call. Resolve the cell first. */
+                    wobj *vrecv = o;
+                    if (vrecv && np == 0 && !strcmp(c.name, "GetHashCode") &&
+                        (vrecv->kind == WOBJ_VAL || (vrecv->kind == WOBJ_BOX && vrecv->type_row))) {
+                        wet_rt *vrt = rt_for(vm, (int)vrecv->img);
+                        if (vrecv->type_row && vrt && vrecv->type_row <= (uint32_t)vrt->ntypes &&
+                            vrt->isval[vrecv->type_row]) {
+                            f.sp -= np + 1;
+                            push_i4(&f, (int32_t)wet_val_hash(vm, vrt, vrecv, 0));
+                            break;
+                        }
                     }
                 }
                 if (o->kind == WOBJ_STR || !o->type_row) {
