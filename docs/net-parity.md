@@ -6826,3 +6826,26 @@ The no-body refusal printed `vm->mrow`/`vm->mimg`, which are the *current* metho
 method calling itself (`row 168 ... called from row=168`) and sent a reader hunting a caller that
 was already in hand. It now prints the frame below on the depth-indexed `stkrow`/`stkimg` stack and
 says `[called from the entry point]` when there is none.
+
+### Refusal census at 435 same / 6 differ / 104 refused
+
+Grouped from `WET_CORPUS=hosted/mono ./build/gate.exe programs`; the head of the distribution:
+
+- **8** `ldfld of field slot N on an object of kind 0xFD/0xFC with 0 slot(s)` — reflection proxies
+  (`RuntimeMethodInfo::get_Signature` reads `m_signature` slot 8; `ParameterInfo` slot 13). The
+  object exists with no slots because the proxy carries its type out of band; ldfld cannot read
+  what was never stored, so either the proxy gets its type's field-table size with real payload or
+  those accessors become intrinsics.
+- **8** `ldfld ... kind 0xE6 with 3 slot(s)` (3 of these) plus 5 `IsCompleted: recv kind=5` — the
+  `Task`/async state machine group; `tast_of` only recognises the builder-owned marker.
+- **6** `dtest-*` escaping `System.ArgumentException` — the `dynamic`/`DynamicObject` cluster
+  (`CallSite<T>.Create`); its frames do not compose into a stack because nested runs interleave,
+  and it is the hardest group in the census.
+- **4** `GetTimeZoneInformation: the TIME_ZONE_INFORMATION argument is not a byte image` — now
+  reachable: the field table is measured (`ByValTStr` 0x17 SizeConst 32, nested `SystemTime`), so
+  filling by field name is possible.
+- **4** `Array.GetUpperBound: only a one-dimensional array has a modelled bound` — rank>1 arrays.
+- **4** `castclass/isinst: kind=N ek=0xX rank=N n=N` — array-to-array casts.
+- **4** `WaitForSingleObject would block` — threading.
+- **3** `Assembly.GetManifestResourceStream('codepages.nlp')` — embedded resources.
+- **2** `CreateFile has no body` — file I/O.
