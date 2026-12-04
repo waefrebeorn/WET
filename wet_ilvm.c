@@ -1148,7 +1148,8 @@ static int field_var_kind(wet_ilvm *vm, const wobj *o, uint32_t vi, uint32_t dro
     for (int depth = 0; depth < 16 && t; depth++) {
         if (t == drow && img == dimg) {
             if (fvk_tr)
-                fprintf(stderr, "[fvk] match t=%u vi=%u n=%d first=%u\n", t, vi, n, n ? a[0] : 0u);
+                fprintf(stderr, "[fvk] match t=%u vi=%u n=%d first=%u gin=%d otype=%u\n", t, vi, n,
+                        n ? a[0] : 0u, (int)o->gin, (unsigned)o->type_row);
             if ((int)vi >= n) return 0;
             uint32_t at2 = a[vi];
             if ((at2 >> 24) == 0xFF) {
