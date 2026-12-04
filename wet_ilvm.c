@@ -2381,6 +2381,49 @@ static int mname_in_image(wet_ilvm *vm, uint32_t row, int img, char *out, size_t
     return 0;
 }
 
+/* ---- Marshal.SizeOfHelper ------------------------------------------------
+ * The InternalCall behind `Marshal.SizeOf`. Both referencesource and dotnet/runtime answer it from
+ * the type's LAYOUT (a type with neither sequential layout nor blittability is refused), so the
+ * size here is the sequential layout of the instance fields: each scalar's declared width, a
+ * reference or an unmeasured struct as one pointer, the total rounded up to the widest field's
+ * alignment. No object header is counted -- `SizeOf` never counts one.
+ */
+static wobj *type_token(wet_ilv v, uint8_t ek);   /* defined below; a type handle is its receiver */
+
+static int i_marshal_sizeof_helper(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)rt; (void)n;
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_I4;
+    wobj *tt = type_token(a[0], 0xFF);
+    if (!tt || !tt->type_row) {
+        fail(vm, "SizeOfHelper: the argument is not a type handle");
+        return 0;
+    }
+    int save = vm->cur;
+    if ((int)tt->img != save && !img_switch(vm, (int)tt->img)) {
+        fail(vm, "SizeOfHelper: the type's image is not loaded");
+        return 0;
+    }
+    wet_netmeta_type t;
+    wet_netmeta_field fs[512];
+    int nf = 0, total = 0, align = 1;
+    if (wet_netmeta_type_row(vm->buf, vm->len, tt->type_row, &t))
+        nf = wet_netmeta_fields(vm->buf, vm->len, &t, fs, 512);
+    for (int i = 0; i < nf; i++) {
+        if (fs[i].flags & 0x0010) continue;                 /* static */
+        if (fs[i].flags & 0x0040) continue;                 /* literal */
+        int w = field_width_of(vm, fs[i].sig_idx);
+        if (w <= 0) w = 8;               /* a reference, or a struct not measured here */
+        total += w;
+        if (w > align) align = w;
+    }
+    if (save != vm->cur) img_switch(vm, save);
+    if (total <= 0) total = 8;
+    total = (total + align - 1) / align * align;
+    out->i = total;
+    return 1;
+}
+
 /* ---- WeakReference ------------------------------------------------------
  * `WeakReference::Create` is the InternalCall that records the target; `Target` reads it back
  * through `m_handle`. Nothing here is ever collected, so a weak reference keeps its target alive
@@ -17291,6 +17334,7 @@ static const wet_intrin g_intrin[] = {
      * which fires when the process ends -- this interpreter has no shutdown-notification path, so
      * the subscription is accepted and never raised. A refusal here stopped seven dynamic-dispatch
      * and collection-initialiser programs, whose own code was correct. */
+    {"System.Runtime.InteropServices.Marshal", "SizeOfHelper", 2, 0, i_marshal_sizeof_helper, 1},
     {"System.WeakReference", "Create", 2, 1, i_weakref_create, 1},
     {"System.WeakReference", "get_Target", 0, 1, i_weakref_get_target, 1},
     {"System.WeakReference", "set_Target", 1, 1, i_weakref_set_target, 1},
