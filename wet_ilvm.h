@@ -133,6 +133,8 @@ typedef struct {
     uint32_t exc_stkrow[64];
     uint8_t exc_stkimg[64];
     int exc_depth;
+    uint32_t exc_row;      /* the method the escaping exception was RAISED in, named exactly */
+    uint32_t exc_pc;
     int budget;             /* instructions remaining, so a loop cannot hang a test */
     const char *error;      /* set when the run stops; always points at errbuf */
     char errbuf[768];       /* the message itself: a refusal must outlive the frame that named it */

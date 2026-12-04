@@ -212,6 +212,7 @@ static int run_one(const char *asm_path, const char *ref_path, const char *want_
         /* The exception's own message and the frames it was thrown through: "UNHANDLED:" alone
          * names the type and leaves the reader to guess which of its raises this was. */
         fprintf(stderr, "UNHANDLED: %s\n", vm.exc_name[0] ? vm.exc_name : "(unnamed)");
+        fprintf(stderr, "  raised in row=%u il_%04X\n", (unsigned)vm.exc_row, (unsigned)vm.exc_pc);
         if (vm.exc_msg[0]) fprintf(stderr, "  message: %s\n", vm.exc_msg);
         {
             /* Always: an unhandled exception with no message leaves these frames as the only

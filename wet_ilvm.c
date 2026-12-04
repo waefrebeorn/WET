@@ -29987,6 +29987,13 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                 vm->error ? vm->error : "(no reason)");
     vm->depth--;
     if (ok == 3) {
+        /* FIRST only: the deepest frame reaches here first and every frame above it propagates
+         * afterwards, so recording unconditionally named the outermost propagator -- `Tests::Main`
+         * il_0035 -- instead of the method that actually raised. */
+        if (!vm->exc_row) {
+            vm->exc_row = row;
+            vm->exc_pc = pc;
+        }
         if (trace_on()) fprintf(stderr, "[esc] row=%u at il_%04X depth=%d\n", row, pc, vm->depth);
         vm->exc_escaped = 1;
         vm->exc_value = esc;
