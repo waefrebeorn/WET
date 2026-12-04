@@ -5335,3 +5335,8 @@ deferred work runs. A zero timeout is exact (no wait, not signalled) and answers
 
 Five `test-async-*` programs now stop exactly there. That is the true frontier: they `Thread.Start`/
 `ThreadPool` their continuations, and this interpreter runs one thread.
+
+`Type.GetConstructors()` is the same walk in the plural -- the method list filtered to `.ctor`, with
+the array typed as `ConstructorInfo[]`. Two programs that had been reaching
+`RuntimeType.get_Cache` from `GetConstructors` run clean; corpus **404 same** (was 402), 9 differ,
+132 refused.

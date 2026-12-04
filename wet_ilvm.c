@@ -4186,6 +4186,7 @@ static int elem_same(wet_ilvm *vm, uint32_t ta, int ia, uint32_t tb, int ib) {
     return 0;
 }
 
+static int i_type_getmethods(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out);
 static int i_type_getmethodimpl(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out);
 
 /* Type.GetConstructorImpl / GetConstructor: a constructor IS a method named ".ctor", and this
@@ -4213,6 +4214,21 @@ static int i_type_getctorimpl(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_i
     if (n >= 5 && a[4].kind != ILV_VOID) synth[3] = a[4];   /* the Type[] of parameter types */
     else if (n >= 3 && a[2].kind != ILV_VOID) synth[3] = a[2]; /* GetConstructor(flags, types) */
     return i_type_getmethodimpl(vm, rt, synth, 4, out);
+}
+
+/* Type.GetConstructors()/GetConstructors(BindingFlags): the plural of GetConstructorImpl, which is
+ * the method walk with the name ".ctor". */
+static int i_type_getctors(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    if (n < 1) { fail(vm, "GetConstructors with no receiver"); return 0; }
+    wet_ilv synth[3];
+    memset(synth, 0, sizeof synth);
+    synth[0] = a[0];
+    if (!mk_str_u8(vm, rt, ".ctor", &synth[1])) return 0;
+    if (n >= 2) synth[2] = a[1];
+    if (!i_type_getmethods(vm, rt, synth, n >= 2 ? 3 : 2, out)) return 0;
+    wobj *arr = obj_of(out);
+    if (arr) arr_elem_type(vm, arr, "System.Reflection", "ConstructorInfo");
+    return 1;
 }
 
 static int i_type_getmethodimpl(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
@@ -15370,6 +15386,8 @@ static const wet_intrin g_intrin[] = {
     {"System.Type", "GetConstructorImpl", 6, 0, i_type_getctorimpl, 1},
     {"System.RuntimeType", "GetConstructorImpl", 5, 0, i_type_getctorimpl, 1},
     {"System.Type", "GetConstructor", 3, 0, i_type_getctorimpl, 1},
+    {"System.Type", "GetConstructors", 0, 1, i_type_getctors, 1},
+    {"System.Type", "GetConstructors", 1, 1, i_type_getctors, 1},
     {"System.Type", "GetFields", 0, 1, i_type_getfields, 0},
     {"System.Type", "GetFields", 1, 1, i_type_getfields, 0},
     {"System.Type", "GetField", 1, 1, i_type_getfields, 0},
