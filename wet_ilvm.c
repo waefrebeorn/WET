@@ -1018,6 +1018,7 @@ enum { PRI_NONE = 0, PRI_BOOL, PRI_CHAR, PRI_I1, PRI_U1, PRI_I2, PRI_U2, PRI_I4,
 
 /* Defined with the boxed-primitive helpers below; the string intrinsics need it first. */
 static int intrin_raise(wet_ilvm *vm, wet_rt *rt, const char *name);
+static int mname_in_image(wet_ilvm *vm, uint32_t row, int img, char *out, size_t cap);
 /* Defined with the object intrinsics below; Format needs it for each argument. */
 /* A MONITOR HERE CANNOT CONTEND. This runtime runs one thread, so `lock (o) { }` never blocks and
  * Enter/Exit are the identity -- the same thing the CLR does when no other thread holds the lock.
@@ -22232,8 +22233,23 @@ static int raise_bcl(wet_ilvm *vm, wet_rt *rt, frame *f, const char *name, const
     e->img = 255;
     set_exc_name(vm, name);
     if (wet_tr())
-        fprintf(stderr, "[raise] %s: %.180s (method=%u img=%d pc=%u)\n", name, msg ? msg : "",
-                (unsigned)vm->mrow, (int)vm->mimg, (unsigned)*pc);
+    {
+        /* A raise outside a dispatched method (a runtime check, or a throw whose frame the VM never
+         * entered) used to print `method=0 img=0`, which names nothing -- the same defect the call
+         * ring had. Fall back to the ring, which is where the raising body is. */
+        char rn[WET_NET_NAME_MAX * 2];
+        rn[0] = 0;
+        uint32_t rr = vm->mrow;
+        int ri = (int)vm->mimg;
+        if (!rr && vm->callringn > 0) {
+            int k = (vm->callringn - 1) % WET_CRING;
+            rr = vm->callring[k];
+            ri = (int)vm->callringimg[k];
+            if (!mname_in_image(vm, rr, ri, rn, sizeof rn)) rn[0] = 0;
+        }
+        fprintf(stderr, "[raise] %s: %.180s (method=%u %s img=%d pc=%u)\n", name, msg ? msg : "",
+                (unsigned)rr, rn[0] ? rn : "-", ri, (unsigned)*pc);
+    }
     wet_ilv ex = ref_of(e);
     uint32_t npc = *pc;
     int h = eh_throw(vm, rt, f, *pc, ex, &npc);
