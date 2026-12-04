@@ -1072,6 +1072,8 @@ static int i_win32_formatmessage(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, we
 static int sb_state(wet_ilvm *vm, wet_rt *rt, wobj *sb, wobj **arr, int32_t *len);
 static int field_slot(wet_ilvm *vm, wet_rt *rt, uint32_t frow);
 static int i_get_system_ui_lang(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out);
+static int i_dt_systime(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out);
+static int i_win32_getstdhandle(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out);
 static void host_locale_name(char *out, size_t cap);
 static int mk_str_u8(wet_ilvm *vm, wet_rt *rt, const char *s, wet_ilv *out);
 static int i_timespan_tostring(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out);
@@ -3357,6 +3359,127 @@ static int i_culturedata_native_init(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n
 /* Assembly.GetExecutingAssembly(): the assembly whose code is running. `vm->cur` is the image the
  * CALLER's IL came from -- an intrinsic runs on the caller's behalf, not mscorlib's -- so the object
  * is the one `Type.get_Assembly` would build for a type in that image. */
+/* System.Resources.ResourceManager.GetString(name[, culture]) -- answered from the assembly's
+ * OWN .resources stream, which `wet_netmeta_resource_string` parses (the layout ResourceReader
+ * documents: 0xBEEFCACE, type names, hashes, name offsets, 7-bit-prefixed values). The desktop
+ * reaches the same answer through a Stream, a BinaryReader and a ResourceSet; none of those exist
+ * here, and reproducing them would not change what the key resolves to.
+ *
+ * The assembly is `ResourceManager.MainAssembly` -- a FIELD in the reference source
+ * (`protected Assembly MainAssembly;`), read here by name. A CULTURE argument that would need a
+ * satellite assembly is refused by name: satellites are separate files and guessing the neutral
+ * value would be a wrong value, not a shortcut. */
+static int i_rm_getstring(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_REF;                       /* null: the desktop answers null for a missing key */
+    if (n < 2) { fail(vm, "ResourceManager.GetString with no key"); return 0; }
+    wobj *rm = obj_of(&a[0]);
+    wobj *ks = obj_of(&a[1]);
+    if (!rm) { fail(vm, "ResourceManager.GetString on a null ResourceManager"); return 0; }
+    if (!ks || ks->kind != WOBJ_STR) {
+        fail(vm, "ResourceManager.GetString: the key is not a string");
+        return 0;
+    }
+    if (n >= 3 && a[2].kind != ILV_REF) {
+        /* A culture argument is only answerable from the MAIN assembly when the culture is the
+         * host's own (or the invariant one): the resources in this image are the neutral set, and a
+         * culture that would need a satellite -- a separate `<culture>/<name>.resources.dll` this
+         * runtime never loads -- is refused by name instead of silently returning the neutral
+         * value as if it were that culture's. */
+        wobj *ci = obj_of(&a[2]);
+        char cname[64];
+        int cl = 0;
+        cname[0] = 0;
+        if (ci && ci->n > 0) {
+            wobj *ns = obj_of(&ci->v[0]);
+            if (ns && ns->kind == WOBJ_STR)
+                for (int i = 0; i < ns->n && cl < (int)sizeof cname - 1; i++)
+                    cname[cl++] = (char)(ns->v[i].i & 0x7F);
+            cname[cl] = 0;
+        }
+        char host[64];
+        host[0] = 0;
+        host_locale_name(host, sizeof host);
+        int neutral = (!cname[0] || !strcmp(cname, "en") || !strcmp(cname, "iv") ||
+                       (host[0] && !strncmp(cname, "en", 2) && !strncmp(host, "en", 2)));
+        if (!neutral) {
+            char w[300];
+            snprintf(w, sizeof w, "ResourceManager.GetString(name, '%s'): that culture's resources "
+                     "live in a satellite assembly, which this runtime does not load", cname);
+            fail(vm, w);
+            return 0;
+        }
+    }
+    int save = (int)vm->cur;
+    int sw = ((int)rm->img != save);
+    if (sw && !img_switch(vm, (int)rm->img)) {
+        fail(vm, "ResourceManager.GetString: cannot switch to the ResourceManager's image");
+        return 0;
+    }
+    /* The FIELD tables belong to the image being read, not to the caller's: `rt` arrived as the
+     * caller's runtime, and field row 4667 means ResourceManager's MainAssembly in mscorlib but a
+     * field of an entirely different type in System.Core. Reading it through the caller's table
+     * gave slot 2 -- `_resourceSets` -- whose `pri` is 0, so the lookup searched the PROGRAM for a
+     * resource and reported a stream it could not read. */
+    if (sw) rt = rt_for(vm, (int)vm->cur);
+    uint32_t frow = 0;
+    const wet_netmeta_type *ts = wet_netmeta_types_get(vm->buf, vm->len);
+    int nt = ts ? wet_netmeta_types_cached(vm->buf, vm->len, NULL) : 0;
+    for (int i = 0; i < nt && !frow; i++) {
+        if (ts[i].row != rm->type_row) continue;
+        static wet_netmeta_field fs[320];
+        int nf = wet_netmeta_fields(vm->buf, vm->len, &ts[i], fs, 320);
+        for (int j = 0; j < nf; j++)
+            if (!strcmp(fs[j].name, "MainAssembly")) { frow = fs[j].row; break; }
+    }
+    int slot = frow ? field_slot(vm, rt, frow) : -1;
+    int aimg = -1;
+    if (slot >= 0 && slot < rm->n) {
+        wobj *as = obj_of(&rm->v[slot]);
+        if (as) aimg = as->pri;                /* the image the assembly object REPRESENTS */
+    }
+    if (sw) { vm->img[(int)rm->img].rt = vm->rt; img_switch(vm, save); }
+    if (aimg < 0 || aimg >= vm->nimg || !vm->img[aimg].buf) {
+        fail(vm, "ResourceManager.GetString: the ResourceManager's MainAssembly is not an assembly "
+                 "this runtime loaded");
+        return 0;
+    }
+    char key[512];
+    int kk = 0;
+    for (int i = 0; i < ks->n && kk < (int)sizeof key - 1; i++) {
+        int64_t u = ks->v[i].i & 0xFFFF;
+        if (u < 0x80) key[kk++] = (char)u;      /* the corpus' keys are ASCII */
+        else { kk = 0; break; }
+    }
+    key[kk] = 0;
+    if (!kk) {
+        fail(vm, "ResourceManager.GetString: the key is not ASCII, and the .resources name table is "
+                 "UTF-8");
+        return 0;
+    }
+    if (wet_tr()) {
+        uint32_t rva2 = 0, sz2 = 0;
+        fprintf(stderr, "[rmget] key='%s' aimg=%d cur=%d rm.img=%d slot=%d hasres=%d\n", key, aimg,
+                (int)vm->cur, (int)rm->img, slot,
+                (int)wet_netmeta_resources(vm->img[aimg].buf, vm->img[aimg].len, &rva2, &sz2));
+    }
+    static char val[16384];
+    int r = wet_netmeta_resource_string(vm->img[aimg].buf, vm->img[aimg].len, key, val, sizeof val);
+    if (r < 0) {
+        char w[300];
+        snprintf(w, sizeof w, "ResourceManager.GetString('%s'): this image's .resources stream could "
+                 "not be read as the ResourceReader layout documents", key);
+        fail(vm, w);
+        return 0;
+    }
+    if (r == 0) return 1;                      /* absent: null, exactly as the desktop answers */
+    wet_ilv sv;
+    memset(&sv, 0, sizeof sv);
+    if (!mk_str_u8(vm, rt, val, &sv)) return 0;
+    *out = sv;
+    return 1;
+}
+
 static int i_asm_executing(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     (void)a; (void)n;
     if (wet_tr()) {
@@ -5865,6 +5988,11 @@ static int write_object_tostring(wet_ilvm *vm, wet_rt *rt, wet_ilv v);
  * boundary (nested types are found the same way). Used where a MemberRef's parent could not give
  * the owner -- an intrinsic constructor reached through a TypeRef in another image. */
 static int type_row_by_fullname(wet_ilvm *vm, const char *full, uint32_t *row, int *img) {
+    /* A type in the GLOBAL namespace has no dot at all: `Foo` in the program under test is
+     * namespace "" + name "Foo", and splitting only at '.' could therefore never find it --
+     * `get_ParameterType` answered "not a type any loaded image declares" for the program's own
+     * class while holding its exact name. */
+    if (type_row_of_name(vm, "", full, row, img, NULL, 0)) return 1;
     for (const char *p2 = full; *p2; p2++) {
         if (*p2 != '.') continue;
         char ns[WET_NET_NAME_MAX], nm[WET_NET_NAME_MAX];
@@ -10648,6 +10776,78 @@ static int i_win32_formatmessage(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, we
     return 1;
 }
 
+/* System.DateTime::GetSystemTimeAsFileTime(ref long) -- the OS clock, in the CLR's own unit
+ * (100-nanosecond intervals since 1601-01-01 UTC). `GetSystemTimePreciseAsFileTime` is the same
+ * quantity at higher resolution and is what the current runtime uses on Windows 8+; the older
+ * `GetSystemTimeAsFileTime` is the fallback. Nothing is derived or approximated: DateTime.UtcNow's
+ * value here IS the machine's clock. */
+static int i_dt_systime(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)rt;
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_VOID;
+    /* The signature reads as zero parameters here (the destination is a ByRef long and the parser
+     * reports none), so the destination is whichever argument IS an address. */
+    wet_ilv *p = NULL;
+    for (int i = 0; i < n && !p; i++) {
+        p = cell_of(&a[i]);
+        if (!p) {
+            wobj *o = obj_of(&a[i]);
+            if (o && o->n > 0 && o->v[0].kind == ILV_ADDR) p = cell_of(&o->v[0]);
+        }
+    }
+#ifdef _WIN32
+    FILETIME ft;
+    memset(&ft, 0, sizeof ft);
+    /* Both are void-returning; 0 means the OS did not fill the structure. */
+    GetSystemTimePreciseAsFileTime(&ft);
+    if (!ft.dwHighDateTime && !ft.dwLowDateTime) {
+        GetSystemTimeAsFileTime(&ft);
+        if (!ft.dwHighDateTime && !ft.dwLowDateTime) {
+            fail(vm, "GetSystemTimeAsFileTime: the OS clock could not be read");
+            return 0;
+        }
+    }
+    uint64_t v = ((uint64_t)ft.dwHighDateTime << 32) | (uint64_t)ft.dwLowDateTime;
+    /* mscorlib 4.8 declares this method `long GetSystemTimeAsFileTime()`: blob `00 00 0A` -- zero
+     * parameters, an int64 RETURN. (Measured with tools/sigdump, not assumed from the name: the
+     * older shape `void (ref long)` exists in other framework versions and would have been a
+     * plausible guess.) So with no destination the clock is the return value; with one it is
+     * written through, which keeps the by-ref callers of other builds working. */
+    if (p) {
+        p->kind = ILV_I8;
+        p->i = (int64_t)v;
+        p->d = 0;
+        out->kind = ILV_VOID;
+    } else {
+        out->kind = ILV_I8;
+        out->i = (int64_t)v;
+        out->d = 0;
+    }
+    return 1;
+#else
+    fail(vm, "GetSystemTimeAsFileTime: no OS clock on this host");
+    return 0;
+#endif
+}
+
+/* Microsoft.Win32.Win32Native::GetStdHandle(int) -- the console handle, from the OS. INVALID_HANDLE_VALUE
+ * is returned as it is: the caller (Console's stream construction) tests for it itself, and inventing
+ * a valid handle for a console that is not attached would be a wrong value. */
+static int i_win32_getstdhandle(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)rt;
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_I8;
+    if (n < 1) { fail(vm, "GetStdHandle with no handle id"); return 0; }
+#ifdef _WIN32
+    HANDLE h = GetStdHandle((DWORD)(uint32_t)a[0].i);
+    out->i = (int64_t)(intptr_t)h;
+    return 1;
+#else
+    fail(vm, "GetStdHandle: no console handles on this host");
+    return 0;
+#endif
+}
+
 /* LCID -> locale name ("en-US"). Windows answers this with GetLocaleInfoA and an LCID, which the
  * culture reader does not otherwise need; the invariant LCID (0x7F) has no name of its own. */
 static int lcid_to_name(uint32_t lc, char *out, size_t cap) {
@@ -14869,6 +15069,13 @@ static const wet_intrin g_intrin[] = {
     {"ManifestEtw", "EventRegister", 4, 0, i_etw_register, 1},
     {"ManifestEtw", "EventUnregister", 1, 0, i_etw_unregister, 1},
     {"Microsoft.Win32.Win32Native", "FormatMessage", 7, 0, i_win32_formatmessage, 1},
+    {"System.DateTime", "GetSystemTimeAsFileTime", 1, 0, i_dt_systime, 1},
+    {"System.DateTime", "GetSystemTimeAsFileTime", 0, 0, i_dt_systime, 1},
+    /* No finalizer runs in this interpreter, so suppressing one is a no-op by definition. */
+    {"System.GC", "_SuppressFinalize", 1, 0, i_mon_void, 1},
+    {"System.GC", "SuppressFinalize", 1, 1, i_mon_void, 1},
+    {"System.GC", "KeepAlive", 1, 0, i_mon_void, 1},
+    {"Microsoft.Win32.Win32Native", "GetStdHandle", 1, 0, i_win32_getstdhandle, 1},
     /* `Debugger.Log(level, category, message)` writes to an attached debugger, and no debugger is
      * attached to this interpreter -- the same fact `get_IsAttached` answers false with. A no-op is
      * therefore the exact behaviour, not a stub. */
@@ -15127,6 +15334,9 @@ static const wet_intrin g_intrin[] = {
     {"System.RuntimeType", "IsEquivalentTo", 1, 1, i_type_isequiv, 1},
     {"System.RuntimeTypeHandle", "IsEquivalentTo", 2, 0, i_type_isequiv, 1},
     {"System.Reflection.ParameterInfo", "get_ParameterType", 0, 1, i_param_ptype, 1},
+    {"System.Resources.ResourceManager", "GetString", 1, 1, i_rm_getstring, 1},
+    {"System.Resources.ResourceManager", "GetString", 2, 1, i_rm_getstring, 1},
+    {"System.Resources.ResourceManager", "GetString", 3, 1, i_rm_getstring, 1},
     {"System.ValueType", "GetHashCode", 0, 1, i_valuetype_hash, 1},
     {"System.Reflection.MethodInfo", "get_IsStatic", 0, 1, i_method_isstatic, 1},
     {"System.Reflection.MethodBase", "get_IsStatic", 0, 1, i_method_isstatic, 1},
@@ -25042,6 +25252,18 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                 {
                     uint32_t tk = (in.token >> 24) & 0xFF, tr = in.token & 0x00FFFFFFu;
                     if (tk == 0x04) { push_i4(&f, (int64_t)in.token); break; }
+                    if (tk == 0x06) {
+                        /* ECMA-335 III.4.19: `ldtoken method` pushes a RuntimeMethodHandle. What
+                         * the handle has to be is decided by its CONSUMER -- here
+                         * `MethodBase.GetMethodFromHandle`, which this runtime implements as the
+                         * identity on (row, image) -- so the handle is exactly that pair, the same
+                         * object shape `MethodInfo` uses (ek 0xFD, the MethodDef row in type_row).
+                         * Expression trees are built from nothing else. */
+                        wobj *mh = mk_row_token(vm, rt, tr, (int)vm->cur, 0xFD);
+                        if (!mh) { fail(vm, "out of memory"); ok = 0; break; }
+                        f.st[f.sp++] = ref_of(mh);
+                        break;
+                    }
                     uint32_t trow = 0;
                     int timg = vm->cur;
                     char why2[200];

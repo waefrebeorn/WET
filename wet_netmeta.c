@@ -317,6 +317,13 @@ void wet_netmeta_cache_forget(const uint8_t *buf) {
 
 /* The uncached parse: the original loader, unchanged. net_load() wraps it. */
 static int net_parse(const uint8_t *b, size_t n, netimg *img, const char **why) {
+    /* `why` is optional everywhere else in this file (net_load(buf, len, NULL) is used by
+     * wet_netmeta_field_name and friends), so the reason string must not be written through a
+     * NULL pointer: doing so segfaulted the FIRST parse of an image, which is exactly the call a
+     * tool makes and the interpreter never does (it always parses with a real buffer first). */
+    static const char *nowhy;
+    if (!why) why = &nowhy;
+
     if (!b || n < 0x40) { *why = "file too small for a PE image"; return 0; }
     memset(img, 0, sizeof *img);
     img->buf = b; img->len = n;
@@ -1151,6 +1158,65 @@ int wet_netmeta_field_name(const uint8_t *buf, size_t len, uint32_t field_row,
     return 1;
 }
 
+
+/* ---- ManifestResource rows (II.22.24) ------------------------------------------------------
+ * Offset: where this resource's bytes sit inside the CLI header's Resources block. Flags: 1 =
+ * Public, 2 = Private. Implementation: null for an EMBEDDED resource (the bytes are in this image);
+ * a File/AssemblyRef/ExportedType coded index for one that lives outside it. Reading the table is
+ * what lets the runtime tell those apart instead of treating every resource name as unreadable. */
+int wet_netmeta_manifest_resource_count(const uint8_t *buf, size_t len) {
+    const netimg *img = net_load(buf, len, NULL);
+    if (!img) return 0;
+    return (int)img->d.nrows[T_MANIFESTRESOURCE];
+}
+
+int wet_netmeta_manifest_resource(const uint8_t *buf, size_t len, uint32_t row,
+                                  uint32_t *roff, uint32_t *flags, char *name, size_t cap,
+                                  uint32_t *impl_tag, uint32_t *impl_row) {
+    const netimg *img = net_load(buf, len, NULL);
+    if (!img || !row) return 0;
+    const deftables *d = &img->d;
+    if (!d->nrows[T_MANIFESTRESOURCE] || !d->rowsize[T_MANIFESTRESOURCE] ||
+        row > d->nrows[T_MANIFESTRESOURCE]) return 0;
+    size_t o = d->off[T_MANIFESTRESOURCE] + (size_t)(row - 1) * d->rowsize[T_MANIFESTRESOURCE];
+    if (o + 8 > img->tblsz) return 0;
+    int ok = 1;
+    uint32_t off = rd_idx(img->tbl, img->tblsz, o, 1, &ok);
+    uint32_t fl = ok ? rd_idx(img->tbl, img->tblsz, o + 4, 1, &ok) : 0;
+    uint32_t si = ok ? rd_idx(img->tbl, img->tblsz, o + 8, d->wide_str, &ok) : 0;
+    uint32_t coded = ok ? rd_idx(img->tbl, img->tblsz, o + 8 + (d->wide_str ? 4u : 2u),
+                                 codedsz(d, &CODED_IMPLEMENTATION) == 4, &ok) : 0;
+    if (!ok) return 0;
+    if (roff) *roff = off;
+    if (flags) *flags = fl;
+    if (name && cap) {
+        name[0] = 0;
+        if (!si || si >= d->strsz) return 0;
+        const char *nm = (const char *)(d->str + si);
+        size_t n = strnlen(nm, (size_t)(d->strsz - si));
+        if (n + 1 > cap) return 0;
+        memcpy(name, nm, n);
+        name[n] = 0;
+    }
+    if (impl_tag && impl_row) {
+        /* tag 0 = File, 1 = AssemblyRef, 2 = ExportedType: all of them mean "not in this image". */
+        *impl_tag = coded ? (coded & 3) : 0xFFu;
+        *impl_row = coded >> 2;
+    }
+    return 1;
+}
+
+/* The row whose Name is exactly `name`, or 0. */
+uint32_t wet_netmeta_manifest_resource_find(const uint8_t *buf, size_t len, const char *name) {
+    int n = wet_netmeta_manifest_resource_count(buf, len);
+    char one[256];
+    for (int i = 1; i <= n; i++)
+        if (wet_netmeta_manifest_resource(buf, len, (uint32_t)i, NULL, NULL, one, sizeof one,
+                                          NULL, NULL) && !strcmp(one, name))
+            return (uint32_t)i;
+    return 0;
+}
+
 int wet_netmeta_field_sig_blob(const uint8_t *buf, size_t len, uint32_t field_row,
                                const uint8_t **out, size_t *outn) {
     const netimg *img = net_load(buf, len, NULL);
@@ -1334,37 +1400,12 @@ int wet_netmeta_resources(const uint8_t *buf, size_t len, uint32_t *rva, uint32_
     return rrva != 0 && rsize != 0;
 }
 
-/* Look `key` up in this image's .resources and copy its String value as UTF-8. Returns 1 when
- * found, 0 when the key is not there, -1 when the stream itself is unreadable (so the caller can
- * say which it is instead of reporting a missing string for a corrupt file). */
-int wet_netmeta_resource_string(const uint8_t *buf, size_t len, const char *key, char *out,
-                                size_t cap) {
-    uint32_t rva = 0, size = 0;
-    if (!wet_netmeta_resources(buf, len, &rva, &size)) return -1;
-    uint32_t lfanew = 0;
-    (void)rd_u32(buf, len, 0x3c, &lfanew);
-    size_t coff = (size_t)lfanew + 4;
-    uint32_t nsec = 0, optsz = 0;
-    (void)rd_u16(buf, len, coff + 2, &nsec);
-    (void)rd_u16(buf, len, coff + 16, &optsz);
-    size_t opt = coff + 20;
-    uint32_t magic = 0;
-    (void)rd_u16(buf, len, opt, &magic);
-    size_t dirbase = (magic == 0x20b) ? opt + 112 : opt + 96;
-    uint32_t cli_rva = 0;
-    (void)rd_u32(buf, len, dirbase + 14 * 8, &cli_rva);
-    pesec secs[96];
-    size_t st = opt + optsz;
-    if (nsec > 96) nsec = 96;
-    for (uint32_t i = 0; i < nsec; i++) {
-        size_t so = st + (size_t)i * 40;
-        (void)rd_u32(buf, len, so + 8, &secs[i].vsize);
-        (void)rd_u32(buf, len, so + 12, &secs[i].va);
-        (void)rd_u32(buf, len, so + 16, &secs[i].rawsize);
-        (void)rd_u32(buf, len, so + 20, &secs[i].rawptr);
-    }
-    size_t base = 0;
-    if (!rva_to_off(secs, (int)nsec, rva, len, &base)) return -1;
+/* One embedded resource's block: [int32 length][payload], parsed as the ResourceReader layout
+ * documents. `base` is where the length sits and `size` is everything from there to the end of the
+ * resources directory (the payload must fit inside it; the length says how much belongs to THIS
+ * resource). */
+static int res_stream_string(const uint8_t *buf, size_t len, size_t base, uint32_t size,
+                             const char *key, char *out, size_t cap) {
     if (base + size > len) return -1;
     /* An embedded resource is stored as a length-prefixed blob: [int32 length][bytes]. The
      * directory points at the length, not at the payload -- reading the magic at the directory
@@ -1457,6 +1498,36 @@ int wet_netmeta_resource_string(const uint8_t *buf, size_t len, const char *key,
         return 1;
     }
     return 0;
+}
+
+/* Look `key` up in this image's embedded resources. An image can carry SEVERAL .resources
+ * streams -- System.Core carries three: System.Core.resources, System.Linq.resources and
+ * System.Linq.Expressions.resources -- and the CLI header's Resources directory only points at the
+ * first. The ManifestResource table is what names the others and gives each one's offset, so the
+ * lookup walks the table and parses each embedded block in turn. Returns 1 when found, 0 when no
+ * embedded stream has the key, -1 when the streams are there but unreadable. */
+int wet_netmeta_resource_string(const uint8_t *buf, size_t len, const char *key, char *out,
+                                size_t cap) {
+    uint32_t rva = 0, size = 0;
+    if (!wet_netmeta_resources(buf, len, &rva, &size)) return -1;
+    size_t dirbase = 0;
+    if (!wet_netmeta_rva_to_off(buf, len, rva, &dirbase)) return -1;
+    int rows = wet_netmeta_manifest_resource_count(buf, len);
+    int bad = 0, tried = 0;
+    for (int i = 1; i <= rows; i++) {
+        uint32_t roff = 0, itag = 0, irow = 0;
+        if (!wet_netmeta_manifest_resource(buf, len, (uint32_t)i, &roff, NULL, NULL, 0, &itag,
+                                           &irow))
+            continue;
+        if (itag != 0xFFu) continue;             /* File/AssemblyRef: the bytes are not in here */
+        if (roff >= size) continue;
+        int r = res_stream_string(buf, len, dirbase + roff, size - roff, key, out, cap);
+        tried++;
+        if (r == 1) return 1;
+        if (r < 0) bad = 1;
+    }
+    if (!tried) return -1;
+    return bad ? -1 : 0;
 }
 
 /* One TypeDef row, by row number. wet_netmeta_types() walks them all, which is fine for a

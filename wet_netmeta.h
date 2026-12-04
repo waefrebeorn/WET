@@ -109,6 +109,12 @@ int wet_netmeta_rva_to_off(const uint8_t *buf, size_t len, uint32_t rva, size_t 
  * none. `wet_netmeta_resource_string` answers a key from the RuntimeResourceSet stream: 1 found,
  * 0 not in this image, -1 unreadable (a corrupt or unexpected stream, said out loud). */
 int wet_netmeta_resources(const uint8_t *buf, size_t len, uint32_t *rva, uint32_t *size);
+int wet_netmeta_manifest_resource_count(const uint8_t *buf, size_t len);
+int wet_netmeta_manifest_resource(const uint8_t *buf, size_t len, uint32_t row,
+                                  uint32_t *roff, uint32_t *flags, char *name, size_t cap,
+                                  uint32_t *impl_tag, uint32_t *impl_row);
+uint32_t wet_netmeta_manifest_resource_find(const uint8_t *buf, size_t len, const char *name);
+
 int wet_netmeta_resource_string(const uint8_t *buf, size_t len, const char *key, char *out,
                                 size_t cap);
 

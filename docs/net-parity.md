@@ -5242,3 +5242,50 @@ image arrives, exactly like the other pointer-keyed caches in `wet_ilvm_add_imag
 
 `gtest-etree-05` now stops at `RuntimeAssembly::GetResource` -- the embedded-resource directory,
 which this runtime does not map. That is a subsystem, not a native.
+
+## An image carries several .resources streams, and the table says where
+
+`wet_netmeta_resource_string` parsed "the" resources blob -- the one the CLI header's Resources
+directory points at. mscorlib gets away with it (its `mscorlib.resources` sits at offset 0), but
+System.Core carries **three**: `System.Core.resources`, `System.Linq.resources`,
+`System.Linq.Expressions.resources`, at offsets 0x0, 0xA718 and 0xD4D8. A key that lives in the
+third answered "the stream could not be read". The ManifestResource table (II.22.24) names each
+stream and gives its offset, and `tools/resdump` prints it against the directory, so the mapping is
+measured rather than assumed:
+
+    row 6 'mscorlib.resources' offset=0x0 flags=0x1 impl=embedded len@off=353031 first=[CE CA EF BE]
+
+An embedded resource is `[int32 length][payload]` at `directory_offset + row.Offset`; a row whose
+Implementation is a File/AssemblyRef/ExportedType coded index is NOT in this image at all (mscorlib's
+`normidna.nlp` and four siblings are like that), and the lookup skips it by name.
+
+## `MainAssembly`'s slot came from the wrong image's field table
+
+`ResourceManager.GetString` is answered from this image's `.resources` through the same parser
+(`ResourceManager.MainAssembly` is a FIELD in the reference source: `protected Assembly MainAssembly;`).
+Reading it by name needs three things that were all wrong at once:
+
+- the field tables belong to the image being READ, not the caller's. `field_slot` consulted the
+  caller's table, so row 4667 -- `MainAssembly` in mscorlib -- resolved to slot 2 of that table's
+  own type, which is `_resourceSets`; the object read from slot 2 has `pri == 0`, so the lookup
+  searched the PROGRAM image for a resource and blamed its (absent) stream.
+- `field_slot` is `base_slots(declaring type) + fslot`, so it needs `rt` to be the runtime of the
+  image whose row numbers are being read: after `img_switch`, `rt = rt_for(vm, vm->cur)`.
+- an Assembly object's `pri` is the image it REPRESENTS while `img` is where its type row lives.
+
+A culture argument is answered from the main assembly only when that culture is the host's own or
+neutral; any other culture needs a satellite assembly (`<culture>/<name>.resources.dll`), which this
+runtime never loads, so it is refused BY NAME rather than quietly answering the neutral string.
+
+## Two more holes found on the way through
+
+- `type_row_by_fullname` split only at '.', so a type in the GLOBAL namespace could never be found:
+  `get_ParameterType` answered "not a type any loaded image declares" while holding the exact name
+  `Foo` of the program's own class. An empty namespace is tried first now.
+- `ldtoken method` (ECMA-335 III.4.19) pushes a RuntimeMethodHandle, and what it must be is decided
+  by its consumer: `MethodBase.GetMethodFromHandle`, implemented here as the identity on
+  (row, image). The handle is therefore the same object shape `MethodInfo` uses. Expression trees
+  are built from nothing else.
+- `net_parse(buf, len, img, NULL)` segfaulted: it wrote the reason string through an optional
+  pointer. The interpreter always parses with a real buffer, so the FIRST parse of an image -- which
+  is what a tool does -- was the one that crashed.
