@@ -17452,7 +17452,7 @@ static const wet_intrin g_intrin[] = {
      * through the MethodDef road `dtest-005` takes, and `bcl_obj_make` rescans the metadata on
      * every call, so registering it turned a passing perf program into a 30-second timeout.
      * Re-enable with a cached type row + slot map. */
-    /* {"System.Environment", "GetVersion", 0, 0, i_env_getversion, 1}, */
+    {"System.Environment", "GetVersion", 0, 0, i_env_getversion, 1},
     {"Microsoft.Win32.UnsafeNativeMethods", "GetTimeZoneInformation", 1, 0,
      i_get_timezone_information, 1},
     {"System.Runtime.InteropServices.Marshal", "SizeOfHelper", 2, 0, i_marshal_sizeof_helper, 1},
@@ -17932,6 +17932,21 @@ static int intrin_self_contained(const wet_intrin *e) {
            strstr(e->type, "AsyncTaskMethodBuilder") ||
            strstr(e->type, "Awaiter") ||
            strstr(e->type, "YieldAwaitable");
+}
+
+/* A bodyless MethodDef is reached with the CALLER's stack count, which is not always the
+ * declaration's: `System.Environment::GetVersion` (0 parameters) arrived with nargs=1, so an exact
+ * arity match failed and the intrinsic was skipped although one entry names that type and method.
+ * When exactly ONE entry carries a (type, method) pair, the arity cannot disambiguate anything. */
+static int intrin_find_loose(const char *type, const char *method) {
+    int found = 0, idx = 0;
+    for (size_t i = 0; i < sizeof g_intrin / sizeof g_intrin[0]; i++) {
+        if (strcmp(g_intrin[i].type, type) || strcmp(g_intrin[i].method, method)) continue;
+        if (found) return 0;                    /* more than one: arity was the discriminator */
+        found = 1;
+        idx = (int)i + 2;
+    }
+    return idx;
 }
 
 static int intrin_find(const char *type, const char *method, int nparams) {
@@ -23872,6 +23887,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
         fq9[0] = 0;
         if (decl_type_full_name(vm, row, fq9, sizeof fq9) && fq9[0]) {
             int sid9 = intrin_find(fq9, m.name, nargs);
+            if (sid9 < 2) sid9 = intrin_find_loose(fq9, m.name);
             if (wet_tr())
                 fprintf(stderr, "[nobody] row=%u fq='%s' name='%s' nargs=%d sid=%d\n", (unsigned)row,
                         fq9, m.name, nargs, sid9);
