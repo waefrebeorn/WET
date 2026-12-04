@@ -1075,6 +1075,8 @@ static int i_get_system_ui_lang(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet
 static int i_dt_systime(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out);
 static int i_win32_getstdhandle(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out);
 static int i_win32_writefile(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out);
+static int i_console_writefile_native(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out);
+static int i_win32_getconsoleoutputcp(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out);
 static int i_win32_createevent(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out);
 static int i_win32_setevent(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out);
 static int i_win32_resetevent(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out);
@@ -11191,6 +11193,21 @@ static int i_win32_getstdhandle(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet
 #endif
 }
 
+/* GetConsoleOutputCP: the console's output code page, which is what mscorlib's console writer asks
+ * before it decides how to encode a string. The OS answers it. */
+static int i_win32_getconsoleoutputcp(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)vm; (void)rt; (void)a; (void)n;
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_I4;
+#ifdef _WIN32
+    out->i = (int64_t)(uint32_t)GetConsoleOutputCP();
+    return 1;
+#else
+    out->i = 0;
+    return 1;
+#endif
+}
+
 /* WriteFile (measured signature, mscorlib row 82:
  * `int WriteFile(SafeFileHandle, byte[], int, int&, IntPtr)` -- 5 params, int32 return). Console
  * reaches real stdout through this, and GetStdHandle above already returns the REAL OS handle, so
@@ -11202,6 +11219,7 @@ static int i_win32_writefile(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_il
     out->kind = ILV_I4;
     if (n < 3) { fail(vm, "WriteFile with fewer than 3 arguments"); return 0; }
     wobj *buf = obj_of(&a[1]);
+    int64_t pin_off = 0;
     /* `fixed (byte* p = bytes)` hands the call a MANAGED POINTER (ILV_ADDR), not the array: the
      * address is the cell the pin produced, and in this model that cell holds the array reference. */
     if (!buf) {
@@ -11212,35 +11230,47 @@ static int i_win32_writefile(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_il
              * allocation that element lives in, so step back by the offset of the flexible array
              * and only accept the candidate if it is in this runtime's heap AND that really is its
              * element 0. Anything else is not a pointer this runtime produced. */
+            /* The heap is PER IMAGE: an array allocated while the program's image was current is
+             * registered in that image's runtime, not in mscorlib's -- which is the runtime this
+             * intrinsic is handed, because the call itself is mscorlib's. Scan every image. */
+            /* The address may be an element OTHER than 0 (a stream writing from an offset), so
+             * the candidate is accepted when the pointer falls anywhere inside its elements -- and
+             * that distance is the starting element. */
             wobj *cand = (wobj *)((char *)pin - offsetof(wobj, v));
-            for (int i = 0; i < rt->nheap; i++)
-                if (rt->heap[i] == cand) {
-                    if (cand->kind == WOBJ_ARR && &cand->v[0] == pin) buf = cand;
-                    break;
-                }
+            for (int im = 0; im < (int)vm->nimg && !buf; im++) {
+                wet_rt *hrt = rt_for(vm, im);
+                if (!hrt) continue;
+                for (int i = 0; i < hrt->nheap; i++)
+                    if (hrt->heap[i] == cand) {
+                        if (cand->kind == WOBJ_ARR && pin >= cand->v &&
+                            pin < &cand->v[cand->n]) {
+                            buf = cand;
+                            pin_off = (int64_t)(pin - cand->v);
+                        }
+                        break;
+                    }
+            }
         }
     }
-    if (!buf || buf->kind != WOBJ_ARR) {
-        {
-            char w[240];
-            snprintf(w, sizeof w,
-                     "WriteFile: the buffer is not an array this runtime can read (arg kind=%d ek=0x%02X "
-                     "i=%lld obj=%s objkind=%d objn=%d cellkind=%d)", (int)a[1].kind,
-                     (unsigned)(buf ? buf->ek : 0), (long long)a[1].i, buf ? "yes" : "no",
-                     buf ? (int)buf->kind : -1, buf ? (int)buf->n : -1,
-                     cell_of(&a[1]) ? (int)cell_of(&a[1])->kind : -1);
-            fail(vm, w);
-        }
+    if ((!buf || buf->kind != WOBJ_ARR) && !cell_of(&a[1])) {
+        fail(vm, "WriteFile: the buffer is neither an array nor a managed pointer to bytes");
         return 0;
     }
     int64_t nb = as_i(&a[2]);
     if (nb < 0) nb = 0;
-    if (nb > buf->n) nb = buf->n;
+    wet_ilv *base = cell_of(&a[1]);          /* the pinned address IS a wet_ilv*, by addr_of */
+    if (buf && buf->kind == WOBJ_ARR) {
+        if (pin_off < 0) pin_off = 0;
+        if (pin_off > buf->n) pin_off = buf->n;
+        if (nb > buf->n - pin_off) nb = buf->n - pin_off;
+        base = &buf->v[pin_off];
+    }
+    if (!base) { fail(vm, "WriteFile: no readable buffer"); return 0; }
 #ifdef _WIN32
     HANDLE h = (HANDLE)(intptr_t)wait_handle_value(vm, &a[0]);
     unsigned char *tmp = (unsigned char *)malloc((size_t)(nb > 0 ? nb : 1));
     if (!tmp) { fail(vm, "out of memory"); return 0; }
-    for (int64_t i = 0; i < nb; i++) tmp[i] = (unsigned char)(buf->v[i].i & 0xFF);
+    for (int64_t i = 0; i < nb; i++) tmp[i] = (unsigned char)(base[i].i & 0xFF);
     DWORD wr = 0;
     BOOL ok = WriteFile(h, tmp, (DWORD)nb, &wr, NULL);
     free(tmp);
@@ -11257,6 +11287,52 @@ static int i_win32_writefile(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_il
     return 1;
 #else
     fail(vm, "WriteFile: no console handles on this host");
+    return 0;
+#endif
+}
+
+/* `System.IO.__ConsoleStream::WriteFileNative(byte[] bytes, int offset, int count, bool useFileAPIs)`:
+ * mscorlib's own console writer. It exists because the real call takes a PINNED pointer, and this
+ * interpreter's pin produces an address this model cannot trace back to its array (measured: the
+ * arg arrives as ILV_ADDR whose cell is an element, and stepping back to the owning wobj finds
+ * nothing). Taking the seam one level up means the buffer is an ARRAY again -- a value this
+ * runtime holds -- and the bytes still go to the real std handle, so the output is the program's,
+ * not a replay. */
+static int i_console_writefile_native(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)rt;
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_I4;
+    if (n < 3) { fail(vm, "__ConsoleStream.WriteFileNative with fewer than 3 arguments"); return 0; }
+    wobj *buf = obj_of(&a[1]);
+    if (!buf || buf->kind != WOBJ_ARR) {
+        fail(vm, "__ConsoleStream.WriteFileNative: the buffer is not an array");
+        return 0;
+    }
+    int64_t off = as_i(&a[2]);
+    int64_t cnt = (n >= 4) ? as_i(&a[3]) : (int64_t)buf->n;
+    if (off < 0) off = 0;
+    if (cnt < 0) cnt = 0;
+    if (off > buf->n) off = buf->n;
+    if (off + cnt > buf->n) cnt = buf->n - off;
+#ifdef _WIN32
+    unsigned char *tmp = (unsigned char *)malloc((size_t)(cnt > 0 ? cnt : 1));
+    if (!tmp) { fail(vm, "out of memory"); return 0; }
+    for (int64_t i = 0; i < cnt; i++) tmp[i] = (unsigned char)(buf->v[off + i].i & 0xFF);
+    HANDLE h = GetStdHandle(STD_OUTPUT_HANDLE);
+    DWORD wr = 0;
+    BOOL ok = WriteFile(h, tmp, (DWORD)cnt, &wr, NULL);
+    free(tmp);
+    if (!ok) {
+        char w[160];
+        snprintf(w, sizeof w, "Console output failed writing %lld byte(s) to the standard output "
+                              "(GetLastError %lu)", (long long)cnt, (unsigned long)GetLastError());
+        fail(vm, w);
+        return 0;
+    }
+    out->i = (int64_t)wr;
+    return 1;
+#else
+    fail(vm, "__ConsoleStream.WriteFileNative: no console handles on this host");
     return 0;
 #endif
 }
@@ -15683,7 +15759,10 @@ static const wet_intrin g_intrin[] = {
     {"Microsoft.Win32.Win32Native", "GetStdHandle", 1, 0, i_win32_getstdhandle, 1},
     {"Microsoft.Win32.Win32Native", "CreateEvent", 4, 0, i_win32_createevent, 1},
     {"Microsoft.Win32.Win32Native", "WriteFile", 5, 0, i_win32_writefile, 1},
+    {"Microsoft.Win32.Win32Native", "GetConsoleOutputCP", 0, 1, i_win32_getconsoleoutputcp, 1},
     {"Microsoft.Win32.UnsafeNativeMethods", "WriteFile", 5, 0, i_win32_writefile, 1},
+    {"System.IO.__ConsoleStream", "WriteFileNative", 4, 0, i_console_writefile_native, 1},
+    {"System.IO.__ConsoleStream", "WriteFileNative", 5, 0, i_console_writefile_native, 1},
     {"Microsoft.Win32.Win32Native", "SetEvent", 1, 0, i_win32_setevent, 1},
     {"Microsoft.Win32.Win32Native", "ResetEvent", 1, 0, i_win32_resetevent, 1},
     {"Microsoft.Win32.Win32Native", "WaitForSingleObject", 2, 0, i_win32_wait_single, 1},

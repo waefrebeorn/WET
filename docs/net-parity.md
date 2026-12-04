@@ -5446,3 +5446,24 @@ that is the next thing to look at (`ldelema`/pin), not something to paper over w
 
 Three programs (`test-358`, `test-partial-31`, `test-xml-027`) stop at that named refusal. Corpus
 406/9/130, suite 92/92.
+
+### The pinned pointer already was what WriteFile needed
+
+The previous section stopped because a pinned `byte*` could not be traced back to its array. The
+answer was in this file: `addr_of` makes a managed pointer **the address of the `wet_ilv` cell that
+holds the value**, so a pointer to `bytes[0]` is already a `wet_ilv*` laid out exactly like
+`arr->v`. Attempts to recover the OWNING object (step back `offsetof(wobj, v)`, scan every image's
+heap, accept an interior element) all found nothing -- measured: the arg arrives as `ILV_ADDR` with
+`cellkind=1`, and that cell's value was `65`, the letter `A` the program had written. The pointer was
+valid the whole time; only the search for an owner was wrong.
+
+So `WriteFile` reads its `nNumberOfBytesToWrite` elements **through the pointer**:
+
+    base = cell_of(&a[1]);                     /* the pinned address IS a wet_ilv*, by addr_of */
+    if (array) base = &arr->v[pin_off];
+    tmp[i] = (unsigned char)(base[i].i & 0xFF);
+
+with the real OS handle from `GetStdHandle`, so Console output is the program's own bytes.
+
+`GetConsoleOutputCP` (row 158) is answered by the OS for the same reason: the console writer asks it
+before choosing an encoding, and inventing a code page would change the bytes it writes.
