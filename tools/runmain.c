@@ -216,13 +216,20 @@ static int run_one(const char *asm_path, const char *ref_path, const char *want_
         {
             /* Always: an unhandled exception with no message leaves these frames as the only
              * witness, and requiring WET_TRACE meant the reader saw nothing to act on. */
-            fprintf(stderr, "  frames:");
-            for (int i = 0; i < vm.callringn && i < 8; i++) {
-                int k = (vm.callringn - 1 - i) % 16;
-                if (k < 0) k += 16;
-                fprintf(stderr, " %u(img%d)", (unsigned)vm.callring[k], (int)vm.callringimg[k]);
+            /* The DEPTH stack, not the ring: the ring is a log of entries and reading it as a stack
+             * produced a sequence with Object::.ctor in the middle of an ETW registration. */
+            int d = vm.exc_depth > 0 ? vm.exc_depth : (int)vm.depth;
+            const uint32_t *rows = vm.exc_depth > 0 ? vm.exc_stkrow : vm.stkrow;
+            const uint8_t *imgs = vm.exc_depth > 0 ? vm.exc_stkimg : vm.stkimg;
+            if (d > 0 && d < (int)(sizeof vm.stkrow / sizeof vm.stkrow[0])) {
+                fprintf(stderr, "  stack:");
+                for (int i = 0; i < d; i++)
+                    fprintf(stderr, " %u(img%d)", (unsigned)rows[i], (int)imgs[i]);
+                fprintf(stderr, "\n");
+            } else {
+                fprintf(stderr, "  frames: (depth %d)", d);
+                fprintf(stderr, "\n");
             }
-            fprintf(stderr, "\n");
         }
         rc = 1;
     } else if (!rr) {

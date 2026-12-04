@@ -23250,7 +23250,16 @@ static int raise_bcl(wet_ilvm *vm, wet_rt *rt, frame *f, const char *name, const
     if (h < 0) return -1;
     /* Escaping is not an error yet: a caller may catch it. The message is kept so that an
      * exception that nobody catches can still say what happened. */
-    if (h == 0) { *esc = ex; snprintf(vm->exc_msg, sizeof vm->exc_msg, "%s", msg ? msg : ""); return 0; }
+    if (h == 0) {
+        *esc = ex;
+        snprintf(vm->exc_msg, sizeof vm->exc_msg, "%s", msg ? msg : "");
+        vm->exc_depth = (vm->depth < 64) ? (int)vm->depth : 64;
+        if (vm->exc_depth > 0) {
+            memcpy(vm->exc_stkrow, vm->stkrow, sizeof(uint32_t) * (size_t)vm->exc_depth);
+            memcpy(vm->exc_stkimg, vm->stkimg, sizeof(uint8_t) * (size_t)vm->exc_depth);
+        }
+        return 0;
+    }
     *pc = npc;
     return 1;
 }

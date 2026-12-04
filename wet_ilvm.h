@@ -128,6 +128,11 @@ typedef struct {
     /* The guest assembly's own path. `AppDomain.SetupInformation.ApplicationBase` is its directory,
      * so the VM has to be told it: the loader receives a buffer and the path was never handed on. */
     char asm_path[512];
+    /* The stack AS IT WAS WHEN AN EXCEPTION LEFT: by the time the run unwinds, `depth` is 0 and the
+     * depth stack has been popped, so the frames that name the throw are gone. */
+    uint32_t exc_stkrow[64];
+    uint8_t exc_stkimg[64];
+    int exc_depth;
     int budget;             /* instructions remaining, so a loop cannot hang a test */
     const char *error;      /* set when the run stops; always points at errbuf */
     char errbuf[768];       /* the message itself: a refusal must outlive the frame that named it */
