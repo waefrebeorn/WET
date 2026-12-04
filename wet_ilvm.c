@@ -17078,6 +17078,47 @@ static int os_version_query(uint32_t *maj, uint32_t *min, uint32_t *bld) {
     return 1;
 }
 
+/* The marshalled size of the struct an object is an instance of: fields in declaration order,
+ * each aligned to min(its size, 8), a ByValTStr sized SizeConst * 2 (Unicode) and a ByValArray
+ * SizeConst * element, nested value types recursive, the total padded to the widest alignment.
+ * Answers 0 for anything it cannot measure, so a caller never gets a plausible wrong number. */
+static int marshalled_struct_size(wet_ilvm *vm, wobj *o, uint32_t *out) {
+    if (!o || !o->type_row) return 0;
+    wet_netmeta_type t;
+    if (!wet_netmeta_type_row(vm->buf, vm->len, o->type_row, &t)) return 0;
+    wet_netmeta_field fs[256];
+    int nf = wet_netmeta_fields(vm->buf, vm->len, &t, fs, 256);
+    uint32_t off = 0, align = 1;
+    for (int i = 0; i < nf; i++) {
+        if (fs[i].flags & 0x0010) continue;                 /* static */
+        if (fs[i].flags & 0x0040) continue;                 /* literal */
+        uint32_t w = 0, a = 1;
+        uint8_t native = 0;
+        uint32_t sc = 0;
+        int have = 0;
+        if (!wet_netmeta_field_marshal(vm->buf, vm->len, fs[i].row, &native, &sc, &have)) return 0;
+        if (have && (native == 0x17 || native == 0x1E)) {   /* ByValTStr / ByValArray */
+            if (!sc) return 0;
+            w = sc * 2u;
+            a = (w >= 8u) ? 8u : ((w >= 4u) ? 4u : ((w >= 2u) ? 2u : 1u));
+        } else {
+            int fw = field_width_of(vm, fs[i].sig_idx);
+            if (fw > 0) {
+                w = (uint32_t)fw;
+                a = (w >= 8u) ? 8u : ((w >= 4u) ? 4u : ((w >= 2u) ? 2u : 1u));
+            } else {
+                return 0;          /* a reference or a struct this cannot measure yet */
+            }
+        }
+        off = (off + a - 1u) / a * a;
+        off += w;
+        if (a > align) align = a;
+    }
+    if (!off) return 0;
+    *out = (off + align - 1u) / align * align;
+    return 1;
+}
+
 /* Environment.GetVersionEx(OSVERSIONINFO): fills the caller's struct in field order -- five ints,
  * then the service-pack string. The struct is one the caller allocated, so this writes into its
  * slots rather than building anything. */
@@ -17099,7 +17140,15 @@ static int i_getversionex(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *
         memset(&o->v[i], 0, sizeof o->v[i]);
         o->v[i].kind = ILV_I4;
     }
-    o->v[0].i = 148;                      /* sizeof(OSVERSIONINFO), what the caller asked for */
+    /* The size is the MARSHALLED layout, measured from the metadata rather than assumed:
+     * OSVERSIONINFO is five I4 fields (20 bytes) then `CSDVersion`, a FieldMarshal row of
+     * native=0x17 (ByValTStr) with SizeConst=128, i.e. 256 inline wide chars -> 276. 148 was the
+     * five ints plus a pointer, which is what put an exception where a refusal had been clean. */
+    {
+        uint32_t sz10 = 0;
+        if (marshalled_struct_size(vm, o, &sz10)) o->v[0].i = (int32_t)sz10;
+        else o->v[0].i = 276;
+    }
     o->v[1].i = (int32_t)maj;
     o->v[2].i = (int32_t)min;
     o->v[3].i = (int32_t)bld;
@@ -17514,6 +17563,10 @@ static const wet_intrin g_intrin[] = {
      * clean "GetVersionEx has no body" refusal. `szCSDVersion` is a marshalled string and
      * `dwOSVersionInfoSize` must be the type's real size, so this needs the layout engine first.
      * The implementation is kept for that work. */
+    /* STILL NOT registered: with the measured size (276) and the measured ByValTStr layout in
+     * place, `dtest-005` still raises an UNHANDLED System.ArgumentException, so the defect is not
+     * the size -- something else in the OSVERSIONINFO round trip is wrong, and a wrong struct is
+     * worse than the clean refusal. The layout helper below is measured and reusable. */
     /* {"System.Environment", "GetVersionEx", 1, 0, i_getversionex, 1}, */
     {"Microsoft.Win32.UnsafeNativeMethods", "GetTimeZoneInformation", 1, 0,
      i_get_timezone_information, 1},
