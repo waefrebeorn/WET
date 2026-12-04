@@ -6664,3 +6664,24 @@ Also measured: `EventSource.GetName(typeof(ActivityTracker))` answers `ActivityT
 desktop (no attribute -> the type's own name) and throws `NullReferenceException` here. That is the
 next defect on this path, not a consequence of this one.
 
+### The call ring is a log of entries, not a stack
+
+`vm->callring` records bodies as they are ENTERED and is never popped on return, so a trace that
+prints it in reverse order looks like a stack but is not one: entries from calls that already
+returned sit next to live frames. Reading it as a stack attributed the seven `dtest-*`
+`ArgumentException`s to `Statics::CheckName` for several turns.
+
+Measured, with operands printed at the branch in question (`WET_CMP`):
+
+```
+[cmp] k=0x30 v1=0 v2=-1 take=1 ka=1 kb=1 sp=0
+```
+
+`CheckName`'s own IL is `... callvirt String::IndexOf ; bgt.s ret`, and with `IndexOf` answering -1
+the branch IS taken, so that body returns normally and throws nothing. The ArgumentException's
+message string (`0x7000180E`) is reached only on the other side of that branch, which this run never
+takes. The ring entry therefore came from an EARLIER, completed call.
+
+Rule for later work: a ring entry is evidence that a body ran recently, never that it is on the
+stack now. Stack attribution needs a real stack walk, or a trace inside the suspect body.
+
