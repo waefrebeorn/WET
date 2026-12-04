@@ -5810,3 +5810,18 @@ together, or every program that works today breaks -- which is exactly what thes
 show. The object record in gtest-039 (`[string, string, string]` where `[string, float]` belongs) is
 the first casualty of that swap, and `Single.ToString` printing G15 instead of G7 is the last.
 
+### Duplicate enum values: the framework's answer is its sort's permutation, not a rule
+
+`test-437` differs on one line. `E` declares both `a = -3` and `c = T2.E2.B = -3`, and both
+`b = d` and `d` are `-2`, so `Enum.ToString` has two members to choose from for each value. The
+framework prints `a` for `-3` and `d` for `-2` -- the EARLIER one in one case, the LATER one in the
+other. No stable rule fits both, which is the useful part: `Enum.GetName` is
+`Array.BinarySearch(sortedValues, value)`, and where duplicates land is decided by `Array.Sort`'s
+permutation, an introsort that is not stable. A "first declared wins" adjustment was applied and
+measured: it fixes `-3` -> `a` and breaks `-2` -> `b`, so the program still differs and one line got
+worse. Reverted.
+
+Matching this exactly means reproducing the framework's sort permutation, not implementing a naming
+rule -- a large, brittle change for one line of one program. Left as DIFFER, which is the state the
+policy prefers over a refusal.
+
