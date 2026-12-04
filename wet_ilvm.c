@@ -1074,6 +1074,15 @@ static int field_slot(wet_ilvm *vm, wet_rt *rt, uint32_t frow);
 static int i_get_system_ui_lang(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out);
 static int i_dt_systime(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out);
 static int i_win32_getstdhandle(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out);
+static int i_win32_createevent(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out);
+static int i_win32_setevent(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out);
+static int i_win32_resetevent(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out);
+static int i_win32_wait_single(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out);
+static int i_win32_closehandle(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out);
+static int i_safehandle_isinvalid(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out);
+static int i_safehandle_get_handle(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out);
+static int safe_handle_slot(wet_ilvm *vm, wet_rt *rt);
+static int64_t wait_handle_value(wet_ilvm *vm, const wet_ilv *v);
 static void host_locale_name(char *out, size_t cap);
 static int mk_str_u8(wet_ilvm *vm, wet_rt *rt, const char *s, wet_ilv *out);
 static int i_timespan_tostring(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out);
@@ -3456,12 +3465,6 @@ static int i_rm_getstring(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *
         fail(vm, "ResourceManager.GetString: the key is not ASCII, and the .resources name table is "
                  "UTF-8");
         return 0;
-    }
-    if (wet_tr()) {
-        uint32_t rva2 = 0, sz2 = 0;
-        fprintf(stderr, "[rmget] key='%s' aimg=%d cur=%d rm.img=%d slot=%d hasres=%d\n", key, aimg,
-                (int)vm->cur, (int)rm->img, slot,
-                (int)wet_netmeta_resources(vm->img[aimg].buf, vm->img[aimg].len, &rva2, &sz2));
     }
     static char val[16384];
     int r = wet_netmeta_resource_string(vm->img[aimg].buf, vm->img[aimg].len, key, val, sizeof val);
@@ -10877,6 +10880,198 @@ static int i_win32_getstdhandle(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet
 #endif
 }
 
+/* ---- kernel event objects, modelled ------------------------------------------------------
+ * `WaitHandle` keeps an OS handle and asks the OS to wait on it (referencesource: `InternalWaitOne`
+ * -> `WaitOneNative` -> `WaitForSingleObjectEx`; WAIT_OBJECT_0 is 0, WAIT_TIMEOUT is 0x102). This
+ * interpreter runs ONE thread, so no OS event can ever be signalled by something other than the IL
+ * itself -- and the IL does signal them: a program's `mre.Set()` runs before its `WaitOne` because
+ * continuations run inline. What is modelled is exactly that much: a manual/auto-reset event with a
+ * signalled bit, plus the WAIT_OBJECT_0 / WAIT_TIMEOUT answers the constants do not leave open.
+ *
+ * Waiting on an event that is NOT signalled and passing a non-zero timeout would mean blocking for
+ * a signal only another thread could deliver. Answering WAIT_TIMEOUT there would be a fabricated
+ * value (the desktop would block and be released when the deferred work runs), so that case refuses
+ * and says so. A zero timeout is exact: no wait, not signalled, WAIT_TIMEOUT. */
+/* The `handle` field of System.Runtime.InteropServices.SafeHandle (SafeWaitHandle declares none of
+ * its own: its TypeDef's field range is empty), found by NAME in the type that declares it. */
+static int safe_handle_slot(wet_ilvm *vm, wet_rt *rt) {
+    uint32_t srow = 0;
+    int simg = (int)vm->cur;
+    if (!type_row_of_name(vm, "System.Runtime.InteropServices", "SafeHandle", &srow, &simg, NULL, 0)
+        || !srow)
+        return -1;
+    int save = (int)vm->cur;
+    int sw = (simg != save);
+    if (sw && !img_switch(vm, simg)) return -1;
+    const wet_netmeta_type *ts = wet_netmeta_types_get(vm->buf, vm->len);
+    int nt = ts ? wet_netmeta_types_cached(vm->buf, vm->len, NULL) : 0;
+    uint32_t frow = 0;
+    for (int i = 0; i < nt && !frow; i++) {
+        if (ts[i].row != srow) continue;
+        static wet_netmeta_field fs[320];
+        int nf = wet_netmeta_fields(vm->buf, vm->len, &ts[i], fs, 320);
+        for (int j = 0; j < nf; j++)
+            if (!strcmp(fs[j].name, "handle")) { frow = fs[j].row; break; }
+    }
+    int slot = frow ? field_slot(vm, rt_for(vm, simg), frow) : -1;
+    if (sw) img_switch(vm, save);
+    return slot;
+}
+
+/* The integer a wait-handle argument carries, whether it arrives as the SafeWaitHandle object (the
+ * shape mscorlib's own WaitHandle passes) or as a bare IntPtr from IL that already unwrapped it. */
+static int64_t wait_handle_value(wet_ilvm *vm, const wet_ilv *v) {
+    if (v->kind == ILV_I8 || v->kind == ILV_I4) return v->i;
+    wobj *o = obj_of(v);
+    if (!o) return -1;
+    int hs = safe_handle_slot(vm, (wet_rt *)vm->rt);
+    if (hs >= 0 && hs < o->n) {
+        const wet_ilv *hv = &o->v[hs];
+        if (hv->kind == ILV_I8 || hv->kind == ILV_I4) return hv->i;
+        wobj *hi = obj_of(hv);
+        if (hi && hi->n > 0) return hi->v[0].i;
+    }
+    if (o->n > 0 && (o->v[0].kind == ILV_I8 || o->v[0].kind == ILV_I4)) return o->v[0].i;
+    return -1;
+}
+
+#define WET_EV_MAX 64
+static struct { int used, manual, signalled; } g_ev[WET_EV_MAX];
+#define WET_EV_BASE 0x0000E0000ll
+#define WET_WAIT_OBJECT_0 0
+#define WET_WAIT_TIMEOUT  0x102
+
+static int ev_of_handle(int64_t h, int *idx) {
+    int64_t k = h - WET_EV_BASE;
+    if (k < 0 || k >= WET_EV_MAX || !g_ev[k].used) return 0;
+    *idx = (int)k;
+    return 1;
+}
+
+static int i_win32_createevent(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)rt;
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_I8;
+    if (n < 3) { fail(vm, "CreateEvent with fewer than 3 arguments"); return 0; }
+    /* A NAMED event is a cross-process object; two processes sharing one is exactly what is not
+     * modelled here. */
+    wobj *evname = (n >= 4) ? obj_of(&a[3]) : NULL;
+    if (evname && (evname->kind != WOBJ_STR || evname->n > 0)) {
+        fail(vm, "CreateEvent with a name: named events are shared across processes, which this "
+                 "runtime does not model");
+        return 0;
+    }
+    int slot = -1;
+    for (int i = 0; i < WET_EV_MAX; i++) if (!g_ev[i].used) { slot = i; break; }
+    if (slot < 0) { fail(vm, "CreateEvent: the event table is full"); return 0; }
+    g_ev[slot].used = 1;
+    g_ev[slot].manual = as_i(&a[1]) ? 1 : 0;
+    g_ev[slot].signalled = as_i(&a[2]) ? 1 : 0;
+    /* MEASURED: this mscorlib's `Win32Native.CreateEvent` RETURNS `SafeWaitHandle` (its signature
+     * says `class type#33`, and type 33 is Microsoft.Win32.SafeHandles.SafeWaitHandle), not an
+     * IntPtr -- the caller stores the result straight into a local and asks it `IsInvalid`. So the
+     * answer is an object of that type whose `handle` field carries the value. */
+    uint32_t shrow = 0;
+    int shimg = (int)vm->cur;
+    if (!type_row_of_name(vm, "Microsoft.Win32.SafeHandles", "SafeWaitHandle", &shrow, &shimg, NULL, 0)
+        || !shrow) {
+        fail(vm, "CreateEvent: SafeWaitHandle is not in any loaded image");
+        return 0;
+    }
+    wet_rt *srt = rt_for(vm, shimg);
+    if (!srt) { fail(vm, "CreateEvent: no metadata runtime for SafeWaitHandle's image"); return 0; }
+    int32_t slots = base_slots(vm, srt, shimg, shrow) + srt->ninst[shrow];
+    if (slots > 63) slots = 63;
+    wobj *sh = obj_new(vm, srt, WOBJ_OBJ, shrow, slots, 0);
+    if (!sh) { fail(vm, "out of memory"); return 0; }
+    sh->img = (uint8_t)shimg;
+    int hs = safe_handle_slot(vm, rt);
+    if (hs < 0 || hs >= sh->n) { fail(vm, "CreateEvent: SafeHandle declares no 'handle' field"); return 0; }
+    sh->v[hs].kind = ILV_I8;
+    sh->v[hs].i = WET_EV_BASE + slot;
+    sh->v[hs].d = 0;
+    *out = ref_of(sh);
+    return 1;
+}
+
+static int i_win32_setevent(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)rt;
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_I4;
+    int idx = -1;
+    if (n < 1 || !ev_of_handle(wait_handle_value(vm, &a[0]), &idx)) {
+        out->i = 1;                     /* SetEvent on a handle this runtime did not make: TRUE */
+        return 1;
+    }
+    g_ev[idx].signalled = 1;
+    out->i = 1;
+    return 1;
+}
+
+static int i_win32_resetevent(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)rt;
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_I4;
+    int idx = -1;
+    if (n >= 1 && ev_of_handle(wait_handle_value(vm, &a[0]), &idx)) g_ev[idx].signalled = 0;
+    out->i = 1;
+    return 1;
+}
+
+static int i_win32_wait_single(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)rt;
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_I4;
+    int idx = -1;
+    if (n < 1 || !ev_of_handle(wait_handle_value(vm, &a[0]), &idx)) {
+        fail(vm, "WaitForSingleObject on a handle this interpreter did not create");
+        return 0;
+    }
+    int64_t ms = (n >= 2) ? as_i(&a[1]) : -1;        /* INFINITE when not given */
+    if (ms == 0xFFFFFFFFll) ms = -1;                 /* WaitOneNative passes the timeout as UINT */
+    if (g_ev[idx].signalled) {
+        if (!g_ev[idx].manual) g_ev[idx].signalled = 0;   /* auto-reset consumes the signal */
+        out->i = WET_WAIT_OBJECT_0;
+        return 1;
+    }
+    if (ms == 0) { out->i = WET_WAIT_TIMEOUT; return 1; }
+    fail(vm, "WaitForSingleObject would block on an event that is not signalled: only another "
+             "thread could signal it, and this interpreter runs one");
+    return 0;
+}
+
+/* SafeHandle.get_IsInvalid / get_IsClosed / DangerousGetHandle: the state is the `handle` field,
+ * and INVALID_HANDLE_VALUE (-1) is what `IsInvalid` is defined to mean. */
+
+static int i_safehandle_isinvalid(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)rt;
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_I4;
+    if (n < 1) { fail(vm, "get_IsInvalid with no receiver"); return 0; }
+    int64_t h = wait_handle_value(vm, &a[0]);
+    out->i = (h == -1 || h == 0) ? 1 : 0;
+    return 1;
+}
+
+static int i_safehandle_get_handle(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)rt;
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_I8;
+    if (n < 1) { fail(vm, "DangerousGetHandle with no receiver"); return 0; }
+    out->i = wait_handle_value(vm, &a[0]);
+    return 1;
+}
+
+static int i_win32_closehandle(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)vm; (void)rt;
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_I4;
+    int idx = -1;
+    if (n >= 1 && ev_of_handle(wait_handle_value(vm, &a[0]), &idx)) g_ev[idx].used = 0;
+    out->i = 1;
+    return 1;
+}
+
 /* LCID -> locale name ("en-US"). Windows answers this with GetLocaleInfoA and an LCID, which the
  * culture reader does not otherwise need; the invariant LCID (0x7F) has no name of its own. */
 static int lcid_to_name(uint32_t lc, char *out, size_t cap) {
@@ -15105,6 +15300,17 @@ static const wet_intrin g_intrin[] = {
     {"System.GC", "SuppressFinalize", 1, 1, i_mon_void, 1},
     {"System.GC", "KeepAlive", 1, 0, i_mon_void, 1},
     {"Microsoft.Win32.Win32Native", "GetStdHandle", 1, 0, i_win32_getstdhandle, 1},
+    {"Microsoft.Win32.Win32Native", "CreateEvent", 4, 0, i_win32_createevent, 1},
+    {"Microsoft.Win32.Win32Native", "SetEvent", 1, 0, i_win32_setevent, 1},
+    {"Microsoft.Win32.Win32Native", "ResetEvent", 1, 0, i_win32_resetevent, 1},
+    {"Microsoft.Win32.Win32Native", "WaitForSingleObject", 2, 0, i_win32_wait_single, 1},
+    {"Microsoft.Win32.Win32Native", "WaitForSingleObjectEx", 3, 0, i_win32_wait_single, 1},
+    {"System.Threading.WaitHandle", "WaitOneNative", 4, 0, i_win32_wait_single, 1},
+    {"Microsoft.Win32.Win32Native", "CloseHandle", 1, 0, i_win32_closehandle, 1},
+    {"System.Runtime.InteropServices.SafeHandle", "get_IsInvalid", 0, 1, i_safehandle_isinvalid, 1},
+    {"System.Runtime.InteropServices.SafeHandle", "get_IsClosed", 0, 1, i_safehandle_isinvalid, 1},
+    {"System.Runtime.InteropServices.SafeHandle", "DangerousGetHandle", 0, 1, i_safehandle_get_handle, 1},
+    {"System.Runtime.InteropServices.SafeHandle", "ReleaseHandle", 0, 1, i_safehandle_isinvalid, 0},
     /* `Debugger.Log(level, category, message)` writes to an attached debugger, and no debugger is
      * attached to this interpreter -- the same fact `get_IsAttached` answers false with. A no-op is
      * therefore the exact behaviour, not a stub. */

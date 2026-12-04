@@ -5312,3 +5312,26 @@ represents, its `img` is where that row lives) being addressed as a `RuntimeType
 
 `runmain` prints the exception's message and the frames it escaped through under `WET_TRACE`; the
 type name alone cannot say which of `ArgumentException`'s raises this was.
+
+## Kernel events, and the wait that cannot be answered
+
+`WaitHandle` keeps an OS handle and asks the OS to wait on it (`InternalWaitOne` -> `WaitOneNative` ->
+`WaitForSingleObjectEx`; WAIT_OBJECT_0 is 0, WAIT_TIMEOUT is 0x102). The other end of that seam was
+measured before it was coded: this mscorlib's `Win32Native.CreateEvent` returns a
+**SafeWaitHandle** -- its signature says `class type#33`, and row 33 is
+`Microsoft.Win32.SafeHandles.SafeWaitHandle` -- not an IntPtr, so answering an integer was a wrong
+value of the right sign. `CreateEvent` now builds a real SafeWaitHandle object (slots from
+`base_slots + ninst`, `handle` found by NAME in `SafeHandle`, which is where it is declared:
+SafeWaitHandle's own field range is empty), and `IsInvalid`/`IsClosed`/`DangerousGetHandle` read it.
+
+A manual/auto-reset event with a signalled bit is all the OS object needs here, because the IL
+itself signals them (`mre.Set()` runs before `mre.WaitOne()` when continuations run inline), and an
+auto-reset event consumes its signal on a successful wait.
+
+What is NOT modelled is a wait that depends on another thread. `WaitForSingleObject` on an event
+that is not signalled with a non-zero timeout REFUSES and says why: returning WAIT_TIMEOUT after a
+fabricated 3000 ms would be a plausible wrong value, since the desktop would be released when the
+deferred work runs. A zero timeout is exact (no wait, not signalled) and answers WAIT_TIMEOUT.
+
+Five `test-async-*` programs now stop exactly there. That is the true frontier: they `Thread.Start`/
+`ThreadPool` their continuations, and this interpreter runs one thread.
