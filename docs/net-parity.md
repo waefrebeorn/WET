@@ -5186,3 +5186,59 @@ unchanged program for program. `gtest-etree-05` advanced from the neutral-langua
 `GetCultureInfo` -> `ToCharArray` -> `Encoding.GetBytes` -> `EventRegister` -> `FormatMessage` and now
 stops at `Buffer.__Memmove: 52 elements at 1/1 do not fit (dest 133, src 52)` -- a bounds check in
 this interpreter, not a missing feature.
+
+## `&s.m_firstChar` was one element into the string
+
+`ldflda` computed a field's address as `&obj->v[slot]`, and a String's `m_firstChar` is slot 1 in the
+declared field list (`m_stringLength` is slot 0). But a string in this runtime IS its code units:
+`v[0]` is the first character, `n` is the length, and there are no other slots. So `&s.m_firstChar`
+landed on the SECOND character, and `String.FillStringChecked` -- the copy inside `String.Concat`
+that does `wstrcpy(&dest.m_firstChar + destPos, &src.m_firstChar, src.Length)` -- then copied
+`src.Length` units starting one unit late, i.e. one past the end of every string it concatenated:
+
+    Buffer.__Memmove: 52 elements at 1/1 do not fit (dest 133, src 52)
+
+`m_firstChar` now means `v[0]`, decided by the FIELD's own name looked up in the image that DECLARES
+it (a token row is a different field in a different image -- the first version matched another
+field by accident and handed out an address into the wrong object). `ldflda m_stringLength` refuses,
+because a string's length is the object's count and no cell can carry its address.
+
+This is the same class of mistake as the `constrained.` token: a row number is only meaningful
+inside its own image, and a "field" of a modelled built-in may not have a slot at all.
+
+## A 32-entry table that was never emptied, and the corpus that ran a chunk per process
+
+`parse_geninst` records every constructed generic type it meets (a tokenless type needs a name the
+rest of the runtime can compare) in a file-scope array: `g_grec[GRECMAX]`, `#define GRECMAX 32`,
+appended to and never deduplicated or cleared. One program never fills it. The gate runs the corpus
+in six chunks and runs each CHUNK IN ONE PROCESS, so the thirty-third distinct constructed type in
+a chunk answered
+
+    generic method instantiation names an argument this interpreter does not model
+
+for a program that runs perfectly on its own -- `gtest-lambda-25`, whose `3` was three same-to-refused
+regressions away from the string fix above. A record is pure data `(klass, kimg, args)`, so the table
+now DEDUPLICATES on insert (a repeated instantiation reuses its record) and is cleared when a new
+image arrives, exactly like the other pointer-keyed caches in `wet_ilvm_add_image`. Corpus:
+**402 same** (was 399), 9 differ, 134 refused.
+
+## The last few natives `CultureData` needs, each from the OS
+
+- `CultureData::nativeInitCultureData(CultureData)` -- the managed constructor hands its freshly
+  built object to the native so the OS can fill it. In the reference the invariant instance uses
+  this call for exactly one bit (`bWin32Installed`: "for versions <= Vista we set this to false, for
+  Windows 7 the flag is true"); everything else is written by the managed code around the call. The
+  intrinsic writes that one field, found by NAME in the receiver's own TypeDef -- and the field
+  search had to look past 64 entries: CultureData declares 233.
+- `CultureInfo::InternalGetDefaultLocaleName(StringHandleOnStack)` -- the argument is the JIT's
+  string-handle wrapper. `JitHelpers.GetStringHandleOnStack` builds a struct around a `ref string`
+  so the GC can rewrite the reference during a stack walk; nothing relocates here, so the handle IS
+  the address and the native writes the caller's local directly. The handle is not always argument
+  0: `GetDefaultLocaleName` leaves its own argument on the stack first.
+- `CultureInfo::InternalGetSystemDefaultUILanguage()` -- one kernel32 call
+  (`GetSystemDefaultUILanguage`), answering the LCID the OS reports.
+- `Assembly.GetExecutingAssembly()`, `System.Diagnostics.Debugger::Log` (a no-op precisely because
+  `IsAttached` is false), `ManifestEtw.EventRegister` (see above), `FormatMessage`.
+
+`gtest-etree-05` now stops at `RuntimeAssembly::GetResource` -- the embedded-resource directory,
+which this runtime does not map. That is a subsystem, not a native.

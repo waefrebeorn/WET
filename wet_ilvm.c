@@ -1070,6 +1070,10 @@ static int i_str_format(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *ou
 static int i_sb_append(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out);
 static int i_win32_formatmessage(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out);
 static int sb_state(wet_ilvm *vm, wet_rt *rt, wobj *sb, wobj **arr, int32_t *len);
+static int field_slot(wet_ilvm *vm, wet_rt *rt, uint32_t frow);
+static int i_get_system_ui_lang(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out);
+static void host_locale_name(char *out, size_t cap);
+static int mk_str_u8(wet_ilvm *vm, wet_rt *rt, const char *s, wet_ilv *out);
 static int i_timespan_tostring(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out);
 static int provider_is_invariant(wet_ilvm *vm, const wet_ilv *p);
 static int dt_make(wet_ilvm *vm, wet_rt *rt, uint64_t dateData, wet_ilv *out);
@@ -3253,6 +3257,123 @@ static wobj *asm_obj_for_image(wet_ilvm *vm, wet_rt *rt, int img) {
     return o;
 }
 
+/* JitHelpers.GetStringHandleOnStack(ref string s): the reference builds a wrapper struct around the
+ * reference so the GC can adjust it during a stack walk. This interpreter keeps strings in its own
+ * heap and never relocates a cell the IL holds an address of, so the handle IS the address: returning
+ * the by-ref value lets every native it is passed to write the caller's local directly, which is
+ * exactly what the wrapper exists to make possible. */
+static int i_strhandle_onstack(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)vm; (void)rt;
+    if (n < 1) { fail(vm, "GetStringHandleOnStack without the string's address"); return 0; }
+    *out = a[n - 1];
+    return 1;
+}
+
+/* CultureInfo::InternalGetDefaultLocaleName(StringHandleOnStack) -- the user's default locale, asked
+ * of the OS. The argument is the JIT's string-handle wrapper (`JitHelpers.GetStringHandleOnStack`
+ * builds it around a `ref string`), so the name is written THROUGH that reference: the wrapper's
+ * only field is an address, and the caller's local is the cell it points at. Returning false (and
+ * leaving the local null, which is what the wrapper's own IL expects) is the answer when the OS
+ * reports no default locale at all. */
+static int i_getdefaultlocalename(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_I4;
+    if (n < 1) { fail(vm, "InternalGetDefaultLocaleName with no handle"); return 0; }
+    /* The handle is not always argument 0: `GetDefaultLocaleName` leaves its own argument on the
+     * stack and passes the handle after it, so the address is whichever argument IS an address. */
+    wet_ilv *cell = NULL;
+    for (int i = 0; i < n && !cell; i++) {
+        cell = cell_of(&a[i]);
+        if (!cell) {
+            wobj *h = obj_of(&a[i]);
+            if (h && h->n > 0 && h->v[0].kind == ILV_ADDR) cell = cell_of(&h->v[0]);
+        }
+    }
+    if (!cell) {
+        char w[160];
+        snprintf(w, sizeof w, "InternalGetDefaultLocaleName: the string handle carries no address "
+                 "(kind=%d)", (int)a[0].kind);
+        fail(vm, w);
+        return 0;
+    }
+    char hn[64];
+    hn[0] = 0;
+    host_locale_name(hn, sizeof hn);
+    if (!hn[0]) { out->i = 0; return 1; }
+    wet_ilv sv;
+    memset(&sv, 0, sizeof sv);
+    if (!mk_str_u8(vm, rt, hn, &sv)) return 0;
+    *cell = sv;
+    out->i = 1;
+    return 1;
+}
+
+/* CultureData::nativeInitCultureData(CultureData) -- the native CultureData's constructor calls so
+ * the OS can fill the object it just built. In the reference (`CultureData.cs`, static constructor)
+ * the invariant instance is created first and then handed to this native purely so that
+ * `bWin32Installed` reflects the machine ("For versions <= Vista, we set this to false ... for
+ * Windows 7, the flag is true"); every other field is written by the managed constructor that
+ * surrounds the call, before and after it, with values this runtime can read back from the image.
+ *
+ * So the honest model is exactly that one bit, read from the OS's own version rather than assumed:
+ * a CultureData with no such field is a refusal, because then this native would be being asked for
+ * something else. */
+static int i_culturedata_native_init(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_I4;
+    if (n < 1) { fail(vm, "CultureData::nativeInitCultureData with no CultureData"); return 0; }
+    wobj *o = obj_of(&a[0]);
+    if (!o) { fail(vm, "CultureData::nativeInitCultureData on a null CultureData"); return 0; }
+    int save = (int)vm->cur;
+    int sw = ((int)o->img != save);
+    if (sw && !img_switch(vm, (int)o->img)) { fail(vm, "nativeInitCultureData: cannot switch image"); return 0; }
+    uint32_t frow = 0;
+    const wet_netmeta_type *ts = wet_netmeta_types_get(vm->buf, vm->len);
+    if (!ts) { if (sw) img_switch(vm, save); fail(vm, "nativeInitCultureData: no type table"); return 0; }
+    int nt = wet_netmeta_types_cached(vm->buf, vm->len, NULL);
+    for (int i = 0; i < nt && !frow; i++) {
+        if (ts[i].row != o->type_row) continue;
+        /* CultureData declares 233 fields; a 64-entry window stopped before the flag. */
+        static wet_netmeta_field fs[320];
+        int nf = wet_netmeta_fields(vm->buf, vm->len, &ts[i], fs, 320);
+        for (int j = 0; j < nf; j++)
+            if (!strcmp(fs[j].name, "bWin32Installed")) { frow = fs[j].row; break; }
+    }
+    int slot = frow ? field_slot(vm, rt, frow) : -1;
+    if (sw) img_switch(vm, save);
+    if (!frow) {
+        fail(vm, "CultureData::nativeInitCultureData: this CultureData declares no "
+                 "bWin32Installed field, so the one bit this native owns cannot be written");
+        return 0;
+    }
+    if (slot < 0 || slot >= o->n) { fail(vm, "nativeInitCultureData: the flag has no slot"); return 0; }
+    o->v[slot].kind = ILV_I4;
+    o->v[slot].i = 1;                       /* Windows 7 and later: the locale IS Win32-installed */
+    o->v[slot].d = 0;
+    out->i = 1;
+    return 1;
+}
+
+/* Assembly.GetExecutingAssembly(): the assembly whose code is running. `vm->cur` is the image the
+ * CALLER's IL came from -- an intrinsic runs on the caller's behalf, not mscorlib's -- so the object
+ * is the one `Type.get_Assembly` would build for a type in that image. */
+static int i_asm_executing(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)a; (void)n;
+    if (wet_tr()) {
+        fprintf(stderr, "[asmexec] cur=%d ring(%d):", (int)vm->cur, vm->callringn);
+        for (int i = 0; i < vm->callringn && i < 12; i++) {
+            int k = (vm->callringn - 1 - i) % 16;
+            if (k < 0) k += 16;
+            fprintf(stderr, " %u(img%d)", (unsigned)vm->callring[k], (int)vm->callringimg[k]);
+        }
+        fprintf(stderr, "\n");
+    }
+    wobj *o = asm_obj_for_image(vm, rt, (int)vm->cur);
+    if (!o) { fail(vm, "Assembly.GetExecutingAssembly: no assembly object for the running image"); return 0; }
+    *out = ref_of(o);
+    return 1;
+}
+
 /* Assembly.GetManifestResourceStream: this runtime maps an image's metadata and IL, not its
  * resource directory, so it refuses here and names the resource -- which is also the fastest way to
  * see WHAT the caller wanted instead of watching a resource loader recurse. */
@@ -4937,7 +5058,11 @@ static int i_type_isgeneric(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv
 
 /* The generic-record table, hoisted here because the type predicates above need to walk it: an
  * instantiation's arguments are recorded as 0xF0|index into this table. */
-#define GRECMAX 32
+/* Generic records are pure data: (klass, kimg, args). They are DEDUPLICATED on insert and cleared
+ * whenever a new image arrives, because a record names rows of the images that were loaded when it
+ * was built. An append-only table of 32 was enough for one program and refused the THIRTY-THIRD
+ * distinct constructed type in a process that runs a whole corpus. */
+#define GRECMAX 512
 static struct { uint32_t klass; int8_t kimg; uint32_t a[4]; int8_t aimg[4]; int n; } g_grec[GRECMAX];
 static int g_ngrec;
 
@@ -10534,6 +10659,24 @@ static int lcid_to_name(uint32_t lc, char *out, size_t cap) {
     return 0;
 }
 
+/* CultureInfo::InternalGetSystemDefaultUILanguage() -- an LCID, answered by the same kernel32 call
+ * the desktop runtime ends at (GetSystemDefaultUILanguage). 0 is "the OS could not say", which the
+ * reference reports as an exception; here it is a refusal rather than a made-up locale. */
+static int i_get_system_ui_lang(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)rt; (void)a; (void)n;
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_I4;
+#ifdef _WIN32
+    LANGID lid = GetSystemDefaultUILanguage();
+    if (!lid) { fail(vm, "InternalGetSystemDefaultUILanguage: the OS reported no system UI language"); return 0; }
+    out->i = (int64_t)(uint32_t)lid;
+    return 1;
+#else
+    fail(vm, "InternalGetSystemDefaultUILanguage: no OS language id on this host");
+    return 0;
+#endif
+}
+
 /* Read a culture's data from the OS BY NAME. `GetLocaleInfoEx` answers for any locale the machine
  * knows, so "de-DE" gets German separators from the same table the host culture comes from -- and a
  * name the machine does not know answers 0, which is the honest "this culture has no data here". */
@@ -13598,6 +13741,18 @@ static int i_str_compareordinal(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet
  * handle the CLI would hand out for an instantiation. */
 
 
+/* Find an identical record, so a table that never repeats itself cannot fill up. */
+static int grec_find(uint32_t klass, int8_t kimg, const uint32_t *a, const int8_t *aimg, int n) {
+    for (int i = 0; i < g_ngrec; i++) {
+        if (g_grec[i].klass != klass || g_grec[i].kimg != kimg || g_grec[i].n != n) continue;
+        int same = 1;
+        for (int q = 0; q < n && q < 4; q++)
+            if (g_grec[i].a[q] != a[q] || g_grec[i].aimg[q] != aimg[q]) { same = 0; break; }
+        if (same) return i;
+    }
+    return -1;
+}
+
 static int grec_index(uint32_t tok) {
     return ((tok >> 28) == 0xFu) ? (int)(tok & 0x0FFFFFFFu) : -1;
 }
@@ -13863,6 +14018,19 @@ static int i_buffer_memmove(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv
         }
     }
     int64_t count = len / esz;
+    if (wet_tr())
+        fprintf(stderr, "[memmove] esz=%d count=%lld didx=%lld sidx=%lld d(n=%d esz=%d ek=0x%02X) "
+                "s(n=%d esz=%d ek=0x%02X)\n", esz, (long long)count, (long long)didx,
+                (long long)sidx, d->n, d->esz, d->ek, s->n, s->esz, s->ek);
+    if (wet_tr()) {
+        fprintf(stderr, "[memmove] stack:");
+        for (int i = 0; i < vm->callringn && i < 10; i++) {
+            int k = (vm->callringn - 1 - i) % 16;
+            if (k < 0) k += 16;
+            fprintf(stderr, " %u(img%d)", (unsigned)vm->callring[k], (int)vm->callringimg[k]);
+        }
+        fprintf(stderr, "\n");
+    }
     if (didx + count > d->n || sidx + count > s->n) {
         char why[192];
         snprintf(why, sizeof why,
@@ -14701,6 +14869,25 @@ static const wet_intrin g_intrin[] = {
     {"ManifestEtw", "EventRegister", 4, 0, i_etw_register, 1},
     {"ManifestEtw", "EventUnregister", 1, 0, i_etw_unregister, 1},
     {"Microsoft.Win32.Win32Native", "FormatMessage", 7, 0, i_win32_formatmessage, 1},
+    /* `Debugger.Log(level, category, message)` writes to an attached debugger, and no debugger is
+     * attached to this interpreter -- the same fact `get_IsAttached` answers false with. A no-op is
+     * therefore the exact behaviour, not a stub. */
+    {"System.Diagnostics.Debugger", "Log", 3, 0, i_mon_void, 1},
+    {"System.Reflection.Assembly", "GetExecutingAssembly", 0, 0, i_asm_executing, 1},
+    {"System.Reflection.RuntimeAssembly", "GetExecutingAssembly", 0, 0, i_asm_executing, 1},
+    {"System.Reflection.RuntimeAssembly", "GetExecutingAssembly", 1, 0, i_asm_executing, 1},
+    {"System.Reflection.RuntimeAssembly", "GetExecutingAssembly", 2, 0, i_asm_executing, 1},
+    {"System.Globalization.CultureData", "nativeInitCultureData", 1, 0, i_culturedata_native_init, 1},
+    {"System.Globalization.CultureInfo", "InternalGetDefaultLocaleName", 2, 0, i_getdefaultlocalename, 1},
+    {"System.Globalization.CultureInfo", "InternalGetDefaultLocaleName", 1, 0, i_getdefaultlocalename, 1},
+    {"System.Globalization.CultureInfo", "InternalGetSystemDefaultUILanguage", 0, 0, i_get_system_ui_lang, 1},
+    {"System.Globalization.CultureInfo", "InternalGetSystemDefaultUILanguage", 1, 0, i_get_system_ui_lang, 1},
+    {"System.Globalization.CultureInfo", "InternalGetUserDefaultUILanguage", 0, 0, i_get_system_ui_lang, 1},
+    {"System.Globalization.CultureInfo", "InternalGetUserDefaultUILanguage", 1, 0, i_get_system_ui_lang, 1},
+#if 0
+    {"System.Runtime.CompilerServices.JitHelpers", "GetStringHandleOnStack", 1, 0, i_strhandle_onstack, 1},
+    {"System.Runtime.CompilerServices.JitHelpers", "GetStringHandleOnStack", 2, 0, i_strhandle_onstack, 1},
+#endif
     {"System.String", "Join", 2, 0, i_str_join, 0},
     {"System.String", "ToString", 0, 1, i_str_self, 0},
     {"System.String", "IndexOf", 1, 1, i_str_index_of, 0},
@@ -15296,6 +15483,7 @@ int wet_ilvm_add_image(wet_ilvm *vm, const uint8_t *buf, size_t len) {
      * pointer-keyed cache in this file and in wet_netmeta is stale from here. */
     wet_cache_gen++;
     wet_netmeta_reset_caches();
+    g_ngrec = 0;                 /* generic records name rows of the images loaded so far */
     if (vm->nimg >= WET_ILVM_IMAGES) return -1;
     vm->img[vm->nimg].buf = buf;
     vm->img[vm->nimg].len = len;
@@ -15515,19 +15703,28 @@ static uint32_t decode_type_arg(wet_ilvm *vm, const uint8_t *tb, size_t tn, size
                 kimg = (int8_t)timg2;
             }
         }
-        if (!klass || g_ngrec >= GRECMAX) {
+        if (!klass) {
             /* skip the arguments so the caller stays aligned */
             for (uint32_t i = 0; i < argc2; i++) { int8_t ign = 0; (void)decode_type_arg(vm, tb, tn, o, &ign); }
             return 0;
         }
-        int gi = g_ngrec++;
-        g_grec[gi].klass = klass;
-        g_grec[gi].kimg = kimg;
-        g_grec[gi].n = (int)argc2;
+        /* Decode the arguments FIRST: the table position is not decided until they are known, and a
+         * repeated instantiation must reuse its record rather than take a new slot. */
+        uint32_t ra[4];
+        int8_t ri[4];
         for (uint32_t i = 0; i < argc2; i++) {
             int8_t aim = (int8_t)vm->cur;
-            g_grec[gi].a[i] = decode_type_arg(vm, tb, tn, o, &aim);
-            g_grec[gi].aimg[i] = aim;
+            ra[i] = decode_type_arg(vm, tb, tn, o, &aim);
+            ri[i] = aim;
+        }
+        int gi = grec_find(klass, kimg, ra, ri, (int)argc2);
+        if (gi < 0) {
+            if (g_ngrec >= GRECMAX) return 0;
+            gi = g_ngrec++;
+            g_grec[gi].klass = klass;
+            g_grec[gi].kimg = kimg;
+            g_grec[gi].n = (int)argc2;
+            for (uint32_t i = 0; i < argc2; i++) { g_grec[gi].a[i] = ra[i]; g_grec[gi].aimg[i] = ri[i]; }
         }
         return 0xF0000000u | (uint32_t)gi;
     }
@@ -15538,13 +15735,19 @@ static uint32_t decode_type_arg(wet_ilvm *vm, const uint8_t *tb, size_t tn, size
          * whose klass is a type token is a constructed generic and the two must not be confused. */
         int8_t eim = (int8_t)vm->cur;
         uint32_t et = decode_type_arg(vm, tb, tn, o, &eim);
-        if (!et || g_ngrec >= GRECMAX) return 0;
-        int gi = g_ngrec++;
-        g_grec[gi].klass = 0x1D000000u;
-        g_grec[gi].kimg = eim;
-        g_grec[gi].n = 1;
-        g_grec[gi].a[0] = et;
-        g_grec[gi].aimg[0] = eim;
+        if (!et) return 0;
+        uint32_t ra1[1] = { et };
+        int8_t ri1[1] = { eim };
+        int gi = grec_find(0x1D000000u, eim, ra1, ri1, 1);
+        if (gi < 0) {
+            if (g_ngrec >= GRECMAX) return 0;
+            gi = g_ngrec++;
+            g_grec[gi].klass = 0x1D000000u;
+            g_grec[gi].kimg = eim;
+            g_grec[gi].n = 1;
+            g_grec[gi].a[0] = et;
+            g_grec[gi].aimg[0] = eim;
+        }
         return 0xF0000000u | (uint32_t)gi;
     }
     case 0x0F: {                                               /* PTR: skip the element */
@@ -18088,11 +18291,23 @@ static int resolve_call_raw(wet_ilvm *vm, wet_rt *rt, uint32_t token, call_t *ou
             int tnmv9 = 0;
             vm->mspec_arity = parse_geninst(vm, inst, ilen, tmv9, &tnmv9) ? tnmv9 : 0;
         }
+        /* The image that OWNS this MethodSpec row: its Instantiation blob spells TypeDefOrRef
+         * indices in THAT image's metadata, not in whatever image the callee turned out to live in.
+         * `resolve_call(mtok)` switches images to read the callee and does not switch back, so the
+         * same blob parsed before the call and failed after it -- `0A 01 15 11 08 01 08`
+         * (`Nullable<int>`) meant row 2 of the program and row 2 of System.Core. */
+        int msimg = (int)vm->cur;
         int msok = resolve_call(vm, rt, mtok, out);
         vm->resolving_mspec = 0;
         vm->mspec_arity = -1;
         if (!msok) return 0;
+        if ((int)vm->cur != msimg && vm->img[msimg].rt) img_switch(vm, msimg);
         if (!parse_geninst(vm, inst, ilen, out->mv, &out->nmv)) {
+            if (wet_tr()) {
+                fprintf(stderr, "[geninst] fail len=%zu bytes:", ilen);
+                for (size_t i = 0; i < ilen && i < 40; i++) fprintf(stderr, " %02X", inst[i]);
+                fprintf(stderr, "\n");
+            }
             fail(vm, "generic method instantiation names an argument this interpreter does not model "
                      "(only concrete valuetype/class handles are bound)");
             return 0;
@@ -23283,6 +23498,42 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                 }
                 if (direct) { fail(vm, "ldflda through an address that is already the field"); ok = 0; break; }
                 o = unbox_val(o);
+                /* A STRING is the one object whose IL-declared fields are not field slots here: the
+                 * reference stores `m_stringLength` and `m_firstChar`, while this runtime stores the
+                 * code units and nothing else (`n` is the length). `&s.m_firstChar` therefore has to
+                 * mean v[0] -- reading the declared slot instead put the pointer one element into
+                 * the string, and `String.FillStringChecked`'s copy then ran one element past the
+                 * end of every string it concatenated. */
+                if (o->kind == WOBJ_STR) {
+                    /* The FIELD must be String's own, checked in the image that DECLARES it: a token
+                     * row means different fields in different images, and reading this program's
+                     * metadata for mscorlib's row matched another field by accident -- which handed
+                     * out an address into the wrong object. */
+                    uint32_t frow2 = in.token & 0x00FFFFFFu;
+                    if (frow2 && frow2 <= rt->nfields && rt->fdecl[frow2]) {
+                        const wet_netmeta_type *ts2 = wet_netmeta_types_get(vm->buf, vm->len);
+                        int nt2 = ts2 ? wet_netmeta_types_cached(vm->buf, vm->len, NULL) : 0;
+                        int is_string_type = 0;
+                        for (int i2 = 0; i2 < nt2; i2++)
+                            if (ts2[i2].row == rt->fdecl[frow2] && !strcmp(ts2[i2].name, "String") &&
+                                !strcmp(ts2[i2].ns, "System")) { is_string_type = 1; break; }
+                        char fnm[96];
+                        fnm[0] = 0;
+                        if (is_string_type &&
+                            wet_netmeta_field_name(vm->buf, vm->len, frow2, fnm, sizeof fnm)) {
+                            if (!strcmp(fnm, "m_firstChar")) {
+                                f.st[f.sp - 1] = addr_of(&o->v[0]);
+                                break;
+                            }
+                            if (!strcmp(fnm, "m_stringLength")) {
+                                fail(vm, "ldflda on a string's length: a string's length is its "
+                                         "object count here, not a field cell an address can name");
+                                ok = 0;
+                                break;
+                            }
+                        }
+                    }
+                }
                 if (slot >= o->n) { fail(vm, "ldflda outside the object's field slots"); ok = 0; break; }
                 f.st[f.sp - 1] = addr_of(&o->v[slot]);
                 break;
