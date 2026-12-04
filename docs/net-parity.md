@@ -4922,3 +4922,30 @@ Two follow-on fixes, both measured:
 `GetMethod` answers exactly what the CLR answers for the probe above. The binder still ends in
 mscorlib's own `Assembly.op_Equality` loop, so the bind error has another source; that is the next
 thread to pull.
+
+## 24 was a stack size wearing a recursion limit's name
+
+`CALLMAX` was 24, and every deep-but-finite chain died at "call depth exceeded" -- the binder's
+resource-string path alone is 30+ calls deep. Each interpreter frame is ~3 KB (64 evaluation slots,
+32 locals, 32 arguments, 16 handlers, 8 finally records) and Windows gives a process a 1 MB stack, so
+24 was simply what fit. The guard was not measuring recursion at all. The link line now asks for
+16 MB (`-Wl,--stack,16777216`) and `CALLMAX` is 512: measured effect on the corpus, two programs
+(`gtest-053`, `gtest-115`) went refused->same with no program moving the other way. The depth message
+also names the last fourteen bodies entered, which is how the binder's chain became readable.
+
+## An array fits an array type by ELEMENT IDENTITY, not by row number
+
+`(T[])o.Clone()` casts against a TypeSpec -- SZARRAY !0 -- which names no row, and the interpreter
+compared the array's recorded element token with the token the binding decoded to. Those are different
+spellings of the same type by construction: a binding decodes to a primitive element code
+(`0xFF00000D` for double) while an array built by `newarr [mscorlib]System.Double` records the
+program's TypeRef (`0x01000006`). The comparison said "not equal", and a real
+`InvalidCastException` came out of a cast that fits. `elem_same` answers the actual question -- same
+name, or same primitive identity when one side is a binding -- and `gtest-421` (a generic array clone)
+is same.
+
+Next: `MethodInfo.GetGenericArguments` and `GetGenericParameterConstraints`. Ten corpus programs stop
+at `dispatch: 'GetGenericArguments' ... type 'B`2' declares 0 method(s)`, because the intrinsic is
+registered for `System.Type` only, and the call site is `MethodInfo`. Answering it needs Type objects
+for generic PARAMETERS -- a (owner, index) pair this runtime has no representation for yet -- plus the
+GenericParamConstraint table, so the work is a representation decision rather than a lookup.
