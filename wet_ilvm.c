@@ -10455,18 +10455,40 @@ static int i_dto_ctor(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out)
             fail(vm, "DateTimeOffset(..., TimeSpan) without a TimeSpan");
             return 0;
         }
-        if (tenths % 600000000LL) return intrin_raise(vm, rt, "System.ArgumentException");
+        if (tenths % 600000000LL) {
+            char dm[160];
+            snprintf(dm, sizeof dm,
+                     "DateTimeOffset offset is not a whole minute: %lld tenths", (long long)tenths);
+            return wetdec_raise(vm, rt, "System.ArgumentException", dm);
+        }
         off = (int)(tenths / 600000000LL);
-        if (!dto_off_ok(off)) return intrin_raise(vm, rt, "System.ArgumentException");
+        if (!dto_off_ok(off)) {
+            char dm[160];
+            snprintf(dm, sizeof dm,
+                     "DateTimeOffset offset %d minutes is outside +/-14 hours (from %lld tenths)", off,
+                     (long long)tenths);
+            return wetdec_raise(vm, rt, "System.ArgumentException", dm);
+        }
     } else if (nargs == 7 || nargs == 8) {
         int64_t tenths = 0;
         if (!ts_ticks_of(vm, a[nargs], &tenths)) {
             fail(vm, "DateTimeOffset(...) without a TimeSpan offset");
             return 0;
         }
-        if (tenths % 600000000LL) return intrin_raise(vm, rt, "System.ArgumentException");
+        if (tenths % 600000000LL) {
+            char dm[160];
+            snprintf(dm, sizeof dm,
+                     "DateTimeOffset offset is not a whole minute: %lld tenths", (long long)tenths);
+            return wetdec_raise(vm, rt, "System.ArgumentException", dm);
+        }
         off = (int)(tenths / 600000000LL);
-        if (!dto_off_ok(off)) return intrin_raise(vm, rt, "System.ArgumentException");
+        if (!dto_off_ok(off)) {
+            char dm[160];
+            snprintf(dm, sizeof dm,
+                     "DateTimeOffset offset %d minutes is outside +/-14 hours (from %lld tenths)", off,
+                     (long long)tenths);
+            return wetdec_raise(vm, rt, "System.ArgumentException", dm);
+        }
         int ms = (nargs == 8) ? (int)as_i(&a[7]) : 0;
         clock = (int64_t)dt_ticks_of((int)as_i(&a[1]), (int)as_i(&a[2]), (int)as_i(&a[3]),
                                      (int)as_i(&a[4]), (int)as_i(&a[5]), (int)as_i(&a[6]),
@@ -10621,9 +10643,18 @@ static int i_dto_tooffset(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *
         fail(vm, "DateTimeOffset.ToOffset without a value and a TimeSpan");
         return 0;
     }
-    if (t % 600000000LL) return intrin_raise(vm, rt, "System.ArgumentException");
+    if (t % 600000000LL) {
+        char dm[160];
+        snprintf(dm, sizeof dm, "DateTimeOffset.ToOffset: the offset TimeSpan is not a whole minute: %lld tenths",
+                 (long long)t);
+        return wetdec_raise(vm, rt, "System.ArgumentException", dm);
+    }
     int noff = (int)(t / 600000000LL);
-    if (!dto_off_ok(noff)) return intrin_raise(vm, rt, "System.ArgumentException");
+    if (!dto_off_ok(noff)) {
+        char dm[160];
+        snprintf(dm, sizeof dm, "DateTimeOffset.ToOffset: offset %d minutes is outside +/-14 hours", noff);
+        return wetdec_raise(vm, rt, "System.ArgumentException", dm);
+    }
     int64_t utc = dto_utc(clock, off);
     return dto_val(vm, rt, utc + (int64_t)noff * 600000000LL, noff, out);
 }
