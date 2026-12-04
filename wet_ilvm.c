@@ -17426,6 +17426,48 @@ static int obj_field_slot(wet_ilvm *vm, wet_rt *rt, const char *type_full, const
     return slot;
 }
 
+/* String.StartsWith with an explicit comparison. Ordinal and OrdinalIgnoreCase are exact here;
+ * the culture-sensitive modes are answered only when both sides are ASCII, where current-culture
+ * comparison and ordinal agree -- anything else refuses rather than guessing a collation. */
+static int i_string_startswith(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)rt;
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_I4;
+    out->i = 0;
+    wobj *s = obj_of(&a[0]);
+    wobj *q = obj_of(&a[1]);
+    if (!s || s->kind != WOBJ_STR || !q || q->kind != WOBJ_STR) {
+        fail(vm, "StartsWith: both sides must be strings");
+        return 0;
+    }
+    int cmp = (n >= 3) ? (int)as_i(&a[2]) : 0;      /* 0 = CurrentCulture */
+    int icase = (cmp == 5 || cmp == 1 || cmp == 3);
+    int ordinal = (cmp == 4 || cmp == 5);
+    if (!ordinal) {
+        for (int i = 0; i < s->n; i++)
+            if ((int)(s->v[i].i & 0xFFFF) > 0x7F) {
+                fail(vm, "StartsWith: a culture-sensitive comparison of non-ASCII text is not modelled");
+                return 0;
+            }
+        for (int i = 0; i < q->n; i++)
+            if ((int)(q->v[i].i & 0xFFFF) > 0x7F) {
+                fail(vm, "StartsWith: a culture-sensitive comparison of non-ASCII text is not modelled");
+                return 0;
+            }
+    }
+    if (q->n > s->n) return 1;
+    for (int i = 0; i < q->n; i++) {
+        int x = (int)(s->v[i].i & 0xFFFF), y = (int)(q->v[i].i & 0xFFFF);
+        if (icase) {
+            if (x >= 'A' && x <= 'Z') x += 32;
+            if (y >= 'A' && y <= 'Z') y += 32;
+        }
+        if (x != y) return 1;
+    }
+    out->i = 1;
+    return 1;
+}
+
 /* SecurityManager.QuickCheckForAllDemands: a full-trust host grants the demand without a stack
  * walk, which is exactly what the desktop does outside a sandbox. It answers `true` and never
  * pretended to check anything. */
@@ -18043,9 +18085,12 @@ static const wet_intrin g_intrin[] = {
     {"System.String", "IndexOfAny", 2, 1, i_string_indexofany, 0},
     {"System.String", "IndexOfAny", 3, 1, i_string_indexofany, 0},
     {"Microsoft.Win32.Win32Native", "GetFullPathName", 4, 0, i_get_full_path_name, 0},
-    {"System.Security.SecurityManager", "QuickCheckForAllDemands", 1, 0, i_quick_check_all_demands, 0},
-    {"System.Security.SecurityManager", "QuickCheckForAllDemands", 2, 0, i_quick_check_all_demands, 0},
-    {"System.Security.SecurityManager", "QuickCheckForAllDemands", 3, 0, i_quick_check_all_demands, 0},
+    /* Measured: [nobody] row=7266 fq='System.Security.CodeAccessSecurityEngine' nargs=0 -- not
+     * SecurityManager, which is where the name suggests it lives. */
+    {"System.Security.CodeAccessSecurityEngine", "QuickCheckForAllDemands", 0, 0, i_quick_check_all_demands, 0},
+    {"System.String", "StartsWith", 1, 1, i_string_startswith, 0},
+    {"System.String", "StartsWith", 2, 1, i_string_startswith, 0},
+    {"System.Security.SecurityManager", "QuickCheckForAllDemands", 0, 0, i_quick_check_all_demands, 0},
     {"System.Environment", "GetVersion", 0, 0, i_env_getversion, 1},
     /* NOT registered yet: filling OSVERSIONINFO in field order made `dtest-005` reach further and
      * then die with an UNHANDLED System.ArgumentException, i.e. a wrong struct is worse than the
