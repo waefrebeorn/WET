@@ -6011,3 +6011,44 @@ which is the honest label for "same output, then an exception the CLR would have
 
 Remaining DIFFERs: `gtest-iter-14`, `test-437`, `test-455`, `test-async-16`, `test-async-17`.
 
+### `Invoke` was answering for a throw, and a Memmove element size was taken from the wrong witness
+
+Two defects, both found by chasing the binder exception that escaped a `catch (Exception)` in
+`dtest-007`, and both measured with a three-line probe before any code changed.
+
+**1. `MethodBase.Invoke` swallowed a throw.** `run()` returns **2** when an exception escapes the callee
+(`vm->exc_value`, `exc_escaped`). `i_method_invoke` handled `rc < 0` and `rc == 0` and let 2 fall through
+to the return-value path, so a throwing method looked like a method that returned nothing:
+
+    CLR:  caught TargetInvocationException / done
+    WET:  no throw / done / UNHANDLED: ...RuntimeBinderException   <- raised after the last statement
+
+Reflection's contract is `TargetInvocationException` raised in the CALLER's frame, which is exactly what
+`intrin_raise` returns 2 for. With `rc == 2` routed through it, the probe matches the CLR byte for byte.
+The original exception is not carried as `InnerException` yet -- this runtime has no such field -- so
+`e.InnerException` refuses by name rather than answering with something invented.
+
+**2. `Buffer.__Memmove` took the element size from the generic instantiation.** An OrderBy over ints
+called it with 62 bytes and an instantiation saying 4-byte elements, so the length did not divide and the
+call was refused -- while BOTH arrays agreed on 2 (a 31-char string and a char[]). The arrays are the
+authority about their own elements: they were allocated with that size. The instantiation is now the
+FALLBACK, used only when the two sides cannot say. Probe: `from i in new[]{1,2,3} orderby i select
+Run(i)` then `.Count(a => !a)` -- CLR and WET both print three `caught RuntimeBinderException` and
+`3 failed`.
+
+### What this did to `dtest-007`: a false SAME became an honest DIFFER
+
+`dtest-007` used to be SAME. It was SAME because its tests' exceptions were being **dropped**: the
+program prints `OK` for a test whose body threw, because the throw never reached the program's own
+`catch`. That is a wrong value dressed as parity -- the worst outcome this project recognises. With the
+throw surfaced, 8 of its tests now report `FAILED` and the program ends `8 tests failed`:
+
+    dtest-007   SAME -> DIFFER        (was refused mid-way, now completes with the truth)
+    corpus      414 same / 6 differ / 125 refused
+    suite       92 / 92
+
+The work item is now named precisely: the C# binder must bind the member/index operations these tests
+use (`dynamic` indexers on a class with a `this[byte i]` accessor, member sets, decimal constants)
+instead of raising `RuntimeBinderException`. Refused -> differ on this program is the direction the
+policy asks for; same -> differ is honest because the same was never real.
+

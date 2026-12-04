@@ -5073,6 +5073,17 @@ static int i_method_invoke(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv 
     int rc = run_in_image(vm, (int)m->img, m->type_row, av, np, &rv);
 
     if (rc < 0) { fail(vm, "Invoke: the called method did not finish"); return 0; }
+    if (rc == 2) {
+        /* A callee that THREW leaves run() returning 2 with the exception in vm->exc_value.
+         * Ignoring that code turned the throw into a RETURN VALUE: measured, `m.Invoke(null, null)`
+         * over a method that throws printed "no throw" and the exception surfaced only after the
+         * program's last statement, so the program's own `catch (Exception)` never saw it.
+         * Reflection's contract is TargetInvocationException raised in the CALLER's frame, which is
+         * what intrin_raise returns 2 for. The original exception is not carried as InnerException
+         * yet -- this runtime has no such field -- so `e.InnerException` will refuse by name rather
+         * than answer with something invented. */
+        return intrin_raise(vm, rt, "System.Reflection.TargetInvocationException");
+    }
     if (rc == 0) { memset(out, 0, sizeof *out); out->kind = ILV_REF; return 1; }
     if (rv.kind == ILV_REF || rv.kind == ILV_VOID) { *out = rv; return 1; }
     wobj *bx = obj_new(vm, rt, WOBJ_BOX, 0, 1, elem_of_kind((uint8_t)rv.kind));
@@ -15083,18 +15094,22 @@ static int i_buffer_memmove(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv
         fprintf(stderr, "[memmove] ntarg=%d tok=0x%08X nbind=%d\n", vm->ntarg,
                 vm->ntarg > 0 ? vm->targ[vm->ntarg - 1].t[0] : 0u, vm->ngbind);
     int esz = targ_elem_bytes(vm);
-    if (!esz) {
-        /* The non-generic overload `Memmove(ref byte, ref byte, uint)` is what StringBuilder calls:
-         * the framework passes `ref char` AS a byte reference and multiplies the count by two
-         * itself (`ldloc.s 6 / conv.i / ldc.i4.2 / mul`). So there is no instantiation to read the
-         * element type from -- the arrays know it, because newarr recorded the size. */
+    /* THE ARRAYS ARE AUTHORITATIVE about their own element size: they were allocated with it
+     * (`newarr` recorded it, a string is chars). The generic instantiation is a statement about the
+     * METHOD, and this InternalCall is reached from code that is not always the instantiated one --
+     * measured: an OrderBy over ints passed 62 bytes (31 chars) with targ saying 4 bytes, so the
+     * length did not divide and the call was refused although both sides agreed on 2.
+     *
+     * So when the two sides agree on a size, that size wins; the instantiation is the fallback for
+     * the case where the sides cannot say (a pointer into something this runtime does not hold). */
+    {
         int64_t di0 = 0, si0 = 0;
         wobj *d0 = array_holding(vm, rt, &a[0], &di0);
         wobj *s0 = array_holding(vm, rt, &a[1], &si0);
         if (wet_tr())
-            fprintf(stderr, "[memmove] d0=%p esz=%d n=%d / s0=%p esz=%d n=%d\n", (void *)d0,
-                    d0 ? d0->esz : -1, d0 ? d0->n : -1, (void *)s0, s0 ? s0->esz : -1,
-                    s0 ? s0->n : -1);
+            fprintf(stderr, "[memmove] targ_esz=%d d0=%p esz=%d n=%d / s0=%p esz=%d n=%d\n", esz,
+                    (void *)d0, d0 ? d0->esz : -1, d0 ? d0->n : -1, (void *)s0,
+                    s0 ? s0->esz : -1, s0 ? s0->n : -1);
         int dz = d0 ? (d0->kind == WOBJ_STR ? 2 : d0->esz) : 0;
         int sz2 = s0 ? (s0->kind == WOBJ_STR ? 2 : s0->esz) : 0;
         if (dz && dz == sz2) esz = dz;
@@ -15107,9 +15122,15 @@ static int i_buffer_memmove(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv
     int64_t len = as_i(&a[2]);
     if (len < 0 || (len % esz)) {
         char why[192];
+        int64_t dm = 0, sm = 0;
+        wobj *dm0 = array_holding(vm, rt, &a[0], &dm);
+        wobj *sm0 = array_holding(vm, rt, &a[1], &sm);
         snprintf(why, sizeof why,
-                 "Buffer.__Memmove: %lld bytes is not a whole number of %d-byte elements",
-                 (long long)len, esz);
+                 "Buffer.__Memmove: %lld bytes is not a whole number of %d-byte elements "
+                 "(dest kind=%d ek=0x%02X esz=%d n=%d, src kind=%d ek=0x%02X esz=%d n=%d)",
+                 (long long)len, esz,
+                 dm0 ? dm0->kind : -1, dm0 ? dm0->ek : 0, dm0 ? dm0->esz : -1, dm0 ? dm0->n : -1,
+                 sm0 ? sm0->kind : -1, sm0 ? sm0->ek : 0, sm0 ? sm0->esz : -1, sm0 ? sm0->n : -1);
         fail(vm, why);
         return 0;
     }
