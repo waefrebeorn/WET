@@ -20987,6 +20987,25 @@ static int do_call(wet_ilvm *vm, frame *f, uint32_t token, wet_ilv *out) {
                 drtype = rtr;
                 drimg = rti;
             }
+        } else if (ro->ek == 0xFD) {
+            /* A METHOD handle's `type_row` is a MethodDef row, not a TypeDef row: dispatching on it
+             * looked up MethodBase.IsFamily on whatever type happened to carry that row number
+             * (`<Module>`), and answered "no body on the runtime type chain". The object is a
+             * RuntimeMethodInfo (or, for a constructor, a RuntimeConstructorInfo) -- one level of
+             * inheritance deeper, where MethodBase's own members live. */
+            const char *mtn = "RuntimeMethodInfo";
+            if ((int)ro->img == (int)vm->cur) {
+                wet_netmeta_method mm2;
+                if (ro->type_row && wet_netmeta_method_at(vm->buf, vm->len, ro->type_row, &mm2) &&
+                    (!strcmp(mm2.name, ".ctor") || !strcmp(mm2.name, ".cctor")))
+                    mtn = "RuntimeConstructorInfo";
+            }
+            uint32_t rtr = 0;
+            int rti = (int)ro->img;
+            if (type_row_of_name(vm, "System.Reflection", mtn, &rtr, &rti, NULL, 0)) {
+                drtype = rtr;
+                drimg = rti;
+            }
         }
         if (!dispatch_in_image(vm, &c, drtype, drimg, &row, &dimg)) return 0;
     }

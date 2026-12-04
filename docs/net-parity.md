@@ -5340,3 +5340,12 @@ Five `test-async-*` programs now stop exactly there. That is the true frontier: 
 the array typed as `ConstructorInfo[]`. Two programs that had been reaching
 `RuntimeType.get_Cache` from `GetConstructors` run clean; corpus **404 same** (was 402), 9 differ,
 132 refused.
+
+## A method handle's `type_row` is a MethodDef row, not a type row
+
+`callvirt get_IsFamily` on a `MethodInfo` dispatched on `ro->type_row`, which for a method handle is
+the **MethodDef** row; that number was then read as a TypeDef row and answered `<Module>` — hence
+"has no body on the runtime type chain; type '<Module>' declares 0 method(s)". A type token already
+had its mapping (ek 0xFF -> `System.RuntimeType`); a method handle needs the same one level up:
+ek 0xFD -> `System.Reflection.RuntimeMethodInfo`, and `RuntimeConstructorInfo` when the row's name is
+`.ctor`/`.cctor`, because `MethodBase`'s own members (IsFamily, Attributes) live there.
