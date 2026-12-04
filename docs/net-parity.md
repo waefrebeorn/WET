@@ -6638,3 +6638,29 @@ Two things were checked before changing it, so this is not a guess:
 After the fix `GetName`'s parameter answers `Type`, as the desktop does. The parameter-owner lookup
 is not a detail: any reflection walk that reads member signatures goes through it.
 
+### Named arguments in a custom attribute are applied through the setter
+
+A custom attribute blob is `Prolog 0x0001`, the fixed arguments, `NumNamed` (a u16), then that many
+`NamedArg` (ECMA-335 II.23.3): a kind byte (`FIELD 0x53` / `PROPERTY 0x54`), a `FieldOrPropType`, a
+SerString name, and the value. This runtime refused any attribute that carried one, which was the
+right refusal -- an attribute missing an argument prints a default, and a default is a wrong value --
+but it left `[EventSource(Name = "...")]` unread, so every provider name came out empty.
+
+The constructor now runs first, then each named argument is decoded and applied to the instance
+through the property's setter (`wet_netmeta_props_of_type` -> `setter` -> `run_in_image`). A `FIELD`
+named argument still refuses, because storing it needs the frame's slot rules and a wrong store is
+worse than the refusal. An `ENUM` type byte (`0x55`) reads its underlying element from the enum's
+`value__` field; a boxed `TYPE` (`0x50`) refuses.
+
+Measured on `typeof(FrameworkEventSource).GetCustomAttributes(false)` -- byte-identical to the
+desktop now:
+
+```
+CLR: attrs=2 name='System.Diagnostics.Eventing.FrameworkEventSource'
+WET: attrs=2 name='System.Diagnostics.Eventing.FrameworkEventSource'
+```
+
+Also measured: `EventSource.GetName(typeof(ActivityTracker))` answers `ActivityTracker` on the
+desktop (no attribute -> the type's own name) and throws `NullReferenceException` here. That is the
+next defect on this path, not a consequence of this one.
+

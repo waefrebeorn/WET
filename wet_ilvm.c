@@ -22490,6 +22490,84 @@ static int mk_type_handle_from_name(wet_ilvm *vm, wet_rt *rt, const char *name, 
     return 1;
 }
 
+/* A SerString: compressed length, then that many bytes. 0xFF means null (II.23.3). */
+static int rd_ser_str(const uint8_t *b, size_t bn, size_t *at, char *out, size_t cap) {
+    if (out && cap) out[0] = 0;
+    if (*at >= bn) return 0;
+    if (b[*at] == 0xFF) { (*at)++; return 1; }
+    uint32_t n = 0;
+    size_t z = *at;
+    if (!rd_cu(b, bn, &z, &n)) return 0;
+    if (z + n > bn) return 0;
+    if (out && cap) {
+        size_t k = n < cap - 1 ? n : cap - 1;
+        memcpy(out, b + z, k);
+        out[k] = 0;
+    }
+    *at = z + n;
+    return 1;
+}
+
+/* FieldOrPropType (II.23.3): a single element byte, or `0x55 ENUM SerString` / `0x50 TYPE
+ * SerString`. An ENUM's element type is its underlying field, which this returns as the
+ * element to decode with; a boxed TYPE is refused rather than guessed. */
+static int ca_fieldorprop_type(wet_ilvm *vm, const uint8_t *b, size_t bn, size_t *at,
+                               uint8_t *ek, uint8_t *elem) {
+    *ek = 0;
+    *elem = 0;
+    if (*at >= bn) return 0;
+    uint8_t t = b[(*at)++];
+    if (t == 0x1D || t == 0x14) {                    /* SZARRAY / ARRAY: element byte follows */
+        if (*at >= bn) return 0;
+        *elem = b[(*at)++];
+        *ek = t;
+        return 1;
+    }
+    if (t == 0x55) {                                 /* ENUM: SerString type name, then its value */
+        char tn[WET_NET_NAME_MAX];
+        if (!rd_ser_str(b, bn, at, tn, sizeof tn)) return 0;
+        uint32_t row = 0, f0 = 0;
+        int tim = 0;
+        if (!type_row_by_fullname(vm, tn, &row, &tim)) return 0;
+        /* The underlying type is the enum's instance field `value__`. */
+        wet_netmeta_field fsx[64];
+        wet_rt *trn = rt_for(vm, (int)vm->cur);
+        int nfx = trn ? wet_netmeta_fields(vm->buf, vm->len, &trn->types[row - 1], fsx, 64) : 0;
+        for (int i = 0; i < nfx; i++)
+            if (!strcmp(fsx[i].name, "value__")) {
+                const uint8_t *bb = NULL;
+                size_t ln = 0;
+                if (wet_netmeta_blob(vm->buf, vm->len, fsx[i].sig_idx, &bb, &ln) && ln >= 2) {
+                    *ek = bb[1];
+                    return 1;
+                }
+            }
+        return 0;
+    }
+    *ek = t;
+    return 1;
+}
+
+/* Apply a named argument to a constructed attribute instance by running the property's setter.
+ * A FIELD named argument is not read: it would need the frame's slot-store rules, and this
+ * answers 0 so the caller still refuses instead of leaving a default in place. */
+static int ca_prop_set(wet_ilvm *vm, wet_rt *rt, wobj *inst, uint32_t decl, int cimg,
+                       const char *nm, wet_ilv *val) {
+    wet_netmeta_prop ps[128];
+    int np = 0;
+    if (!wet_netmeta_props_of_type(vm->buf, vm->len, decl, ps, 128, &np)) return 0;
+    for (int i = 0; i < np; i++)
+        if (!strcmp(ps[i].name, nm) && ps[i].setter) {
+            wet_ilv a2[2], r2;
+            memset(&r2, 0, sizeof r2);
+            a2[0] = ref_of(inst);
+            a2[1] = *val;
+            (void)rt;
+            return run_in_image(vm, cimg, ps[i].setter, a2, 2, &r2);
+        }
+    return 0;
+}
+
 static int ca_arg(wet_ilvm *vm, wet_rt *rt, const uint8_t *b, size_t bn, size_t *at,
                   uint8_t ek, uint8_t elem, wet_ilv *out) {
     memset(out, 0, sizeof *out);
@@ -22743,22 +22821,42 @@ static int attrs_build(wet_ilvm *vm, wet_rt *rt, uint32_t ptag, uint32_t prow, i
               fail(vm, m5); }
             return 0;
         }
-        if (vo + 2 <= vbn) {
-            uint32_t named = (uint32_t)vb[vo] | ((uint32_t)vb[vo + 1] << 8);
-            if (named) {
-                if (sw) img_switch(vm, save_cur);
-                snprintf(g_msg, sizeof g_msg,
-                         "GetCustomAttributes: attribute row %u has %u named argument(s); decoding "
-                         "them is not built, and an attribute with a silently missing argument "
-                         "would print a wrong value", cas[i2].row, named);
-                fail(vm, g_msg);
-                return 0;
-            }
-        }
         wet_ilv res;
         memset(&res, 0, sizeof res);
         if (!run_in_image(vm, cc.img, cc.row, cargs, npar + 1, &res)) {
             if (sw) img_switch(vm, save_cur);
+            return 0;
+        }
+        /* ECMA-335 II.23.3: the fixed arguments are followed by NumNamed (u16) and then that many
+         * NamedArg = FIELD(0x53)|PROPERTY(0x54), FieldOrPropType, SerString name, value. The ctor
+         * has now run, so a property can be set by its setter -- which is how
+         * `[EventSource(Name = "...")]` gets a name. Anything still unread refuses: an attribute
+         * silently missing an argument prints a default, and a default is a wrong value. */
+        uint32_t named = 0;
+        if (vo + 2 <= vbn) named = (uint32_t)vb[vo] | ((uint32_t)vb[vo + 1] << 8);
+        vo += 2;
+        int nbad = 0;
+        for (uint32_t ni = 0; ni < named; ni++) {
+            if (vo >= vbn) { nbad = 1; break; }
+            uint8_t skind = vb[vo++];
+            uint8_t sek = 0, selem = 0;
+            if (!ca_fieldorprop_type(vm, vb, vbn, &vo, &sek, &selem)) { nbad = 2; break; }
+            char pn[WET_NET_NAME_MAX];
+            if (!rd_ser_str(vb, vbn, &vo, pn, sizeof pn)) { nbad = 3; break; }
+            wet_ilv nv;
+            if (!ca_arg(vm, rt, vb, vbn, &vo, sek, selem, &nv)) { nbad = 4; break; }
+            if (skind == 0x54 && pn[0] && ca_prop_set(vm, rt, inst, decl, (int)cc.img, pn, &nv))
+                continue;
+            nbad = 5;
+            break;
+        }
+        if (nbad) {
+            if (sw) img_switch(vm, save_cur);
+            snprintf(g_msg, sizeof g_msg,
+                     "GetCustomAttributes: attribute row %u has %u named argument(s) and this "
+                     "runtime applies only PROPERTY arguments with a setter (stopped at %d)",
+                     cas[i2].row, named, nbad);
+            fail(vm, g_msg);
             return 0;
         }
         arr->v[made++] = ref_of(inst);
