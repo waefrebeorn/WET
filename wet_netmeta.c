@@ -2471,6 +2471,59 @@ int wet_netmeta_field_layout_offset(const uint8_t *buf, size_t len, uint32_t fie
     return 1;
 }
 
+/* FieldMarshal (II.22.17: Parent, NativeType) for a FieldDef. The Parent is a HasFieldMarshal
+ * coded index (1 tag bit over Field, Param); NativeType is a marshalling descriptor (II.23.4) --
+ * a NativeIntrinsic byte, followed for an inline buffer by a compressed SizeConst. The two
+ * intrinsics that matter here are ByValTStr (0x17) and ByValArray (0x1E); both put SizeConst in
+ * the descriptor, which is why a field carrying one is not pointer-sized. */
+static int rd_cu_m(const uint8_t *b, size_t n, size_t *o, uint32_t *v) {
+    if (*o >= n) return 0;
+    uint8_t x = b[(*o)++];
+    if (!(x & 0x80)) { *v = x; return 1; }
+    if ((x & 0xC0) == 0x80) {
+        if (*o >= n) return 0;
+        *v = ((uint32_t)(x & 0x3F) << 8) | b[(*o)++];
+        return 1;
+    }
+    if ((x & 0xE0) == 0xC0) {
+        if (*o + 2 >= n) return 0;
+        *v = ((uint32_t)(x & 0x1F) << 16) | ((uint32_t)b[*o] << 8) | b[*o + 1];
+        *o += 2;
+        return 1;
+    }
+    return 0;
+}
+
+int wet_netmeta_field_marshal(const uint8_t *buf, size_t len, uint32_t field_row, uint8_t *native,
+                              uint32_t *size_const, int *found) {
+    const netimg *img = NULL;
+    const char *why = "ok";
+    if (found) *found = 0;
+    if (!(img = net_load(buf, len, &why))) return 0;
+    const deftables *d = &img->d;
+    if (!d->rowsize[T_FIELDMARSHAL]) return 1;             /* no marshal descriptors at all */
+    size_t rs = d->rowsize[T_FIELDMARSHAL];
+    size_t pw = (d->nrows[T_FIELD] < 0x8000u && d->nrows[T_PARAM] < 0x8000u) ? 2 : 4;
+    for (uint32_t r = 0; r < d->nrows[T_FIELDMARSHAL]; r++) {
+        const uint8_t *row = img->tbl + d->off[T_FIELDMARSHAL] + (size_t)r * rs;
+        uint32_t parent = (pw == 4) ? rd_le32(row) : rd_le16(row);
+        if ((parent & 1u) != 0 || (parent >> 1) != field_row) continue;   /* tag 1 = Param */
+        uint32_t bi = (pw == 4) ? rd_le32(row + 4) : rd_le16(row + 2);
+        const uint8_t *b = NULL;
+        size_t n = 0;
+        if (!wet_netmeta_blob(buf, len, bi, &b, &n) || n < 1) return 1;
+        if (native) *native = b[0];
+        if (size_const) {
+            uint32_t v = 0;
+            size_t o = 1;
+            *size_const = rd_cu_m(b, n, &o, &v) ? v : 0;
+        }
+        if (found) *found = 1;
+        return 1;
+    }
+    return 1;
+}
+
 /* ClassLayout (PackingSize, ClassSize, Parent) for a TypeDef. */
 int wet_netmeta_class_layout(const uint8_t *buf, size_t len, uint32_t typedef_row,
                             uint32_t *packing, uint32_t *class_size, int *found) {
