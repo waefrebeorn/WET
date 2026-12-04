@@ -6771,3 +6771,34 @@ Four walls wait on one function, so its rules are fixed here rather than redisco
 
 Until FieldMarshal is read, a struct containing a marshal-attributed string must stay
 **unmeasurable** (return 0), and callers keep their previous behaviour rather than a guess.
+
+### `AppDomain.get_SetupInformation`, ready to implement
+
+Measured with `build/fmprobe.exe <mscorlib> AppDomainSetup` (17 instance fields, printed):
+
+```
+_Entries 934   _LoaderOptimization 935   _AppBase 936
+_AppDomainInitializer 937   _AppDomainInitializerArguments 938
+_ActivationArguments 939    _ApplicationTrust 940   ...
+```
+
+`ApplicationBase`'s getter reads `_AppBase` directly, so an intrinsic can answer without running
+`AppDomainSetup`'s constructor: build the object with `bcl_obj_make(vm, rt, "System.AppDomainSetup",
+names, vals, nv)` and set `_AppBase`. `_Entries` is the ordered dictionary the *setters* use and is
+correctly null on an object the host filled.
+
+Strings come from `mk_str(vm, rt, const int64_t *units, int n)` after `u8_units(utf8, units, cap)`
+— both already in `wet_ilvm.c`.
+
+**Blocked on one lookup:** the value must be the *guest* assembly's directory, and that path has to
+come from the VM's own record of the loaded image (the desktop answers
+`AppDomain.CurrentDomain.SetupInformation.ApplicationBase` with a trailing backslash). Using this
+host process's own module path would be a wrong value, so the intrinsic must refuse until the image
+path is found in the VM state rather than guessed.
+
+### Refuted on the `dtest-005` `ArgumentException`
+
+Two guards in `Marshal.SizeOf` were checked directly, both identical to the desktop:
+`typeof(int).GetType()` = `System.RuntimeType` with `IsInstanceOfType` true, and `IsGenericType`
+false for non-generic types (true for `List<int>` and `List<>`). The exception is thrown below both,
+so it is neither the RuntimeType check nor the non-generic check.
