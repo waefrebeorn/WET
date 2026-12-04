@@ -17015,6 +17015,40 @@ static int i_deleg_target(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *
     return 1;
 }
 
+/* ---- kernel32!GetTimeZoneInformation ------------------------------------
+ * `Microsoft.Win32.UnsafeNativeMethods.GetTimeZoneInformation` is a P/Invoke that fills a
+ * TIME_ZONE_INFORMATION. The struct arrives as a managed pointer to a byte-laid-out object
+ * (`o->xb`), which is the buffer Win32 wants, so the call is made directly and the DWORD it
+ * answers is returned unchanged: 0/1/2, or TIME_ZONE_ID_INVALID (0xFFFFFFFF) as -1.
+ */
+typedef DWORD (WINAPI *gti_fn)(LPVOID);
+static gti_fn g_gti;
+static int i_get_timezone_information(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)rt; (void)n;
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_I4;
+    wobj *o = obj_of(&a[0]);
+    if (!o || !o->xb || o->xn < 172) {
+        fail(vm, "GetTimeZoneInformation: the TIME_ZONE_INFORMATION argument is not a byte image");
+        return 0;
+    }
+    if (!g_gti) {
+        HMODULE k = GetModuleHandleW(L"kernel32.dll");
+        if (k) g_gti = (gti_fn)(void *)GetProcAddress(k, "GetTimeZoneInformation");
+        if (!g_gti) {
+            HMODULE kb = LoadLibraryW(L"KernelBase.dll");
+            if (kb) g_gti = (gti_fn)(void *)GetProcAddress(kb, "GetTimeZoneInformation");
+        }
+    }
+    if (!g_gti) {
+        fail(vm, "GetTimeZoneInformation: no module exports it");
+        return 0;
+    }
+    DWORD r = g_gti(o->xb);
+    out->i = (int32_t)r;
+    return 1;
+}
+
 static const wet_intrin g_intrin[] = {
     {"System.Diagnostics.Debugger", "get_IsAttached", 0, 1, i_dbg_isattached, 0},
     {"System.Runtime.CompilerServices.RuntimeHelpers", "GetHashCode", 1, 0, i_rt_hash, 1},
@@ -17334,6 +17368,8 @@ static const wet_intrin g_intrin[] = {
      * which fires when the process ends -- this interpreter has no shutdown-notification path, so
      * the subscription is accepted and never raised. A refusal here stopped seven dynamic-dispatch
      * and collection-initialiser programs, whose own code was correct. */
+    {"Microsoft.Win32.UnsafeNativeMethods", "GetTimeZoneInformation", 1, 0,
+     i_get_timezone_information, 1},
     {"System.Runtime.InteropServices.Marshal", "SizeOfHelper", 2, 0, i_marshal_sizeof_helper, 1},
     {"System.WeakReference", "Create", 2, 1, i_weakref_create, 1},
     {"System.WeakReference", "get_Target", 0, 1, i_weakref_get_target, 1},
@@ -26477,8 +26513,10 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                     char whyf[224];
                     snprintf(whyf, sizeof whyf,
                              "ldfld of field slot %d on an object of kind 0x%02X with %d slot(s): "
-                             "it was made smaller than the field table of its type says",
-                             slot, (unsigned)o->ek, o->n);
+                             "it was made smaller than the field table of its type says "
+                             "[row=%u img=%d type_row=%u frow=%u]",
+                             slot, (unsigned)o->ek, o->n, (unsigned)vm->mrow, (int)vm->mimg,
+                             (unsigned)o->type_row, (unsigned)frow);
                     fail(vm, whyf);
                     ok = 0;
                     break;
