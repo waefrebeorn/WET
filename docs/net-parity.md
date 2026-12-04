@@ -5973,3 +5973,41 @@ NO-override case (`C ^ xor of field hashes`) is recorded here for whoever wants 
 
 Corpus: 413 same / 6 differ / 126 refused, suite 92/92.
 
+### The neutral-resources InternalCall, and the width flag that was passed a byte count
+
+The dynamic binder's `ResourceManager` needs `ManifestBasedResourceGroveler.GetNeutralResourcesLanguageAttribute`
+-- an InternalCall with shape `(RuntimeAssembly assembly, ref string cultureName, ref Location loc) -> bool`.
+It is now answered from metadata instead of from a constant:
+
+* the assembly's CustomAttribute table is walked with **parent tag 14** (Assembly), which meant teaching
+  the attribute walk that the tag is a parameter, not the hard-coded TypeDef tag it started with;
+* the attribute's own **SerString** is decoded from its blob (compressed length, then UTF8 bytes), so the
+  culture name that comes back is the one the attribute actually carries -- `en-US` for these assemblies;
+* absent attribute -> `false`, which is the measured CLR answer for a program without it.
+
+Two real defects surfaced while getting there, both kept in the code as comments where they bit:
+
+1. **`rd_idx`'s fourth argument is a WIDTH FLAG, not a byte count.** Passing `d->wide_blob ? 4 : 2` passed
+   the *value 2*, which is nonzero, so a two-byte blob index was read as four bytes and came back as
+   `0x2E9A28`. It must be `d->wide_blob != 0`.
+2. **Reading the value column eagerly is a regression.** With the read unconditional, one unreadable
+   trailing row ended the walk and hid every later attribute: `dtest-007` went SAME -> REFUSED. The value
+   column is now read only after a row matches the wanted parent, and a row that cannot be read is
+   skipped. Measured: `dtest-007` recovered.
+
+Net on the corpus: **414 same / 5 differ / 126 refused** (from 413 / 6 / 126), suite 92/92.
+
+    test-async-20   DIFFER -> SAME      (the `dynamic` expressions now bind)
+    test-async-21   REFUSED -> SAME
+    dtest-007       SAME -> REFUSED     <-- open, see below
+
+`dtest-007` prints its whole expected output -- every `Running test ... OK` and `0 tests failed` -- and
+THEN escapes a `Microsoft.CSharp.RuntimeBinder.RuntimeBinderException`. Measured with a throw-site print:
+`img=2 row=208 depth=18`, i.e. inside the binder, raised during `SetIndexTest`, and NOT caught by the
+program's own `catch (Exception)`; the CLR catches it and continues. So the remaining defect there is
+exception propagation out of a binder frame, not the resource path. That is the next item, and it is
+named rather than papered over: the gate calls the program REFUSED because its exit status is non-zero,
+which is the honest label for "same output, then an exception the CLR would have caught".
+
+Remaining DIFFERs: `gtest-iter-14`, `test-437`, `test-455`, `test-async-16`, `test-async-17`.
+

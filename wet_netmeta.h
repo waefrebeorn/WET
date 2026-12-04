@@ -275,6 +275,15 @@ int wet_netmeta_field_constant(const uint8_t *buf, size_t len, uint32_t field_ro
 int wet_netmeta_type_has_attr(const uint8_t *buf, size_t len, uint32_t typedef_row,
                               const char *attr_name);
 
+/* The same question for any CustomAttribute parent (tag 14 = Assembly, row 1 for the module's own). */
+int wet_netmeta_parent_has_attr(const uint8_t *buf, size_t len, uint32_t parent_tag,
+                                uint32_t parent_row, const char *attr_name);
+
+/* The same walk, also returning the matched row's #Blob index (the CA value), so a caller can read
+ * what the attribute actually says instead of only whether it is there. */
+int wet_netmeta_parent_attr_blob(const uint8_t *buf, size_t len, uint32_t parent_tag,
+                                 uint32_t parent_row, const char *attr_name, uint32_t *value_idx);
+
 /* TypeDef layout kind: 0 = auto, 1 = sequential, 2 = explicit (TypeAttributes LayoutMask). */
 int wet_netmeta_layout_kind(const uint8_t *buf, size_t len, uint32_t typedef_row);
 

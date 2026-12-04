@@ -3479,6 +3479,108 @@ static int i_culturedata_native_init(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n
 /* Assembly.GetExecutingAssembly(): the assembly whose code is running. `vm->cur` is the image the
  * CALLER's IL came from -- an intrinsic runs on the caller's behalf, not mscorlib's -- so the object
  * is the one `Type.get_Assembly` would build for a type in that image. */
+/* System.Resources.ManifestBasedResourceGroveler.GetNeutralResourcesLanguageAttribute(
+ *     RuntimeAssembly assembly, ref string cultureName, ref UltimateResourceFallbackLocation loc)
+ * -- an InternalCall, and it answers ONE question: does this assembly declare
+ * NeutralResourcesLanguageAttribute, and if so, what culture does it name?
+ *
+ * The culture name is a SerString in the attribute's blob (II.23.3: compressed length, then UTF8),
+ * so it is READ, not assumed. When the attribute is absent the answer is false, which is what the
+ * desktop CLR answers for such an assembly (measured: `GetCustomAttributes(false).Length` is 2 for
+ * these programs, and the groveler then falls back to the invariant culture).
+ *
+ * The two `ref` arguments are written THROUGH their cells -- `cell_of` is the same accessor the
+ * runtime uses for every by-ref parameter, so the caller's locals are the cells that change. */
+static int i_neutral_res_lang_attr(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    if (n < 1) { fail(vm, "GetNeutralResourcesLanguageAttribute without an assembly"); return 0; }
+    /* measured: the dispatcher hands the three PARAMETERS (assembly, ref string, ref loc) and no
+     * receiver, so the assembly is a[0] -- n was 3 at entry, not 4 */
+    wobj *ao = obj_of(&a[0]);
+    if (!ao) { fail(vm, "GetNeutralResourcesLanguageAttribute on a null assembly"); return 0; }
+    int aimg = (int)ao->pri;
+    const uint8_t *ab = NULL;
+    size_t al = 0;
+    if (aimg == (int)vm->cur) { ab = vm->buf; al = vm->len; }
+    else if (aimg >= 0 && aimg < WET_ILVM_IMAGES) { ab = vm->img[aimg].buf; al = vm->img[aimg].len; }
+    if (!ab) {
+        fail(vm, "GetNeutralResourcesLanguageAttribute: the assembly names no loaded image");
+        return 0;
+    }
+    uint32_t vidx = 0;
+    int has = wet_netmeta_parent_attr_blob(ab, al, 14u, 1u,
+                                           "System.Resources.NeutralResourcesLanguageAttribute",
+                                           &vidx);
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_I4;
+    if (!has) { out->i = 0; return 1; }
+
+    const uint8_t *bl = NULL;
+    size_t bln = 0;
+    if (!wet_netmeta_blob(ab, al, vidx, &bl, &bln) || !bl || bln < 2) {
+        char wb[160];
+        snprintf(wb, sizeof wb, "GetNeutralResourcesLanguageAttribute: the attribute value blob "
+                 "cannot be read (blob idx=%u, img=%d, got=%p len=%zu)", vidx, aimg, (const void*)bl, bln);
+        fail(vm, wb);
+        return 0;
+    }
+    /* SerString: a compressed length, then that many UTF8 bytes; 0xFF alone means null. */
+    size_t q = 0, nlen = 0;
+    if (bl[q] == 0xFF) { q = 1; nlen = 0; }
+    else if ((bl[q] & 0x80) == 0) { nlen = bl[q]; q = 1; }
+    else if ((bl[q] & 0xC0) == 0x80) {
+        if (bln < 2) { fail(vm, "the SerString length runs past the blob"); return 0; }
+        nlen = (size_t)(((bl[q] & 0x3F) << 8) | bl[q + 1]);
+        q = 2;
+    } else {
+        if (bln < 4) { fail(vm, "the SerString length runs past the blob"); return 0; }
+        nlen = ((size_t)(bl[q] & 0x1F) << 24) | ((size_t)bl[q + 1] << 16)
+             | ((size_t)bl[q + 2] << 8) | bl[q + 3];
+        q = 4;
+    }
+    if (q + nlen > bln) {
+        fail(vm, "GetNeutralResourcesLanguageAttribute: the culture name runs past the blob");
+        return 0;
+    }
+    if (!nlen) {
+        /* a null culture name: the attribute is present but names nothing, so the caller's
+         * IsNullOrEmpty path applies -- answer true and leave the string null */
+        wet_ilv *cell = cell_of(&a[1]);
+        if (!cell) {
+            wobj *h = obj_of(&a[1]);
+            if (h && h->n > 0 && h->v[0].kind == ILV_ADDR) cell = cell_of(&h->v[0]);
+        }
+        if (cell) memset(cell, 0, sizeof *cell);
+        out->i = 1;
+        return 1;
+    }
+    if (nlen > 63) {
+        fail(vm, "GetNeutralResourcesLanguageAttribute: the culture name is longer than this "
+                 "runtime's 63-byte culture buffer, and truncating it would name a different culture");
+        return 0;
+    }
+    char nm[64];
+    memcpy(nm, bl + q, nlen);
+    nm[nlen] = 0;
+    wet_ilv sv = mk_str_c(vm, rt, nm);
+    /* The `ref string` arrives as a ByReference<string> WRAPPER (the IL builds it with
+     * JitHelpers.GetStringHandleOnStack), so the cell is either the argument itself or the
+     * address inside the wrapper -- the same idiom InternalGetDefaultLocaleName uses. */
+    wet_ilv *cell = cell_of(&a[1]);
+    if (!cell) {
+        wobj *h = obj_of(&a[1]);
+        if (h && h->n > 0 && h->v[0].kind == ILV_ADDR) cell = cell_of(&h->v[0]);
+    }
+    if (!cell) {
+        fail(vm, "GetNeutralResourcesLanguageAttribute: the string handle carries no address");
+        return 0;
+    }
+    *cell = sv;
+    wet_ilv *lc = (n > 2) ? cell_of(&a[2]) : NULL;
+    if (lc) { memset(lc, 0, sizeof *lc); lc->kind = ILV_I4; lc->i = 0; }
+    out->i = 1;
+    return 1;
+}
+
 /* System.Resources.ResourceManager.GetString(name[, culture]) -- answered from the assembly's
  * OWN .resources stream, which `wet_netmeta_resource_string` parses (the layout ResourceReader
  * documents: 0xBEEFCACE, type names, hashes, name offsets, 7-bit-prefixed values). The desktop
@@ -15691,6 +15793,8 @@ static const wet_intrin g_intrin[] = {
     {"System.Environment", "get_CurrentManagedThreadId", 0, 0, i_cur_thread_id, 1},
     {"System.Environment", "get_TickCount", 0, 0, i_tickcount, 1},
     {"System.Environment", "GetProcessorCount", 0, 0, i_processor_count, 1},
+    {"System.Resources.ManifestBasedResourceGroveler", "GetNeutralResourcesLanguageAttribute",
+     3, 1, i_neutral_res_lang_attr, 1},
     /* The same answer through the property that LINQ's iterators ask it through. */
     {"System.Threading.Thread", "get_ManagedThreadId", 0, 0, i_cur_thread_id, 1},
     {"System.Enum", "ToString", 0, 1, i_enum_tostring, 1},

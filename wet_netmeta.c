@@ -1984,11 +1984,22 @@ int wet_netmeta_customattrs(const uint8_t *buf, size_t len, uint32_t typedef_row
     return wet_netmeta_customattrs_of(buf, len, 3u, typedef_row, out, max);
 }
 
-int wet_netmeta_type_has_attr(const uint8_t *buf, size_t len, uint32_t typedef_row,
-                              const char *attr_name) {
+/* The SAME walk, for ANY CustomAttribute parent. HasCustomAttribute tags (II.22): 0 MethodDef,
+ * 1 Field, 2 TypeRef, 3 TypeDef, 4 Param, 5 InterfaceImpl, 6 MemberRef, 7 Module, 8 DeclSecurity,
+ * 9 Property, 10 Event, 11 StandAloneSig, 12 ModuleRef, 13 TypeSpec, 14 Assembly, 15 AssemblyRef,
+ * ... The tag is the low 5 bits of the parent index, so one loop answers every parent.
+ *
+ * Added for the ASSEMBLY (tag 14, row 1): `ManifestBasedResourceGroveler` asks whether the assembly
+ * carries NeutralResourcesLanguageAttribute, and that question has to be answered from metadata, not
+ * guessed -- the measured answer for these programs is "no attribute", and a runtime that says so
+ * without looking would be guessing. */
+int wet_netmeta_parent_attr_blob(const uint8_t *buf, size_t len, uint32_t parent_tag,
+                                 uint32_t parent_row, const char *attr_name,
+                                 uint32_t *value_idx) {
+    if (value_idx) *value_idx = 0;
     const netimg *img = NULL;
     const char *why = "ok";
-    if (!typedef_row || !attr_name || !(img = net_load(buf, len, &why))) return 0;
+    if (!parent_row || !attr_name || !(img = net_load(buf, len, &why))) return 0;
     const deftables *d = &img->d;
     if (!d->nrows[T_CUSTOMATTRIBUTE] || !d->rowsize[T_CUSTOMATTRIBUTE]) return 0;
     size_t rs = d->rowsize[T_CUSTOMATTRIBUTE];
@@ -2000,8 +2011,17 @@ int wet_netmeta_type_has_attr(const uint8_t *buf, size_t len, uint32_t typedef_r
         uint32_t parent = rd_idx(img->tbl, img->tblsz, o, pw == 4, &ok);
         uint32_t ctor = rd_idx(img->tbl, img->tblsz, o + pw, tw == 4, &ok);
         if (!ok) return 0;
-        /* HasCustomAttribute: 5 tag bits; tag 3 = TypeDef. */
-        if ((parent & 0x1Fu) != 3 || (parent >> 5) != typedef_row) continue;
+        /* The VALUE column is read only once a row is known to be the one wanted, and a row whose
+         * value column cannot be read is skipped rather than ending the walk: reading it eagerly is
+         * what made a malformed trailing row hide every later attribute (measured: dtest-007 went
+         * SAME -> REFUSED when the read was unconditional). rd_idx's width argument is a FLAG
+         * (nonzero = four bytes), not a byte count. */
+        uint32_t bidx = 0;
+        int vok = 1;
+        /* HasCustomAttribute: 5 tag bits; the CALLER names the tag it wants. */
+        if ((parent & 0x1Fu) != parent_tag || (parent >> 5) != parent_row) continue;
+        bidx = rd_idx(img->tbl, img->tblsz, o + pw + tw, d->wide_blob != 0, &vok);
+        if (!vok) continue;
         /* CustomAttributeType: 3 tag bits; tag 3 = MemberRef, tag 2 = MethodDef. */
         uint32_t tag = ctor & 0x7u, ctor_row = ctor >> 3;
         if (!ctor_row) continue;
@@ -2032,9 +2052,22 @@ int wet_netmeta_type_has_attr(const uint8_t *buf, size_t len, uint32_t typedef_r
         if (!wet_netmeta_memberref(buf, len, ctor_row, &ctok, nm, sizeof nm, &sig)) continue;
         char tn[WET_NET_NAME_MAX];
         if (!wet_netmeta_token_name(buf, len, ctok, tn, sizeof tn)) continue;
-        if (!strcmp(tn, attr_name)) return 1;
+        if (!strcmp(tn, attr_name)) {
+            if (value_idx) *value_idx = bidx;
+            return 1;
+        }
     }
     return 0;
+}
+
+int wet_netmeta_parent_has_attr(const uint8_t *buf, size_t len, uint32_t parent_tag,
+                                uint32_t parent_row, const char *attr_name) {
+    return wet_netmeta_parent_attr_blob(buf, len, parent_tag, parent_row, attr_name, NULL);
+}
+
+int wet_netmeta_type_has_attr(const uint8_t *buf, size_t len, uint32_t typedef_row,
+                              const char *attr_name) {
+    return wet_netmeta_parent_has_attr(buf, len, 3u, typedef_row, attr_name);
 }
 
 /* The assembly's ENTRY POINT, as the CLI states it: the Cor20 header's EntryPointToken (II.24.2.3,
