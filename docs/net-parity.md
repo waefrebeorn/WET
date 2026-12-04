@@ -6750,3 +6750,24 @@ accessors (`get_Signature`, `GetParameters`, ...) must be answered from metadata
 `TIMEOUT: still running after 30000 ms` while all 92 other programs stayed green. Diagnose with a
 static flag compiled in (or a print outside the loop), and after adding any trace re-read the
 suite totals, not just the probe that motivated it.
+
+### The layout engine, specified
+
+Four walls wait on one function, so its rules are fixed here rather than rediscovered:
+
+- Fields in metadata order; the type alignment is its largest field alignment, capped by
+  `StructLayout.Pack` (absent → **8**, verified against the `StructLayoutAttribute` docs and the
+  2004 MSDN note: "the default packing size is eight bytes").
+- Each field starts at the next offset that is a multiple of `min(fieldSize, Pack)`; the total is
+  padded to the type alignment. `StructLayout.Size`, when present, overrides the total.
+- Scalar sizes: `bool`/`i1`/`u1` 1, `char`/`i2`/`u2` 2, `i4`/`u4`/`r4` 4, `i8`/`u8`/`r8`/native 8.
+  A reference is pointer-sized (8 here) — **unless** it carries `[MarshalAs]`.
+- `UnmanagedType.ByValTStr` + `SizeConst` is inline `SizeConst * 2` bytes under `CharSet.Unicode`
+  and `SizeConst` bytes under Ansi; `ByValArray` + `SizeConst` is `SizeConst * elementSize`. Both
+  live in the **FieldMarshal table (0x0D)**, which this metadata layer does not read yet — that
+  read is what makes `OSVERSIONINFO.szCSDVersion` and `TimeZoneInformation.StandardName`
+  measurable, and it is the reason filling those structs by field order produced a wrong value.
+- A nested value type is laid out by recursion (its own size and alignment), not as a pointer.
+
+Until FieldMarshal is read, a struct containing a marshal-attributed string must stay
+**unmeasurable** (return 0), and callers keep their previous behaviour rather than a guess.
