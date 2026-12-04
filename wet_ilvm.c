@@ -2781,6 +2781,7 @@ static int obj_full_name(wet_ilvm *vm, const wobj *o, char *out, size_t cap) {
 static uint32_t decode_type_arg(wet_ilvm *vm, const uint8_t *tb, size_t tn, size_t *o, int8_t *img);
 static int gbind_push_owned(wet_ilvm *vm, const uint32_t *t, const int8_t *img, int n,
                             uint32_t owner, int owner_img);
+static int drain_pending(wet_ilvm *vm, wet_rt *rt, wobj *until);
 
 /* A box of a STRUCT holds one slot: the struct itself, as a wet_ilv pointing at a WOBJ_VAL.
  * When a call hands this runtime a BOX where the CLI hands it an unboxed managed pointer (an
@@ -4968,6 +4969,7 @@ static int i_method_invoke(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv 
     wet_ilv rv;
     memset(&rv, 0, sizeof rv);
     int rc = run_in_image(vm, (int)m->img, m->type_row, av, np, &rv);
+
     if (rc < 0) { fail(vm, "Invoke: the called method did not finish"); return 0; }
     if (rc == 0) { memset(out, 0, sizeof *out); out->kind = ILV_REF; return 1; }
     if (rv.kind == ILV_REF || rv.kind == ILV_VOID) { *out = rv; return 1; }
@@ -14317,6 +14319,30 @@ static int box_enum_row(wet_ilvm *vm, const wobj *o, uint32_t *trow) {
  * stand-in for "some id" -- it is the id that thread has, and the only use the value has in a
  * single-threaded program is the equality test an iterator's state machine performs when an
  * enumerator is reused (it must run on the thread that created it, which it always does here). */
+/* Environment.TickCount: milliseconds on the machine's monotonic clock. It is an InternalCall, so
+ * there is no IL to run -- `Task.WaitAll(tasks, millisecondsTimeout)` reads it on every pass and a
+ * refusal there failed every async test that waits with a timeout (test-async-16/17/20). */
+/* Environment.ProcessorCount: the OS's own answer, read from the variable Windows publishes rather
+ * than assumed. `Task.WaitAll(tasks, ms)` sizes its spin-wait from it. */
+static int i_processor_count(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)vm; (void)rt; (void)a; (void)n;
+    const char *v = getenv("NUMBER_OF_PROCESSORS");
+    int c = v ? atoi(v) : 0;
+    if (c < 1) c = 1;
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_I4;
+    out->i = c;
+    return 1;
+}
+
+static int i_tickcount(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)vm; (void)rt; (void)a; (void)n;
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_I4;
+    out->i = (int64_t)(int32_t)(clock() * 1000LL / (CLOCKS_PER_SEC ? CLOCKS_PER_SEC : 1000));
+    return 1;
+}
+
 static int i_cur_thread_id(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     (void)vm; (void)rt; (void)a; (void)n;
     out->kind = ILV_I4;
@@ -15139,6 +15165,18 @@ static wobj *task_new(wet_ilvm *vm, wet_rt *rt) {
     if (!t) return NULL;
     memset(t->v, 0, 3 * sizeof t->v[0]);
     t->v[0].kind = ILV_I4;
+    /* The marker is a real Task as far as the PROGRAM can see: `GetType()`, `is Task` and `as Task`
+     * all read the type row, and a task with no row made `t.GetType()` refuse and `t as Task<bool>`
+     * answer null (measured: astest3). The row comes from the loaded mscorlib, and the marker's own
+     * identity stays (WOBJ_BOX + WET_TASK_EK), which is what the task intrinsics key on. */
+    {
+        uint32_t row = 0;
+        int img = vm->cur;
+        if (type_row_by_fullname(vm, "System.Threading.Tasks.Task", &row, &img) && row) {
+            t->type_row = row;
+            t->img = (uint8_t)img;
+        }
+    }
     return t;
 }
 
@@ -15371,6 +15409,41 @@ static int i_task_wait(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out
 
 /* ---- the builders ---- */
 
+/* Task.WaitAll: every task this runtime hands a program is a MARKER (WOBJ_BOX + WET_TASK_EK) that
+ * StartNew and the async builders complete BEFORE they return, so "all completed" is a fact about
+ * the markers, not something to wait for. Running mscorlib's own WaitAll instead reads fields the
+ * marker does not have (measured: `ldfld of field slot 6 on an object of kind 0xE6 with 3 slot(s)`),
+ * which is exactly why this is modelled rather than delegated.
+ *   WaitAll(Task[])            -> void
+ *   WaitAll(Task[], int)       -> bool
+ * A null ELEMENT is the framework's ArgumentException, and it is raised here for the same reason. */
+static int i_task_waitall(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)rt;
+    memset(out, 0, sizeof *out);
+    int bool_result = (n >= 2);
+    out->kind = bool_result ? ILV_I4 : ILV_VOID;
+    out->i = 1;
+    if (n < 1) return 1;
+    wobj *arr = obj_of(&a[0]);
+    if (!arr) return intrin_raise(vm, rt, "System.ArgumentNullException");
+    if (arr->kind != WOBJ_ARR) {
+        fail(vm, "Task.WaitAll on something that is not an array of tasks");
+        return 0;
+    }
+    for (int32_t i = 0; i < arr->n; i++) {
+        wobj *t = obj_of(&arr->v[i]);
+        if (!t) return intrin_raise(vm, rt, "System.ArgumentException");   /* a null element */
+        if (t->kind == WOBJ_BOX && t->ek == WET_TASK_EK && t->n >= 3) {
+            /* Not completed yet: drain the run queue the way a pool would, one MoveNext at a time,
+             * until THIS marker completes or the queue empties. Without it `WaitAll(tasks, ms)`
+             * answered false for a task the program had already awaited (measured: astest2). */
+            if (t->v[0].kind == ILV_I4 && t->v[0].i == 0) drain_pending(vm, rt, t);
+            if (t->v[0].kind == ILV_I4 && t->v[0].i == 0) out->i = 0;
+        }
+    }
+    return 1;
+}
+
 static int i_bld_create(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     (void)a; (void)n;
     wobj *b = obj_new(vm, rt, WOBJ_BOX, 0, 2, WET_BLD_EK);
@@ -15559,6 +15632,9 @@ static const wet_intrin g_intrin[] = {
     {"System.Threading.Tasks.Task", "get_IsFaulted", 0, 1, i_task_isfaulted, 1},
     {"System.Threading.Tasks.Task", "get_IsCanceled", 0, 1, i_false_, 1},
     {"System.Threading.Tasks.Task", "GetAwaiter", 0, 1, i_task_getawaiter, 1},
+    {"System.Threading.Tasks.Task", "WaitAll", 1, 0, i_task_waitall, 1},
+    {"System.Threading.Tasks.Task", "WaitAll", 2, 0, i_task_waitall, 1},
+    {"System.Threading.Tasks.Task", "WaitAll", 3, 0, i_task_waitall, 1},
     {"System.Threading.Tasks.Task", "Wait", 0, 1, i_task_wait, 1},
     {"System.Threading.Tasks.Task", "Wait", 1, 1, i_task_wait, 1},
     {"System.Threading.Tasks.Task", "Yield", 0, 0, i_task_yield, 1},
@@ -15613,6 +15689,8 @@ static const wet_intrin g_intrin[] = {
     {"System.Array", "get_Length", 0, 1, i_arr_length, 0},
     {"System.String", "FastAllocateString", 1, 0, i_str_fastalloc, 0},
     {"System.Environment", "get_CurrentManagedThreadId", 0, 0, i_cur_thread_id, 1},
+    {"System.Environment", "get_TickCount", 0, 0, i_tickcount, 1},
+    {"System.Environment", "GetProcessorCount", 0, 0, i_processor_count, 1},
     /* The same answer through the property that LINQ's iterators ask it through. */
     {"System.Threading.Thread", "get_ManagedThreadId", 0, 0, i_cur_thread_id, 1},
     {"System.Enum", "ToString", 0, 1, i_enum_tostring, 1},

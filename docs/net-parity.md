@@ -5859,3 +5859,34 @@ The six movers, named: `dtest-007` and `gtest-039` (DIFFER -> SAME), and `gtest-
 forwarding case `targ_push_owned`'s comment describes -- an instantiation forwarded through a chain
 of generic types -- reaching the method stack for the first time.
 
+### The async trio, part 1: a task that could not say what it was
+
+`test-async-16/17/20` all launched their tests through `Task.WaitAll(new[] { test.Invoke(...) as
+Task }, 1000)`, and every test reported `System.ArgumentException`. Three separate gaps, each
+measured with a probe program before it was touched (`astest2/3/4`):
+
+1. **The task marker had no type row.** `task_new` built a `WOBJ_BOX` with row 0, so `t.GetType()`
+   refused outright (`GetType on an object with no type row ... ek=0xE6`) and `t as Task` could not
+   answer. It now carries `System.Threading.Tasks.Task`'s row from the loaded mscorlib, while its
+   marker identity (`WOBJ_BOX` + `WET_TASK_EK`) -- what the task intrinsics key on -- is unchanged.
+   `o is Task` and `o as Task` now match the framework.
+
+2. **`Task.WaitAll` ran mscorlib's IL**, which reads fields the marker does not have:
+   `ldfld of field slot 6 on an object of kind 0xE6 with 3 slot(s)`. It is modelled now -- markers
+   complete before they are handed back, a null ELEMENT is the framework's `ArgumentException`, and
+   a marker that has NOT completed drains the run queue one `MoveNext` at a time, exactly as the
+   existing `drain_pending` does for `Wait`. `WaitAll(new[]{task}, 1000)` answers `True`, as the CLR
+   does.
+
+3. **Two InternalCalls behind it**: `Environment.TickCount` (the timeout loop reads it every pass)
+   and `Environment.ProcessorCount` (it sizes the spin count). Both answer from the OS --
+   `clock()` and `NUMBER_OF_PROCESSORS` -- not from a constant.
+
+What is left is precise: in `test-async-20`, reflection `Invoke` of an `async Task<bool>` method
+returns **void** here (`rc=0, rvkind=0`) while a direct call to the same shape returns the task, so
+the harness's array holds a null and `WaitAll` correctly raises. The next step is that Invoke path,
+not the task machinery.
+
+Corpus unchanged by all of this: 413 same / 6 differ / 126 refused, suite 92/92 -- these are
+correctness fixes a probe proves and no corpus program exercises.
+
