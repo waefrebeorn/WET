@@ -9655,6 +9655,20 @@ static int i_conv_parse_radix(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_i
     }
     wobj *str = obj_of(&a[0]);
     if (!str || str->kind != WOBJ_STR) {
+        /* MEASURED: test-180 is `Convert.ToInt64(Fruit.Orange as Enum)` -- a boxed ENUM, which
+         * arrives as a value object whose first slot holds the underlying integer. Reading that
+         * slot is the conversion, not a guess: the box states the type and the payload is the
+         * value. */
+        wobj *box = obj_of(&a[0]);
+        if (box && box->n >= 1 && (box->kind == WOBJ_BOX || box->kind == WOBJ_VAL || box->kind == WOBJ_OBJ)) {
+            const char *nm = vm->ncparam > 0 ? vm->cparam[0] : "";
+            int wide = (nm && (strstr(nm, "64") || strstr(nm, "UInt")));
+            memset(out, 0, sizeof *out);
+            out->kind = wide ? ILV_I8 : ILV_I4;
+            out->i = as_i(&box->v[0]);
+            out->d = 0;
+            return 1;
+        }
         fail(vm, "Convert.ToInt32 of something that is not a string");
         return 0;
     }
