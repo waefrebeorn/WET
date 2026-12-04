@@ -5322,6 +5322,7 @@ static int gmem_fields(wet_ilvm *vm, wet_rt *rt, wobj *arr, int img, uint32_t tr
  * not be resolved -- the caller names it and refuses, because a missing interface is a wrong
  * answer, not a smaller one. */
 static int decl_type_full_name(wet_ilvm *vm, uint32_t row, char *out, size_t cap);
+static void set_exc_name(wet_ilvm *vm, const char *name);
 
 static wobj *type_token_of_tok(wet_ilvm *vm, wet_rt *rt, uint32_t tok, int img) {
     uint8_t tk = (uint8_t)(tok >> 24);
@@ -5671,6 +5672,47 @@ static int run_in_image(wet_ilvm *vm, int img, uint32_t row, const wet_ilv *args
  * because Invoke returns object.
  *
  * A null target for an instance method is a null dereference, not an empty receiver: refuse. */
+/* Reflection's contract: a callee that throws makes `Invoke` throw TargetInvocationException with
+ * the callee's exception as InnerException. A bare exception object would answer null for
+ * `InnerException` -- mscorlib's Exception._innerException is a FIELD, and only the constructor
+ * writes it. So the constructor RUNS: TargetInvocationException::.ctor(Exception) is found by its
+ * arity in the type's own MethodDef rows and executed with the original exception, which sets both
+ * _innerException and the framework's message text from the resources the ctor reads. */
+static int wrap_target_invocation(wet_ilvm *vm, wet_rt *rt, wet_ilv inner, wet_ilv *out) {
+    uint32_t trow = 0;
+    int timg = 255;
+    if (!type_row_by_fullname(vm, "System.Reflection.TargetInvocationException", &trow, &timg) || !trow)
+        return 0;
+    wet_netmeta_type t;
+    memset(&t, 0, sizeof t);
+    if (!wet_netmeta_type_at(vm->buf, vm->len, trow, &t)) return 0;
+    if (!t.methods_last) return 0;
+    uint32_t ctor = 0;
+    for (uint32_t r = t.methods_first; r <= t.methods_last; r++) {
+        wet_netmeta_method m;
+        memset(&m, 0, sizeof m);
+        if (!wet_netmeta_method_at(vm->buf, vm->len, r, &m)) continue;
+        if (strcmp(m.name, ".ctor")) continue;
+        uint32_t np = (m.param_last >= m.param_first) ? (m.param_last - m.param_first + 1) : 0;
+        if (np != 1) continue;                 /* the other ctor is (string, Exception) */
+        ctor = r;
+        break;
+    }
+    if (!ctor) return 0;
+    wet_ilv rv;
+    memset(&rv, 0, sizeof rv);
+    wet_ilv arg = inner;
+    uint32_t save_row = vm->mrow;
+    (void)save_row;
+    int rc = run_in_image(vm, timg, ctor, &arg, 1, &rv);
+    if (wet_tr())
+        fprintf(stderr, "[tie] ctor=%u rc=%d kind=%d mrow=%u\n", ctor, rc, (int)rv.kind,
+                (unsigned)vm->mrow);
+    if (rc != 1 || rv.kind != ILV_REF || !obj_of(&rv)) return 0;
+    *out = rv;
+    return 1;
+}
+
 static int i_method_invoke(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     wobj *m = NULL;
     if (!method_row_of_token(a[0], &m)) {
@@ -5727,6 +5769,21 @@ static int i_method_invoke(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv 
          * what intrin_raise returns 2 for. The original exception is not carried as InnerException
          * yet -- this runtime has no such field -- so `e.InnerException` will refuse by name rather
          * than answer with something invented. */
+
+        {
+            wet_ilv inner = vm->exc_value;
+            wet_ilv wrapped;
+            memset(&wrapped, 0, sizeof wrapped);
+            if (wet_tr())
+                fprintf(stderr, "[invoke] rc=2 inner_row=%u inner_img=%d\n",
+                        obj_of(&inner) ? obj_of(&inner)->type_row : 0,
+                        obj_of(&inner) ? (int)obj_of(&inner)->img : -1);
+            if (wrap_target_invocation(vm, rt, inner, &wrapped)) {
+                set_exc_name(vm, "System.Reflection.TargetInvocationException");
+                vm->exc_value = wrapped;
+                return 2;
+            }
+        }
         return intrin_raise(vm, rt, "System.Reflection.TargetInvocationException");
     }
     if (rc == 0) { memset(out, 0, sizeof *out); out->kind = ILV_REF; return 1; }
@@ -6765,6 +6822,63 @@ static int array_assign_to_iface(wet_ilvm *vm, wet_rt *rt, wobj *to, wobj *from)
     if (wet_tr())
         fprintf(stderr, "[assign] %s[] against '%s' -> %d\n", "S", open, rc);
     return rc;
+}
+
+/* The (row, image) the CLI would call this OBJECT's type. A Type object is a RuntimeType instance --
+ * that is the answer `typeof(int).GetType()` gives -- so it does NOT answer the row it denotes. */
+static int obj_type_of(wet_ilvm *vm, wobj *o, uint32_t *row, int *img) {
+    if (!o) return 0;
+    if (o->ek == 0xFF) {
+        uint32_t r = 0;
+        int i2 = 255;
+        if (!type_row_by_fullname(vm, "System.RuntimeType", &r, &i2) || !r) return 0;
+        *row = r;
+        *img = i2;
+        return 1;
+    }
+    if (o->type_row) { *row = o->type_row; *img = (int)o->img; return 1; }
+    return 0;
+}
+
+/* Type.IsInstanceOfType(object) (rows 4542 / 4607): the receiver's relation to the OBJECT's own type.
+ * mscorlib's RuntimeType.IsInstanceOfType is `RuntimeTypeHandle.IsInstanceOfType(this, o)`, and the
+ * C# `x as RuntimeType`/`is RuntimeType` questions inside mscorlib's own reflection code ride on it. */
+static int i_type_isinstance(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    if (n < 2) { fail(vm, "IsInstanceOfType with fewer than two arguments"); return 0; }
+    wobj *to = obj_of(&a[0]);
+    if (!to || to->ek != 0xFF) {
+        fail(vm, "IsInstanceOfType on a receiver that is not a type handle");
+        return 0;
+    }
+    wobj *o = obj_of(&a[1]);
+    int rc = 0;
+    if (o) {
+        uint32_t frow = 0;
+        int fimg = 255;
+        if (!obj_type_of(vm, o, &frow, &fimg)) {
+            fail(vm, "IsInstanceOfType: this object's type has no row (it was built without one), so "
+                     "the answer is unknown rather than false");
+            return 0;
+        }
+        if (to->type_row == frow && to->img == (uint8_t)fimg && !to->pri) {
+            rc = 1;
+        } else {
+            int arc = assignable_walk(vm, to, frow, fimg, 0, NULL, NULL, 0);
+            if (arc == 0 || arc < 0) {
+                int brc = array_assign_to_iface(vm, rt, to, o);
+                if (brc >= 0) arc = brc;
+            }
+            if (arc < 0) {
+                fail(vm, "IsInstanceOfType: the type graph names a type this runtime cannot compare");
+                return 0;
+            }
+            rc = arc;
+        }
+    }
+    out->kind = ILV_I4;
+    out->i = rc;
+    out->d = 0;
+    return 1;
 }
 
 /* Type.IsAssignableFrom(Type): `to.IsAssignableFrom(from)`. This is what mscorlib's
@@ -16994,6 +17108,9 @@ static const wet_intrin g_intrin[] = {
     {"System.RuntimeTypeHandle", "GetModule", 1, 0, i_rth_getmodule, 0},
     {"System.RuntimeTypeHandle", "GetInterfaces", 1, 0, i_rth_getinterfaces, 0},
     {"System.RuntimeTypeHandle", "GetCorElementType", 1, 0, i_rth_getcorelementtype, 0},
+    {"System.Type", "IsInstanceOfType", 2, 0, i_type_isinstance, 0},
+    {"System.RuntimeType", "IsInstanceOfType", 2, 0, i_type_isinstance, 0},
+    {"System.RuntimeTypeHandle", "IsInstanceOfType", 2, 0, i_type_isinstance, 0},
     {"System.Reflection.RuntimeModule", "GetModuleType", 1, 0, i_mod_getmoduletype, 0},
     {"System.ModuleHandle", "GetModuleType", 2, 0, i_mod_getmoduletype, 0},
     /* `AppDomain.MemberInfoCacheCreation` raises the memberInfoCacheCreation MDA and nothing else --
@@ -18947,6 +19064,59 @@ static uint32_t field_row_any(wet_ilvm *vm, wet_rt *rt, uint32_t token, int *ok,
                 }
             }
         }
+        /* A MemberRef whose parent is a TYPESPEC -- `CallSite`1<!0>::Target` -- names a field on the
+         * OPEN type. The token's table is 0x1B, so neither the TypeDef branch nor the TypeRef branch
+         * above can see it; decode the instantiation's class token and look the field up on that
+         * TypeDef by name, exactly as the method resolver does for `GetUpdateDelegate`. */
+        {
+            uint32_t fr = 0;
+            if (((class_tok >> 24) & 0xFF) == 0x1Bu) {
+                const uint8_t *b = NULL;
+                size_t n = 0;
+                if (wet_netmeta_typespec_blob(vm->buf, vm->len, class_tok & 0x00FFFFFFu, &b, &n) &&
+                    b && n > 2 && b[0] == 0x15) {
+                    size_t so = 1;
+                    int8_t cimg = (int8_t)vm->cur;
+                    uint32_t klass = decode_type_arg(vm, b, n, &so, &cimg);
+                    uint32_t kt = klass & 0x00FFFFFFu;
+                    /* The TypeDef row the class token names is numbered in the image that DECLARES
+                     * the type, which is not necessarily the one whose IL is running: a program's own
+                     * call site mentions `CallSite`1<!0>` through a TypeSpec whose class resolves into
+                     * System.Core. decode_type_arg reports that image in `cimg`; read the fields
+                     * there, or a row number from one table is looked up in another. */
+                    if (klass && ((klass >> 24) & 0xFF) == 0x02u && kt) {
+                        int cimg2 = (int)cimg;
+                        if (cimg2 == (int)vm->cur) {
+                            if (kt <= (uint32_t)rt->ntypes) {
+                                wet_netmeta_field fs[128];
+                                int nf = wet_netmeta_fields(vm->buf, vm->len, &rt->types[kt - 1], fs, 128);
+                                for (int i = 0; i < nf; i++)
+                                    if (!strcmp(fs[i].name, nm)) { fr = fs[i].row; break; }
+                            }
+                        } else if (cimg2 >= 0 && cimg2 < vm->nimg) {
+                            int save2 = (int)vm->cur;
+                            vm->img[save2].rt = vm->rt;
+                            if (img_switch(vm, cimg2)) {
+                                wet_rt *rt2 = rt_get(vm);
+                                if (rt2 && kt <= (uint32_t)rt2->ntypes) {
+                                    wet_netmeta_field fs[128];
+                                    int nf = wet_netmeta_fields(vm->buf, vm->len, &rt2->types[kt - 1],
+                                                                fs, 128);
+                                    for (int i = 0; i < nf; i++)
+                                        if (!strcmp(fs[i].name, nm)) { fr = fs[i].row; break; }
+                                }
+                                vm->img[cimg2].rt = vm->rt;
+                                img_switch(vm, save2);
+                                if (fr) { vm->error = err0; *fimg = cimg2; return fr; }
+                            } else {
+                                vm->img[save2].rt = vm->rt;
+                            }
+                        }
+                    }
+                }
+            }
+            if (fr) { vm->error = err0; *fimg = (int)vm->cur; return fr; }
+        }
     }
     char why2[320];
     snprintf(why2, sizeof why2,
@@ -19367,20 +19537,49 @@ static int run_in_image(wet_ilvm *vm, int idx, uint32_t row, const wet_ilv *argv
 }
 
 /* A type's static storage, zeroed on first use (CLI statics start zeroed). */
-static wet_ilv *statics_of(wet_rt *rt, uint32_t t) {
+/* A static block starts as the ZERO OF EACH FIELD'S OWN TYPE, not as zeroed bytes. calloc leaves
+ * every cell at kind ILV_VOID, which is "no value at all": `ldsflda` then `ldobj` on a static field
+ * of type `T` (CallSite`1<!0>::_updateDelegate, System.Core row 2612) delivered a VOID, mscorlib's
+ * `box !0 / brtrue` saw a non-null box for a field that is really a null reference, and the call
+ * site's `Target` was never created -- the ctor then stored nothing and the caller's stfld found the
+ * stack one value short. A reference-typed field's zero IS a null reference. */
+static void statics_zero_refs(wet_ilvm *vm, wet_rt *rt, uint32_t t, wet_ilv *cells) {
+    if (!cells || !rt || t == 0 || t > (uint32_t)rt->ntypes || !rt->types) return;
+    wet_netmeta_field fs[256];
+    int nf = wet_netmeta_fields(vm->buf, vm->len, &rt->types[t - 1], fs, 256);
+    for (int i = 0; i < nf && i < 256; i++) {
+        int64_t sl = rt->fslot[fs[i].row];
+        if (sl < 0) continue;
+        const uint8_t *b = NULL;
+        size_t n = 0;
+        if (!wet_netmeta_blob(vm->buf, vm->len, fs[i].sig_idx, &b, &n) || !b || !n) continue;
+        /* A FieldSig (II.23.2.4) is the 0x06 calling convention followed by the Type, so the
+         * field's type is the SECOND byte -- reading the first gave 0x06 for every field. */
+        uint8_t e = (n > 1) ? b[1] : 0;
+        /* Only a GENERIC PARAMETER field. Widening this to every reference-typed static changed
+         * collections2's HashSet line (measured), and the contract this change exists to fix is
+         * narrower: `CallSite`1<!0>::_updateDelegate` is `!0`, and `ldobj` on a never-written `!0`
+         * cell must deliver a null reference rather than "no value". */
+        int isref = (e == 0x13 || e == 0x1E);
+        if (isref) { cells[sl].kind = ILV_REF; cells[sl].i = 0; cells[sl].d = 0; }
+    }
+}
+
+static wet_ilv *statics_of(wet_ilvm *vm, wet_rt *rt, uint32_t t) {
     if (t == 0 || t > rt->ntypes) return NULL;
     if (rt->statics[t]) return rt->statics[t];
     int32_t n = rt->nstat[t];
     if (n <= 0) return NULL;
     rt->statics[t] = (wet_ilv *)calloc((size_t)n, sizeof(wet_ilv));
+    if (rt->statics[t]) statics_zero_refs(vm, rt, t, rt->statics[t]);
     return rt->statics[t];
 }
 
 /* The static block of one INSTANTIATION of a type. key 0 is the type itself. Two instantiations of
  * `Foo<T>` therefore hold separate cells, which is what the CLI says and what a single cell could
  * only refuse. */
-static wet_ilv *statics_of_key(wet_rt *rt, uint32_t t, uint64_t key) {
-    if (!key) return statics_of(rt, t);
+static wet_ilv *statics_of_key(wet_ilvm *vm, wet_rt *rt, uint32_t t, uint64_t key) {
+    if (!key) return statics_of(vm, rt, t);
     if (t == 0 || t > rt->ntypes || rt->nstat[t] <= 0) return NULL;
     for (int i = 0; i < rt->nsblk; i++)
         if (rt->sblk[i].t == t && rt->sblk[i].key == key) return rt->sblk[i].cells;
@@ -19393,6 +19592,7 @@ static wet_ilv *statics_of_key(wet_rt *rt, uint32_t t, uint64_t key) {
     }
     wet_ilv *cells = (wet_ilv *)calloc((size_t)rt->nstat[t], sizeof(wet_ilv));
     if (!cells) return NULL;
+    statics_zero_refs(vm, rt, t, cells);
     rt->sblk[rt->nsblk].t = t;
     rt->sblk[rt->nsblk].key = key;
     rt->sblk[rt->nsblk].cells = cells;
@@ -20121,7 +20321,8 @@ static int resolve_call_raw(wet_ilvm *vm, wet_rt *rt, uint32_t token, call_t *ou
                             out->img = vm->cur;
                             if (trace)
                                 fprintf(stderr, "[resolve]   generic instantiation: '%s' on TypeDef "
-                                        "%u row %u\n", nm, grow, mrow);
+                                        "%u row %u (wanted nparams=%d)\n", nm, grow, mrow,
+                                        (int)out->sig.nparams);
                             return 1;
                         }
                         /* A LOOSE fallback: a generic type's method signatures mention !0, so an
@@ -21477,7 +21678,7 @@ static wet_ilv *static_slot_k(wet_ilvm *vm, wet_rt *rt, uint32_t frow, uint64_t 
     } else if (!ensure_type_init(vm, rt, rt->fdecl[frow])) {
         return NULL;
     }
-    wet_ilv *st = statics_of_key(rt, rt->fdecl[frow], use);
+    wet_ilv *st = statics_of_key(vm, rt, rt->fdecl[frow], use);
     if (!st) { fail(vm, "the declaring type has no static field storage"); return NULL; }
     return &st[rt->fslot[frow]];
 }
@@ -23069,7 +23270,15 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
         if (trace_on() && g_op_row == (int)row)
             fprintf(stderr, "[op] il_%04X %02X sp=%d\n", pc, op, f.sp);
 
-#define NEED(n) do { if (f.sp < (n)) { fail(vm, "stack underflow"); ok = 0; break; } } while (0)
+        /* A stack-shape refusal must name the instruction that reports it: "stack underflow" alone
+         * sent the reader back through a 4k-line call trace to find the opcode (measured on the C#
+         * binder's first real call site). */
+#define NEED(n) do { if (f.sp < (n)) { \
+            char uw[192]; \
+            snprintf(uw, sizeof uw, "stack underflow: opcode 0x%02X needs %d, the stack has %d " \
+                     "(method row %u img %d at il_%04X)", (unsigned)op, (int)(n), (int)f.sp, \
+                     (unsigned)vm->mrow, (int)vm->mimg, (unsigned)pc); \
+            fail(vm, uw); ok = 0; break; } } while (0)
         if (in.prefix == 0) {
             switch (op) {
             case 0x00: break;                                      /* nop          */
@@ -26729,6 +26938,18 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                             if (lt6) *lt6 = 0;
                             fit6 = obj_fits_name(vm, bo, nw6);
                         }
+                        /* mscorlib's own reflection asks `arg as RuntimeType` (RuntimeType.
+                         * IsSubclassOf, row 4430, is exactly that instruction), and a type TOKEN is
+                         * a RuntimeType instance -- the same rule the generic isinst path applies by
+                         * row number. Without it every IsSubclassOf answered false: measured,
+                         * `typeof(MulticastDelegate).IsSubclassOf(typeof(Delegate))` was False whose
+                         * BaseType IS Delegate, and the C# binder's CallSite.Create then refused the
+                         * type as "not derived from System.Delegate". */
+                        if (!fit6 && op == 0x75 && bo->ek == 0xFF && nw6[0] &&
+                            (strstr(nw6, "RuntimeType") || strstr(nw6, "MemberInfo") ||
+                             !strcmp(nw6, "Type") || !strcmp(nw6, "Object") ||
+                             !strcmp(nw6, "System.Type") || !strcmp(nw6, "System.Object")))
+                            fit6 = 1;
                         if (fit6) { bfit = 1; }
                         else if (op == 0x75 && nw6[0]) {
                             /* `isinst` to a name that resolved: null is the answer, and the
@@ -26774,9 +26995,11 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                     fits = 1;
                 if (wet_tr())
                     fprintf(stderr, "[isinst2] op=0x%02X o=%s kind=%d ek=0x%02X row=%u img=%u cur=%d "
-                            "r=%u fits=%d\n", op, o ? "yes" : "null", o ? (int)o->kind : 0,
-                            o ? (unsigned)o->ek : 0, o ? (unsigned)o->type_row : 0,
-                            o ? (unsigned)o->img : 0, (int)vm->cur, (unsigned)r, fits);
+                            "r=%u fits=%d ntypes=%u tname='%s'\n", op, o ? "yes" : "null",
+                            o ? (int)o->kind : 0, o ? (unsigned)o->ek : 0,
+                            o ? (unsigned)o->type_row : 0, o ? (unsigned)o->img : 0, (int)vm->cur,
+                            (unsigned)r, fits, (unsigned)rt->ntypes,
+                            (r && r <= rt->ntypes) ? rt->types[r - 1].name : "?");
                 if (o && o->ek == 0xFF && !fits && r && r <= rt->ntypes) {
                     const char *cn = rt->types[r - 1].name;
                     if (!strcmp(cn, "RuntimeType") || !strcmp(cn, "Type") ||
@@ -27859,6 +28082,26 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                 NEED(2);
                 wet_ilv b = f.st[--f.sp], a = f.st[--f.sp];
                 int take;
+                /* ceq on two TYPE handles is "the same type". The desktop has exactly one RuntimeType
+                 * object per type, so `RuntimeType.op_Equality` -- which is `ldarg.0; ldarg.1; ceq;
+                 * ret`, row 4496 -- is REFERENCE equality there; this runtime builds a handle per
+                 * request, so the comparison is made on what the handles stand for: (row, image) and,
+                 * for an instantiation, its arguments. Measured: without this,
+                 * `typeof(MulticastDelegate).IsSubclassOf(typeof(Delegate))` was False because the
+                 * base handle and the argument handle were different objects for the same type. */
+                if (op == 0x01) {
+                    wobj *oa = obj_of(&a), *ob = obj_of(&b);
+                    if (oa && ob && oa->ek == 0xFF && ob->ek == 0xFF) {
+                        int same = (oa->type_row == ob->type_row && oa->img == ob->img &&
+                                    oa->pri == ob->pri && oa->n == ob->n);
+                        if (same && oa->pri)
+                            for (uint16_t i2 = 0; i2 < oa->n; i2++)
+                                if (oa->v[i2].i != ob->v[i2].i ||
+                                    oa->v[i2].kind != ob->v[i2].kind) { same = 0; break; }
+                        push_i4(&f, same ? 1 : 0);
+                        break;
+                    }
+                }
                 if (is_real(&a) || is_real(&b)) {
                     double x = as_d(&a), y = as_d(&b);
                     take = (op == 0x01) ? (x == y) : (op == 0x02) ? (x > y)

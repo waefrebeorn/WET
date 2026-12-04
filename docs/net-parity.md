@@ -6451,3 +6451,43 @@ The `dtest-007` move is the binder reaching further, not a lost answer: it now p
 `TargetInvocationException` where the test wants the inner exception, i.e. the `Invoke` path's wrapper
 needs its InnerException -- the next change.
 
+### One Type object per type, without internment
+
+`RuntimeType.op_Equality` is `ldarg.0; ldarg.1; ceq; ret` (mscorlib row 4496) -- REFERENCE equality.
+That is sound on the desktop because there is exactly one RuntimeType per type in the process.
+`RuntimeType.IsSubclassOf` (row 4430) is that comparison in a loop, so in this runtime -- which builds
+a handle per request -- `typeof(MulticastDelegate).IsSubclassOf(typeof(Delegate))` was **False** while
+`BaseType` printed `System.Delegate`. Every `dynamic` call site then died in `CallSite.Create` with
+"Type must be derived from System.Delegate".
+
+Interning the handles made it right and cost 34 programs (measured: 92 -> 83 same in the suite), so
+the fix is at the comparison instead: `ceq` on two type handles compares what they stand for --
+(row, image), and the argument list for an instantiation. `ReferenceEquals(typeof(X), typeof(X).BaseType)`
+now answers what the desktop answers. Second rule, same family: `isinst` to a name that says
+RuntimeType/Type/MemberInfo/Object must fit a type TOKEN, in the name-driven branch as well as the
+row-driven one (row 4430's own `type as RuntimeType`).
+
+Then the C# binder's real first call ran, and the walls are named:
+
+* `AppDomain`/`Mda.MemberInfoCacheCreation` -- an MDA notification, "Effect on the Runtime: none".
+* `RuntimeTypeHandle.GetModule` (4571) -> a RuntimeModule for the image the type lives in.
+* `System.ModuleHandle.GetModuleType` (4810) -> that module's `<Module>` type (TypeDef row 1).
+* `RuntimeTypeHandle.GetInterfaces` (4584) -> InterfaceImpl rows plus the base chain, refusing rather
+  than answering a shorter list.
+* `RuntimeTypeHandle.GetCorElementType` (4569) -> the primitive code, STRING/OBJECT/ARRAY/VALUETYPE,
+  CLASS otherwise, so `Type.GetTypeCode` answers Int32 for `typeof(int)`.
+* `Type.IsInstanceOfType` (4542) -> the receiver against the OBJECT's own type (a Type object's type
+  is RuntimeType).
+* A static field of a GENERIC PARAMETER type (`CallSite`1<!0>::_updateDelegate`) starts as a null
+  reference, not as "no value": `calloc` leaves kind ILV_VOID, and mscorlib's `box !0 / brtrue` then
+  saw a non-null box for a null field.
+
+Measured: suite 92/92; corpus **427 same / 6 differ / 112 refused**. `dtest-007` SAME->DIFFER->SAME
+through this work; `test-async-20`/`-21` and `dtest-046` moved to ONE wall, named:
+`ldfld: field row 1893 belongs to image 2 but the running IL is image 0`. `ldsfld` already switches
+image via `field_row_any`; `ldfld` refuses instead, and wiring it the same way is the next change.
+
+Also measured, both worth keeping: a stack-shape refusal now names its instruction
+(`stack underflow: opcode 0x7D needs 2, the stack has 1 (method row 2608 img 2 at il_000E)`), and
+`Invoke` runs `TargetInvocationException::.ctor(Exception)` so the inner exception is real.
+
