@@ -6540,3 +6540,24 @@ above. Measured, not shipped: the null-box rule alone turns dtest-007 SAME and c
 gtest-244 and test-async-20 (428 -> 425) -- those three have a value the desktop has as a zero and
 this runtime holds as a null REF, so boxing was papering over the upstream hole.
 
+### `!0` is a type parameter and `!!0` is a method parameter
+
+`initobj` zeroed `default(T)` by looking the variable up on the TYPE-argument stack only. A method's
+own generic parameter is written MVAR (`1E 00`), lives on the METHOD-argument stack, and
+`public virtual T Get<T> () { return default (T); }` emits exactly that: the TypeSpec is `1E 00`,
+`vm->ntarg` is 0 inside the callee, and nothing matched -- so the local stayed a reference slot and
+`default(int)` came back as a null where the framework has 0 (gtest-244 printed `T: ` for `T: 0`).
+The lookup now selects the stack by the element byte, the same way `targ_push_owned` already did:
+VAR (0x13, `!0`) on the type stack, MVAR (0x1E, `!!0`) on the method stack. ECMA-335 I.12.1.6.2.1:
+"generic parameter zero" is the zero OF THE ACTUAL TYPE, so this is not a formatting detail.
+
+Measured: suite 92/92; corpus **428 same / 6 differ / 111 refused**.
+
+The `dynamic` cluster still holds the same knot one layer down, and the numbers are why it is not
+forced: with a null-box rule the 7 `dtest-*` call-site programs all advance
+(NullReferenceException -> ArgumentException) but gtest-220 turns REFUSED
+(`object o = default(bool); o.GetType()`), because that value is a null REFERENCE here and `false` on
+the desktop. The invariant to fix is: an UNWRITTEN cell reads as the zero of its declared type --
+false for bool, 0 for int, null only for references. Boxing was hiding it, and so was the
+element-type-carrying box in the bool case.
+

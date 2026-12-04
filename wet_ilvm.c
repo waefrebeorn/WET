@@ -23322,8 +23322,8 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
         vm->depth--;
         return 0;
     }
-    if (trace_on()) fprintf(stderr, "[enter] img=%d row=%u %s depth=%d\n", vm->cur, row, m.name,
-                            vm->depth);
+    if (trace_on()) fprintf(stderr, "[enter] img=%d row=%u %s depth=%d ntarg=%d ngbind=%d\n",
+                            vm->cur, row, m.name, vm->depth, vm->ntarg, vm->ngbind);
     if (trace_on() && getenv("WET_ARGS_TRACE")) {
         fprintf(stderr, "[args] row=%u nargs=%d:", row, nargs);
         for (int i = 0; i < nargs && i < 8; i++) {
@@ -27218,15 +27218,17 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                 NEED(1);
                 wet_ilv v = f.st[--f.sp];
                 uint32_t tbl = (in.token >> 24) & 0xFF, r = in.token & 0x00FFFFFFu;
-                /* MEASURED, NOT SHIPPED: `box` of a null reference IS a null reference -- a null is
-                 * null for every reference type -- and mscorlib's idiom `box !0 / brtrue` in
-                 * System.Core `GetUpdateDelegate` (row 2613) depends on it: with the rule in place
-                 * `CallSite`1::Target` gets created and dtest-007 turns SAME. It also cost three
-                 * programs that answer correctly today (gtest-220, gtest-244, test-async-20:
-                 * 428 -> 425 same), because a cell this runtime has never written holds kind
-                 * ILV_VOID rather than a null reference and `box` of THAT still builds a box.
-                 * Make an unwritten reference cell read as null everywhere first; then the rule
-                 * costs nothing. */
+                /* MEASURED, NOT SHIPPED: `box` of a null reference IS a null reference -- a null
+                 * is null for every reference type -- and mscorlib's `box !0 / brtrue` idiom in
+                 * System.Core `GetUpdateDelegate` (row 2613) needs it. With the rule in place the
+                 * `dynamic` call sites get past `Target` (dtest-005/008/011/035/046/050 and
+                 * dtest-collectioninit-01 all move from NullReferenceException to ArgumentException)
+                 * but gtest-220 turns REFUSED -- its `object o = default(bool); o.GetType()` is
+                 * answered today by a box whose element type is Boolean, and the rule passes the
+                 * null through instead, because that value is a null REF here and `false` on the
+                 * desktop. Same hole as gtest-244 (`default(T)`), one layer down: an unwritten
+                 * cell must read as the ZERO OF ITS DECLARED TYPE, not as a null reference. Fix
+                 * that, then this rule costs nothing. */
 
                 /* `box !0` on a binding of `int?` must reach the Nullable path, and the binding is
                  * the only place the instantiation is written down: the token in the IL names the
@@ -28337,7 +28339,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                         got2 = 1;
                     }
                 }
-                if (!got2 && (in.token >> 24) == 0x1B && vm->ntarg > 0) {
+                if (!got2 && (in.token >> 24) == 0x1B && (vm->ntarg > 0 || vm->ngbind > 0)) {
                     /* `initobj !T` written as a TYPESPEC whose blob is just `13 00` (VAR 0) --
                      * which is how `t[i] = default(T)` inside a generic type is emitted. The
                      * open_type resolver answers 0 for a variable (it is not a type), so the
@@ -28350,9 +28352,20 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                         size_t ov5 = 1;
                         uint32_t vi5 = 0;
                         if (rd_cu(tb5, tn5, &ov5, &vi5)) {
-                            for (int fq5 = vm->ntarg - 1; fq5 >= 0 && !got2; fq5--) {
-                                if (vi5 < (uint32_t)vm->targ[fq5].n && vm->targ[fq5].t[vi5]) {
-                                    uint32_t tk5 = vm->targ[fq5].t[vi5];
+                            /* VAR (0x13, `!0`) is a TYPE parameter and lives on the type-argument
+                             * stack; MVAR (0x1E, `!!0`) is a METHOD parameter and lives on the
+                             * method-argument stack. `public virtual T Get<T>()` writes its own
+                             * `default(T)` as TypeSpec `1E 00`, so reading only the type stack
+                             * found nothing, left the local a reference slot, and `default(int)`
+                             * answered null where the framework answers 0 (gtest-244). */
+                            int nst5 = (tb5[0] == 0x13) ? vm->ntarg : vm->ngbind;
+                            for (int fq5 = nst5 - 1; fq5 >= 0 && !got2; fq5--) {
+                                int nn5 = (tb5[0] == 0x13) ? vm->targ[fq5].n : vm->gbind[fq5].n;
+                                uint32_t tk5 = (vi5 < (uint32_t)nn5)
+                                                   ? ((tb5[0] == 0x13) ? (uint32_t)vm->targ[fq5].t[vi5]
+                                                                       : vm->gbind[fq5].t[vi5])
+                                                   : 0;
+                                if (vi5 < (uint32_t)nn5 && tk5) {
                                     if ((tk5 >> 24) == 0x01 || (tk5 >> 24) == 0x02) {
                                         t = tk5; timg2 = (int)vm->cur; got2 = 1;
                                     } else if ((tk5 >> 24) == 0xFF) {
