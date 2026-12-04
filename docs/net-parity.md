@@ -4644,3 +4644,32 @@ resolution) still refills that table and shows up in the samples. Caching its an
 (buffer, row) was tried and MEASURED WRONG -- the same row resolved to a different method on a
 later call, so the cache was reverted rather than tuned -- which means the row-to-method mapping is
 not a pure function of the buffer here, and that is the next thing to understand.
+
+## A call site is not a token
+
+Resolution is not cached per (runtime, token). It was, and the suite measured the lie in one run:
+
+```
+ordering.cs   CLR "names=[apple-fig-pear]", interpreter "names=[-1294663312--1294654688--1278750368]"
+dict.cs       UNHANDLED: System.Collections.Generic.KeyNotFoundException
+genericinstance.cs  REFUSED: CompareTo on a boxed primitive was given a value that is not the same primitive
+programs=93 same=89 differ=1 refused=2
+```
+
+Against `same=92 differ=0 refused=0` for the uncached interpreter. A call site inside a generic
+method resolves through the instantiation in flight, so the token alone does not name the method --
+which is exactly what CoreCLR says a MethodDesc is: "a unique handle for a <module, metadata token,
+instantiation> triplet". This interpreter has no stable identity for the third part yet, so every
+call is resolved every time. A dispatch cache keyed by (runtime, token, receiver type) was dropped
+for the same reason, and it bought only 0.16 s of 2.9 s besides.
+
+The caches that DID survive are the ones whose key is the whole answer:
+
+- the TypeDef table per buffer (`wet_netmeta_types_cached`), because it is a pure function of bytes;
+- the NestedClass -> enclosing row map per image (`nested_of`), same reason;
+- the MethodDef row -> method answer, keyed by (runtime, current image, row) through `rt->mtype`.
+
+And every one of them is invalidated by `wet_cache_gen`, which `wet_ilvm_add_image` bumps: the batch
+runner loads program after program in ONE process, so a pointer-keyed cache that survived an image
+add answered one program out of another program's metadata -- 82 of 93 suite programs REFUSED on the
+first try. That is the failure mode to remember: a pointer is not an identity.

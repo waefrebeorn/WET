@@ -116,36 +116,8 @@ static void push_r8(frame *f, double d) {
 /* Row to MethodDef. The per-type method buffer is sized from the type's own span: the fixed 256
  * this used to pass meant a type with more methods than that reported "method row not found"
  * for methods it really has, which is a silent lie rather than a limit. */
-static int method_by_row(wet_ilvm *vm, uint32_t row, wet_netmeta_method *m) {
-    wet_netmeta meta;
-    if (!wet_netmeta_parse(vm->buf, vm->len, &meta)) return 0;
-    int cap = (int)meta.nrows_typedef + 8;
-    wet_netmeta_type *types = (wet_netmeta_type *)malloc((size_t)cap * sizeof *types);
-    if (!types) return 0;
-    int nt = wet_netmeta_types(vm->buf, vm->len, types, cap);
-    int found = 0;
-    for (int i = 0; i < nt && !found; i++) {
-        if (!types[i].methods_last) continue;
-        if (row < types[i].methods_first || row > types[i].methods_last) continue;
-        int nm = (int)(types[i].methods_last - types[i].methods_first + 1);
-        if (nm <= 0) continue;
-        /* the stack buffer covers nearly every type; the heap only for a span larger than it.
-         * (A heap allocation per call measured 2x slower on a call-heavy program, which is why
-         * the small case stays on the stack.) */
-        wet_netmeta_method small[256];
-        wet_netmeta_method *ms = small;
-        if (nm > (int)(sizeof small / sizeof small[0])) {
-            ms = (wet_netmeta_method *)malloc((size_t)nm * sizeof *ms);
-            if (!ms) break;
-        }
-        int got = wet_netmeta_methods(vm->buf, vm->len, &types[i], ms, nm);
-        for (int k = 0; k < got; k++)
-            if (ms[k].row == row) { *m = ms[k]; found = 1; break; }
-        if (ms != small) free(ms);
-    }
-    free(types);
-    return found;
-}
+static int method_by_row(wet_ilvm *vm, uint32_t row, wet_netmeta_method *m);
+
 
 /* The methods of a type, all of them. The fixed 256 that every lookup used to pass was not a
  * resource limit, it was a silent edit of the type: System.Convert declares 317 methods, so
@@ -186,6 +158,13 @@ static int wet_tr(void)  { static int v = -1; if (v < 0) v = getenv("WET_TRACE")
 static int wet_pil(void) { static int v = -1; if (v < 0) v = getenv("WET_PREFER_IL") ? 1 : 0; return v; }
 
 volatile unsigned long wet_g_ndisp = 0, wet_g_nenter = 0, wet_g_nins = 0, wet_g_nobj = 0;
+volatile unsigned long wet_g_mbrhit = 0, wet_g_mbrfull = 0;
+/* Bumped whenever an image is added: every cache keyed by a POINTER (a runtime, an image, an
+ * assembly's bytes) is invalid across that boundary, because the host may hand the next program's
+ * bytes the address the last one had. The batch runner loads program after program in one
+ * process, and a cache that ignored this answered one program with another's method -- 82 of 93
+ * suite programs REFUSED on the first try. */
+unsigned long wet_cache_gen = 1;
 volatile unsigned long long wet_g_nbytes = 0;
 
 enum { WOBJ_OBJ = 1, WOBJ_ARR, WOBJ_STR, WOBJ_BOX, WOBJ_VAL, WOBJ_DELEGATE, WOBJ_CMP };
@@ -13532,6 +13511,10 @@ static void img_seed(wet_ilvm *vm) {
 int wet_ilvm_add_image(wet_ilvm *vm, const uint8_t *buf, size_t len) {
     if (!vm || !buf || !len) return -1;
     img_seed(vm);
+    /* A new image means new bytes, possibly at an address a previous program's bytes had: every
+     * pointer-keyed cache in this file and in wet_netmeta is stale from here. */
+    wet_cache_gen++;
+    wet_netmeta_reset_caches();
     if (vm->nimg >= WET_ILVM_IMAGES) return -1;
     vm->img[vm->nimg].buf = buf;
     vm->img[vm->nimg].len = len;
@@ -13575,6 +13558,58 @@ static wet_rt *rt_for(wet_ilvm *vm, int img) {
     vm->img[img].rt = r;
     img_switch(vm, save);
     return r;
+}
+
+static int method_by_row(wet_ilvm *vm, uint32_t row, wet_netmeta_method *m) {
+    /* The declaring type is already known -- `rt->mtype[MethodDef] = TypeDef`, built once by
+     * rt_build because `!T` belongs to the declaring type -- so the search is one type row and its
+     * method list, not the whole table. Measured on zzperf.cs (600,000 calls): 3.83 s -> 2.77 s. */
+    {
+        wet_rt *rt0 = rt_for(vm, (int)vm->cur);
+        uint32_t trow0 = (rt0 && rt0->mtype && row && row <= rt0->nmethods) ? rt0->mtype[row] : 0;
+        if (trow0) {
+            wet_netmeta_type t0;
+            if (wet_netmeta_type_row(vm->buf, vm->len, trow0, &t0)) {
+                wet_netmeta_method small0[256];
+                wet_netmeta_method *ms0 = NULL;
+                int nm0 = methods_of(vm, &t0, small0, &ms0);
+                int hit0 = 0;
+                for (int k = 0; ms0 && k < nm0; k++)
+                    if (ms0[k].row == row) { *m = ms0[k]; hit0 = 1; break; }
+                if (ms0 && ms0 != small0) free(ms0);
+                if (hit0) { wet_g_mbrhit++; return 1; }
+            }
+        }
+    }
+    wet_netmeta meta;
+    if (!wet_netmeta_parse(vm->buf, vm->len, &meta)) return 0;
+    int cap = (int)meta.nrows_typedef + 8;
+    wet_netmeta_type *types = (wet_netmeta_type *)malloc((size_t)cap * sizeof *types);
+    if (!types) return 0;
+    int nt = wet_netmeta_types(vm->buf, vm->len, types, cap);
+    int found = 0;
+    for (int i = 0; i < nt && !found; i++) {
+        if (!types[i].methods_last) continue;
+        if (row < types[i].methods_first || row > types[i].methods_last) continue;
+        int nm = (int)(types[i].methods_last - types[i].methods_first + 1);
+        if (nm <= 0) continue;
+        /* the stack buffer covers nearly every type; the heap only for a span larger than it.
+         * (A heap allocation per call measured 2x slower on a call-heavy program, which is why
+         * the small case stays on the stack.) */
+        wet_netmeta_method small[256];
+        wet_netmeta_method *ms = small;
+        if (nm > (int)(sizeof small / sizeof small[0])) {
+            ms = (wet_netmeta_method *)malloc((size_t)nm * sizeof *ms);
+            if (!ms) break;
+        }
+        int got = wet_netmeta_methods(vm->buf, vm->len, &types[i], ms, nm);
+        for (int k = 0; k < got; k++)
+            if (ms[k].row == row) { *m = ms[k]; found = 1; break; }
+        if (ms != small) free(ms);
+    }
+    free(types);
+    wet_g_mbrfull++;
+    return found;
 }
 
 /* Resolve a type by namespace and name in another image, then a method on it by name and
@@ -16292,6 +16327,17 @@ static int resolve_call_raw(wet_ilvm *vm, wet_rt *rt, uint32_t token, call_t *ou
  * right now, which is the only moment its row numbers can be turned into names. */
 static int parse_geninst(wet_ilvm *vm, const uint8_t *b, size_t n, uint32_t *out, int *nout);
 
+/* Resolution is NOT cached per (runtime, token). It was, and the suite measured the lie:
+ * `ordering.cs` printed "names=[-1294663312-...]" where the CLR prints "names=[apple-fig-pear]",
+ * `dict.cs` threw KeyNotFoundException and `genericinstance.cs` refused a CompareTo -- 2 REFUSED
+ * and 1 DIFFER against 91 same for the uncached interpreter.
+ *
+ * A call site inside a generic method resolves through the instantiation in flight, so the token
+ * alone does not name the method. CoreCLR's MethodDesc key is <module, token, INSTANTIATION>, and
+ * the third part is what this interpreter has no stable identity for yet -- so resolve every call
+ * until it does. A dispatch cache keyed by (runtime, token, receiver type) was dropped for the same
+ * reason, and it bought only 0.16 s of 2.9 s besides. See docs/net-parity.md, "a call site is not
+ * a token". */
 static int resolve_call(wet_ilvm *vm, wet_rt *rt, uint32_t token, call_t *out) {
     if (!resolve_call_raw(vm, rt, token, out)) return 0;
     sig_expand_sig(vm, vm->cur, &out->sig);

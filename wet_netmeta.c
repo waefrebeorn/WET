@@ -1275,6 +1275,51 @@ static int type_row_fill(const netimg *img, const deftables *d, uint32_t row, we
     return 1;
 }
 
+/* NestedClass -> enclosing TypeDef, built once per image.
+ *
+ * NestedClass is the only place a nested type's enclosing type is named, and reading it by
+ * scanning the whole table is what `wet_netmeta_type_row` used to do -- ~1,000 rows of pointer
+ * decoding for EVERY type row asked for. gdb put that scan (`type_row_fill` line, inside the
+ * NestedClass loop) at the top of three samples of a 600,000-call program: 6.3 us a call. */
+typedef struct {
+    const netimg *img;
+    uint32_t *encl;      /* [nrows_typedef + 1], 0 = not nested */
+    uint32_t n;
+} nested_cache;
+
+static nested_cache g_nested[8];
+
+static uint32_t nested_of(const netimg *img, uint32_t row) {
+    const deftables *d = &img->d;
+    for (int i = 0; i < 8; i++)
+        if (g_nested[i].img == img) {
+            if (!g_nested[i].encl || row > g_nested[i].n) return 0;
+            return g_nested[i].encl[row];
+        }
+    uint32_t n = d->nrows[T_TYPEDEF];
+    uint32_t *encl = (uint32_t *)calloc((size_t)n + 1, sizeof *encl);
+    if (!encl) return 0;
+    if (d->nrows[T_NESTEDCLASS] && d->rowsize[T_NESTEDCLASS]) {
+        size_t nrs = d->rowsize[T_NESTEDCLASS];
+        size_t twid = idxsz(d, T_TYPEDEF);
+        for (uint32_t r = 1; r <= d->nrows[T_NESTEDCLASS]; r++) {
+            size_t o = d->off[T_NESTEDCLASS] + (size_t)(r - 1) * nrs;
+            int ok = 1;
+            uint32_t nested = rd_idx(img->tbl, img->tblsz, o, twid == 4, &ok);
+            uint32_t enc = rd_idx(img->tbl, img->tblsz, o + twid, twid == 4, &ok);
+            if (!ok) break;
+            if (nested && nested <= n) encl[nested] = enc;
+        }
+    }
+    int slot = -1;
+    for (int i = 0; i < 8; i++) if (!g_nested[i].img) { slot = i; break; }
+    if (slot < 0) { slot = 0; free(g_nested[0].encl); }
+    g_nested[slot].img = img;
+    g_nested[slot].encl = encl;
+    g_nested[slot].n = n;
+    return row <= n ? encl[row] : 0;
+}
+
 int wet_netmeta_type_row(const uint8_t *buf, size_t len, uint32_t row, wet_netmeta_type *out) {
     const netimg *img = NULL;
     const char *why = "ok";
@@ -1283,19 +1328,9 @@ int wet_netmeta_type_row(const uint8_t *buf, size_t len, uint32_t row, wet_netme
     if (!d->nrows[T_TYPEDEF] || !d->rowsize[T_TYPEDEF]) return 0;
     if (row > d->nrows[T_TYPEDEF]) return 0;
     if (!type_row_fill(img, d, row, out)) return 0;
-    /* NestedClass is the only place a nested type's enclosing type is named. */
-    if (d->nrows[T_NESTEDCLASS] && d->rowsize[T_NESTEDCLASS]) {
-        size_t nrs = d->rowsize[T_NESTEDCLASS];
-        size_t twid = idxsz(d, T_TYPEDEF);
-        for (uint32_t r = 1; r <= d->nrows[T_NESTEDCLASS]; r++) {
-            size_t o = d->off[T_NESTEDCLASS] + (size_t)(r - 1) * nrs;
-            int ok = 1;
-            uint32_t nested = rd_idx(img->tbl, img->tblsz, o, twid == 4, &ok);
-            uint32_t encl = rd_idx(img->tbl, img->tblsz, o + twid, twid == 4, &ok);
-            if (!ok) break;
-            if (nested == row) { out->enclosing = encl; break; }
-        }
-    }
+    /* NestedClass is the only place a nested type's enclosing type is named; nested_of keeps the
+     * mapping for the image instead of rescanning it per row. */
+    out->enclosing = nested_of(img, row);
     return 1;
 }
 
@@ -1372,6 +1407,23 @@ int wet_netmeta_types_cached(const uint8_t *buf, size_t len, const wet_netmeta_t
     g_typecache[slot].ts = ts;
     g_typecache[slot].n = n;
     return n;
+}
+
+/* Drop every cache keyed by a buffer or image POINTER. Called when the host adds an image: the
+ * batch runner reuses addresses across programs, and a table kept across that boundary answered
+ * the next program out of the last one's metadata. */
+void wet_netmeta_reset_caches(void) {
+    for (int i = 0; i < 8; i++) {
+        free(g_typecache[i].ts);
+        g_typecache[i].buf = NULL;
+        g_typecache[i].len = 0;
+        g_typecache[i].ts = NULL;
+        g_typecache[i].n = 0;
+        free(g_nested[i].encl);
+        g_nested[i].img = NULL;
+        g_nested[i].encl = NULL;
+        g_nested[i].n = 0;
+    }
 }
 
 const wet_netmeta_type *wet_netmeta_types_get(const uint8_t *buf, size_t len) {
