@@ -17181,8 +17181,8 @@ static int i_getversionex(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *
     memset(out, 0, sizeof *out);
     out->kind = ILV_I4;
     wobj *o = obj_of(&a[0]);
-    if (!o || !o->v || o->n < 5) {
-        fail(vm, "GetVersionEx: the OSVERSIONINFO argument is not a struct with five slots");
+    if (!o) {
+        fail(vm, "GetVersionEx: the OSVERSIONINFO argument is not an object");
         return 0;
     }
     uint32_t maj = 0, min = 0, bld = 0;
@@ -17190,26 +17190,48 @@ static int i_getversionex(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *
         fail(vm, "GetVersionEx: neither RtlGetVersion nor GetVersionExW answered");
         return 0;
     }
-    for (int i = 0; i < 5; i++) {
-        memset(&o->v[i], 0, sizeof o->v[i]);
-        o->v[i].kind = ILV_I4;
+    /* Fields by MEASURED NAME, not by position: a field-order fill produced an UNHANDLED
+     * System.ArgumentException, and a wrong struct is worse than a refusal. The names come from
+     * this very type's metadata, so a rename cannot silently write the wrong slot. */
+    wet_netmeta_type t;
+    wet_netmeta_field fs[64];
+    int nf = 0;
+    if (o->type_row && wet_netmeta_type_row(vm->buf, vm->len, o->type_row, &t))
+        nf = wet_netmeta_fields(vm->buf, vm->len, &t, fs, 64);
+    if (!nf) {
+        fail(vm, "GetVersionEx: OSVERSIONINFO has no field table");
+        return 0;
     }
-    /* The size is the MARSHALLED layout, measured from the metadata rather than assumed:
-     * OSVERSIONINFO is five I4 fields (20 bytes) then `CSDVersion`, a FieldMarshal row of
-     * native=0x17 (ByValTStr) with SizeConst=128, i.e. 256 inline wide chars -> 276. 148 was the
-     * five ints plus a pointer, which is what put an exception where a refusal had been clean. */
-    {
-        uint32_t sz10 = 0;
-        if (marshalled_struct_size(vm, o, &sz10)) o->v[0].i = (int32_t)sz10;
-        else o->v[0].i = 276;
+    uint32_t sz = 0;
+    if (!marshalled_struct_size(vm, o, &sz)) sz = 0;
+    const char *names[5] = {"OSVersionInfoSize", "MajorVersion", "MinorVersion", "BuildNumber",
+                            "PlatformId"};
+    const int64_t vals[5] = {(int64_t)(sz ? sz : 276), (int64_t)maj, (int64_t)min, (int64_t)bld, 2};
+    int set = 0;
+    for (int w = 0; w < 5; w++) {
+        for (int k = 0; k < nf; k++) {
+            if (!fs[k].name || strcmp(fs[k].name, names[w])) continue;
+            int slot = field_slot(vm, rt, fs[k].row);
+            if (slot < 0 || slot >= o->n) continue;
+            memset(&o->v[slot], 0, sizeof o->v[slot]);
+            o->v[slot].kind = ILV_I4;
+            o->v[slot].i = vals[w];
+            set++;
+            break;
+        }
     }
-    o->v[1].i = (int32_t)maj;
-    o->v[2].i = (int32_t)min;
-    o->v[3].i = (int32_t)bld;
-    o->v[4].i = 2;                        /* VER_PLATFORM_WIN32_NT */
-    if (o->n >= 6) {
-        wobj *e = obj_new(vm, rt, WOBJ_STR, 0, 0, 0);
-        if (e) o->v[5] = ref_of(e);
+    if (set != 5) {
+        char why[160];
+        snprintf(why, sizeof why, "GetVersionEx: only %d of the 5 OSVERSIONINFO int fields were found",
+                 set);
+        fail(vm, why);
+        return 0;
+    }
+    for (int k = 0; k < nf; k++) {
+        if (!fs[k].name || strcmp(fs[k].name, "CSDVersion")) continue;
+        int slot = field_slot(vm, rt, fs[k].row);
+        if (slot >= 0 && slot < o->n) o->v[slot] = mk_str(vm, rt, NULL, 0);
+        break;
     }
     out->i = 1;
     return 1;
@@ -17465,6 +17487,27 @@ static int i_string_startswith(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_
         if (x != y) return 1;
     }
     out->i = 1;
+    return 1;
+}
+
+/* Win32Native.SetErrorMode_VistaAndOlder: kernel32!SetErrorMode, answering the PREVIOUS mode as
+ * the API does (the caller restores it later). */
+static int i_set_error_mode(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)rt;
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_I4;
+    if (n < 1) {
+        fail(vm, "SetErrorMode: it takes a mode");
+        return 0;
+    }
+    HMODULE k = GetModuleHandleW(L"kernel32.dll");
+    typedef UINT(WINAPI * sem_fn)(UINT);
+    sem_fn fn = k ? (sem_fn)(void *)GetProcAddress(k, "SetErrorMode") : NULL;
+    if (!fn) {
+        fail(vm, "SetErrorMode: kernel32!SetErrorMode is missing");
+        return 0;
+    }
+    out->i = (int32_t)fn((UINT)as_i(&a[0]));
     return 1;
 }
 
@@ -18088,6 +18131,7 @@ static const wet_intrin g_intrin[] = {
     /* Measured: [nobody] row=7266 fq='System.Security.CodeAccessSecurityEngine' nargs=0 -- not
      * SecurityManager, which is where the name suggests it lives. */
     {"System.Security.CodeAccessSecurityEngine", "QuickCheckForAllDemands", 0, 0, i_quick_check_all_demands, 0},
+    {"Microsoft.Win32.Win32Native", "SetErrorMode_VistaAndOlder", 1, 0, i_set_error_mode, 0},
     {"System.String", "StartsWith", 1, 1, i_string_startswith, 0},
     {"System.String", "StartsWith", 2, 1, i_string_startswith, 0},
     {"System.Security.SecurityManager", "QuickCheckForAllDemands", 0, 0, i_quick_check_all_demands, 0},
@@ -18101,7 +18145,7 @@ static const wet_intrin g_intrin[] = {
      * place, `dtest-005` still raises an UNHANDLED System.ArgumentException, so the defect is not
      * the size -- something else in the OSVERSIONINFO round trip is wrong, and a wrong struct is
      * worse than the clean refusal. The layout helper below is measured and reusable. */
-    /* {"System.Environment", "GetVersionEx", 1, 0, i_getversionex, 1}, */
+    {"System.Environment", "GetVersionEx", 1, 0, i_getversionex, 1},
     {"Microsoft.Win32.UnsafeNativeMethods", "GetTimeZoneInformation", 1, 0,
      i_get_timezone_information, 1},
     {"System.Runtime.InteropServices.Marshal", "SizeOfHelper", 2, 0, i_marshal_sizeof_helper, 1},
