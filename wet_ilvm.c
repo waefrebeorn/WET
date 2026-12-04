@@ -3415,6 +3415,33 @@ static wobj *asm_obj_for_image(wet_ilvm *vm, wet_rt *rt, int img) {
     return o;
 }
 
+/* `RuntimeTypeHandle.GetModule` (row 4571) answers a RuntimeModule for the image the type lives in.
+ * On the desktop CLR that object IS a RuntimeModule instance (Module's internal subclass), so the
+ * row is RuntimeModule's, and the image it REPRESENTS rides in `pri` -- the same split
+ * asm_obj_for_image makes, for the same reason: the row lives in mscorlib, the represented module
+ * does not. The `m_runtimeAssembly` slot is filled with that image's assembly object so mscorlib's
+ * own Module.Assembly answers from the field the IL reads. */
+static wobj *module_obj_for_image(wet_ilvm *vm, wet_rt *rt, int img) {
+    uint32_t row = 0;
+    int rimg = -1;
+    char why[64];
+    why[0] = 0;
+    if (!type_row_of_name(vm, "System.Reflection", "RuntimeModule", &row, &rimg, why, sizeof why)
+        || !row) {
+        if (wet_tr()) fprintf(stderr, "[modobj] RuntimeModule unresolved: '%s'\n", why);
+        return NULL;
+    }
+    wet_rt *mrt = rt_get(vm);
+    int32_t nsl = base_slots(vm, mrt, rimg, row);
+    if (row <= (uint32_t)mrt->ntypes) nsl += mrt->ninst[row];
+    wobj *o = obj_new(vm, mrt, WOBJ_OBJ, row, (uint16_t)(nsl > 0 ? nsl : 0), 0);
+    if (!o) return NULL;
+    o->img = (uint8_t)rimg;
+    o->pri = img;
+    (void)rt;
+    return o;
+}
+
 /* JitHelpers.GetStringHandleOnStack(ref string s): the reference builds a wrapper struct around the
  * reference so the GC can adjust it during a stack walk. This interpreter keeps strings in its own
  * heap and never relocates a cell the IL holds an address of, so the handle IS the address: returning
@@ -3982,6 +4009,49 @@ static int i_gch_cas(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) 
     memset(out, 0, sizeof *out);
     out->kind = ILV_REF;
     if (old) *out = ref_of(old);
+    return 1;
+}
+
+/* `RuntimeModule.GetModuleType` (row 4810): the module's `<Module>` type, which is TypeDef row 1
+ * of the image the module represents. */
+static int i_mod_getmoduletype(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    /* `System.ModuleHandle.GetModuleType` reaches this as InternalCall with the module one of its
+     * arguments (a ModuleHandle struct carries the RuntimeModule), so the module is FOUND among the
+     * arguments rather than assumed to be the first: a module object is one this runtime made for an
+     * image, and its row is RuntimeModule's. */
+    wobj *mo = NULL;
+    for (int i = 0; i < n; i++) {
+        wobj *o = obj_of(&a[i]);
+        if (!o) continue;
+        if (o->kind != WOBJ_OBJ) continue;
+        int im = (int)o->pri;
+        if (im < 0 || im >= vm->nimg) continue;
+        mo = o;
+        break;
+    }
+    if (!mo) { fail(vm, "GetModuleType: none of the arguments is a module of a loaded image"); return 0; }
+    int img = (int)mo->pri;
+    wobj *t = mk_type_token(vm, rt, 1u, (uint8_t)img);
+    if (!t) { fail(vm, "out of memory"); return 0; }
+    *out = ref_of(t);
+    return 1;
+}
+
+static int i_rth_getmodule(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    if (n < 1) { fail(vm, "RuntimeTypeHandle.GetModule without a receiver"); return 0; }
+    uint32_t row = 0;
+    wet_rt *r2 = NULL;
+    int save = 0, sw = 0;
+    if (!type_marker_row(vm, a, &row, &r2, &save, &sw)) {
+        fail(vm, "RuntimeTypeHandle.GetModule on something that is not a type handle");
+        return 0;
+    }
+    wobj *tm = obj_of(&a[0]);
+    int img = tm ? (int)tm->img : (int)vm->cur;
+    type_marker_done(vm, save, sw);
+    wobj *m = module_obj_for_image(vm, rt, img);
+    if (!m) { fail(vm, "RuntimeTypeHandle.GetModule: no module object for the type's image"); return 0; }
+    *out = ref_of(m);
     return 1;
 }
 
@@ -16750,6 +16820,15 @@ static const wet_intrin g_intrin[] = {
     {"System.RuntimeTypeHandle", "GetBaseType", 1, 0, i_type_basetype, 1},
     {"System.RuntimeTypeHandle", "GetAttributes", 1, 0, i_rth_getattributes, 1},
     {"System.RuntimeTypeHandle", "GetGCHandle", 2, 0, i_rth_getgchandle, 0},
+    {"System.RuntimeTypeHandle", "GetModule", 1, 0, i_rth_getmodule, 0},
+    {"System.Reflection.RuntimeModule", "GetModuleType", 1, 0, i_mod_getmoduletype, 0},
+    {"System.ModuleHandle", "GetModuleType", 2, 0, i_mod_getmoduletype, 0},
+    /* `AppDomain.MemberInfoCacheCreation` raises the memberInfoCacheCreation MDA and nothing else --
+     * "Effect on the Runtime: none" (learn.microsoft.com, memberinfocachecreation-mda) -- so this
+     * runtime's answer is to run nothing. It is the type cache's own notification that a Reflection
+     * cache was built, and it has no body to give. */
+    {"System.AppDomain", "MemberInfoCacheCreation", 0, 0, i_void_, 0},
+    {"System.Mda", "MemberInfoCacheCreation", 0, 0, i_void_, 0},
     {"System.Runtime.InteropServices.GCHandle", "InternalAlloc", 2, 0, i_gch_alloc, 0},
     {"System.Runtime.InteropServices.GCHandle", "InternalFree", 1, 0, i_gch_free, 0},
     {"System.Runtime.InteropServices.GCHandle", "InternalGet", 1, 0, i_gch_get, 0},
@@ -22697,9 +22776,16 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
         /* Name it: "method has no body (abstract or native)" made the reader go back to the
          * caller to guess which call it was. */
         char why[320];
-        snprintf(why, sizeof why,
-                 "method row %u (%s) has no body: it is abstract or native (InternalCall), so "
-                 "there is no IL to run", row, m.name);
+        {
+            /* Name the CALLER too: "row 4571 (GetModule) has no body" sends the reader back through
+             * the trace to guess which mscorlib method asked, and mscorlib is 18k methods wide. */
+            char cal[128] = "";
+            snprintf(cal, sizeof cal, " [called from row=%u img=%d]", (unsigned)vm->mrow,
+                     (int)vm->mimg);
+            snprintf(why, sizeof why,
+                     "method row %u (%s) has no body: it is abstract or native (InternalCall), so "
+                     "there is no IL to run%s", row, m.name, cal);
+        }
         fail(vm, why);
         vm->depth--;
         return 0;

@@ -6405,3 +6405,25 @@ Two InternalCalls in a row, both answered from what the metadata already says:
 `method row 4571 (GetModule)`. Corpus unchanged at 427/6/112 -- the `dynamic` cluster needs the
 whole chain, and this is two walls nearer the binder's first real bind.
 
+### Two walls further into the type cache: Module, and a debugging assistant
+
+After the GCHandle work the binder walked into `RuntimeTypeHandle.GetModule` (row 4571). The answer is
+a RuntimeModule for the image the type lives in, and this runtime makes one the way it makes an
+assembly: row = RuntimeModule's row (mscorlib's Module *is* a RuntimeModule), represented image in
+`pri`, so `Assembly`/`Module` splits work as `asm_obj_for_image` established. Then:
+
+* `System.ModuleHandle.GetModuleType` (row 4810) -- the module's `<Module>` type, TypeDef row 1 of
+  the represented image. It arrives as an InternalCall whose module is one ARGUMENT among two (a
+  ModuleHandle carries it), so the module is found among the arguments, not assumed to be the first.
+* `System.Mda.MemberInfoCacheCreation` (row 4175, and `AppDomain`'s spelling of it) -- raises the
+  memberInfoCacheCreation MDA and nothing else: "Effect on the Runtime: none"
+  (learn.microsoft.com/en-us/dotnet/framework/debug-trace-profile/memberinfocachecreation-mda).
+  Running nothing IS its whole body, so this answers void.
+
+Refusal messages now name the calling method (`[called from row=%u img=%d]`), which is what made the
+next wall legible without re-reading a 4k-line trace.
+
+Where it stops now: `RuntimeTypeHandle.GetInterfaces` (row 4584). That one is real metadata work --
+the InterfaceImpl table plus the base chain -- and it is the next change, not a stub.
+Corpus 427 same / 6 differ / 112 refused, suite 92/92, all measured after this build.
+
