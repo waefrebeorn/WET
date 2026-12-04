@@ -5938,3 +5938,38 @@ taken back out rather than left as a body that cannot answer.
 
 Nothing changed in the counts: 413 same / 6 differ / 126 refused, suite 92/92.
 
+### The two value DIFFERs are a heap artifact, not a rule (measured in one process)
+
+`test-455` and `gtest-iter-14` both print `346948956` on the CLR, and both get there the same way:
+
+    struct Foo { public int x; public override int GetHashCode() { return base.GetHashCode(); } }
+    // gtest-iter-14: `yield return base.GetHashCode();` inside a struct iterator
+
+`base.GetHashCode()` on a STRUCT has to box `this` and call `Object.GetHashCode` on the box. That is
+an IDENTITY hash -- a property of where the box landed, not of the value.
+
+Measured in a single process to separate "rule" from "artifact":
+
+    Foo (1 int field, override -> base)  = 346948956     (three runs)
+    S1  (1 int field, no override)       = 1770249370    (three runs)
+    default(S1)                          = 1770249370
+    new S0()  (no fields at all)         = 346948956
+
+Three facts fall out:
+
+1. A struct WITHOUT an override hashes its FIELDS: `S1(a) = C1 ^ a` exactly (`0 -> 1770249370`,
+   `1 -> 1770249371`, `2 -> 1770249368`), and `S2(a,b) = C2 ^ (a ^ b)` -- verified against
+   `S2(0,0) = -1101417512` and `S2(5,7) = -1101417510`.
+2. The per-type constant is NOT `typeof(T).GetHashCode()`: `typeof(S0)` hashes to `46104728`, while
+   `new S0().GetHashCode()` is `346948956`.
+3. The override changes the answer completely (`346948956` vs `1770249370` for the same field), which
+   is only possible if the override leaves the field-hash path for the boxed identity-hash path.
+
+So `346948956` is the CLR's identity hash for that box, stable in this environment because the CLR
+allocates it at the same place every run. Reproducing it means reproducing another runtime's heap
+addresses, which is not a rule and not portable -- a wrong value dressed as parity. Both programs stay
+DIFFER, which is the policy's preferred outcome over a fabricated match, and the formula for the
+NO-override case (`C ^ xor of field hashes`) is recorded here for whoever wants the real rule.
+
+Corpus: 413 same / 6 differ / 126 refused, suite 92/92.
+
