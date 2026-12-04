@@ -6612,3 +6612,29 @@ Still different: `GetMethod(name)` with no parameter types and several overloads
 `AmbiguousMatchException`; this runtime returns the first name match. That is a wrong answer where a
 refusal belongs, and it is the next thing to fix on this path.
 
+### A MethodDef row's ParamList is not at a fixed offset
+
+`wet_netmeta_param_owner` answers "which method declares this Param row", and it answered from the
+MethodDef table by reading `ParamList` at a hardcoded `o + 12`. A MethodDef row is
+`RVA(4) ImplFlags(2) Flags(2) Name(#Strings) Signature(#Blob) ParamList(#Param)` -- and in mscorlib
+BOTH index columns are four bytes (the heaps are large), so `ParamList` lives at `o + 16`. The read
+at `o + 12` landed inside the Signature index, so every owner it produced was a number taken from a
+blob offset.
+
+Measured consequence: Param row 18901, declared by `EventSource::GetName` (MethodDef 13437), was
+attributed to MethodDef 1625, and `ParameterInfo.ParameterType` for it answered
+`IFormatProvider` where the desktop answers `Type`.
+
+Two things were checked before changing it, so this is not a guess:
+
+* The Param table here has **no** Owner column. Its stride is provably 8 -- `(next_table_off - off) /
+  nrows` equals the model's `rowsize` exactly (8 for `#Param` over 38810 rows, 18 for `#MethodDef`
+  over 29257) -- and the bytes of a row are exactly `Flags Sequence Name` with nothing left over.
+  ECMA-335 II.22.33 lists `Owner`, but this image does not carry it, so ownership must come from the
+  MethodDef ranges.
+* The column widths are read from the heap-size flags (`wide_str`, `wide_blob`) and the ParamList
+  width from the Param row count, never assumed to be two bytes.
+
+After the fix `GetName`'s parameter answers `Type`, as the desktop does. The parameter-owner lookup
+is not a detail: any reflection walk that reads member signatures goes through it.
+

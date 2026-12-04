@@ -850,6 +850,18 @@ int wet_netmeta_param_owner(const uint8_t *buf, size_t len, uint32_t param_row, 
             for (size_t bi = 0; bi < 14 && o + bi < img->tblsz; bi++)
                 fprintf(stderr, " %02x", img->tbl[o + bi]);
             fprintf(stderr, "\n");
+            /* A row size must be checkable without the spec: the table ends where the next
+             * non-empty table begins, so (end - off) / nrows IS the stride. */
+            for (int t2 = 0; t2 < 64; t2++) {
+                if (t2 != T_PARAM && t2 != T_METHODDEF) continue;
+                if (!d->nrows[t2] || !d->rowsize[t2]) continue;
+                size_t end = img->tblsz;
+                for (int t3 = 0; t3 < 64; t3++)
+                    if (d->nrows[t3] && d->off[t3] > d->off[t2] && d->off[t3] < end) end = d->off[t3];
+                fprintf(stderr, "[prow] t=%d off=%zu nrows=%u model=%zu true=%zu\n", t2,
+                        (size_t)d->off[t2], (unsigned)d->nrows[t2], (size_t)d->rowsize[t2],
+                        (end - d->off[t2]) / d->nrows[t2]);
+            }
         }
         if (ok2 && own && own <= d->nrows[T_METHODDEF]) {
             if (method_row) *method_row = own;
@@ -862,9 +874,15 @@ int wet_netmeta_param_owner(const uint8_t *buf, size_t len, uint32_t param_row, 
     uint32_t best = 0, best_start = 0;
     for (uint32_t r = 1; r <= d->nrows[T_METHODDEF]; r++) {
         size_t o = d->off[T_METHODDEF] + (size_t)(r - 1) * rs;
-        /* RVA(4) ImplFlags(2) Flags(2) Name(str idx) Signature(blob idx) ParamList(T_PARAM) */
-        if (o + 14 > img->tblsz) break;
-        uint32_t plist = (uint32_t)img->tbl[o + 12] | ((uint32_t)img->tbl[o + 13] << 8);
+        /* RVA(4) ImplFlags(2) Flags(2) Name(#Strings) Signature(#Blob) ParamList(#Param).
+         * The two index columns are FOUR bytes when their heap is large -- mscorlib's are, so the
+         * ParamList sat at o+16 and this read o+12 (inside the Signature index) instead. Every
+         * owner it produced was a number read out of a blob offset. */
+        size_t pc = o + 4 + 2 + 2 + (d->wide_str ? 4u : 2u) + (d->wide_blob ? 4u : 2u);
+        if (pc + 2 > img->tblsz) break;
+        int ok3 = 1;
+        uint32_t plist = rd_idx(img->tbl, img->tblsz, pc, (d->nrows[T_PARAM] >= 65536u) ? 1 : 0, &ok3);
+        if (!ok3) continue;
         if (!plist) continue;
         if (plist <= param_row && plist >= best_start) {
             best = r;
