@@ -7509,9 +7509,7 @@ static void set_exc_name(wet_ilvm *vm, const char *name);
  * return 2, which the call site turns into an eh_throw in the CALLER's frame -- the same route a
  * callee that threw out takes. */
 static int intrin_raise(wet_ilvm *vm, wet_rt *rt, const char *name) {
-    /* A raise with no message was the one thing this session could not trace: name the method and
-     * the IL offset that raised, every time. */
-    fprintf(stderr, "[raise] %s from row=%u depth=%d\n", name, (unsigned)vm->mrow, (int)vm->depth);
+
     wobj *e = obj_new(vm, rt, WOBJ_OBJ, 0, 0, 0);
     if (!e) { fail(vm, "out of memory while raising an exception"); return 0; }
     /* The exception's type row is a FACT ABOUT THE OBJECT, not something to discover later.
