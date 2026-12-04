@@ -2354,6 +2354,32 @@ static int name_in_image9(wet_ilvm *vm, uint32_t tok, int img, char *out, size_t
     return out[0] != 0;
 }
 
+/* A METHOD row as "Type::Method", in a given image. The call ring stores METHOD ROWS, and the
+ * traces asked a TYPE-name resolver for them, which answered nothing -- so every frame in every
+ * trace printed `?: ` and four separate investigations chased unrelated mscorlib methods by row
+ * number. A name that cannot be found must not look like a name that was not asked for. */
+static int mname_in_image(wet_ilvm *vm, uint32_t row, int img, char *out, size_t cap) {
+    out[0] = 0;
+    if (img < 0 || img >= (int)vm->nimg || row == 0) return 0;
+    const uint8_t *b = (img == (int)vm->cur) ? vm->buf : vm->img[img].buf;
+    size_t l = (img == (int)vm->cur) ? vm->len : vm->img[img].len;
+    if (!b || !l) return 0;
+    static wet_netmeta_type ts[4096];
+    int nt = wet_netmeta_types(b, l, ts, 4096);
+    for (int i = 0; i < nt; i++) {
+        if (!ts[i].methods_last || row < ts[i].methods_first || row > ts[i].methods_last) continue;
+        static wet_netmeta_method ms[256];
+        int nm = wet_netmeta_methods(b, l, &ts[i], ms, 256);
+        for (int k = 0; k < nm; k++)
+            if (ms[k].row == row) {
+                snprintf(out, cap, "%s%s%s::%s", ts[i].ns, ts[i].ns[0] ? "." : "", ts[i].name,
+                         ms[k].name);
+                return 1;
+            }
+    }
+    return 0;
+}
+
 /* ---- ETW ----------------------------------------------------------------
  * `ManifestEtw.*` are the InternalCalls behind EventSource. No ETW session can be attached to this
  * interpreter (the same reason `Debugger.get_IsAttached` answers false), so a provider CANNOT be
@@ -23575,8 +23601,8 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                         if (k < 0) k += 16;
                         char cn[WET_NET_NAME_MAX * 2];
                         cn[0] = 0;
-                        if (!name_in_image9(vm, 0x06000000u | vm->callring[k],
-                                            (int)vm->callringimg[k], cn, sizeof cn))
+                        if (!mname_in_image(vm, vm->callring[k], (int)vm->callringimg[k], cn,
+                                            sizeof cn))
                             cn[0] = 0;
                         fprintf(stderr, " %s/%u(img%d)", cn[0] ? cn : "?",
                                 (unsigned)vm->callring[k], (int)vm->callringimg[k]);
@@ -25585,8 +25611,8 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                             if (k < 0) k += 16;
                             char cn[WET_NET_NAME_MAX * 2];
                             cn[0] = 0;
-                            if (!name_in_image9(vm, 0x06000000u | vm->callring[k], (int)vm->callringimg[k],
-                                                cn, sizeof cn))
+                            if (!mname_in_image(vm, vm->callring[k], (int)vm->callringimg[k], cn,
+                                                sizeof cn))
                                 cn[0] = 0;
                             fprintf(stderr, " %s/%u(img%d)", cn[0] ? cn : "?",
                                     (unsigned)vm->callring[k], (int)vm->callringimg[k]);
