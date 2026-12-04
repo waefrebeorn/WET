@@ -8190,7 +8190,21 @@ static int i_dec_addsub(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *ou
 static int i_dec_compare(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     (void)rt;
     wetdec x, y;
-    if (n < 2 || !wetdec_read(a[0], &x, NULL) || !wetdec_read(a[1], &y, NULL)) {
+    /* MEASURED: [deccmp] n=2 k0=5 k1=5 -- both arguments are ILV_ADDR, i.e. the by-ref signature
+     * `FCallCompare(ref decimal, ref decimal)`. Dereference the managed pointers; reading the cell
+     * directly is reading a pointer as if it were a value. */
+    wet_ilv v0 = a[0], v1 = a[1];
+    if (n >= 2) {
+        if (v0.kind == ILV_ADDR) { wet_ilv *c0 = cell_of(&v0); if (c0) v0 = *c0; }
+        if (v1.kind == ILV_ADDR) { wet_ilv *c1 = cell_of(&v1); if (c1) v1 = *c1; }
+    }
+    if (n < 2 || !wetdec_read(v0, &x, NULL) || !wetdec_read(v1, &y, NULL)) {
+        if (wet_tr()) {
+            wobj *o0 = obj_of(&a[0]), *o1 = obj_of(&a[1]);
+            fprintf(stderr, "[deccmp] n=%d k0=%d i0=%lld obj0=%d n0=%d | k1=%d i1=%lld obj1=%d n1=%d\n",
+                    n, (int)a[0].kind, (long long)a[0].i, o0 ? (int)o0->kind : -1, o0 ? (int)o0->n : -1,
+                    (int)a[1].kind, (long long)a[1].i, o1 ? (int)o1->kind : -1, o1 ? (int)o1->n : -1);
+        }
         fail(vm, "Decimal.FCallCompare on something that is not a decimal");
         return 0;
     }
