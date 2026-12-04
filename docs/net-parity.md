@@ -4534,16 +4534,32 @@ Checked against the reference on eleven strings (empty; 1, 2, 3 and 4 characters
 of non-ASCII BMP characters): all eleven agree exactly, including the empty string, where the
 32-bit branch answers 757602046 and the reference answers 371857150. `gtest-anontype-11` is same.
 
-## Open: `ValueType.GetHashCode` answers a different number every call
+## `ValueType.GetHashCode` answers a function of the VALUE now -- its number is still not the reference's
+
+Measured before:
 
 ```
-struct S { }        s1.GetHashCode()  reference 346948956 (same every run, every call)
-                    ours      228767253, then 228767276, then 228767282
-struct P { int a; string b; }  p and q equal   reference: same hash   ours: different hashes
+struct S { }   s1.GetHashCode()   reference 346948956, same every call and every run
+                                  ours      228767253, then 228767276, then 228767282
+struct P { int a; string b; }     p and q EQUAL: reference same hash, ours different hashes
 ```
 
-For a value type this runtime asks the BOX for an identity hash, so two equal structs disagree and
-the same struct disagrees with itself -- which breaks the one contract `GetHashCode` has. The
-reference's number comes from the type's method table and is not reproducible here, but the
-CONTRACT is: `tools/probe-valuetype-hash.cs` is the measurement, and the fix is to hash the value's
-slots (and a type-derived constant for a struct with no fields) instead of the box.
+That is a broken contract, not a broken number: `GetHashCode` must be stable for a value and equal
+for equal values, and both were false because a value-type receiver was answered with its BOX's
+identity hash (an address).
+
+What the fix does (`wet_val_hash`): the hash starts from a seed derived from the type's full name
+and mixes every slot -- `String` slots through `String.GetHashCode` (the reference's own number),
+nested value types recursively, other references through their identity, scalars through their
+bits. Taken only for a receiver whose type IS a value type and declares no `GetHashCode` body of its
+own, so a program's override keeps its path.
+
+Measured after: `s1 == s2 == again` for an empty struct, `p == q` for equal values, `p != r` for
+different ones, and a nested struct agrees with itself (`valhash.cs` in the suite, which asserts the
+CONTRACT as booleans and therefore compares equal on both runtimes).
+
+**The number itself remains different, and cannot be matched**: the reference mixes in the type's
+method-table hash, which belongs to its VM (empty struct 346948956, `{ int a; }` 1770249370 for
+a = 0). `gtest-iter-14` (`yield return base.GetHashCode()` from a struct) therefore still differs
+-- but it now differs STABLY: `346948956` against our `-97567744`, where before it answered a new
+number on every run.

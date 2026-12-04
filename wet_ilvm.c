@@ -2009,6 +2009,59 @@ static int i_str_get_hash(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *
     return 1;
 }
 
+/* A VALUE TYPE's hash must be a function of its VALUE.
+ *
+ * The reference's number is not reproducible here -- it is mixed with the type's method-table
+ * hash (an empty struct answers 346948956, `{ int a; }` answers 1770249370 for a = 0), and that
+ * seed belongs to the reference VM. What a program may rely on is the contract: equal values hash
+ * equal, and a value hashes the same on every call. Measured before this existed (zzhash probe):
+ * the same `struct S {}` answered 228767253, then 228767276, then 228767282, and two equal
+ * `struct P { int a; string b; }` values answered different numbers, because this runtime asked
+ * the BOX for an identity hash.
+ *
+ * The seed is derived from the type's full name, so it is stable for a type across runs of this
+ * runtime; strings inside a struct hash the way String.GetHashCode does, which is the reference's
+ * number; nested value types recurse; any other reference contributes its identity, which is what
+ * the reference does for a reference field. */
+static uint32_t wet_val_mix(uint32_t h, uint32_t v) { return (h ^ v) * 16777619u; }
+
+static uint32_t wet_val_hash(wet_ilvm *vm, wet_rt *rt, const wobj *o, int depth) {
+    uint32_t h = 2166136261u;
+    if (!o) return h;
+    if (depth < 8) {
+        char nm[2 * WET_NET_NAME_MAX + 2];
+        nm[0] = 0;
+        if (!type_full_in(vm, (int)o->img, o->type_row, nm, sizeof nm))
+            snprintf(nm, sizeof nm, "#%u/%d", (unsigned)o->type_row, (int)o->img);
+        for (const char *q = nm; *q; q++) h = wet_val_mix(h, (uint8_t)*q);
+    }
+    for (int32_t i = 0; i < o->n; i++) {
+        const wet_ilv *s = &o->v[i];
+        if (s->kind == ILV_REF || s->kind == ILV_ADDR) {
+            wobj *r = obj_of(s);
+            if (!r) { h = wet_val_mix(h, 0x9E3779B9u); continue; }
+            if (r->kind == WOBJ_STR) {
+                wet_ilv sv = *s, sh;
+                memset(&sh, 0, sizeof sh);
+                if (i_str_get_hash(vm, rt, &sv, 1, &sh)) h = wet_val_mix(h, (uint32_t)sh.i);
+            } else if (r->kind == WOBJ_VAL || r->kind == WOBJ_BOX) {
+                h = wet_val_mix(h, wet_val_hash(vm, rt, r, depth + 1));
+            } else {
+                h = wet_val_mix(h, (uint32_t)(((intptr_t)r >> 4) & 0x7FFFFFFFu));
+            }
+        } else if (s->kind == ILV_R8) {
+            uint64_t bits;
+            memcpy(&bits, &s->d, sizeof bits);
+            h = wet_val_mix(h, (uint32_t)bits);
+            h = wet_val_mix(h, (uint32_t)(bits >> 32));
+        } else {
+            h = wet_val_mix(h, (uint32_t)s->i);
+            h = wet_val_mix(h, (uint32_t)((uint64_t)s->i >> 32));
+        }
+    }
+    return h;
+}
+
 static int i_str_substring(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     wet_ilvm *v = vm;
     if (!is_str(&a[0])) { fail(v, "NullReferenceException (String.Substring on a null string)"); return 0; }
@@ -20184,6 +20237,21 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                     }
                     if (!strcmp(c.name, "Dispose") && !c.sig.nparams) {
                         f.sp--;
+                        break;
+                    }
+                }
+                /* A value-type receiver with no override of GetHashCode: the answer is the
+                 * VALUE's hash (ValueType.GetHashCode), not the box's address. Only taken when the
+                 * type really is a value type and declares no body of its own, so every
+                 * program-defined override keeps the path it had. */
+                if ((o->kind == WOBJ_VAL || (o->kind == WOBJ_BOX && o->type_row)) && np == 0 &&
+                    !strcmp(c.name, "GetHashCode")) {
+                    wet_rt *vrt = rt_for(vm, (int)o->img);
+                    if (o->type_row && vrt && o->type_row <= (uint32_t)vrt->ntypes &&
+                        vrt->isval[o->type_row]) {
+                        uint32_t orow = 0;
+                        f.sp -= np + 1;
+                        push_i4(&f, (int32_t)wet_val_hash(vm, vrt, o, 0));
                         break;
                     }
                 }
