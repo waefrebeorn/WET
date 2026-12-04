@@ -6052,3 +6052,43 @@ use (`dynamic` indexers on a class with a `this[byte i]` accessor, member sets, 
 instead of raising `RuntimeBinderException`. Refused -> differ on this program is the direction the
 policy asks for; same -> differ is honest because the same was never real.
 
+### `FieldInfo.FieldType`, and the byte that is not the element type
+
+The binder's own message was the thing that had never been readable. Making `e.Message` work turned
+`RuntimeBinderException` with no text into:
+
+    RuntimeBinderException: Predefined type 'System.Object' is not defined or imported
+
+which is the C# binder saying its symbol table has no mscorlib in it -- a completely different problem
+from "the member is missing", and one no amount of guessing at member flags would have found.
+
+`FieldType` is the getter the binder reads for every member it considers, and it had no body at all.
+It is now answered from the FieldDef's signature blob. Two measured facts shaped it:
+
+* **A FIELD signature starts with 0x06** (II.23.2.4, the calling convention), and the element type comes
+  after it. Reading `sg[0]` as the element type made `int IntValue` report **`Int16`** -- 0x06 is
+  ELEMENT_TYPE_I2 in the type table but FIELD in a signature. A plausible wrong value, found only
+  because the probe prints the answer next to the CLR's: `field=IntValue:Int16` vs `field=IntValue:Int32`.
+* Primitives, `class`/`valuetype` TypeDefs and TypeRefs resolve; a TypeSpec or a byref/pointer/array
+  shape is REFUSED by name, because handing back the open definition would be a different type wearing
+  the field's name.
+
+### Assembly.GetTypes: written, measured, taken back out
+
+With `FieldType` in place the binder still fails, and the message said why: it needs the module's type
+list. `Assembly.GetTypes()` walks into `RuntimeAssembly::GetModules` (row 17482), an InternalCall with
+no body. An intrinsic was written that answers with every TypeDef of the image as `mk_type_token`
+handles -- and the COUNT did not agree with the CLR:
+
+    mscorlib TypeDef rows (measured with ildump):      3356
+    desktop CLR GetTypes().Length:                     3354
+
+`<Module>` (row 1) is one of the two rows the CLR does not hand back; the second is NOT identified. The
+name comparison that would have found it is confounded by nested types, which the CLR prints as
+`Outer+Inner` and this runtime's table reports by their own name with an empty namespace. So the
+intrinsic was removed rather than shipped returning two extra Type handles the CLR would not: the
+count is a fact that has to be explained, not rounded. It is the next item, and it is named.
+
+Corpus unchanged by `FieldType`: **414 same / 6 differ / 125 refused**, suite 92/92 -- it is a
+capability, not yet a corpus win.
+

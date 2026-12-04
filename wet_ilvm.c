@@ -4802,6 +4802,93 @@ static int i_method_createdelegate(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, 
     return 1;
 }
 
+/* FieldInfo.FieldType: the Type a FieldDef row declares. The handle carries (row, image); the
+ * signature blob carries the element type (II.23.2.4), so the answer is read from metadata, not
+ * guessed from the field's name. Primitives, `class`/`valuetype` tokens and TypeRefs resolve; a
+ * TypeSpec (generic instantiation) or a byref/pointer/array shape is refused BY NAME, because
+ * handing back the open definition would be a different type wearing the field's name. */
+static wobj *field_type_handle(wet_ilvm *vm, wet_rt *rt, wobj *fh, char *why, size_t whyn) {
+    int save = (int)vm->cur;
+    int sw = ((int)fh->img != save);
+    if (sw && !img_switch(vm, (int)fh->img)) { snprintf(why, whyn, "cannot switch image"); return NULL; }
+    const uint8_t *sg = NULL;
+    size_t sgn = 0;
+    wobj *res = NULL;
+    if (!wet_netmeta_field_sig_blob(vm->buf, vm->len, fh->type_row, &sg, &sgn) || !sg || sgn < 2) {
+        snprintf(why, whyn, "the FieldDef row names no signature");
+    } else if (sg[0] != 0x06) {
+        /* II.23.2.4: a FIELD signature begins with the calling convention 0x06, and the element
+         * type comes AFTER it. Reading sg[0] as the element type made `int IntValue` report
+         * `Int16` -- 0x06 is ELEMENT_TYPE_I2 in the type table but FIELD in a signature. Measured
+         * on the probe before this line existed. */
+        snprintf(why, whyn, "the signature does not begin with FIELD (0x%02X)", (unsigned)sg[0]);
+    } else {
+        const uint8_t *sig = sg + 1;
+        size_t sign2 = sgn - 1;
+        uint8_t et = sig[0];
+        const char *prim = NULL;
+        switch (et) {
+        case 0x02: prim = "System.Boolean"; break;
+        case 0x03: prim = "System.Char"; break;
+        case 0x04: prim = "System.SByte"; break;
+        case 0x05: prim = "System.Byte"; break;
+        case 0x06: prim = "System.Int16"; break;
+        case 0x07: prim = "System.UInt16"; break;
+        case 0x08: prim = "System.Int32"; break;
+        case 0x09: prim = "System.UInt32"; break;
+        case 0x0A: prim = "System.Int64"; break;
+        case 0x0B: prim = "System.UInt64"; break;
+        case 0x0C: prim = "System.Single"; break;
+        case 0x0D: prim = "System.Double"; break;
+        case 0x0E: prim = "System.String"; break;
+        case 0x18: prim = "System.IntPtr"; break;
+        case 0x19: prim = "System.UIntPtr"; break;
+        case 0x1C: prim = "System.Object"; break;
+        default: break;
+        }
+        if (prim) {
+            uint32_t prow = 0;
+            int pimg = -1;
+            if (type_row_by_fullname(vm, prim, &prow, &pimg) && prow) {
+                res = mk_type_token(vm, rt, prow, pimg);
+            } else {
+                snprintf(why, whyn, "the element type %s is not in any loaded image", prim);
+            }
+        } else if (et == 0x11 || et == 0x12) {
+            /* TypeDefOrRefOrSpec (II.23.2.6): two tag bits, 0 TypeDef, 1 TypeRef, 2 TypeSpec */
+            size_t q = 1;
+            uint32_t ci = 0;
+            if (q < sign2 && (sig[q] & 0x80) == 0) ci = sig[q++];
+            else if (q + 1 < sign2 && (sig[q] & 0xC0) == 0x80) { ci = ((uint32_t)(sig[q] & 0x3Fu) << 8) | sig[q + 1]; q += 2; }
+            else if (q + 3 < sign2) { ci = ((uint32_t)(sig[q] & 0x1Fu) << 24) | ((uint32_t)sig[q + 1] << 16) | ((uint32_t)sig[q + 2] << 8) | sig[q + 3]; q += 4; }
+            uint32_t tr = ci >> 2, tt = ci & 3u;
+            if (tt == 0 && tr) {
+                res = mk_type_token(vm, rt, tr, (int)fh->img);
+            } else if (tt == 1 && tr) {
+                uint32_t row = 0;
+                int img2 = -1;
+                char w2[96];
+                w2[0] = 0;
+                if (type_row_of_typeref(vm, tr, &row, &img2, w2, sizeof w2) && row) {
+                    res = mk_type_token(vm, rt, row, img2);
+                } else {
+                    snprintf(why, whyn, "the TypeRef does not resolve: %s", w2[0] ? w2 : "no reason");
+                }
+            } else if (tt == 2) {
+                snprintf(why, whyn, "the field's type is a TypeSpec (a generic instantiation), which "
+                                    "this runtime does not hand back as a Type");
+            } else {
+                snprintf(why, whyn, "the TypeDefOrRefOrSpec index is empty");
+            }
+        } else {
+            snprintf(why, whyn, "the element type 0x%02X is not a shape this runtime answers with a "
+                                "Type", (unsigned)et);
+        }
+    }
+    if (sw) img_switch(vm, save);
+    return res;
+}
+
 /* Fields of one type row into an array, with the same flag rules GetFields uses. Returns the count
  * that WOULD be written when arr is NULL. */
 static int gmem_fields(wet_ilvm *vm, wet_rt *rt, wobj *arr, int img, uint32_t trow, const char *want,
@@ -23727,6 +23814,24 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                  * handle carries a FieldDef row, which is NOT a TypeDef row, so walking "the runtime
                  * type chain" from it names the DECLARING TYPE and truthfully reports that GTest`1
                  * declares no GetCustomAttributes -- a true sentence about the wrong type. */
+                /* FieldInfo.FieldType, answered from the FieldDef's signature. Measured need: the C#
+                 * binder reads it for every member it considers, so a missing body here surfaced as
+                 * `RuntimeBinderException` on EVERY dynamic access to a program-defined type. */
+                if (o && o->kind == WOBJ_BOX && o->ek == 0xFB && !strcmp(c.name, "get_FieldType")) {
+                    char why2[192];
+                    why2[0] = 0;
+                    wobj *tfh = field_type_handle(vm, rt, o, why2, sizeof why2);
+                    if (!tfh) {
+                        char w3[256];
+                        snprintf(w3, sizeof w3, "get_FieldType: %s", why2[0] ? why2 : "no reason");
+                        fail(vm, w3);
+                        ok = 0;
+                        break;
+                    }
+                    f.sp -= np + 1;
+                    f.st[f.sp++] = ref_of(tfh);
+                    break;
+                }
                 if (o && o->kind == WOBJ_BOX && o->ek == 0xFB && !strcmp(c.name, "get_Name")) {
                     char fnm[256];
                     int save_c2 = (int)vm->cur;
