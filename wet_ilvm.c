@@ -23570,7 +23570,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                     fprintf(stderr, "[throw] %s from method row=%u il=%u img=%d exc=%s; callers:",
                             vm->error ? vm->error : "?", m.row, (unsigned)(pc - 1), (int)vm->cur,
                             vm->exc_name[0] ? vm->exc_name : "?");
-                    for (int ci = 1; ci < 8 && ci <= vm->callringn; ci++) {
+                    for (int ci = 1; ci < 16 && ci <= vm->callringn; ci++) {
                         int k = (vm->callringn - ci) % 16;
                         if (k < 0) k += 16;
                         char cn[WET_NET_NAME_MAX * 2];
@@ -25577,9 +25577,22 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                 if (!resolve_call(vm, rt, in.token, &c)) { ok = 0; break; }
                 if (wet_tr() && c.owner && c.owner <= (uint32_t)rt->ntypes) {
                     const char *tn = rt->types[c.owner - 1].name;
-                    if (strstr(tn, "Exception"))
-                        fprintf(stderr, "[newobj] %s.%s row=%u img=%d\n",
-                                rt->types[c.owner - 1].ns, tn, (unsigned)c.owner, (int)vm->cur);
+                    if (strstr(tn, "Exception")) {
+                        fprintf(stderr, "[newobj] %s.%s row=%u img=%d; ring:", rt->types[c.owner - 1].ns,
+                                tn, (unsigned)c.owner, (int)vm->cur);
+                        for (int ci = 1; ci < 16 && ci <= vm->callringn; ci++) {
+                            int k = (vm->callringn - ci) % 16;
+                            if (k < 0) k += 16;
+                            char cn[WET_NET_NAME_MAX * 2];
+                            cn[0] = 0;
+                            if (!name_in_image9(vm, 0x06000000u | vm->callring[k], (int)vm->callringimg[k],
+                                                cn, sizeof cn))
+                                cn[0] = 0;
+                            fprintf(stderr, " %s/%u(img%d)", cn[0] ? cn : "?",
+                                    (unsigned)vm->callring[k], (int)vm->callringimg[k]);
+                        }
+                        fprintf(stderr, "\n");
+                    }
                 }
                 if (c.arr) {
                     /* `new int[2,3]` -- one argument per dimension, allocates a zeroed array
