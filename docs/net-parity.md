@@ -5890,3 +5890,29 @@ not the task machinery.
 Corpus unchanged by all of this: 413 same / 6 differ / 126 refused, suite 92/92 -- these are
 correctness fixes a probe proves and no corpus program exercises.
 
+### Where the async trio actually stops: the dynamic binder's ResourceManager
+
+Measured with a probe rather than inferred: `test-async-20`'s tests are `dynamic` expressions
+(`dynamic d = 1; d + await Task.Factory.StartNew(...)`), and the C# binder builds a
+`ResourceManager`, which walks
+
+    ResourceManager..ctor -> CommonAssemblyInit -> ManifestBasedResourceGroveler.GetNeutralResourcesLanguage
+      -> CultureInfo.GetCultureInfo(null)
+
+`GetNeutralResourcesLanguage` answers "which neutral culture?" from the assembly's
+`NeutralResourcesLanguageAttribute`. The probe `attest.exe` shows the framework's own answer for a
+program without that attribute: `nrl=0`, `all=2` (CompilationRelaxations, RuntimeCompatibility). The
+runtime must answer the same, and the road there is the RuntimeType reflection surface -- measured
+one refusal at a time, in order:
+
+    IsGenericVariable      (RuntimeTypeHandle.IsGenericVariable(RuntimeType), 1 argument)
+    GetBaseType            (RuntimeTypeHandle.GetBaseType(RuntimeType), 1 argument; and the
+                            instance RuntimeType::GetBaseType/0 the framework also issues)
+    GetToken               <-- stops here: no `GetToken` body exists in this runtime at all
+
+The first two are now answered by REUSING the bodies that already answer the public questions --
+`i_type_isgenericparam` and `i_type_basetype` -- so there is one rule per question, not two. Neither
+is a stub: both read the same type handle the public getter reads.
+
+Corpus unchanged: 413 same / 6 differ / 126 refused, suite 92/92.
+

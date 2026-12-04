@@ -16160,6 +16160,13 @@ static const wet_intrin g_intrin[] = {
     {"System.Type", "get_ReflectedType", 0, 1, i_type_reflectedtype, 1},
     {"System.RuntimeType", "get_ReflectedType", 0, 1, i_type_reflectedtype, 1},
     {"System.RuntimeType", "get_IsGenericParameter", 0, 1, i_type_isgenericparam, 1},
+    /* `IsGenericVariable` is the SAME question the public getter asks -- "is this handle a type
+     * variable (`!n`/`!!n`) rather than a definition" -- and RuntimeType asks it internally while
+     * filtering custom attributes. Answering it from the same code keeps one rule, not two. */
+    {"System.RuntimeType", "IsGenericVariable", 0, 1, i_type_isgenericparam, 1},
+    /* The InternalCall the framework actually issues is the STATIC one on the handle, whose single
+     * argument is the RuntimeType this runtime already answers for. */
+    {"System.RuntimeTypeHandle", "IsGenericVariable", 1, 0, i_type_isgenericparam, 1},
     {"System.Type", "get_IsByRef", 0, 1, i_type_isbyref, 1},
     {"System.Type", "get_IsPointer", 0, 1, i_type_ispointer, 1},
     {"System.Type", "get_IsValueType", 0, 1, i_type_isvalue, 1},
@@ -16179,6 +16186,10 @@ static const wet_intrin g_intrin[] = {
     {"System.Type", "get_IsSealed", 0, 1, i_type_issealed, 1},
     {"System.Type", "get_IsClass", 0, 1, i_type_isclass, 1},
     {"System.Type", "get_BaseType", 0, 1, i_type_basetype, 1},
+    /* The same body, issued by the framework as a static InternalCall on the handle whose single
+     * argument is the RuntimeType -- which is exactly what `i_type_basetype` reads from `a[0]`. */
+    {"System.RuntimeTypeHandle", "GetBaseType", 1, 0, i_type_basetype, 1},
+    {"System.RuntimeType", "GetBaseType", 0, 1, i_type_basetype, 1},
     {"System.Type", "GetEnumNames", 0, 1, i_type_getenumnames, 1},
     {"System.Enum", "GetNames", 1, 0, i_enum_getnames, 1},
     {"System.Runtime.CompilerServices.RuntimeHelpers", "ProbeForSufficientStack", 0, 0,
