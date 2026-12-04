@@ -2236,12 +2236,23 @@ static int i_str_replace(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *o
     if (!is_str(&a[1])) {
         wet_ilv t1;
         memset(&t1, 0, sizeof t1);
-        if ((a[1].kind == ILV_REF && !a[1].i) || a[1].kind == ILV_VOID) {
+        int nullish = (a[1].kind == ILV_REF && !a[1].i) || a[1].kind == ILV_VOID;
+        if (a[1].kind == ILV_ADDR) {                 /* managed pointer to a null reference */
+            wet_ilv *cell = cell_of(&a[1]);
+            if (!cell || (cell->kind == ILV_REF && !cell->i)) nullish = 1;
+        }
+        if (nullish) {
             /* Replace(null, ...) is ArgumentNullException in the BCL, not a null dereference. */
             return wetdec_raise(vm, rt, "System.ArgumentNullException", "String.Replace: oldValue is null");
         }
         if (!i_obj_tostring(vm, rt, &a[1], 1, &t1) || !is_str(&t1)) {
-            fail(vm, "String.Replace: the old-value argument has no ToString");
+            char why[190];
+            wobj *wo = a[1].kind == ILV_REF ? (wobj *)(intptr_t)a[1].i : NULL;
+            snprintf(why, sizeof why,
+                     "String.Replace: the old-value argument has no ToString (kind=%d i=%lld d=%.0f "
+                     "wobj=%s t1kind=%d)", (int)a[1].kind, (long long)a[1].i, a[1].d,
+                     wo ? "set" : "null", (int)t1.kind);
+            fail(vm, why);
             return 0;
         }
         a[1] = t1;
@@ -2249,7 +2260,12 @@ static int i_str_replace(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *o
     if (!is_str(&a[2])) {
         wet_ilv t2;
         memset(&t2, 0, sizeof t2);
-        if ((a[2].kind == ILV_REF && !a[2].i) || a[2].kind == ILV_VOID) {
+        int nullish2 = (a[2].kind == ILV_REF && !a[2].i) || a[2].kind == ILV_VOID;
+        if (a[2].kind == ILV_ADDR) {
+            wet_ilv *cell = cell_of(&a[2]);
+            if (!cell || (cell->kind == ILV_REF && !cell->i)) nullish2 = 1;
+        }
+        if (nullish2) {
             return wetdec_raise(vm, rt, "System.ArgumentNullException", "String.Replace: newValue is null");
         }
         if (!i_obj_tostring(vm, rt, &a[2], 1, &t2) || !is_str(&t2)) {
