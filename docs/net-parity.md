@@ -5575,3 +5575,29 @@ the rule that governs this corpus, so it is held back with the rest.
 Everything in this family now waits on one question: which value should not be null. `gtest-220`
 (`GetType` on a boxed null) and `gtest-261` (a box over a null string) are the same symptom from two
 directions.
+
+### A field declared `T` has no kind of its own
+
+`gtest-220` asks for `o.a.GetType().FullName` where `a` is declared `T1` and the object is
+`A<int>.B<char>.C<bool>` -- the answer is `System.Boolean`. The value read was a NULL reference.
+
+The cause is in `field_kind_of`, which drives `rt->fkind[]`:
+
+    if (!strcmp(nm, "int64") ...) return ILV_I8;
+    ...
+    if (!strncmp(nm, "valuetype", 9)) return ILV_VOID;
+    return ILV_REF;                    /* class, string, array, object */
+
+and `wet_sig_type` names a generic parameter `!0` (literally `"!0"`, see ET_VAR in wet_sig.c). So
+EVERY field declared with a generic parameter gets `ILV_REF`, whatever the instantiation binds it to,
+and a never-written slot then answers a null reference instead of the zero of the real type. The
+illegal `box` from the previous section was wrapping that null into an object whose `GetType()`
+returned the box's type rows -- which is why the program printed the right answer by the wrong road,
+and why fixing the box turned it into a refusal.
+
+The kind cannot be fixed in `rt->fkind[]`, because that table is per image ROW and the answer depends
+on the INSTANTIATION: `A<int>.B<char>.C<bool>` binds `T1` to bool, while `A<string>...` binds it to
+string. So the binding has to be applied where the reader knows the receiver -- the `ldfld` site --
+by resolving the field's signature `!n`/`!!n` against the object's instantiation and answering the
+zero of THAT type for an unwritten slot. That is the next change, and it is the same shape as the
+`mtype[]` note in this file: `!T` belongs to the type the member is DECLARED in.
