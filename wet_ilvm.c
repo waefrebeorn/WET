@@ -3298,6 +3298,43 @@ static int i_type_attributes(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_il
     return 1;
 }
 
+/* MethodInfo.CreateDelegate(Type): a delegate object whose target is null and whose method row is
+ * the MethodInfo's. This runtime's delegate is (target, method row, image) -- exactly what `ldftn`
+ * builds -- so the static case is the same object with no target.
+ *
+ * An INSTANCE method would need the receiver the MethodInfo was taken from, and a MethodInfo record
+ * carries only (row, image); returning a delegate with a null target there would be a wrong value,
+ * so that case refuses by name. */
+static int i_method_createdelegate(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    if (n < 1) { fail(vm, "CreateDelegate with no receiver"); return 0; }
+    wobj *m = obj_of(&a[0]);
+    if (!m || m->ek != 0xFD || !m->type_row) {
+        fail(vm, "CreateDelegate on a record that is not a method handle");
+        return 0;
+    }
+    wet_netmeta_method mm;
+    int save = vm->cur, sw = ((int)m->img != save);
+    if (sw && !img_switch(vm, (int)m->img)) { fail(vm, "CreateDelegate: cannot switch image"); return 0; }
+    int ok = wet_netmeta_method_at(vm->buf, vm->len, m->type_row, &mm);
+    if (sw) img_switch(vm, save);
+    if (!ok) { fail(vm, "CreateDelegate: the method row is missing"); return 0; }
+    if (!(mm.flags & 0x0010u)) {
+        char why[192];
+        snprintf(why, sizeof why, "CreateDelegate on the instance method '%s': a method handle here "
+                 "records (row, image) and not the receiver it was taken from, so the delegate would "
+                 "have a null target", mm.name);
+        fail(vm, why);
+        return 0;
+    }
+    wobj *d = obj_new(vm, rt, WOBJ_DELEGATE, 0, (int32_t)m->type_row, 2);
+    if (!d) { fail(vm, "out of memory"); return 0; }
+    d->v[0] = a[0];                     /* the target slot: a static method has none */
+    memset(&d->v[0], 0, sizeof d->v[0]);
+    d->img = m->img;
+    *out = ref_of(d);
+    return 1;
+}
+
 /* Fields of one type row into an array, with the same flag rules GetFields uses. Returns the count
  * that WOULD be written when arr is NULL. */
 static int gmem_fields(wet_ilvm *vm, wet_rt *rt, wobj *arr, int img, uint32_t trow, const char *want,
@@ -13316,6 +13353,7 @@ static const wet_intrin g_intrin[] = {
     {"System.Type", "get_MemberType", 0, 0, i_type_membertype, 0},
     {"System.Type", "get_Attributes", 0, 0, i_type_attributes, 0},
     {"System.Type", "GetMethods", 0, 1, i_type_getmethods, 0},
+    {"System.Reflection.MethodInfo", "CreateDelegate", 1, 1, i_method_createdelegate, 0},
     {"System.Reflection.MethodBase", "Invoke", 2, 1, i_method_invoke, 0},
     {"System.Reflection.MethodBase", "Invoke", 3, 1, i_method_invoke, 0},
     {"System.Reflection.MethodInfo", "Invoke", 2, 1, i_method_invoke, 0},

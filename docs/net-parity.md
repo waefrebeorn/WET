@@ -4778,3 +4778,9 @@ Two real gaps came out of it and are fixed:
   fully trusted local assemblies -- which is this runtime's situation as well.
 
 The next obstacle is `MethodInfo.CreateDelegate(Type)`, which is where this work stops for now.
+
+`MethodInfo.CreateDelegate(Type)` now builds this runtime's delegate -- (target, method row, image),
+the same object `ldftn` builds -- for a STATIC method, and refuses by name for an instance method,
+because a method handle here records (row, image) and not the receiver it was taken from. The binder
+asks for it on `get_IsDynamicallyInvokable`, so the next obstacle is the receiver a method handle
+does not carry.
