@@ -5467,3 +5467,24 @@ with the real OS handle from `GetStdHandle`, so Console output is the program's 
 
 `GetConsoleOutputCP` (row 158) is answered by the OS for the same reason: the console writer asks it
 before choosing an encoding, and inventing a code page would change the bytes it writes.
+
+## A tool that answered the wrong question
+
+`ildump '#field' <row>` fell through to the METHOD walk and printed "no field with row 13682" for a
+field that exists. That wrong measurement became a wrong hypothesis: the field was believed to come
+from the wrong image, and a defensive image check was written for a case that does not occur. The
+field branch now asks each type whose `fields_first..fields_last` range CONTAINS the row:
+
+    Field row=13682 owner='bucket' name='key'
+    Field row=4667  owner='System.Resources.ResourceManager' name='MainAssembly'
+
+The second line independently confirms the slot arithmetic that had answered `MainAssembly` -> slot 2
+from the field table, which was the open question when ResourceManager.GetString refused.
+
+So the console path's failure is now precisely named: `Hashtable.get_Item` at il_0078 loads
+`bucket::key` from a NULL reference. `bucket` is a STRUCT, so the CLR cannot see a null there -- a
+struct array element always has storage. Making the load substitute a zeroed struct moved the
+program straight to `castclass of a non-reference value`, which is a WRONG VALUE wearing a
+different coat, so that patch was reverted: the defect is where the element was PRODUCED, not where
+it is read, and the next step is that array element path (a `bucket[]` load answering a null
+reference instead of the stored struct).

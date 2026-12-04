@@ -88,6 +88,27 @@ static int row_mode(const uint8_t *buf, size_t n, const char *what, uint32_t row
         return 0;
     }
 
+    /* `#field` used to fall through to the METHOD walk below, whose failure message then said
+     * "no field with row N" for a field that exists -- a wrong measurement that turned into a wrong
+     * hypothesis (a field row was believed to be from the wrong image when it was mscorlib's own).
+     * A field row lives in a type's field range, so ask each type that owns that range. */
+    if (!strcmp(what, "field")) {
+        for (int i = 0; i < nt; i++) {
+            if (!types[i].fields_last || row < types[i].fields_first || row > types[i].fields_last)
+                continue;
+            static wet_netmeta_field fs[512];
+            int nf = wet_netmeta_fields(buf, n, &types[i], fs, 512);
+            for (int k = 0; k < nf; k++)
+                if (fs[k].row == row) {
+                    printf("Field row=%u owner='%s%s%s' name='%s'\n", row,
+                           types[i].ns, types[i].ns[0] ? "." : "", types[i].name, fs[k].name);
+                    return 0;
+                }
+        }
+        fprintf(stderr, "no field with row %u\n", row);
+        return 1;
+    }
+
     for (int i = 0; i < nt; i++) {
         if (!strcmp(what, "type") && types[i].row == row) {
             printf("TypeDef row=%u ns='%s' name='%s' flags=0x%X nested_in=%u methods=%u..%u "
