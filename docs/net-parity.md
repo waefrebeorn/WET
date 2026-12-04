@@ -5684,3 +5684,21 @@ So the two witnesses are one step apart in the same instruction family, and neit
 in a box: `ldfld` now answers the zero of the declaring type's instantiation, and `ldflda`/`ldobj`
 must do the same before `ldnull` + `Invoke` (and the null-concatenation rule) can be committed
 without a regression.
+
+### `default(T)` boxed, and the string a generic tail concatenates
+
+Two wrong nulls, both measured from the value rather than guessed:
+
+- `default(T)` for a value type leaves a **null reference** in the slot here, and `box` copied it in.
+  The box's `pri` already said Int32, but its element was null, so `"T: " + default(T)` printed `""`
+  where the CLI prints `0` (gtest-244). `box` now writes the **zero of the bound primitive** when its
+  element is still a null reference after the copy.
+- `Cons<T,U>.ToString` concatenates `U cdr` whose declared name is `!1`; the existing
+  "a null object concatenates as empty" test looked for `object`/`class `/`string` in the parameter
+  NAME and a generic parameter is none of those. A null REFERENCE concatenates as empty, and a box
+  built around a null reference (the interpreter's own artifact for `box !1` on a null tail)
+  concatenates as empty too -- answering empty keeps `(3.)`, the CLI's answer.
+
+Measured: `gtest-244` `T: 0` (was `""`), `gtest-261` `(3.)` (was a refusal), `gtest-220` unchanged,
+corpus **407 / 8 differ / 130 refused** (was 406 / 9 / 130). `gtest-220`'s third line (`o.c`, the
+field whose `T1` is A's parameter rather than C's) is still the open differ.

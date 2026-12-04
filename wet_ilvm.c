@@ -1613,6 +1613,20 @@ static int concat_part(wet_ilvm *vm, wet_rt *rt, wet_ilv v, const char *pt, wobj
     if (!obj_of(&v) && pt && pt[0] &&
         (strstr(pt, "object") || strstr(pt, "class ") || !strcmp(pt, "string") || !strcmp(pt, "pstring")))
         return 1;
+    /* A null REFERENCE concatenates as the empty string whatever the DECLARED name says: the test
+     * above wanted the parameter to look like a reference, and a generic parameter name does not.
+     * `Cons<T,U>.ToString` concatenates `U cdr` (name `!1`), so `"(" + car + '.' + cdr + ')'` on a
+     * list whose tail is null asked ToString of a null and refused where the CLI answers "(3.)". */
+    if (!obj_of(&v) && v.kind == ILV_REF) return 1;
+    /* A box built around a NULL reference (`box !1` on a null tail) has no object to ask: it is
+     * the interpreter's own artifact, and its concatenation is the empty string. Answering empty
+     * keeps `Cons<T,U>.ToString` at "(3.)", the CLI's answer, without teaching `box` to skip nulls
+     * (which would make `GetType` on such a field a NullReferenceException instead of a value). */
+    {
+        wobj *ob = obj_of(&v);
+        if (ob && ob->kind == WOBJ_BOX && ob->n >= 1 && ob->v[0].kind == ILV_REF && !obj_of(&ob->v[0]))
+            return 1;
+    }
     wet_ilv tv;
     memset(&tv, 0, sizeof tv);
     int r = 0;
@@ -4936,10 +4950,7 @@ static int i_method_invoke(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv 
         return 0;
     }
     wobj *args = (n >= 3) ? obj_of(&a[2]) : NULL;
-    if (n >= 3 && a[2].kind == ILV_REF && !args) {
-        fail(vm, "Invoke: the argument array is null");
-        return 0;
-    }
+    /* a null arguments array means NO ARGUMENTS */
     wet_ilv av[16];
     int np = 0;
     if (has_recv && !is_static) av[np++] = recv;
@@ -21992,7 +22003,11 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
             case 0x12: f.st[f.sp++] = addr_of(&f.loc[(int)in.imm]); break;     /* ldloca.s */
             case 0x13: NEED(1); f.loc[(int)in.imm] = copy_val(vm, rt, f.st[--f.sp]); break; /* stloc.s */
             case 0x10: NEED(1); f.arg[(int)in.imm] = copy_val(vm, rt, f.st[--f.sp]); break; /* starg.s */
-            case 0x14: push_i4(&f, 0); break;                                  /* ldnull  */
+            case 0x14:
+                memset(&f.st[f.sp], 0, sizeof f.st[f.sp]);
+                f.st[f.sp].kind = ILV_REF;
+                f.sp++;
+                break;
             case 0x15: push_i4(&f, -1); break;
             case 0x16: case 0x17: case 0x18: case 0x19: case 0x1A:
             case 0x1B: case 0x1C: case 0x1D: case 0x1E:
@@ -25870,8 +25885,63 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                             }
                         }
                     }
+                    /* The TypeSpec may be a BARE generic parameter (`box !0`), which has no open
+                     * row and no instantiation of its own: the binding in flight says what it is.
+                     * Without this the box kept row 0 AND pri 0, so `GetType` answered nothing
+                     * (gtest-220) and `"T: " + default(T)` printed "" instead of "0" (gtest-244). */
+                    if (tbl == 0x1B && b->n >= 1 && b->v[0].kind == ILV_REF && !obj_of(&b->v[0])) {
+                        const uint8_t *tb3 = NULL;
+                        size_t tbn3 = 0;
+                        if (wet_netmeta_typespec_blob(vm->buf, vm->len, r, &tb3, &tbn3) && tbn3 >= 2 &&
+                            (tb3[0] == 0x13 || tb3[0] == 0x1E)) {
+                            uint32_t ix3 = (tb3[1] & 0x80) ? ((((uint32_t)(tb3[1] & 0x3F)) << 8) | tb3[2])
+                                                          : tb3[1];
+                            char nm3[WET_NET_NAME_MAX];
+                            if (tparam_name(vm, ix3, nm3, sizeof nm3)) {
+                                int p3 = prim_of_name(nm3);
+                                if (p3) b->pri = (uint8_t)p3;
+                                /* `default(T)` for a value type leaves the slot null in this
+                                 * interpreter; boxing it must produce the ZERO OF THE BOUND TYPE,
+                                 * not a null reference, or `"T: " + default(T)` prints "" where the
+                                 * CLI prints "0" (gtest-244). */
+                                if (p3 && b->n >= 1 && b->v[0].kind == ILV_REF && !obj_of(&b->v[0])) {
+                                    wet_ilv z3;
+                                    memset(&z3, 0, sizeof z3);
+                                    switch (p3) {
+                                    case 1: z3.kind = ILV_I4; z3.i = 0; break;
+                                    case 2: z3.kind = ILV_I4; z3.i = 0; break;
+                                    case 9: case 10: z3.kind = ILV_I8; z3.i = 0; break;
+                                    case 11: case 12: z3.kind = ILV_R8; z3.i = 0; break;   /* 0.0 bits */
+                                    default: z3.kind = ILV_I4; z3.i = 0; break;
+                                    }
+                                    b->v[0] = z3;
+                                }
+                                else {
+                                    uint32_t r3 = 0;
+                                    int i3 = (int)vm->cur;
+                                    if (type_row_by_fullname(vm, nm3, &r3, &i3)) {
+                                        b->type_row = r3;
+                                        b->img = (uint8_t)i3;
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
                 b->v[0] = copy_val(vm, rt, v);      /* a boxed struct is isolated from its source */
+                /* `default(T)` for a value type leaves a NULL REFERENCE in the slot, and a box of
+                 * that is not a null box: it holds the ZERO of the bound primitive. Left null,
+                 * `"T: " + default(T)` printed "" where the CLI prints "0" (gtest-244). */
+                if (b->pri && b->v[0].kind == ILV_REF && !obj_of(&b->v[0])) {
+                    wet_ilv z4;
+                    memset(&z4, 0, sizeof z4);
+                    switch (b->pri) {
+                    case 9: case 10: z4.kind = ILV_I8; break;
+                    case 11: case 12: z4.kind = ILV_R8; break;
+                    default: z4.kind = ILV_I4; break;
+                    }
+                    b->v[0] = z4;
+                }
                 f.st[f.sp++] = ref_of(b);
                 break;
             }
