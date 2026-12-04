@@ -6849,3 +6849,23 @@ Grouped from `WET_CORPUS=hosted/mono ./build/gate.exe programs`; the head of the
 - **4** `WaitForSingleObject would block` — threading.
 - **3** `Assembly.GetManifestResourceStream('codepages.nlp')` — embedded resources.
 - **2** `CreateFile has no body` — file I/O.
+
+### Reading a refusal: the FIRST failure is the one you get
+
+`fail()` keeps the first message and drops every later one (`if (vm->error) return;`). Every
+"extended the refusal text and no message appeared" measurement in this project is therefore only
+valid when nothing failed earlier on that run. The reliable instrument is the trace line:
+
+```
+WET_TRACE=1 ./build/runmain.exe prog.exe ... 2>&1 | grep '\[fail\]'
+[fail] NullReferenceException (ToString on null) (method=11335 img=1)
+```
+
+That names the **method and image** of the first failure. On `gtest-056` it was
+`System.Security.Util.StringExpressionSet::StaticProcessWholeString` (row 11335), not the
+`String.Join`/`String.Replace` frame the message text suggested -- two turns were spent editing
+intrinsics that were never reached. Rule: before editing a refusal site, run the trace and take the
+`method=` from the first `[fail]` line.
+
+`[tostring-null] argkind=1 i=47` -- a raw `ILV_I4` cell reaching `Object.ToString`. A raw primitive
+cell IS its own box, so `i_obj_tostring` formats it; only a null `ILV_REF` is a null dereference.
