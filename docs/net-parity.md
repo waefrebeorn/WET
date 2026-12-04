@@ -6491,3 +6491,32 @@ Also measured, both worth keeping: a stack-shape refusal now names its instructi
 (`stack underflow: opcode 0x7D needs 2, the stack has 1 (method row 2608 img 2 at il_000E)`), and
 `Invoke` runs `TargetInvocationException::.ctor(Exception)` so the inner exception is real.
 
+### A field row is numbered in the image that declares it
+
+`ldfld` resolved its token with `field_row_any` -- which does cross images -- and then read the row as
+the RUNNING image's: `slot = field_slot(vm, rt, frow)`, `rt->fdecl[frow]`, `rt->fkind[frow]`. A
+MemberRef in a program whose parent is `CallSite`1<!0>` resolves to FieldDef row 1893 of System.Core,
+and image 0's row 1893 is a different field. `ldsfld` had always switched the image; `ldfld` refused
+by name. It now switches for the duration of the read and switches back -- including the frame's own
+`wet_rt *`, which is what the first attempt forgot: the image came back but every later instruction
+in that method read another image's field table (measured as `nfields=5120` for a 10-field program).
+
+Same family, `FieldDef` flags: a static field of a GENERIC PARAMETER type (`CallSite`1<!0>::_Target`)
+starts as a NULL REFERENCE, not as zeroed bytes. `calloc` left every cell at kind ILV_VOID, which is
+"no value at all"; mscorlib's `box !0 / brtrue` then boxed a VOID (a real box, non-null) for a field
+that is really null, so the call site never created its target. Only `!0`/`!M!` fields are seeded,
+because widening that to every reference-typed static changed collections2's HashSet line (measured).
+
+`FieldSig` is the 0x06 calling convention followed by the Type, so a field's type is byte ONE:
+reading byte zero gave 0x06 -- "ELEMENT_TYPE_I2" -- for every field in the table.
+
+Measured after this slice: suite 92/92; corpus **428 same / 6 differ / 111 refused**,
+`test-async-20` and `test-async-21` (the C# binder's call sites) SAME.
+
+Next wall, named by the runtime: `get_ParameterType: the parameter type
+'class#64<class type#1374>' is not a type any loaded image declares` -- an INLINE GENERICINST in a
+method signature is not a token, so the name round-trip cannot resolve it. 7 programs sit there
+(dtest-005/008/011/035/046/050, dtest-collectioninit-01). A decoder that builds the Type from the
+signature bytes answers `test-async-21` but breaks `dtest-007` (binder signature matching), so it is
+not shipped until the argument/image encoding is proven, not guessed.
+

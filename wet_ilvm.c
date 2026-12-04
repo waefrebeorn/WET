@@ -4377,30 +4377,34 @@ static int i_param_ptype(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *o
     nm[0] = 0;
     if (oks) sig_type_name(vm, (int)pp->img, sg.params[seq - 1], nm, sizeof nm);
     if (sw) { vm->img[(int)pp->img].rt = vm->rt; img_switch(vm, save); }
+    if (oks && nm[0]) {
+        const char *full = nm;
+        /* `sig_type_name` answers with the IL spelling, which keeps the element prefix
+         * ("class System.Object", "valuetype System.Int32"). The prefix is the SIGNATURE's way of
+         * saying which grammar form it used, not part of the name. */
+        if (!strncmp(full, "class ", 6)) full += 6;
+        else if (!strncmp(full, "valuetype ", 10)) full += 10;
+        full = sig_name_norm(full);
+        uint32_t row = 0;
+        int rimg = (int)pp->img;
+        if (type_row_by_fullname(vm, full, &row, &rimg)) {
+            wobj *th = mk_type_token(vm, rt, row, rimg);
+            if (!th) { fail(vm, "out of memory"); return 0; }
+            *out = ref_of(th);
+            return 1;
+        }
+    }
     if (!oks || !nm[0]) {
         fail(vm, "get_ParameterType: the parameter's method signature does not name this position");
         return 0;
     }
-    const char *full = nm;
-    /* `sig_type_name` answers with the IL spelling, which keeps the element prefix
-     * ("class System.Object", "valuetype System.Int32"). The prefix is the SIGNATURE's way of
-     * saying which grammar form it used, not part of the name. */
-    if (!strncmp(full, "class ", 6)) full += 6;
-    else if (!strncmp(full, "valuetype ", 10)) full += 10;
-    full = sig_name_norm(full);
-    uint32_t row = 0;
-    int rimg = (int)pp->img;
-    if (!type_row_by_fullname(vm, full, &row, &rimg)) {
+    {
         char w[300];
         snprintf(w, sizeof w, "get_ParameterType: the parameter type '%s' is not a type any loaded "
-                 "image declares", full);
+                 "image declares", nm);
         fail(vm, w);
-        return 0;
     }
-    wobj *th = mk_type_token(vm, rt, row, rimg);
-    if (!th) { fail(vm, "out of memory"); return 0; }
-    *out = ref_of(th);
-    return 1;
+    return 0;
 }
 
 static int i_grovel_nrlang(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out);
@@ -19064,58 +19068,38 @@ static uint32_t field_row_any(wet_ilvm *vm, wet_rt *rt, uint32_t token, int *ok,
                 }
             }
         }
-        /* A MemberRef whose parent is a TYPESPEC -- `CallSite`1<!0>::Target` -- names a field on the
-         * OPEN type. The token's table is 0x1B, so neither the TypeDef branch nor the TypeRef branch
-         * above can see it; decode the instantiation's class token and look the field up on that
-         * TypeDef by name, exactly as the method resolver does for `GetUpdateDelegate`. */
+        /* A MemberRef whose parent is a TYPESPEC -- `CallSite`1<!0>::Target` -- names a field on
+         * the instantiation's OPEN type. Neither the TypeDef branch nor the TypeRef branch above
+         * can see that: the parent's table is 0x1B. `open_type_of_token` is the one place that
+         * turns such a token into (row, image) -- ask it, then read the field on THAT type in THAT
+         * image. Looking the row up in rt->types without the image answered a field of an entirely
+         * different type that happened to be numbered 315 in the running image. */
         {
             uint32_t fr = 0;
             if (((class_tok >> 24) & 0xFF) == 0x1Bu) {
-                const uint8_t *b = NULL;
-                size_t n = 0;
-                if (wet_netmeta_typespec_blob(vm->buf, vm->len, class_tok & 0x00FFFFFFu, &b, &n) &&
-                    b && n > 2 && b[0] == 0x15) {
-                    size_t so = 1;
-                    int8_t cimg = (int8_t)vm->cur;
-                    uint32_t klass = decode_type_arg(vm, b, n, &so, &cimg);
-                    uint32_t kt = klass & 0x00FFFFFFu;
-                    /* The TypeDef row the class token names is numbered in the image that DECLARES
-                     * the type, which is not necessarily the one whose IL is running: a program's own
-                     * call site mentions `CallSite`1<!0>` through a TypeSpec whose class resolves into
-                     * System.Core. decode_type_arg reports that image in `cimg`; read the fields
-                     * there, or a row number from one table is looked up in another. */
-                    if (klass && ((klass >> 24) & 0xFF) == 0x02u && kt) {
-                        int cimg2 = (int)cimg;
-                        if (cimg2 == (int)vm->cur) {
-                            if (kt <= (uint32_t)rt->ntypes) {
-                                wet_netmeta_field fs[128];
-                                int nf = wet_netmeta_fields(vm->buf, vm->len, &rt->types[kt - 1], fs, 128);
-                                for (int i = 0; i < nf; i++)
-                                    if (!strcmp(fs[i].name, nm)) { fr = fs[i].row; break; }
-                            }
-                        } else if (cimg2 >= 0 && cimg2 < vm->nimg) {
-                            int save2 = (int)vm->cur;
-                            vm->img[save2].rt = vm->rt;
-                            if (img_switch(vm, cimg2)) {
-                                wet_rt *rt2 = rt_get(vm);
-                                if (rt2 && kt <= (uint32_t)rt2->ntypes) {
-                                    wet_netmeta_field fs[128];
-                                    int nf = wet_netmeta_fields(vm->buf, vm->len, &rt2->types[kt - 1],
-                                                                fs, 128);
-                                    for (int i = 0; i < nf; i++)
-                                        if (!strcmp(fs[i].name, nm)) { fr = fs[i].row; break; }
-                                }
-                                vm->img[cimg2].rt = vm->rt;
-                                img_switch(vm, save2);
-                                if (fr) { vm->error = err0; *fimg = cimg2; return fr; }
-                            } else {
-                                vm->img[save2].rt = vm->rt;
-                            }
+                uint32_t kt = 0;
+                int kimg = (int)vm->cur;
+                if (open_type_of_token(vm, class_tok, &kt, &kimg) && kt && kimg >= 0 &&
+                    kimg < vm->nimg) {
+                    int save2 = (int)vm->cur;
+                    int sw2 = 0;
+                    if (kimg != save2) {
+                        if (img_switch(vm, kimg)) sw2 = 1;
+                        else kt = 0;
+                    }
+                    if (kt) {
+                        wet_rt *rt2 = rt_get(vm);
+                        if (rt2 && kt <= (uint32_t)rt2->ntypes) {
+                            wet_netmeta_field fs[128];
+                            int nf = wet_netmeta_fields(vm->buf, vm->len, &rt2->types[kt - 1], fs, 128);
+                            for (int i = 0; i < nf; i++)
+                                if (!strcmp(fs[i].name, nm)) { fr = fs[i].row; break; }
                         }
                     }
+                    if (fr) { vm->error = err0; *fimg = kimg; if (sw2) img_switch(vm, save2); return fr; }
+                    if (sw2) img_switch(vm, save2);
                 }
             }
-            if (fr) { vm->error = err0; *fimg = (int)vm->cur; return fr; }
         }
     }
     char why2[320];
@@ -21577,7 +21561,13 @@ static int field_slot(wet_ilvm *vm, wet_rt *rt, uint32_t frow) {
         fail(vm, "field token does not resolve to a field of this assembly");
         return -1;
     }
-    if (rt->fstatic[frow]) { fail(vm, "instance access to a static field"); return -1; }
+    if (rt->fstatic[frow]) {
+        char w[160];
+        snprintf(w, sizeof w, "instance access to a static field: row %u declared by type row %u "
+                 "(image %d)", (unsigned)frow, (unsigned)rt->fdecl[frow], (int)vm->cur);
+        fail(vm, w);
+        return -1;
+    }
     return base_slots(vm, rt, vm->cur, rt->fdecl[frow]) + rt->fslot[frow];
 }
 
@@ -25716,17 +25706,31 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                  * until it is wired through the switch the way `ldsfld` is. */
                 uint32_t frow = field_row_any(vm, rt, in.token, &fok, &fkey0, &fimg0);
                 if (!fok) { ok = 0; break; }
-                if (fimg0 != (int)vm->cur) {
-                    char w[220];
-                    snprintf(w, sizeof w,
-                             "ldfld: field row %u belongs to image %d but the running IL is image "
-                             "%d; the field tables are per image and reading this one as the "
-                             "running image's would answer a different field",
-                             (unsigned)frow, fimg0, (int)vm->cur);
-                    fail(vm, w);
-                    ok = 0;
-                    break;
+                /* A FieldDef row is numbered in the image that DECLARES the field (II.22.15); a
+                 * MemberRef in another image resolves to that declaration across the module
+                 * boundary, and the field's slot is laid out by the declaring type's own table.
+                 * So switch to the declaring image for the duration of this read -- the same
+                 * contract `ldsfld` has always had through `field_row_any` -- and switch back
+                 * before the case ends. Reading the row as the running image's answered a
+                 * DIFFERENT field (measured: `CallSite`1<!0>::Target` is row 1893 of System.Core,
+                 * read with cur=0). */
+                int ldsave = (int)vm->cur;
+                int ldsw = 0;
+                wet_rt *ldrtsave = rt;      /* the frame's own runtime, restored with the image */
+                if (fimg0 != ldsave) {
+                    if (fimg0 < 0 || fimg0 >= vm->nimg || !img_switch(vm, fimg0)) {
+                        char w[200];
+                        snprintf(w, sizeof w,
+                                 "ldfld: field row %u is declared in image %d, which is not loaded",
+                                 (unsigned)frow, fimg0);
+                        fail(vm, w);
+                        ok = 0;
+                        break;
+                    }
+                    ldsw = 1;
+                    rt = rt_get(vm);
                 }
+                do {
                 int slot = field_slot(vm, rt, frow);
                 if (slot < 0) { ok = 0; break; }
                 wobj *o = NULL;
@@ -25811,6 +25815,8 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                     if (dv.kind == ILV_VOID) dv.kind = (uint8_t)rt->fkind[frow];
                     f.st[f.sp - 1] = dv;
                 }
+                } while (0);
+                if (ldsw) { img_switch(vm, ldsave); rt = ldrtsave; }
                 break;
             }
             case 0x7D: {                                                       /* stfld */
@@ -27044,6 +27050,16 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                 NEED(1);
                 wet_ilv v = f.st[--f.sp];
                 uint32_t tbl = (in.token >> 24) & 0xFF, r = in.token & 0x00FFFFFFu;
+                /* MEASURED, NOT SHIPPED: `box` of a null reference IS a null reference -- a null is
+                 * null for every reference type -- and mscorlib's idiom `box !0 / brtrue` in
+                 * System.Core `GetUpdateDelegate` (row 2613) depends on it: with the rule in place
+                 * `CallSite`1::Target` gets created and dtest-007 turns SAME. It also cost three
+                 * programs that answer correctly today (gtest-220, gtest-244, test-async-20:
+                 * 428 -> 425 same), because a cell this runtime has never written holds kind
+                 * ILV_VOID rather than a null reference and `box` of THAT still builds a box.
+                 * Make an unwritten reference cell read as null everywhere first; then the rule
+                 * costs nothing. */
+
                 /* `box !0` on a binding of `int?` must reach the Nullable path, and the binding is
                  * the only place the instantiation is written down: the token in the IL names the
                  * VARIABLE. */
