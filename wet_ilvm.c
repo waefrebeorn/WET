@@ -17055,9 +17055,65 @@ static wobj *bcl_obj_make(wet_ilvm *vm, wet_rt *rt, const char *full, const char
     return o;
 }
 
+/* The OS version, from the only API that reports it without the compatibility-manifest lie
+ * (ntdll!RtlGetVersion), with kernel32!GetVersionExW as the fallback. */
+typedef LONG (WINAPI *rtlget_fn)(LPVOID);
+static int os_version_query(uint32_t *maj, uint32_t *min, uint32_t *bld) {
+    uint8_t buf[284];
+    memset(buf, 0, sizeof buf);
+    *(uint32_t *)buf = 276;                       /* dwOSVersionInfoSize */
+    int got = 0;
+    HMODULE nt = GetModuleHandleW(L"ntdll.dll");
+    rtlget_fn rtl = nt ? (rtlget_fn)(void *)GetProcAddress(nt, "RtlGetVersion") : NULL;
+    if (rtl && rtl(buf) == 0) got = 1;
+    if (!got) {
+        HMODULE k = GetModuleHandleW(L"kernel32.dll");
+        rtlget_fn gve = k ? (rtlget_fn)(void *)GetProcAddress(k, "GetVersionExW") : NULL;
+        if (gve && gve(buf)) got = 1;
+    }
+    if (!got) return 0;
+    *maj = ((uint32_t *)buf)[1];
+    *min = ((uint32_t *)buf)[2];
+    *bld = ((uint32_t *)buf)[3];
+    return 1;
+}
+
+/* Environment.GetVersionEx(OSVERSIONINFO): fills the caller's struct in field order -- five ints,
+ * then the service-pack string. The struct is one the caller allocated, so this writes into its
+ * slots rather than building anything. */
+static int i_getversionex(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)n;
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_I4;
+    wobj *o = obj_of(&a[0]);
+    if (!o || !o->v || o->n < 5) {
+        fail(vm, "GetVersionEx: the OSVERSIONINFO argument is not a struct with five slots");
+        return 0;
+    }
+    uint32_t maj = 0, min = 0, bld = 0;
+    if (!os_version_query(&maj, &min, &bld)) {
+        fail(vm, "GetVersionEx: neither RtlGetVersion nor GetVersionExW answered");
+        return 0;
+    }
+    for (int i = 0; i < 5; i++) {
+        memset(&o->v[i], 0, sizeof o->v[i]);
+        o->v[i].kind = ILV_I4;
+    }
+    o->v[0].i = 148;                      /* sizeof(OSVERSIONINFO), what the caller asked for */
+    o->v[1].i = (int32_t)maj;
+    o->v[2].i = (int32_t)min;
+    o->v[3].i = (int32_t)bld;
+    o->v[4].i = 2;                        /* VER_PLATFORM_WIN32_NT */
+    if (o->n >= 6) {
+        wobj *e = obj_new(vm, rt, WOBJ_STR, 0, 0, 0);
+        if (e) o->v[5] = ref_of(e);
+    }
+    out->i = 1;
+    return 1;
+}
+
 /* Environment.GetVersion: the OS version as a `System.Version`, from the only API that reports it
  * without the version-lie shims (ntdll!RtlGetVersion), with kernel32!GetVersionExW as the fallback. */
-typedef LONG (WINAPI *rtlget_fn)(LPVOID);
 static int i_env_getversion(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     (void)a; (void)n;
     uint8_t buf[284];
@@ -17453,6 +17509,12 @@ static const wet_intrin g_intrin[] = {
      * every call, so registering it turned a passing perf program into a 30-second timeout.
      * Re-enable with a cached type row + slot map. */
     {"System.Environment", "GetVersion", 0, 0, i_env_getversion, 1},
+    /* NOT registered yet: filling OSVERSIONINFO in field order made `dtest-005` reach further and
+     * then die with an UNHANDLED System.ArgumentException, i.e. a wrong struct is worse than the
+     * clean "GetVersionEx has no body" refusal. `szCSDVersion` is a marshalled string and
+     * `dwOSVersionInfoSize` must be the type's real size, so this needs the layout engine first.
+     * The implementation is kept for that work. */
+    /* {"System.Environment", "GetVersionEx", 1, 0, i_getversionex, 1}, */
     {"Microsoft.Win32.UnsafeNativeMethods", "GetTimeZoneInformation", 1, 0,
      i_get_timezone_information, 1},
     {"System.Runtime.InteropServices.Marshal", "SizeOfHelper", 2, 0, i_marshal_sizeof_helper, 1},
