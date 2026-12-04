@@ -149,6 +149,12 @@ int wet_netmeta_methodimpl_body(const uint8_t *buf, size_t len, uint32_t class_r
  * order, so a loader can open the assemblies a program actually names instead of guessing.
  * Returns the number stored; `cap` bounds it. */
 int wet_netmeta_assembly_name(const uint8_t *buf, size_t len, char *out, size_t cap);
+
+/* The assembly DISPLAY name (`Assembly.FullName`): "Name, Version=M.m.b.r, Culture=neutral,
+ * PublicKeyToken=null", exactly the shape the CLR prints. Returns 0 when the manifest declares a
+ * PUBLIC KEY, because the token is SHA1 of it and that hash is not modelled here -- a refusal
+ * instead of a plausible wrong token. */
+int wet_netmeta_assembly_fullname(const uint8_t *buf, size_t len, char *out, size_t cap);
 int wet_netmeta_typeref_asm(const uint8_t *buf, size_t len, uint32_t row, char *out,
                             size_t cap);
 int wet_netmeta_asmrefs(const uint8_t *buf, size_t len, char names[][WET_NET_NAME_MAX], int cap);

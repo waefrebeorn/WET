@@ -5069,3 +5069,52 @@ instantiation), and `MethodInfo.IsStatic` straight from MethodAttributes 0x0010.
 
 Corpus after all of it: **545 / 399 same / 9 differ / 137 refused**, unchanged program for program --
 these were wrong-value and missing-native fixes the corpus does not reach yet.
+
+## Every string over 64 characters was being silently truncated
+
+`mk_str_u8` -- the one function that turns a UTF-8 C string into a managed `string` -- decoded into a
+64-unit STACK BUFFER:
+
+```c
+int64_t u[64];
+int n = u8_units(s, u, 64);
+*out = mk_str(vm, rt, u, n);
+```
+
+Nothing anywhere checked `n` against the real length, so a longer string came back as its first 64
+characters with no error. `typeof(Uri).Assembly.FullName` printed
+
+    System, Version=4.0.0.0, Culture=neutral, PublicKeyToken=b77a5c5
+
+-- exactly 64 characters, the PublicKeyToken cut in half. Every format result, every reflection name,
+every exception message longer than 64 characters was wrong the same way, and the corpus never said
+so because a wrong string still *looks* like a string. The replacement counts the code units first
+and builds the object to fit; the same four calls now print byte-identical text to the desktop
+runtime:
+
+    mscorlib, Version=4.0.0.0, Culture=neutral, PublicKeyToken=b77a5c561934e089
+    System,   Version=4.0.0.0, Culture=neutral, PublicKeyToken=b77a5c561934e089
+    zzn,      Version=0.0.0.0, Culture=neutral, PublicKeyToken=null
+
+## Assembly.FullName needs SHA-1, so SHA-1 is here
+
+The display name is built from the manifest's Assembly row (II.22.2) -- name, the four version
+numbers, the culture string -- plus `PublicKeyToken`, which is the LAST EIGHT BYTES of
+`SHA1(PublicKey)` reversed, in lowercase hex. Printing `null` for a strong-named assembly would be a
+wrong value, so FIPS 180-1 is implemented in `wet_netmeta.c` (about sixty lines) rather than guessed
+at. It is checked against a value nobody here computed: mscorlib's `b77a5c561934e089`.
+
+One more image error fell out of this. An Assembly object's own type row is `RuntimeAssembly`'s, in
+mscorlib; the assembly it REPRESENTS is `pri`. Reading the manifest through `img` asked mscorlib
+about mscorlib's attributes for every assembly in the process -- the same shape of mistake as the
+`constrained.` token above, in a different field.
+
+Also landed: `ValueType.GetHashCode` (a `base.GetHashCode()` inside a struct is a DIRECT call to a
+native), `ParameterInfo.ParameterType`, `ParameterInfo`-row tracing through `MethodDef.ParamList`,
+and the manifest scan for `NeutralResourcesLanguageAttribute`, which now refuses by NAME and
+language when the attribute is declared -- because answering TRUE makes mscorlib construct
+`new CultureInfo("en-US")`, and named cultures are the next real feature, not something to fake.
+`GetCultureInfo` returns null for any culture this runtime does not model, and mscorlib's own
+`ArgumentException` then says so.
+
+Corpus after this batch: **545 / 399 same / 9 differ / 137 refused**, unchanged program for program.

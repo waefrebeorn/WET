@@ -3671,6 +3671,7 @@ static int i_param_ptype(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *o
 }
 
 static int i_grovel_nrlang(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out);
+static int i_asm_fullname(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out);
 
 /* Assembly.GetNeutralResourcesLanguageAttribute: an InternalCall that answers the assembly's
  * NeutralResourcesLanguageAttribute, or null when it has none. The attribute lives in the
@@ -9566,11 +9567,39 @@ enum { NF_DECSEP, NF_GRPSEP, NF_NEGSIGN, NF_POSSIGN, NF_PCT, NF_CUR, NF_CURDEC, 
        NF_CURDIGITS, NF_CURPOSPAT, NF_CURNEGPAT, NF_POSINF, NF_NEGINF, NF_NAN, NF_DECDIGITS,
        NF_NEGPAT };
 
+/* UTF-8 to UTF-16 code units, with NO length limit. The first version decoded into a 64-unit
+ * stack buffer, so every string longer than 64 characters was SILENTLY truncated -- an assembly
+ * full name lost its PublicKeyToken, and a long format result lost its tail. A wrong value is
+ * worse than a refusal, so the count is measured first and the object is built to fit. */
 static int mk_str_u8(wet_ilvm *vm, wet_rt *rt, const char *s, wet_ilv *out) {
-    int64_t u[64];
-    int n = u8_units(s, u, 64);
-    *out = mk_str(vm, rt, u, n);
-    return out->kind != 0 || n == 0;
+    int n = 0;
+    for (const unsigned char *p = (const unsigned char *)s; *p;) {
+        unsigned c = *p;
+        if (c < 0x80) { n++; p++; }
+        else if ((c & 0xE0) == 0xC0 && p[1]) { n++; p += 2; }
+        else if ((c & 0xF0) == 0xE0 && p[1] && p[2]) { n++; p += 3; }
+        else { n++; p++; }
+    }
+    memset(out, 0, sizeof *out);
+    wobj *o = obj_new(vm, rt, WOBJ_STR, 0, n, 0);
+    if (!o) return n == 0;
+    int k = 0;
+    for (const unsigned char *p = (const unsigned char *)s; *p && k < n;) {
+        unsigned c = *p;
+        int64_t u;
+        if (c < 0x80) { u = c; p++; }
+        else if ((c & 0xE0) == 0xC0 && p[1]) { u = ((c & 0x1F) << 6) | (p[1] & 0x3F); p += 2; }
+        else if ((c & 0xF0) == 0xE0 && p[1] && p[2]) {
+            u = ((c & 0x0F) << 12) | ((p[1] & 0x3F) << 6) | (p[2] & 0x3F);
+            p += 3;
+        } else { u = '?'; p++; }
+        o->v[k].kind = ILV_I4;
+        o->v[k].i = u & 0xFFFF;
+        o->v[k].d = 0;
+        k++;
+    }
+    *out = ref_of(o);
+    return 1;
 }
 
 static int culture_of_recv(wet_ilvm *vm, const wet_ilv *recv, wet_culture *c) {
@@ -14547,6 +14576,9 @@ static const wet_intrin g_intrin[] = {
     /* The two-argument form names the declaring type explicitly; expression trees use THIS one. */
     {"System.Reflection.MethodBase", "GetMethodFromHandle", 2, 0, i_getmethodfromhandle, 1},
     {"System.Reflection.MethodInfo", "GetGenericArguments", 0, 1, i_member_getgenericargs, 1},
+    {"System.Reflection.RuntimeAssembly", "get_FullName", 0, 1, i_asm_fullname, 1},
+    {"System.Reflection.Assembly", "get_FullName", 0, 1, i_asm_fullname, 1},
+    {"System.Reflection.RuntimeAssembly", "get_ToString", 0, 1, i_asm_fullname, 1},
     {"System.Resources.ManifestBasedResourceGroveler", "GetNeutralResourcesLanguageAttribute", 3, 0,
      i_grovel_nrlang, 1},
     {"System.Reflection.Assembly", "GetNeutralResourcesLanguageAttribute", 0, 1, i_asm_nrlang, 1},
@@ -19623,41 +19655,152 @@ static int ca_ctor_typename(wet_ilvm *vm, wet_rt *rt, uint32_t tok, const char *
     return 0;
 }
 
-static int i_grovel_nrlang(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
-    if (n < 3) { fail(vm, "GetNeutralResourcesLanguageAttribute needs (assembly, out culture, out location)"); return 0; }
+/* Assembly.FullName: "Name, Version=M.m.b.r, Culture=neutral, PublicKeyToken=null", from the
+ * manifest's Assembly row (II.22.2). An Assembly object represents an IMAGE (`pri`, see
+ * asm_obj_for_image) while its own type row lives in mscorlib -- reading `img` would answer for
+ * mscorlib every time. Refuses when the manifest carries a public key, because the token is SHA1
+ * of that key and this runtime has no such hash: a wrong token would be a wrong value. */
+static int i_asm_fullname(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)rt;
+    if (n < 1) { fail(vm, "Assembly.FullName with no receiver"); return 0; }
     wet_ilv v0 = a[0];
     wet_ilv *c0 = cell_of(&v0);
     wobj *as = obj_of(c0 ? c0 : &v0);
-    int aimg = as ? (int)as->img : (int)vm->cur;
-    if (wet_tr())
-        fprintf(stderr, "[nrlang] assembly obj=%p kind=%d row=%u img=%d -> aimg=%d\n",
-                (void *)as, as ? (int)as->kind : -1, as ? (unsigned)as->type_row : 0,
-                as ? (int)as->img : -1, aimg);
+    if (!as) { fail(vm, "Assembly.FullName on a null receiver"); return 0; }
+    int aimg = (int)as->pri;
+    if (aimg < 0) { fail(vm, "Assembly.FullName on an object that represents no image"); return 0; }
     int save = (int)vm->cur;
     int sw = (aimg != save);
+    if (sw && !img_switch(vm, aimg)) { fail(vm, "Assembly.FullName: cannot switch image"); return 0; }
+    char full[512];
+    full[0] = 0;
+    int okf = wet_netmeta_assembly_fullname(vm->buf, vm->len, full, sizeof full);
+    int hadkey = 0;
+    if (!okf) {
+        char nm[256];
+        nm[0] = 0;
+        hadkey = wet_netmeta_assembly_name(vm->buf, vm->len, nm, sizeof nm);
+    }
+    if (sw) img_switch(vm, save);
+    if (!okf) {
+        fail(vm, hadkey ? "Assembly.FullName: this manifest declares a public key, so the full name "
+                          "needs a SHA1 PublicKeyToken that this runtime does not model"
+                        : "Assembly.FullName: this image has no Assembly row");
+        return 0;
+    }
+    if (!mk_str_u8(vm, rt, full, out)) { fail(vm, "out of memory"); return 0; }
+    return 1;
+}
+
+static int i_grovel_nrlang(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    if (n < 3) { fail(vm, "GetNeutralResourcesLanguageAttribute needs (assembly, ref name, out location)"); return 0; }
+    wet_ilv v0 = a[0];
+    wet_ilv *c0 = cell_of(&v0);
+    wobj *as = obj_of(c0 ? c0 : &v0);
+    /* An Assembly object's OWN row is RuntimeAssembly's, in mscorlib; the assembly it REPRESENTS is
+     * `pri` (asm_obj_for_image says so and `Type.get_Assembly` relies on it). Reading the manifest
+     * through `img` would ask mscorlib about mscorlib's attributes for every assembly. */
+    int aimg = as ? (int)as->pri : (int)vm->cur;
+    int save = (int)vm->cur;
+    int sw = (aimg != save);
+    if (wet_tr())
+        fprintf(stderr, "[nrlang] represented image=%d (cur=%d) assembly kind=%d img=%d pri=%d\n",
+                aimg, save, as ? (int)as->kind : -1, as ? (int)as->img : -1, as ? (int)as->pri : -1);
     if (sw && !img_switch(vm, aimg)) { fail(vm, "GetNeutralResourcesLanguageAttribute: cannot switch image"); return 0; }
     wet_netmeta_ca cas[64];
     int nca = wet_netmeta_customattrs_of(vm->buf, vm->len, 14u, 1u, cas, 64);
-    int found = 0;
-    for (int i = 0; i < nca && !found; i++) {
+    int hit = -1;
+    for (int i = 0; i < nca && hit < 0; i++) {
         char nm[128];
         nm[0] = 0;
         if (!ca_ctor_typename(vm, rt, cas[i].ctor_tok, nm, sizeof nm, NULL)) continue;
-        if (!strcmp(nm, "NeutralResourcesLanguageAttribute")) found = 1;
+        if (!strcmp(nm, "NeutralResourcesLanguageAttribute")) hit = i;
     }
-    if (sw) img_switch(vm, save);
-    if (found) {
-        fail(vm, "GetNeutralResourcesLanguageAttribute: this assembly DOES declare a "
-             "NeutralResourcesLanguageAttribute, and its answer needs a CultureInfo and the "
-             "attribute's fallback-location argument, which this runtime does not model yet");
+    if (wet_tr()) {
+        fprintf(stderr, "[nrlang] image %d declares %d manifest attribute(s), hit=%d\n", aimg, nca, hit);
+        for (int i2 = 0; i2 < nca; i2++) {
+            char nm2[128];
+            nm2[0] = 0;
+            ca_ctor_typename(vm, rt, cas[i2].ctor_tok, nm2, sizeof nm2, NULL);
+            fprintf(stderr, "[nrlang]   ca %d: %s\n", i2, nm2);
+        }
+    }
+    if (hit < 0) {
+        if (sw) img_switch(vm, save);
+        /* FALSE: the caller then sets UltimateResourceFallbackLocation.MainAssembly and
+         * CultureInfo.InvariantCulture itself (mscorlib row 11514, il_004B..il_0065). */
+        memset(out, 0, sizeof *out);
+        out->kind = ILV_I4;
+        out->i = 0;
+        return 1;
+    }
+    /* The attribute's arguments are a CustomAttribute VALUE blob (II.23.3): prolog 0x0001, then one
+     * entry per fixed constructor parameter, then a count of named properties (0x0000 here). A
+     * `string` is a SerString -- a compressed length followed by UTF8 -- and
+     * UltimateResourceFallbackLocation is an int32. */
+    const uint8_t *vb = NULL;
+    size_t vbn = 0;
+    if (!wet_netmeta_blob(vm->buf, vm->len, cas[hit].value_idx, &vb, &vbn) || vbn < 3 || vb[0] != 1 || vb[1] != 0) {
+        if (sw) img_switch(vm, save);
+        fail(vm, "GetNeutralResourcesLanguageAttribute: the attribute's value blob does not begin with the CustomAttribute prolog");
         return 0;
     }
-    wet_ilv *pc = cell_of(&a[1]);
-    wet_ilv *pl = cell_of(&a[2]);
-    if (pc) { memset(pc, 0, sizeof *pc); pc->kind = ILV_REF; }
-    if (pl) { memset(pl, 0, sizeof *pl); pl->kind = ILV_I4; pl->i = 0; }
+    size_t q = 2;
+    uint32_t slen = vb[q];
+    size_t lw = 1;
+    if (slen & 0x80) { slen = ((slen & 0x3F) << 8) | vb[q + 1]; lw = 2; }
+    else if (slen & 0xC0) { slen = ((slen & 0x1F) << 24) | ((uint32_t)vb[q + 1] << 16) | ((uint32_t)vb[q + 2] << 8) | vb[q + 3]; lw = 4; }
+    if (q + lw + slen > vbn) {
+        if (sw) img_switch(vm, save);
+        fail(vm, "GetNeutralResourcesLanguageAttribute: the language name runs past the attribute's value blob");
+        return 0;
+    }
+    char lname[128];
+    if (slen >= sizeof lname) {
+        if (sw) img_switch(vm, save);
+        fail(vm, "GetNeutralResourcesLanguageAttribute: the language name is longer than this runtime reads");
+        return 0;
+    }
+    memcpy(lname, vb + q + lw, slen);
+    lname[slen] = 0;
+    wet_ilv langv;
+    if (!mk_str_u8(vm, rt, lname, &langv)) { if (sw) img_switch(vm, save); fail(vm, "out of memory"); return 0; }
+    size_t r2 = q + lw + slen;
+    int32_t loc = 0;
+    if (r2 + 6 <= vbn) {                    /* prolog-less int32 followed by 0x0000 named count */
+        loc = (int32_t)((uint32_t)vb[r2] | ((uint32_t)vb[r2 + 1] << 8) |
+                        ((uint32_t)vb[r2 + 2] << 16) | ((uint32_t)vb[r2 + 3] << 24));
+        r2 += 4;
+    }
+    if (r2 + 2 <= vbn && (vb[r2] || vb[r2 + 1])) {
+        if (sw) img_switch(vm, save);
+        fail(vm, "GetNeutralResourcesLanguageAttribute: the attribute carries named arguments this runtime does not read");
+        return 0;
+    }
+    /* The reference then builds `new CultureInfo(languageName)` (row 11514, il_0000..il_0013). This
+     * runtime models exactly two cultures -- the invariant one and whatever the HOST is -- and a
+     * neutral language naming a third would be answered by a CultureInfo whose data is invented.
+     * Refusing here keeps that from becoming a wrong value downstream; the assembly's exact null
+     * answer above is unaffected. */
+    {
+        if (sw) img_switch(vm, save);
+        char w2[320];
+        snprintf(w2, sizeof w2, "GetNeutralResourcesLanguageAttribute: this manifest declares the "
+                 "neutral language '%s', so the answer needs `new CultureInfo(\"%s\")` -- named "
+                 "cultures are not modelled here (only the invariant one and the host's data), and "
+                 "returning TRUE would make mscorlib throw ArgumentException from inside resource "
+                 "lookup instead of saying why", lname, lname);
+        fail(vm, w2);
+        return 0;
+    }
+    if (sw) img_switch(vm, save);
+    wet_ilv *pnm = cell_of(&a[1]);
+    wet_ilv *plc = cell_of(&a[2]);
+    if (pnm) *pnm = langv;
+    if (plc) { memset(plc, 0, sizeof *plc); plc->kind = ILV_I4; plc->i = loc; }
     memset(out, 0, sizeof *out);
-    out->kind = ILV_REF;             /* null: no neutral language declared */
+    out->kind = ILV_I4;
+    out->i = 1;                             /* TRUE: the caller then validates 0..1 and builds the CultureInfo */
     return 1;
 }
 
