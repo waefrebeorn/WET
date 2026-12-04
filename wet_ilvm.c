@@ -4353,6 +4353,40 @@ static int attrs_build(wet_ilvm *vm, wet_rt *rt, uint32_t ptag, uint32_t prow, i
  * first Param row of the block) and the Sequence number picks the entry. The name is then resolved
  * the way every other signature name is (`sig_type_name` for tokens, `sig_name_norm` for the IL
  * primitive spellings), and the answer is a Type handle. */
+/* The kind a field of PARAMETER type (`!n`) has once the instantiation is known. Returns 0 for a
+ * field whose signature is not `06 <VAR|MVAR> <n>` or whose declaring type carries no binding --
+ * the caller then keeps the precomputed kind. This is why `char b` in `A<int>.B<char>.C<bool>`
+ * read as a REFERENCE: the precomputed kind of a `!0` field can only be the reference fallback,
+ * and the desktop's value there is the zero of the ARGUMENT (0 for char), not a null. */
+static int field_var_kind_of_sig(wet_ilvm *vm, wet_rt *rt, const wobj *o, uint32_t frow) {
+    if (!rt || frow > (uint32_t)rt->nfields || !rt->fsig[frow]) return 0;
+    const uint8_t *fb = NULL;
+    size_t fn = 0;
+    if (!wet_netmeta_blob(vm->buf, vm->len, rt->fsig[frow], &fb, &fn) || !fb) return 0;
+    if (fn < 3 || fb[0] != 0x06 || (fb[1] != 0x13 && fb[1] != 0x1E)) return 0;
+    if (getenv("WET_FVK"))
+        fprintf(stderr, "[fvksig] frow=%u fsig=%u bytes=%02X %02X %02X len=%u fdecl=%u otype=%u\n",
+                frow, (unsigned)rt->fsig[frow], fb[0], fn > 1 ? fb[1] : 0, fn > 2 ? fb[2] : 0,
+                (unsigned)fn, (unsigned)rt->fdecl[frow], (unsigned)o->type_row);
+    uint32_t vi = 0;
+    if (fb[2] & 0x80) {
+        if (fn < 4) return 0;
+        vi = ((uint32_t)(fb[2] & 0x3F) << 8) | fb[3];
+    } else {
+        vi = fb[2];
+    }
+    uint32_t drow = rt->fdecl[frow];
+    int dimg = (int)o->img;
+    if (fb[1] == 0x1E) {
+        /* `!!n` is the METHOD's parameter: the object's instantiation says nothing about it. */
+        return 0;
+    }
+    if (drow != o->type_row || dimg != (int)o->img) {
+        /* the declaring type is a base of the object's type (or the object IS it) */
+    }
+    return field_var_kind(vm, o, vi, drow, dimg);
+}
+
 /* The TypeDef a PRIMITIVE element names. A signature says `int32`, the metadata says
  * `System.Int32`, and a parameter type is a Type object either way (II.23.2.12). */
 static uint32_t prim_typedef_row(wet_ilvm *vm, const char *full, int *img) {
@@ -25923,7 +25957,37 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                 }
                 if (direct) {
                     wet_ilv dv = copy_val(vm, rt, *direct);
-                    if (dv.kind == ILV_VOID) dv.kind = (uint8_t)rt->fkind[frow];
+                    if (getenv("WET_FLDDBG"))
+                        fprintf(stderr,
+                                "[ldfldd] frow=%u cellkind=%d fkind=%u sig0=%02X sig1=%02X vk=%d "
+                                "otype=%u objimg=%u cur=%d\n",
+                                frow, (int)dv.kind,
+                                frow <= (uint32_t)rt->nfields ? (unsigned)rt->fkind[frow] : 0u,
+                                ({ const uint8_t *fb = NULL; size_t fn = 0; uint8_t z = 0;
+                                   if (rt->fsig[frow] &&
+                                       wet_netmeta_blob(vm->buf, vm->len, rt->fsig[frow], &fb, &fn) &&
+                                       fb) z = fb[0];
+                                   z; }),
+                                ({ const uint8_t *fb = NULL; size_t fn = 0; uint8_t z = 0;
+                                   if (rt->fsig[frow] &&
+                                       wet_netmeta_blob(vm->buf, vm->len, rt->fsig[frow], &fb, &fn) &&
+                                       fn > 1) z = fb[1];
+                                   z; }),
+                                field_var_kind_of_sig(vm, rt, o, frow), (unsigned)o->type_row,
+                                (unsigned)o->img, (int)vm->cur);
+                    if (dv.kind == ILV_VOID) {
+                        /* An unwritten slot is the ZERO OF THE FIELD'S DECLARED TYPE, and for a
+                         * parameter type that is the zero of the ARGUMENT -- `char b` in
+                         * `A<int>.B<char>.C<bool>` is `\0`, not a null reference. Copying the
+                         * precomputed kind alone (which can only be the reference fallback for
+                         * `!0`) is what made `box` carry a null through. */
+                        uint8_t k0 = (frow <= (uint32_t)rt->nfields) ? rt->fkind[frow] : ILV_VOID;
+                        int vk = field_var_kind_of_sig(vm, rt, o, frow);
+                        if (vk) k0 = (uint8_t)vk;
+                        if (k0 == ILV_VOID) k0 = ILV_REF;
+                        memset(&dv, 0, sizeof dv);
+                        dv.kind = k0;
+                    }
                     f.st[f.sp - 1] = dv;
                     break;
                 }
@@ -25961,6 +26025,15 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                      * next three-argument Concat was refused for "too few arguments", two lines
                      * after the real mistake. The `direct` path above already did this. */
                     wet_ilv dv;
+                    if (getenv("WET_FLDDBG"))
+                        fprintf(stderr,
+                                "[ldfldb] frow=%u slot=%d nslots=%d cellkind=%d fkind=%u fsig=%u "
+                                "fdecl=%u otype=%u objimg=%u cur=%d\n",
+                                frow, (int)slot, (int)o->n, (int)o->v[slot].kind,
+                                frow <= (uint32_t)rt->nfields ? (unsigned)rt->fkind[frow] : 0u,
+                                frow <= (uint32_t)rt->nfields ? (unsigned)rt->fsig[frow] : 0u,
+                                frow <= (uint32_t)rt->nfields ? (unsigned)rt->fdecl[frow] : 0u,
+                                (unsigned)o->type_row, (unsigned)o->img, (int)vm->cur);
                     if (o->v[slot].kind == ILV_VOID) {
                         /* A slot never written is a ZERO OF THE FIELD'S DECLARED TYPE: a zeroed struct's
                          * `Object` field is null, its `int` field is 0. Reading it as whatever the void
@@ -25969,22 +26042,17 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                         memset(&dv, 0, sizeof dv);
                         dv.kind = (frow <= (uint32_t)rt->nfields) ? rt->fkind[frow] : ILV_VOID;
                         /* `!n` has no kind of its own: ask the DECLARING type's instantiation. */
-                        if (rt->fsig[frow]) {
-                            const uint8_t *fb = NULL;
-                            size_t fn = 0;
-                            if (wet_netmeta_blob(vm->buf, vm->len, rt->fsig[frow], &fb, &fn) &&
-                                fn >= 3 && fb[0] == 0x06 && fb[1] == 0x13) {
-                                uint32_t vi = 0;
-                                if (fb[2] & 0x80) { if (fn >= 4) vi = ((uint32_t)(fb[2] & 0x3F) << 8) | fb[3]; }
-                                else vi = fb[2];
-                                int vk = field_var_kind(vm, o, vi, rt->fdecl[frow], (int)o->img);
-                                if (vk) dv.kind = (uint8_t)vk;
-                            }
+                        {
+                            int vk = field_var_kind_of_sig(vm, rt, o, frow);
+                            if (vk) dv.kind = (uint8_t)vk;
                         }
                         if (dv.kind == ILV_VOID) dv.kind = ILV_REF;
                     } else
                         dv = copy_val(vm, rt, o->v[slot]);
                     if (dv.kind == ILV_VOID) dv.kind = (uint8_t)rt->fkind[frow];
+                    if (getenv("WET_FLDDBG"))
+                        fprintf(stderr, "[ldfldf] frow=%u slot=%d final_kind=%d\n", frow, (int)slot,
+                                (int)dv.kind);
                     f.st[f.sp - 1] = dv;
                 }
                 } while (0);

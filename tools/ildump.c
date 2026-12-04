@@ -113,6 +113,20 @@ static int row_mode(const uint8_t *buf, size_t n, const char *what, uint32_t row
         return 1;
     }
 
+    /* `#typeref` had NO branch: every row fell through to the loop below and printed
+     * "no typeref with row N" for a table that exists and is not empty. That false negative sent
+     * one investigation after the wrong image entirely, so the selector now answers from TypeRef's
+     * own accessor (II.22.38: ResolutionScope, Name, Namespace). */
+    if (!strcmp(what, "typeref")) {
+        char ns[256], nm[256];
+        if (!row || !wet_netmeta_typeref_name(buf, n, row, ns, sizeof ns, nm, sizeof nm)) {
+            fprintf(stderr, "no typeref with row %u\n", row);
+            return 1;
+        }
+        printf("TypeRef row=%u ns='%s' name='%s'\n", row, ns, nm);
+        return 0;
+    }
+
     for (int i = 0; i < nt; i++) {
         if (!strcmp(what, "type") && types[i].row == row) {
             printf("TypeDef row=%u ns='%s' name='%s' flags=0x%X nested_in=%u methods=%u..%u "
@@ -150,8 +164,9 @@ int main(int argc, char **argv) {
                         "       %s <assembly> #type <row>\n"
                         "       %s <assembly> #method <row>\n"
                         "       %s <assembly> #memberref <row>\n"
-                        "       %s <assembly> #typespec <row>\n", argv[0], argv[0], argv[0],
-                        argv[0], argv[0]);
+                        "       %s <assembly> #typespec <row>\n"
+                        "       %s <assembly> #typeref <row>\n", argv[0], argv[0], argv[0],
+                        argv[0], argv[0], argv[0]);
         return 2;
     }
     FILE *f = fopen(argv[1], "rb");
