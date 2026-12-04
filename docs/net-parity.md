@@ -4702,3 +4702,22 @@ P1 `-3` case it answers "c" where the CLR answers "a" -- both are the second/fir
 run at indices 0..1, so the shipped 4.8 mscorlib's order is not exactly the referencesource order.
 `test-437` still differs on its third line for that reason, with the values recorded here rather
 than a guess: `E.a` prints "c" here and "a" there.
+
+## Reflection: the members a type has, not the ones a native method would have
+
+`RuntimeType.GetMember`, `GetMembers`, `get_MemberType` and `get_Attributes` are InternalCall in the
+reference -- there is no IL body to run, so the interpreter refused them ("has no body on the runtime
+type chain"), and that single message accounted for 33 of the 139 REFFUSED corpus programs (the
+largest single class). They are now intrinsics over the metadata the runtime already holds:
+
+- `get_MemberType` answers TypeInfo (32) for a top-level type and NestedType (128) for a nested one.
+  MEASURED against the desktop CLR, and deliberately not the union a reader might expect.
+- `get_Attributes` answers the TypeDef flags word, as `MethodBase.Attributes` answers the MethodDef's.
+- `GetMember(name[, flags])` / `GetMembers([flags])` build `MemberInfo[]` with methods first and then
+  fields -- measured order from `GetMembers(Public|Instance|Static|DeclaredOnly)` on
+  `class N1 { class Nested{} public int f; public void M(){} }`, which prints `M, .ctor, f`.
+
+The refusals did not all become answers: they moved. `dtest-001` now runs far enough into
+Microsoft.CSharp's binder to raise `IndexOutOfRangeException` inside it, `gtest-167` reaches
+`castclass/isinst of an array to ''` (a TypeSpec this runtime still cannot name). They are differences
+to work on rather than holes, which is the direction the corpus is supposed to move in.

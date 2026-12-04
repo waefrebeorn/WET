@@ -3222,6 +3222,122 @@ static int gm_collect(wet_ilvm *vm, wet_rt *rt, wobj *arr, int img, uint32_t tro
     return 1;
 }
 
+/* Type.MemberType. MEASURED against the desktop CLR: a top-level type answers TypeInfo (32) and a
+ * nested type answers NestedType (128) -- NOT the union a reader might expect. */
+static int i_type_membertype(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)rt; (void)n;
+    wobj *tt = type_token(a[0], 0xFF);
+    if (!tt) { fail(vm, "get_MemberType on a receiver that is not a type handle"); return 0; }
+    wet_netmeta_type t;
+    int save = vm->cur, sw = ((int)tt->img != save);
+    if (sw && !img_switch(vm, (int)tt->img)) { fail(vm, "get_MemberType: cannot switch image"); return 0; }
+    int ok = wet_netmeta_type_row(vm->buf, vm->len, tt->type_row, &t);
+    if (sw) img_switch(vm, save);
+    if (!ok) { fail(vm, "get_MemberType: type row missing"); return 0; }
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_I4;
+    out->i = t.enclosing ? 128 : 32;       /* MemberTypes.NestedType / MemberTypes.TypeInfo */
+    return 1;
+}
+
+/* Type.Attributes (TypeAttributes) is the TypeDef's own flags word -- the same number the metadata
+ * carries, exactly as MethodBase.Attributes is the MethodDef's. */
+static int i_type_attributes(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)rt; (void)n;
+    wobj *tt = type_token(a[0], 0xFF);
+    if (!tt) { fail(vm, "get_Attributes on a receiver that is not a type handle"); return 0; }
+    wet_netmeta_type t;
+    int save = vm->cur, sw = ((int)tt->img != save);
+    if (sw && !img_switch(vm, (int)tt->img)) { fail(vm, "get_Attributes: cannot switch image"); return 0; }
+    int ok = wet_netmeta_type_row(vm->buf, vm->len, tt->type_row, &t);
+    if (sw) img_switch(vm, save);
+    if (!ok) { fail(vm, "get_Attributes: type row missing"); return 0; }
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_I4;
+    out->i = (int64_t)t.flags;
+    return 1;
+}
+
+/* Fields of one type row into an array, with the same flag rules GetFields uses. Returns the count
+ * that WOULD be written when arr is NULL. */
+static int gmem_fields(wet_ilvm *vm, wet_rt *rt, wobj *arr, int img, uint32_t trow, const char *want,
+                       uint32_t bf, int *at) {
+    if (!trow) return 0;
+    wet_rt *trt = rt_for(vm, img);
+    if (!trt || trow > (uint32_t)trt->ntypes) return 0;
+    int save = vm->cur, sw = (img != save);
+    if (sw && !img_switch(vm, img)) return 0;
+    int want_pub = (bf & 0x10u) != 0 || bf == 0;
+    int allow_nonpub = (bf & 0x20u) != 0;
+    int only_static = (bf & 0x08u) != 0 && !(bf & 0x04u);
+    int only_inst = (bf & 0x04u) != 0 && !(bf & 0x08u);
+    wet_netmeta_field fs[256];
+    int nf = wet_netmeta_fields(vm->buf, vm->len, &trt->types[trow - 1], fs, 256);
+    int n = 0;
+    for (int i = 0; i < nf; i++) {
+        int is_static = (fs[i].flags & 0x0010u) != 0;
+        uint32_t acc = fs[i].flags & 0x0007u;
+        int is_pub = acc == 0x0006u;
+        if (is_pub ? !want_pub : !allow_nonpub) continue;
+        if (only_static && !is_static) continue;
+        if (only_inst && is_static) continue;
+        if (want && want[0] && strcmp(fs[i].name, want)) continue;
+        if (arr && at) {
+            wobj *b = obj_new(vm, rt, WOBJ_BOX, fs[i].row, 1, 0xFB);   /* a FieldInfo handle */
+            if (!b) { if (sw) img_switch(vm, save); return -1; }
+            b->img = (uint8_t)img;
+            arr->v[(*at)++] = ref_of(b);
+        }
+        n++;
+    }
+    if (sw) img_switch(vm, save);
+    return n;
+}
+
+/* Type.GetMember(name[, flags]) and Type.GetMembers([flags]): MemberInfo[], methods first and then
+ * fields -- MEASURED order on the desktop CLR (`GetMembers(Public|Instance|Static|DeclaredOnly)` on
+ * `class N1 { class Nested{} public int f; public void M(){} }` prints M, .ctor, f). */
+static int i_type_getmembers(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    if (n < 1) { fail(vm, "GetMembers with no receiver"); return 0; }
+    wobj *tt = type_token(a[0], 0xFF);
+    if (!tt) { fail(vm, "GetMembers on a receiver that is not a type handle"); return 0; }
+    char want[WET_NET_NAME_MAX];
+    want[0] = 0;
+    uint32_t bf = 0;
+    if (n >= 2 && a[1].kind == ILV_REF && obj_of(&a[1])) {
+        if (!str_ascii_of(a[1], want, sizeof want)) { fail(vm, "GetMembers: the name is not ASCII"); return 0; }
+        if (n >= 3) bf = (uint32_t)as_i(&a[2]);
+    } else if (n >= 2) {
+        bf = (uint32_t)as_i(&a[1]);
+    }
+    uint32_t trow = tt->type_row;
+    int timg = (int)tt->img;
+    int k = 0, at0 = 0;
+    if (!gm_collect(vm, rt, NULL, timg, trow, want, bf, 0, &k, &at0)) return 0;
+    int nf = gmem_fields(vm, rt, NULL, timg, trow, want, bf, NULL);
+    if (nf < 0) return 0;
+    int total = k + nf;
+    wobj *arr = obj_new(vm, rt, WOBJ_ARR, 0, total, 0x1C);   /* 0x1C ELEMENT_TYPE_OBJECT */
+    if (!arr) { fail(vm, "out of memory"); return 0; }
+    arr_elem_type(vm, arr, "System.Reflection", "MemberInfo");
+    int k2 = 0, at = 0;
+    if (!gm_collect(vm, rt, arr, timg, trow, want, bf, 0, &k2, &at)) return 0;
+    int nf2 = gmem_fields(vm, rt, arr, timg, trow, want, bf, &at);
+    if (nf2 < 0) return 0;
+    if (k2 != k || nf2 != nf || at != total) {
+        {
+            char why[192];
+            snprintf(why, sizeof why, "GetMembers: the walk counted %d member(s) and filled %d, which "
+                     "means the metadata changed under it", total, at);
+            fail(vm, why);
+        }
+        return 0;
+    }
+    arr->n = total;
+    *out = ref_of(arr);
+    return 1;
+}
+
 static int i_type_getmethods(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     if (n < 1) { fail(vm, "GetMethods with no receiver"); return 0; }
     wobj *tt = type_token(a[0], 0xFF);
@@ -13119,6 +13235,18 @@ static const wet_intrin g_intrin[] = {
     {"System.Reflection.MethodBase", "get_Attributes", 0, 0, i_method_attributes, 1},
     {"System.Reflection.MethodInfo", "get_Attributes", 0, 0, i_method_attributes, 1},
     {"System.Reflection.ParameterInfo", "get_Position", 0, 0, i_param_position, 1},
+    {"System.RuntimeType", "GetMember", 1, 1, i_type_getmembers, 0},
+    {"System.RuntimeType", "GetMember", 2, 1, i_type_getmembers, 0},
+    {"System.RuntimeType", "GetMembers", 0, 1, i_type_getmembers, 0},
+    {"System.RuntimeType", "GetMembers", 1, 1, i_type_getmembers, 0},
+    {"System.RuntimeType", "get_MemberType", 0, 0, i_type_membertype, 0},
+    {"System.RuntimeType", "get_Attributes", 0, 0, i_type_attributes, 0},
+    {"System.Type", "GetMember", 1, 1, i_type_getmembers, 0},
+    {"System.Type", "GetMember", 2, 1, i_type_getmembers, 0},
+    {"System.Type", "GetMembers", 0, 1, i_type_getmembers, 0},
+    {"System.Type", "GetMembers", 1, 1, i_type_getmembers, 0},
+    {"System.Type", "get_MemberType", 0, 0, i_type_membertype, 0},
+    {"System.Type", "get_Attributes", 0, 0, i_type_attributes, 0},
     {"System.Type", "GetMethods", 0, 1, i_type_getmethods, 0},
     {"System.Reflection.MethodBase", "Invoke", 2, 1, i_method_invoke, 0},
     {"System.Reflection.MethodBase", "Invoke", 3, 1, i_method_invoke, 0},

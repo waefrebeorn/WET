@@ -2017,12 +2017,12 @@ int wet_netmeta_token_name(const uint8_t *buf, size_t len, uint32_t token, char 
         if (table == 0x01) {
             if (!wet_netmeta_typeref_name(buf, len, row, ns, sizeof ns, name, sizeof name)) return 0;
         } else {
-            wet_netmeta meta;
-            if (!wet_netmeta_parse(buf, len, &meta)) return 0;
-            int capn = (int)meta.nrows_typedef + 8;
-            wet_netmeta_type *types = (wet_netmeta_type *)calloc((size_t)capn, sizeof *types);
-            if (!types) return 0;
-            int nt = wet_netmeta_types(buf, len, types, capn);
+            /* The CACHED table, not a fresh calloc + refill of every TypeDef row: rendering a token
+             * is what the dynamic binder does constantly, and gdb on a `dynamic d = 1; d + 2;`
+             * program put `type_row_fill <- wet_netmeta_types(max=3364) <- wet_netmeta_token_name <-
+             * dispatch_method` at the top of every sample. */
+            const wet_netmeta_type *types = wet_netmeta_types_get(buf, len);
+            int nt = types ? wet_netmeta_types_cached(buf, len, NULL) : 0;
             int found = 0;
             for (int i = 0; i < nt; i++)
                 if (types[i].row == row) {
@@ -2031,7 +2031,6 @@ int wet_netmeta_token_name(const uint8_t *buf, size_t len, uint32_t token, char 
                     found = 1;
                     break;
                 }
-            free(types);
             if (!found) return 0;
         }
         if (ns[0]) snprintf(dst, cap, "%s.%s", ns, name);
