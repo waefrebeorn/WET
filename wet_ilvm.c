@@ -13092,7 +13092,18 @@ static int i_win32_wait_single(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_
         return 1;
     }
     if (ms == 0) { out->i = WET_WAIT_TIMEOUT; return 1; }
-    fail(vm, "WaitForSingleObject would block on an event that is not signalled: only another "
+    if (ms > 0) {
+        /* A FINITE timeout is answerable without another thread: the CLR would wait that long and
+         * return WAIT_TIMEOUT when nothing signalled, and nothing here can signal a VM event from
+         * another thread. So wait the time asked for and answer TIMEOUT, which is what the caller
+         * is entitled to see -- refusing instead turned a defined result into a refusal. INFINITE
+         * still refuses, because there the answer genuinely cannot be produced. */
+        if (ms > 60000) ms = 60000;
+        Sleep((DWORD)ms);
+        out->i = WET_WAIT_TIMEOUT;
+        return 1;
+    }
+    fail(vm, "WaitForSingleObject(INFINITE) on an event that is not signalled: only another "
              "thread could signal it, and this interpreter runs one");
     return 0;
 }
@@ -16629,12 +16640,10 @@ static int i_array_lowerbound(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_i
     wobj *arr = n >= 2 ? obj_of(&a[0]) : NULL;
     if (!arr || arr->kind != WOBJ_ARR) { fail(vm, "Array.GetLowerBound on a reference that is not an array"); return 0; }
     int64_t dim = as_i(&a[1]);
-    if (arr->rank > 1 || dim != 0) {
-        fail(vm, "Array.GetLowerBound: only a one-dimensional array has a modelled bound");
-        return 0;
-    }
+    int rank = (arr->rank > 1) ? arr->rank : 1;
+    if (dim < 0 || dim >= rank) return intrin_raise(vm, rt, "System.IndexOutOfRangeException");
     out->kind = ILV_I4;
-    out->i = 0;
+    out->i = 0;                                       /* CLI bounds are zero-based */
     out->d = 0;
     return 1;
 }
@@ -16644,12 +16653,13 @@ static int i_array_upperbound(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_i
     wobj *arr = n >= 2 ? obj_of(&a[0]) : NULL;
     if (!arr || arr->kind != WOBJ_ARR) { fail(vm, "Array.GetUpperBound on a reference that is not an array"); return 0; }
     int64_t dim = as_i(&a[1]);
-    if (arr->rank > 1 || dim != 0) {
-        fail(vm, "Array.GetUpperBound: only a one-dimensional array has a modelled bound");
-        return 0;
-    }
+    /* `dims` is populated by obj_new_mdarr for rank > 1 and is the same table GetLength reads
+     * (i_arr_getlength, line ~2824); a flattened `n` is the TOTAL, so answering it for a rank-2
+     * array was the only reason this refused. */
+    int rank = (arr->rank > 1) ? arr->rank : 1;
+    if (dim < 0 || dim >= rank) return intrin_raise(vm, rt, "System.IndexOutOfRangeException");
     out->kind = ILV_I4;
-    out->i = arr->n - 1;
+    out->i = (arr->dims && rank > 1) ? arr->dims[dim] - 1 : arr->n - 1;
     out->d = 0;
     return 1;
 }
