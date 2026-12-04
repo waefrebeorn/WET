@@ -2389,6 +2389,8 @@ static int mname_in_image(wet_ilvm *vm, uint32_t row, int img, char *out, size_t
  * alignment. No object header is counted -- `SizeOf` never counts one.
  */
 static wobj *type_token(wet_ilv v, uint8_t ek);   /* defined below; a type handle is its receiver */
+static int marshalled_struct_size(wet_ilvm *vm, wobj *o, uint32_t *out);   /* defined below */
+static uint8_t g_sizeof_img;      /* the image whose object the last SizeOfHelper measured */
 
 static int i_marshal_sizeof_helper(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     (void)rt; (void)n;
@@ -2409,6 +2411,21 @@ static int i_marshal_sizeof_helper(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, 
     int nf = 0, total = 0, align = 1;
     if (wet_netmeta_type_row(vm->buf, vm->len, tt->type_row, &t))
         nf = wet_netmeta_fields(vm->buf, vm->len, &t, fs, 512);
+    {
+        /* The MARSHALLED layout first: a ByValTStr field is an inline buffer, not a pointer, and
+         * the sum-of-widths fallback below answers 28 where OSVERSIONINFO is 276 -- a wrong number
+         * that mscorlib then puts into dwOSVersionInfoSize. */
+        wobj probe;
+        memset(&probe, 0, sizeof probe);
+        probe.type_row = tt->type_row;
+        probe.img = (uint8_t)tt->img;
+        uint32_t measured = 0;
+        if (save == vm->cur && marshalled_struct_size(vm, &probe, &measured) && measured) {
+            if (save != (int)vm->cur) img_switch(vm, save);
+            out->i = (int32_t)measured;
+            return 1;
+        }
+    }
     for (int i = 0; i < nf; i++) {
         if (fs[i].flags & 0x0010) continue;                 /* static */
         if (fs[i].flags & 0x0040) continue;                 /* literal */
