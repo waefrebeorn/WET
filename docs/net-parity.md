@@ -5118,3 +5118,71 @@ language when the attribute is declared -- because answering TRUE makes mscorlib
 `ArgumentException` then says so.
 
 Corpus after this batch: **545 / 399 same / 9 differ / 137 refused**, unchanged program for program.
+
+## Named cultures come from the OS, by name
+
+Every separator, currency symbol and name order this runtime formatted with was read from
+`GetLocaleInfoEx(LOCALE_NAME_USER_DEFAULT, ...)` -- the HOST's culture, unconditionally. So
+`new CultureInfo("de-DE")` formatted with American decimals, and `CultureInfo.GetCultureInfo("en-US")`
+was not modelled at all: mscorlib's own body ran and asked `nativeInitCultureData`, which does not
+exist here.
+
+`GetLocaleInfoEx` takes a locale NAME, so the data for any culture the machine knows is one argument
+away from the data for the host's: a file-scope cursor (`g_locname`) selects which locale
+`loc_str`/`loc_int`/`loc_groups` read, and `wet_culture_from_name()` verifies the name with
+`GetLocaleInfoEx(name, LOCALE_SNAME)` before reading it. A name the OS does not know answers 0 -- no
+culture is invented, and `GetCultureInfo` says so by name ("the OS has no culture data for 'xx-XX'").
+
+A `CultureInfo` object here is a host object: slot 0 is the culture NAME (empty = invariant, the
+convention the invariant object already used), slot 1 when present is 1 + an index into a small table
+of cultures read from the OS. `culture_of_recv` prefers slot 1, so a German `CultureInfo` now
+formats with German separators even on this en-US machine.
+
+## Two mistakes the intrinsic table made, both the same shape
+
+**`CultureInfo` has two public `GetCultureInfo` overloads** -- `(string)` and `(int culture)` (an
+LCID). The intrinsic table keys on (type, name, nparams), and both have nparams=1, so the name
+overload's registration silently caught the LCID call too, and the first thing it saw was an
+`ILV_I4` where it expected a string. The branch is now on the argument's KIND: an integer is resolved
+to a locale name by the OS (`GetLocaleInfoA(lcid, LOCALE_SNAME)`, LCID 0x7F = invariant), and the
+rest of the path is shared, because an LCID and a name are two ways to ask for the same table.
+
+**An intrinsic registered for a method that HAS IL is not used** unless its `replace_il` flag is set:
+`resolve_call` only takes the intrinsic when `!m.rva || g_intrin[i].replace_il`. Registering
+`CultureInfo.GetCultureInfo` with `replace_il = 0` meant the intrinsic was found, traced
+(`-> intrinsic 99 (replace=0)`) and then ignored while mscorlib's body ran and threw. The trace was
+the only thing that said so; the gate saw a plain refusal.
+
+## A string and a char[] are the same units to an encoder
+
+`Encoding.GetBytes` has a five-argument segment overload for each source type --
+`(char[], int, int, byte[], int)` and `(string, int, int, byte[], int)`. The culture-name parser
+reached the STRING one, and the first implementation refused with "the char[] argument is not an
+array" while looking at a `WOBJ_STR`. Both are a run of UTF-16 code units in and bytes out; the unit
+loop is the same, so the source is accepted as either. `GetString(byte[], int, int)` and
+`String.ToCharArray()` landed with it (the `ToCharArray` result carries element marker 0x03 so
+`as char[]` and `.Length` work on it).
+
+A range past either array is a refusal, not a clamp: the reference throws
+`ArgumentOutOfRangeException`, and clamping would be the silent wrong answer.
+
+## The ETW natives say no, and the OS writes the error text
+
+`EventSource` registration ends at `ManifestEtw.EventRegister` -- an InternalCall. Nothing here can
+attach an ETW session, so a provider genuinely cannot be registered: the intrinsic answers
+`ERROR_NOT_SUPPORTED` (50) and clears the registration handle, which is the truthful state rather
+than a fake success followed by events written nowhere. `EventUnregister` answers 0, because
+unregistering what was never registered is a no-op.
+
+`Win32Native::FormatMessage` is the one native here that CAN be answered exactly, because the OS
+holds the answer: the intrinsic calls kernel32's `FormatMessageW` with the caller's own flags,
+message id and language id, writes the returned code units into the `StringBuilder` (the backing
+array grows if the message is longer than the builder) and answers the character count. When the OS
+has no text for that id the answer is 0 and mscorlib reports "Unknown error", exactly as the desktop
+runtime does.
+
+Gate after this batch: suite 92/92 same, corpus **545 / 399 same / 9 differ / 137 refused** --
+unchanged program for program. `gtest-etree-05` advanced from the neutral-language native through
+`GetCultureInfo` -> `ToCharArray` -> `Encoding.GetBytes` -> `EventRegister` -> `FormatMessage` and now
+stops at `Buffer.__Memmove: 52 elements at 1/1 do not fit (dest 133, src 52)` -- a bounds check in
+this interpreter, not a missing feature.

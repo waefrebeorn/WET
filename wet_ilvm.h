@@ -138,6 +138,14 @@ typedef struct {
     int nraw;
     int cur;
     wet_culture cul;        /* the host's number formatting, filled on first use */
+    /* Named cultures read from the OS by name. A CultureInfo object here is a host object whose
+     * slot 0 is its NAME (empty = invariant); slot 1, when present, is 1 + the index into this
+     * table, so a `new CultureInfo("de-DE")` formats with ITS decimal separator rather than the
+     * host's. The data is read from GetLocaleInfoEx by locale NAME -- the same source the host
+     * culture comes from -- never invented. */
+    wet_culture named[4];
+    char named_name[4][32];
+    int nnamed;
     /* Generic method instantiations in flight, outermost first. A MethodSpec call binds the
      * callee's `!!T`s here; the callee's `constrained. !!T` reads the top frame's binding.
      * A stack, not a field on the frame, because run_in_image recurses in C: the binding is

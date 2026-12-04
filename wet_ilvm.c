@@ -1068,6 +1068,8 @@ static int num_tostring_fmt_impl(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, we
                                  int flt);
 static int i_str_format(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out);
 static int i_sb_append(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out);
+static int i_win32_formatmessage(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out);
+static int sb_state(wet_ilvm *vm, wet_rt *rt, wobj *sb, wobj **arr, int32_t *len);
 static int i_timespan_tostring(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out);
 static int provider_is_invariant(wet_ilvm *vm, const wet_ilv *p);
 static int dt_make(wet_ilvm *vm, wet_rt *rt, uint64_t dateData, wet_ilv *out);
@@ -2216,6 +2218,51 @@ static int name_in_image9(wet_ilvm *vm, uint32_t tok, int img, char *out, size_t
         type_name_of_token(vm, tok, out, cap);
     }
     return out[0] != 0;
+}
+
+/* ---- ETW ----------------------------------------------------------------
+ * `ManifestEtw.*` are the InternalCalls behind EventSource. No ETW session can be attached to this
+ * interpreter (the same reason `Debugger.get_IsAttached` answers false), so a provider CANNOT be
+ * registered: the honest answer is the Win32 failure code, which makes EventSource take its
+ * "not enabled" path instead of pretending a provider exists and then writing nowhere. Registration
+ * handles are cleared to 0 for the same reason. */
+static int i_etw_register(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)rt;
+    if (n >= 4) {
+        wet_ilv *ph = cell_of(&a[3]);
+        if (ph) { memset(ph, 0, sizeof *ph); ph->kind = ILV_I8; ph->i = 0; }
+    }
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_I4;
+    out->i = 50;                     /* ERROR_NOT_SUPPORTED: there is no ETW here to register with */
+    (void)vm;
+    return 1;
+}
+
+static int i_etw_unregister(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)vm; (void)rt; (void)a; (void)n;
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_I4;
+    out->i = 0;                      /* ERROR_SUCCESS: unregistering what was never registered is a no-op */
+    return 1;
+}
+
+/* String.ToCharArray(): a char[] holding the same code units. No copy of anything but the units --
+ * and the element marker is 0x03 (ELEMENT_TYPE_CHAR), so `as char[]` and `char[].Length` work on the
+ * result without a second lookup. */
+static int i_str_tochararray(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    if (n < 1 || !is_str(&a[0])) { fail(vm, "NullReferenceException (String.ToCharArray on a null string)"); return 0; }
+    const wobj *sv = obj_of(&a[0]);
+    wobj *arr = obj_new(vm, rt, WOBJ_ARR, 0, sv->n, 0x03);
+    if (!arr) { fail(vm, "out of memory"); return 0; }
+    arr_elem_marker(arr, 0x03);
+    for (int32_t i = 0; i < sv->n; i++) {
+        arr->v[i].kind = ILV_I4;
+        arr->v[i].i = sv->v[i].i & 0xFFFF;
+        arr->v[i].d = 0;
+    }
+    *out = ref_of(arr);
+    return 1;
 }
 
 static int i_str_split(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
@@ -5683,6 +5730,9 @@ static int fmt_prim(wet_ilvm *vm, wet_rt *rt, int pri, wet_ilv v, wet_ilv *out) 
 
 
 static void wet_culture_from_host(wet_culture *c);
+static int wet_culture_from_name(const char *name, wet_culture *c);
+static int lcid_to_name(uint32_t lc, char *out, size_t cap);
+static int vm_culture_index(wet_ilvm *vm, const char *name);
 static int dec_pub_copy(wet_ilvm *vm, wet_rt *rt, wet_ilv src, wet_ilv *out);
 static int write_object_tostring(wet_ilvm *vm, wet_rt *rt, wet_ilv v);
 
@@ -6926,6 +6976,91 @@ static int i_enc_get_unicode(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_il
     wobj *m = enc_marker(vm, rt, WET_ENC_UTF16LE);
     if (!m) { fail(vm, "Encoding.Unicode: mscorlib has no System.Text.Encoding"); return 0; }
     *out = ref_of(m);
+    return 1;
+}
+
+/* The SEGMENT overloads. `GetBytes(char[] chars, int index, int count, byte[] bytes, int byteIndex)`
+ * writes into a caller's buffer and answers how many bytes it wrote; `GetString(byte[], int, int)`
+ * decodes a slice. The culture-name parser reaches both, and so does every stream reader. A range
+ * that runs past either array is a refusal: the reference throws ArgumentOutOfRangeException, and
+ * clamping it would be exactly the silent wrong answer this repo forbids. */
+static int i_enc_getbytes5(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    if (n < 6) { fail(vm, "Encoding.GetBytes with a segment needs (chars, index, count, bytes, byteIndex)"); return 0; }
+    int cp = enc_cp_of_marker(obj_of(&a[0]));
+    if (!cp) { fail(vm, "Encoding.GetBytes on an encoding this runtime does not model"); return 0; }
+    /* Two overloads share this arity: `(string, int, int, byte[], int)` and
+     * `(char[], int, int, byte[], int)`. Both are a run of UTF-16 CODE UNITS in, bytes out -- the
+     * difference is only which object carries the units, and the reference encoders agree because
+     * the units are the same. */
+    wobj *src = obj_of(&a[1]);
+    if (!src) { wet_ilv *pc1 = cell_of(&a[1]); if (pc1) src = obj_of(pc1); }
+    wobj *bytes = obj_of(&a[4]);
+    if (!src || (src->kind != WOBJ_ARR && src->kind != WOBJ_STR)) {
+        fail(vm, "Encoding.GetBytes: the source is neither a char[] nor a string");
+        return 0;
+    }
+    if (!bytes || bytes->kind != WOBJ_ARR) { fail(vm, "Encoding.GetBytes: the byte[] argument is not an array"); return 0; }
+    int index = (int)a[2].i, count = (int)a[3].i, bidx = (int)a[5].i;
+    if (index < 0 || count < 0 || index > src->n || count > src->n - index) {
+        char w[192];
+        snprintf(w, sizeof w, "Encoding.GetBytes: the range [%d,+%d) is outside a source of %d "
+                 "(ArgumentOutOfRangeException in the reference)", index, count, (int)src->n);
+        fail(vm, w);
+        return 0;
+    }
+    int cap = count * 3 + 4;
+    unsigned char *buf = (unsigned char *)malloc((size_t)cap);
+    if (!buf) { fail(vm, "out of memory"); return 0; }
+    int got = enc_encode(cp, src->v + index, count, buf, cap);
+    if (got < 0) { free(buf); fail(vm, "Encoding.GetBytes overflowed its size estimate"); return 0; }
+    if (bidx < 0 || bidx > bytes->n || got > bytes->n - bidx) {
+        free(buf);
+        char w[192];
+        snprintf(w, sizeof w, "Encoding.GetBytes: %d byte(s) at offset %d do not fit a byte[] of %d "
+                 "(ArgumentException in the reference)", got, bidx, (int)bytes->n);
+        fail(vm, w);
+        return 0;
+    }
+    for (int i = 0; i < got; i++) {
+        bytes->v[bidx + i].kind = ILV_I4;
+        bytes->v[bidx + i].i = buf[i];
+        bytes->v[bidx + i].d = 0;
+    }
+    free(buf);
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_I4;
+    out->i = got;
+    return 1;
+}
+
+static int i_enc_getstring3(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    if (n < 4) { fail(vm, "Encoding.GetString with a segment needs (bytes, index, count)"); return 0; }
+    int cp = enc_cp_of_marker(obj_of(&a[0]));
+    if (!cp) { fail(vm, "Encoding.GetString on an encoding this runtime does not model"); return 0; }
+    wobj *bytes = obj_of(&a[1]);
+    if (!bytes || bytes->kind != WOBJ_ARR) { fail(vm, "Encoding.GetString: the byte[] argument is not an array"); return 0; }
+    int index = (int)a[2].i, count = (int)a[3].i;
+    if (index < 0 || count < 0 || index > bytes->n || count > bytes->n - index) {
+        char w[192];
+        snprintf(w, sizeof w, "Encoding.GetString: the range [%d,+%d) is outside a byte[] of %d",
+                 index, count, (int)bytes->n);
+        fail(vm, w);
+        return 0;
+    }
+    unsigned char *tmp = (unsigned char *)malloc((size_t)count + 1);
+    uint32_t *units = (uint32_t *)malloc(((size_t)count + 1) * sizeof *units);
+    if (!tmp || !units) { free(tmp); free(units); fail(vm, "out of memory"); return 0; }
+    for (int i = 0; i < count; i++) tmp[i] = (unsigned char)(bytes->v[index + i].i & 0xFF);
+    int got = enc_decode(cp, tmp, count, units, count + 1);
+    free(tmp);
+    if (got < 0) { free(units); fail(vm, "Encoding.GetString: the bytes are not valid in this encoding"); return 0; }
+    int64_t *u2 = (int64_t *)malloc(((size_t)got + 1) * sizeof *u2);
+    if (!u2) { free(units); fail(vm, "out of memory"); return 0; }
+    for (int i = 0; i < got; i++) u2[i] = units[i];
+    free(units);
+    wet_ilv sv = mk_str(vm, rt, u2, got);
+    free(u2);
+    *out = sv;
     return 1;
 }
 
@@ -9531,6 +9666,110 @@ static int i_math_sign(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out
     return 1;
 }
 
+/* CultureInfo.GetCultureInfo(string): the OS's OWN data for that culture name, read with
+ * GetLocaleInfoEx by name. A name the machine does not know answers NULL -- which is what the
+ * reference returns too (`CultureInfo.GetCultureInfo` turns null into ArgumentException itself), so
+ * this never invents a culture. */
+static int i_culture_getbyname(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    if (n < 1) { fail(vm, "CultureInfo.GetCultureInfo with no name"); return 0; }
+    char name[64];
+    name[0] = 0;
+    wobj *sv = obj_of(&a[0]);
+    if (!sv) {
+        wet_ilv *pc0 = cell_of(&a[0]);
+        if (pc0) sv = obj_of(pc0);
+    }
+    if (a[0].kind == ILV_I4 && !sv) {
+        /* The OTHER public overload is `GetCultureInfo(int culture)` -- an LCID. The OS turns one
+         * into a locale name, so the same table answers; LCID 0x7F is the invariant culture and
+         * answers "" (which this runtime already models as the empty-name CultureInfo). */
+#ifdef _WIN32
+        uint32_t lc = (uint32_t)a[0].i;
+        /* An LCID resolves to a locale NAME through the OS, the same table the name overload
+         * reads (0x7F is the invariant culture, whose name is empty here). */
+        if (lc == 0x7Fu) { name[0] = 0; }
+        else if (lcid_to_name(lc, name, sizeof name)) { }
+        else {
+            char w1[160];
+            snprintf(w1, sizeof w1, "CultureInfo.GetCultureInfo: the OS has no locale for LCID 0x%X", lc);
+            fail(vm, w1);
+            return 0;
+        }
+#else
+        fail(vm, "CultureInfo.GetCultureInfo(int): no LCID table on this host");
+        return 0;
+#endif
+    }
+    if (!name[0] && a[0].kind != ILV_I4) {
+        if (!sv || sv->kind != WOBJ_STR) {
+            char w0[160];
+            snprintf(w0, sizeof w0, "CultureInfo.GetCultureInfo on something that is neither a "
+                     "culture name nor an LCID (kind=%d)", (int)a[0].kind);
+            fail(vm, w0);
+            return 0;
+        }
+        int k = 0;
+        for (int i = 0; i < sv->n && k < 63; i++) {
+            int64_t u = sv->v[i].i & 0xFFFF;
+            name[k++] = (u > 0 && u < 0x80) ? (char)u : '?';
+        }
+        name[k] = 0;
+    }
+    memset(out, 0, sizeof *out);
+    if (!name[0]) {
+        /* the invariant culture: an empty name in slot 0, no table index */
+        uint32_t irow = 0;
+        int iimg = (int)vm->cur;
+        if (!type_row_by_fullname(vm, "System.Globalization.CultureInfo", &irow, &iimg)) {
+            fail(vm, "GetCultureInfo: System.Globalization.CultureInfo is not in any loaded image");
+            return 0;
+        }
+        wet_rt *ir2 = rt;
+        if (iimg != (int)vm->cur) { wet_rt *rr = rt_for(vm, iimg); if (rr) ir2 = rr; }
+        wobj *io = obj_new(vm, ir2, WOBJ_OBJ, irow, 1, 0);
+        if (!io) { fail(vm, "out of memory"); return 0; }
+        io->img = (uint8_t)iimg;
+        int64_t empty = 0;
+        io->v[0] = mk_str(vm, rt, &empty, 0);
+        out->kind = ILV_REF;
+        out->i = (int64_t)(intptr_t)io;
+        return 1;
+    }
+    int idx = vm_culture_index(vm, name);
+    if (idx <= 0) {
+        /* The reference's internal GetCultureInfoHelper answers null here and the public wrapper
+         * turns that into CultureNotFoundException. Returning NULL from an intrinsic that replaced
+         * the public method would hand the caller a null CultureInfo it never expects, so say what
+         * happened instead: the OS has no data for that name. */
+        char w2[192];
+        snprintf(w2, sizeof w2, "CultureInfo.GetCultureInfo: the OS has no culture data for '%s'",
+                 name);
+        fail(vm, w2);
+        return 0;
+    }
+    uint32_t row = 0;
+    int img = (int)vm->cur;
+    if (!type_row_by_fullname(vm, "System.Globalization.CultureInfo", &row, &img)) {
+        fail(vm, "GetCultureInfo: System.Globalization.CultureInfo is not in any loaded image");
+        return 0;
+    }
+    wet_rt *r2 = rt;
+    if (img != (int)vm->cur) {
+        wet_rt *rr = rt_for(vm, img);
+        if (rr) r2 = rr;
+    }
+    wobj *o = obj_new(vm, r2, WOBJ_OBJ, row, 2, 0);
+    if (!o) { fail(vm, "out of memory"); return 0; }
+    o->img = (uint8_t)img;
+    o->v[0] = a[0];
+    o->v[1].kind = ILV_I4;
+    o->v[1].i = idx;
+    o->v[1].d = 0;
+    out->kind = ILV_REF;
+    out->i = (int64_t)(intptr_t)o;
+    return 1;
+}
+
 static int i_culture_invariant(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     (void)a; (void)n;
     uint32_t row = 0;
@@ -9610,6 +9849,13 @@ static int culture_of_recv(wet_ilvm *vm, const wet_ilv *recv, wet_culture *c) {
         if (nm && nm->n > 0) inv = 0;
     }
     if (inv) { culture_invariant(c); return 1; }
+    /* slot 1 is 1 + the index of a culture read from the OS by NAME (`GetCultureInfo("de-DE")`).
+     * Without it every non-invariant CultureInfo formatted with the HOST's separators -- right by
+     * accident on an en-US machine, wrong everywhere else. */
+    if (o && o->n > 1) {
+        int ci = (int)o->v[1].i;
+        if (ci >= 1 && ci <= vm->nnamed) { *c = vm->named[ci - 1]; return 1; }
+    }
     *c = vm->cul;
     if (!c->got) wet_culture_from_host(c);
     return 1;
@@ -10185,10 +10431,16 @@ static int i_dec_gethashcode(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_il
 #define LOCALE_INEGATIVEPERCENT 0x00000074
 #endif
 
+/* Which locale `loc_str`/`loc_int`/`loc_groups` read. The host's, unless a named culture is being
+ * loaded: `GetLocaleInfoEx` takes a locale NAME, so every piece of culture data this runtime knows
+ * is read from the OS by name rather than invented per culture. The interpreter is
+ * single-threaded, so a file-scope cursor is enough. */
+static const wchar_t *g_locname = LOCALE_NAME_USER_DEFAULT;
+
 static void loc_str(unsigned lctype, char *out, size_t cap) {
     wchar_t w[64];
     out[0] = 0;
-    if (GetLocaleInfoEx(LOCALE_NAME_USER_DEFAULT, lctype, w, 64) > 0) {
+    if (GetLocaleInfoEx(g_locname, lctype, w, 64) > 0) {
         int n = WideCharToMultiByte(CP_UTF8, 0, w, -1, out, (int)cap - 1, NULL, NULL);
         if (n > 0) out[n - 1] = 0;
     }
@@ -10196,7 +10448,7 @@ static void loc_str(unsigned lctype, char *out, size_t cap) {
 
 static int loc_int(unsigned lctype, int dflt) {
     wchar_t w[32];
-    if (GetLocaleInfoEx(LOCALE_NAME_USER_DEFAULT, lctype, w, 32) <= 0) return dflt;
+    if (GetLocaleInfoEx(g_locname, lctype, w, 32) <= 0) return dflt;
     return _wtoi(w);
 }
 
@@ -10218,10 +10470,103 @@ static void loc_groups(unsigned lctype, int *out, int *n) {
 static void host_locale_name(char *out, size_t cap) {
     out[0] = 0;
     wchar_t w[64];
-    if (GetLocaleInfoEx(LOCALE_NAME_USER_DEFAULT, LOCALE_SNAME, w, 64) > 0) {
+    if (GetLocaleInfoEx(g_locname, LOCALE_SNAME, w, 64) > 0) {
         int k = WideCharToMultiByte(CP_UTF8, 0, w, -1, out, (int)cap - 1, NULL, NULL);
         if (k > 0) out[k - 1] = 0;
     }
+}
+
+/* Microsoft.Win32.Win32Native::FormatMessage(flags, source, messageId, languageId, StringBuilder
+ * buffer, size, arguments) -- the Win32 error text behind `new Win32Exception(code).Message`. The OS
+ * is asked for it (kernel32's FormatMessageW, the same call the desktop runtime ends at), so the
+ * text is the machine's own, not a table typed in here; when the OS has no message for that id the
+ * answer is 0 and the caller reports "Unknown error", exactly as the reference does. */
+static int i_win32_formatmessage(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_I4;
+    if (n < 6) { fail(vm, "FormatMessage with fewer than 6 arguments"); return 0; }
+    wobj *sb = obj_of(&a[4]);
+    wobj *arr = NULL;
+    int32_t len = 0;
+    if (!sb || !sb_state(vm, rt, sb, &arr, &len)) { fail(vm, "FormatMessage: the buffer is not a StringBuilder"); return 0; }
+    int cap = (int)a[5].i;
+    if (cap <= 0) cap = (int)arr->n;
+    if (cap > 4096) cap = 4096;
+    wchar_t *w = (wchar_t *)malloc(((size_t)cap + 1) * sizeof *w);
+    if (!w) { fail(vm, "out of memory"); return 0; }
+    w[0] = 0;
+    DWORD got = 0;
+#ifdef _WIN32
+    got = FormatMessageW(FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS |
+                         FORMAT_MESSAGE_ARGUMENT_ARRAY,
+                         NULL, (DWORD)(uint32_t)a[2].i, (DWORD)(uint32_t)a[3].i, w, cap, NULL);
+#endif
+    if (got > (DWORD)cap) got = (DWORD)cap;
+    if (got > (DWORD)arr->n) {
+        wobj *na = obj_new(vm, rt, WOBJ_ARR, 0, (int32_t)got + 8, ILV_I4);
+        if (!na) { free(w); fail(vm, "out of memory"); return 0; }
+        for (int32_t i = 0; i < na->n; i++) { na->v[i].kind = ILV_I4; na->v[i].i = 0; na->v[i].d = 0; }
+        for (int32_t i = 0; i < arr->n && i < na->n; i++) na->v[i] = arr->v[i];
+        sb->v[0] = ref_of(na);
+        arr = na;
+    }
+    for (DWORD i = 0; i < got; i++) {
+        arr->v[i].kind = ILV_I4;
+        arr->v[i].i = (int64_t)w[i];
+        arr->v[i].d = 0;
+    }
+    sb->v[1].kind = ILV_I4;
+    sb->v[1].i = (int64_t)got;
+    sb->v[1].d = 0;
+    free(w);
+    out->i = (int64_t)got;
+    return 1;
+}
+
+/* LCID -> locale name ("en-US"). Windows answers this with GetLocaleInfoA and an LCID, which the
+ * culture reader does not otherwise need; the invariant LCID (0x7F) has no name of its own. */
+static int lcid_to_name(uint32_t lc, char *out, size_t cap) {
+    out[0] = 0;
+#ifdef _WIN32
+    if (GetLocaleInfoA((DWORD)lc, LOCALE_SNAME, out, (int)cap) > 0 && out[0]) return 1;
+#endif
+    (void)cap;
+    return 0;
+}
+
+/* Read a culture's data from the OS BY NAME. `GetLocaleInfoEx` answers for any locale the machine
+ * knows, so "de-DE" gets German separators from the same table the host culture comes from -- and a
+ * name the machine does not know answers 0, which is the honest "this culture has no data here". */
+static int wet_culture_from_name(const char *name, wet_culture *c) {
+#ifdef _WIN32
+    wchar_t w[64];
+    if (!name || !name[0]) return 0;
+    if (MultiByteToWideChar(CP_UTF8, 0, name, -1, w, 64) <= 0) return 0;
+    wchar_t canon[64];
+    if (GetLocaleInfoEx(w, LOCALE_SNAME, canon, 64) <= 0) return 0;
+    const wchar_t *save = g_locname;
+    g_locname = w;
+    wet_culture_from_host(c);
+    g_locname = save;
+    return 1;
+#else
+    (void)name; (void)c;
+    return 0;
+#endif
+}
+
+/* 1-based index of a named culture in the interpreter's table, adding it on first use. */
+static int vm_culture_index(wet_ilvm *vm, const char *name) {
+    if (!name || !name[0]) return 0;
+    for (int i = 0; i < vm->nnamed; i++)
+        if (!strcmp(vm->named_name[i], name)) return i + 1;
+    if (vm->nnamed >= (int)(sizeof vm->named / sizeof vm->named[0])) return -1;
+    wet_culture c;
+    if (!wet_culture_from_name(name, &c)) return -1;
+    vm->named[vm->nnamed] = c;
+    snprintf(vm->named_name[vm->nnamed], sizeof vm->named_name[0], "%s", name);
+    vm->nnamed++;
+    return vm->nnamed;
 }
 
 #if defined(_WIN32)
@@ -14147,6 +14492,7 @@ static const wet_intrin g_intrin[] = {
     {"System.Decimal", "TryParse", 2, 0, i_dec_tryparse, 1},
     {"System.Decimal", "TryParse", 3, 0, i_dec_tryparse, 1},
     {"System.Globalization.CultureInfo", "get_InvariantCulture", 0, 0, i_culture_invariant, 1},
+    {"System.Globalization.CultureInfo", "GetCultureInfo", 1, 0, i_culture_getbyname, 1},
     {"System.DateTime", "IsLeapSecondsSupportedSystem", 0, 0, i_datetime_leapseconds, 1},
     /* AppDomain.IsHomogenous / IsFullyTrusted are InternalCall properties the C# binder reads
      * before it dispatches anything. MEASURED on the desktop CLR for a plain .NET Framework 4
@@ -14351,6 +14697,10 @@ static const wet_intrin g_intrin[] = {
     {"System.String", "Substring", 2, 1, i_str_substring, 0},
     {"System.String", "Replace", 2, 1, i_str_replace, 0},
     {"System.String", "Split", 1, 1, i_str_split, 0},
+    {"System.String", "ToCharArray", 0, 1, i_str_tochararray, 1},
+    {"ManifestEtw", "EventRegister", 4, 0, i_etw_register, 1},
+    {"ManifestEtw", "EventUnregister", 1, 0, i_etw_unregister, 1},
+    {"Microsoft.Win32.Win32Native", "FormatMessage", 7, 0, i_win32_formatmessage, 1},
     {"System.String", "Join", 2, 0, i_str_join, 0},
     {"System.String", "ToString", 0, 1, i_str_self, 0},
     {"System.String", "IndexOf", 1, 1, i_str_index_of, 0},
@@ -14538,6 +14888,8 @@ static const wet_intrin g_intrin[] = {
     {"System.Text.Encoding", "get_ASCII", 0, 0, i_enc_get_ascii, 1},
     {"System.Text.Encoding", "get_Unicode", 0, 0, i_enc_get_unicode, 1},
     {"System.Text.Encoding", "GetBytes", 1, 1, i_enc_getbytes, 1},
+    {"System.Text.Encoding", "GetBytes", 5, 1, i_enc_getbytes5, 1},
+    {"System.Text.Encoding", "GetString", 3, 1, i_enc_getstring3, 1},
     {"System.Text.Encoding", "GetString", 1, 1, i_enc_getstring, 1},
     {"System.Text.Encoding", "GetByteCount", 1, 1, i_enc_getbytecount, 1},
     {"System.Text.Encoding", "GetCharCount", 1, 1, i_enc_getcharcount, 1},
@@ -14701,7 +15053,7 @@ static int intrin_find(const char *type, const char *method, int nparams) {
         if (g_intrin[i].nargs != nparams) continue;
         return (int)i + 2;                     /* 0 = none, 1 = Object::.ctor no-op */
     }
-    if (getenv("WET_TRACE_INTRIN") && method && !strcmp(method, "get_MemberType"))
+    if (getenv("WET_TRACE_INTRIN") && method)
         fprintf(stderr, "[intrin] miss type='%s' method='%s' nparams=%d\n", type, method, nparams);
     return 0;
 }
@@ -19782,14 +20134,11 @@ static int i_grovel_nrlang(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv 
      * neutral language naming a third would be answered by a CultureInfo whose data is invented.
      * Refusing here keeps that from becoming a wrong value downstream; the assembly's exact null
      * answer above is unaffected. */
-    {
+    if (vm_culture_index(vm, lname) <= 0) {
         if (sw) img_switch(vm, save);
         char w2[320];
         snprintf(w2, sizeof w2, "GetNeutralResourcesLanguageAttribute: this manifest declares the "
-                 "neutral language '%s', so the answer needs `new CultureInfo(\"%s\")` -- named "
-                 "cultures are not modelled here (only the invariant one and the host's data), and "
-                 "returning TRUE would make mscorlib throw ArgumentException from inside resource "
-                 "lookup instead of saying why", lname, lname);
+                 "neutral language '%s' and the OS has no data for that culture name", lname);
         fail(vm, w2);
         return 0;
     }
