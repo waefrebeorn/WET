@@ -18010,6 +18010,70 @@ static void fill_systemtime(wet_ilvm *vm, wet_rt *rt, wobj *parent, const char *
  * StandardBias@84, DaylightName@88 (32), DaylightDate@152, DaylightBias@168, TimeZoneKeyName@172
  * (128 wide chars), DynamicDaylightTimeDisabled@428. Fields are set by name; a name this struct
  * does not have is simply not set. */
+/* default(T) for a VALUE TYPE: initobj allocated the SHAPE (ninst slots) and left the CONTENTS
+ * empty, so a struct holding a struct -- `Nullable<decimal>` -- had an empty inner slot and
+ * GetValueOrDefault() returned nothing where the CLR returns 0 (measured: rt3.exe prints `gd=[]`
+ * here and `gd=[0]` on the desktop; `default(decimal)` itself was already right).
+ *
+ * A FIELD signature starts with 0x06, so the element type is blob[1] (ECMA-335 II.23.2.12):
+ * 0x11 VALUETYPE recurses into the named row, scalars take a zero of their kind, references are
+ * null. Depth-capped; an unresolvable field leaves the slot zero rather than aborting the type. */
+static wobj *zero_value(wet_ilvm *vm, wet_rt *rt, uint32_t row, int img, int depth) {
+    if (!row || depth > 4) return NULL;
+    wet_rt *r2 = rt;
+    if (img >= 0 && img != (int)vm->cur) {
+        wet_rt *rr = rt_for(vm, (uint8_t)img);
+        if (rr) r2 = rr;
+    }
+    if (!r2 || row > (uint32_t)r2->ntypes || !r2->isval[row]) return NULL;
+    int32_t n = r2->ninst[row];
+    if (n <= 0) n = 1;
+    wobj *z = obj_new(vm, r2, WOBJ_VAL, row, n, 0);
+    if (!z) return NULL;
+    z->img = (uint8_t)img;
+    z->n = n;
+    wet_netmeta_type t;
+    wet_netmeta_field fs[128];
+    int nf = wet_netmeta_type_row(vm->buf, vm->len, row, &t)
+                 ? wet_netmeta_fields(vm->buf, vm->len, &t, fs, 128)
+                 : 0;
+    for (int i = 0; i < nf; i++) {
+        if (fs[i].flags & 0x0010) continue;                 /* static */
+        int slot = field_slot(vm, r2, fs[i].row);
+        if (slot < 0 || slot >= n) continue;
+        const uint8_t *b = NULL;
+        size_t bn = 0;
+        uint8_t el = 0;
+        if (wet_netmeta_field_sig_blob(vm->buf, vm->len, fs[i].row, &b, &bn) && bn >= 2 && b[0] == 0x06)
+            el = b[1];
+        memset(&z->v[slot], 0, sizeof z->v[slot]);
+        if (el == 0x11 && bn >= 3) {                        /* VALUETYPE <TypeDefOrRef> */
+            uint32_t v = b[2], used = 1;
+            if (v & 0x80) {                                  /* compressed unsigned (II.23.2) */
+                if ((v & 0xC0) == 0x80) { v = (uint32_t)(v & 0x3F) << 8 | b[3]; used = 2; }
+                else if ((v & 0xE0) == 0xC0) { v = (uint32_t)(v & 0x1F) << 24 | (uint32_t)b[3] << 16 |
+                                                   (uint32_t)b[4] << 8 | b[5]; used = 4; }
+            }
+            (void)used;
+            uint32_t tag = v & 3, tr = v >> 2;
+            uint32_t tok = (tag == 0 ? 0x02000000u : tag == 1 ? 0x01000000u : 0x1B000000u) | tr;
+            uint32_t frow = 0;
+            int fimg = img;
+            if (type_row_any(vm, tok, &frow, &fimg) && frow) {
+                wobj *nz = zero_value(vm, r2, frow, fimg, depth + 1);
+                if (nz) { z->v[slot] = ref_of(nz); continue; }
+            }
+            z->v[slot] = (wet_ilv){ILV_REF, 0, 0};
+            continue;
+        }
+        if (el == 0x0A) z->v[slot] = (wet_ilv){ILV_I8, 0, 0};
+        else if (el == 0x0C || el == 0x0D) z->v[slot] = (wet_ilv){ILV_R8, 0, 0};
+        else if (el == 0x0E || el == 0x12 || el == 0x1C || el == 0x14) z->v[slot] = (wet_ilv){ILV_REF, 0, 0};
+        else z->v[slot] = (wet_ilv){ILV_I4, 0, 0};
+    }
+    return z;
+}
+
 static int i_security_object_for_frame(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     (void)n;
     memset(out, 0, sizeof *out);
@@ -30221,10 +30285,16 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                 if (got2 && t >= 1) {
                     wet_rt *trt = rt_for(vm, timg2);
                     if (trt && t <= (uint32_t)trt->ntypes && trt->isval[t]) {
-                        int32_t n = trt->ninst[t];
-                        wobj *z = obj_new(vm, trt, WOBJ_VAL, t, n > 0 ? n : 1, 0);
-                        if (!z) { fail(vm, "out of memory"); ok = 0; break; }
-                        z->img = (uint8_t)timg2;
+                        /* zero_value allocates the shape AND zeroes every field by its signature's
+                         * element type, which is what was missing: the slots existed but held
+                         * nothing, so `default(Nullable<decimal>)` had an empty inner decimal. */
+                        wobj *z = zero_value(vm, trt, t, timg2, 0);
+                        if (!z) {
+                            int32_t n = trt->ninst[t];
+                            z = obj_new(vm, trt, WOBJ_VAL, t, n > 0 ? n : 1, 0);
+                            if (!z) { fail(vm, "out of memory"); ok = 0; break; }
+                            z->img = (uint8_t)timg2;
+                        }
                         *cell = ref_of(z);
                         break;
                     }
