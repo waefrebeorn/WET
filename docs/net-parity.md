@@ -6258,3 +6258,38 @@ means `object`, and its `stsfld` mints exactly the key the reader will look for.
 Six programs, one rule: a static of a generic type is keyed by the instantiation the .cctor was run
 FOR, and nothing else.
 
+### A nil `Extends` is not a base at row 0, and a Type object is a RuntimeType
+
+Every `dynamic` member access in the corpus ends as `RuntimeBinderException`, and the binder's own
+message names the cause exactly:
+
+    Microsoft.CSharp.RuntimeBinder.RuntimeBinderException:
+      Predefined type 'System.Object' is not defined or imported
+
+That is `PredefinedTypes.Init` failing to find `System.Object` in its own root namespace, which is
+filled by `SymbolTable.LoadSymbolsFromType(typeof(object))`. Two defects under it, both measured on a
+reflection probe over `typeof(object)`:
+
+**1. `typeof(object).BaseType` was NOT null.** `wet_netmeta_type_extends_token` returns a full token so
+callers can tell TypeDef from TypeRef, and it mapped `raw & 3` through a table whose entry for 0 is
+TypeDef -- but **0 is the nil coded index**, which is how a type says it has no base. So System.Object
+came back with a "base" at `0x02000000`, i.e. TypeDef row 0, and `BaseType.FullName` refused with
+"the type's name is not in any loaded image's metadata". One nil check, and `BaseType` is `<null>` as
+the CLR says.
+
+**2. A Type handle carries the slots of `RuntimeType`, because on the CLR it IS a RuntimeType.**
+`mk_type_token` allocated `obj_new(..., 0, 0xFF)` -- zero slots -- so mscorlib's own `RuntimeType` IL
+refused on the very first thing it touches:
+
+    ldflda outside the object's field slots: field 1615 'm_cache' (slot 2)
+      on an object of type 61 'System.Object' (kind 4) that carries 0 slot(s)
+
+The handle now allocates `RuntimeType`'s own slot count (resolved once by name, base chain plus own
+fields), so `get_Cache`/`RuntimeTypeCache` IL can run against it. That moves the stop from "the handle
+has no fields at all" to "`RuntimeType.get_Cache` calls `RuntimeType.GetGCHandle`, an InternalCall with
+no body" -- a cache internal, not a type question, and the next thing to answer.
+
+    corpus  428 same / 6 differ / 111 refused (unchanged -- the binder needs both, and GetGCHandle
+            still stands between it and a working symbol table)
+    suite   92/92
+

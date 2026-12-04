@@ -2465,6 +2465,12 @@ uint32_t wet_netmeta_type_extends_token(const uint8_t *buf, size_t len, uint32_t
     int ok = 1;
     uint32_t raw = rd_idx(img->tbl, img->tblsz, o, codewid == 4, &ok);
     if (!ok) return 0;
+    /* A NIL coded index is how a type says it has no base at all: System.Object's Extends is 0,
+     * and 0's low two bits are TypeDef's tag, so without this the row came back as the token
+     * 0x02000000 -- a "base" at TypeDef row 0, which is not a type. Measured: `typeof(object).BaseType`
+     * was non-null and refused `get_FullName`, which is why Microsoft.CSharp's symbol table could not
+     * find `System.Object` and every `dynamic` member access raised RuntimeBinderException. */
+    if (!raw) return 0;
     static const uint8_t tab[4] = {0x02, 0x01, 0x1B, 0x00};   /* TypeDef, TypeRef, TypeSpec */
     uint32_t t = tab[raw & 3u];
     if (!t) return 0;

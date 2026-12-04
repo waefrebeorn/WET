@@ -2796,8 +2796,42 @@ static wobj *unbox_val(wobj *o) {
     return o;
 }
 
+/* A Type object is a RuntimeType INSTANCE on the CLR: mscorlib's own IL (RuntimeType.GetInterfaces,
+ * get_DeclaringType, the member caches) reads and writes `this.m_cache` and friends through ldfld and
+ * ldflda. A handle with no slots made every one of those refuse --
+ *   "ldflda outside the object's field slots: field 1615 'm_cache' (slot 2) on an object of type 61
+ *    'System.Object' ... that carries 0 slot(s)"
+ * -- which is why Microsoft.CSharp's symbol table could not load `System.Object` and every `dynamic`
+ * member access died as RuntimeBinderException. The slot count is RuntimeType's own, resolved once. */
+static uint32_t g_rtype_row = 0;
+static int32_t g_rtype_slots = -1;
+
+static int32_t rtype_slots(wet_ilvm *vm) {
+    if (g_rtype_slots >= 0) return g_rtype_slots;
+    g_rtype_slots = 0;
+    char wh[96];
+    uint32_t r = 0;
+    int im = 0;
+    wh[0] = 0;
+    if (!type_row_of_name(vm, "System", "RuntimeType", &r, &im, wh, sizeof wh)) return 0;
+    g_rtype_row = r;
+    int save = vm->cur;
+    int32_t nsl = 0;
+    if (save != im) {
+        vm->img[save].rt = vm->rt;
+        if (!img_switch(vm, im)) return 0;
+    }
+    wet_rt *rtr = rt_get(vm);
+    nsl = base_slots(vm, rtr, im, r);
+    if (r && r <= (uint32_t)rtr->ntypes) nsl += rtr->ninst[r];
+    if (save != im) { vm->img[im].rt = vm->rt; img_switch(vm, save); }
+    g_rtype_slots = nsl;
+    return nsl;
+}
+
 static wobj *mk_type_token(wet_ilvm *vm, wet_rt *rt, uint32_t row, int img) {
-    wobj *tt = obj_new(vm, rt, WOBJ_BOX, row, 0, 0xFF);   /* ek 0xFF marks a type token */
+    /* ek 0xFF marks a type token; the slots are the ones every RuntimeType member touches. */
+    wobj *tt = obj_new(vm, rt, WOBJ_BOX, row, (uint16_t)rtype_slots(vm), 0xFF);
     if (!tt) return NULL;
     tt->img = (uint8_t)img;
     tt->pri = 0;
