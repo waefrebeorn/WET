@@ -18049,6 +18049,11 @@ static wobj *zero_value(wet_ilvm *vm, wet_rt *rt, uint32_t row, int img, int dep
         size_t sn = 0;
         if (wet_netmeta_typespec_blob(vm->buf, vm->len, spec & 0x00FFFFFFu, &sb, &sn) && sn > 3 &&
             sb[0] == 0x15) {
+            if (wet_tr()) {
+                fprintf(stderr, "[zero-blob] sn=%d bytes:", (int)sn);
+                for (size_t zz = 0; zz < sn && zz < 14; zz++) fprintf(stderr, " %02X", sb[zz]);
+                fprintf(stderr, "\n");
+            }
             size_t op = 1;
             if (sb[op] == 0x11 || sb[op] == 0x12) {
                 op++;
@@ -18119,7 +18124,8 @@ static wobj *zero_value(wet_ilvm *vm, wet_rt *rt, uint32_t row, int img, int dep
             if (vi < (uint32_t)ngargs && gargs[vi]) {
                 uint32_t atok = gargs[vi];
                 uint32_t arow = 0;
-                int aimg = img;      /* the argument's type lives in the type's own image */
+                int aimg = save_img; /* the TypeRef row lives in the CALLER's image; resolution
+                                      * follows the TypeRef's scope into the target assembly */
                 if ((atok >> 24) == 0xFF) {
                     uint8_t ek5 = (uint8_t)(atok & 0xFFu);
                     if (ek5 == 0x0A) z->v[slot] = (wet_ilv){ILV_I8, 0, 0};
@@ -18127,7 +18133,13 @@ static wobj *zero_value(wet_ilvm *vm, wet_rt *rt, uint32_t row, int img, int dep
                     else z->v[slot] = (wet_ilv){ILV_I4, 0, 0};
                     continue;
                 }
-                if (type_row_any(vm, atok, &arow, &aimg) && arow) {
+                /* `atok` is the compressed TypeDefOrRef ENCODED value (tag in the low two bits),
+                 * not a token: measured blob `15 11 1D 01 11 11` -- arg token 0x11 = TypeRef row 4
+                 * = System.Decimal. Passing the encoded value to type_row_any asked for row 17 of
+                 * nothing. */
+                uint32_t atag2 = atok & 3, ar2 = atok >> 2;
+                uint32_t atok2 = (atag2 == 0 ? 0x02000000u : atag2 == 1 ? 0x01000000u : 0x1B000000u) | ar2;
+                if (type_row_any(vm, atok2, &arow, &aimg) && arow) {
                     wobj *az = zero_value(vm, r2, arow, aimg, depth + 1, 0);
                     if (az) { z->v[slot] = ref_of(az); continue; }
                 }
