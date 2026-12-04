@@ -4348,3 +4348,90 @@ The same applies to the async trio: `test-async-16/17/20` used to refuse at `Met
 because the binder would turn the refusal into a `FAILED` line. They now run, the state machine
 executes, the binder path is entered, and they are differ -- three named programs to work, instead
 of three refusals that hid where the work is.
+
+## A format picture is what the letters ARE, not what the first letter is
+
+`42.ToString("abc")` had never been asked. Measured against the reference (both sides run, the
+output printed, never inferred from the name):
+
+```
+[{0: D3}]    -> "< D3>"     a SPACE after ':' starts a picture; the '3' is a literal
+[{0:abc}]    -> "<abc>"      letters that are not a specifier are literals
+[{0:abc0}]   -> "<abc42>"    a '0' inside a picture IS a digit placeholder
+[{0:Db}]     -> "<Db>"      'b' is not a digit, so this is a picture, not the 'D' specifier
+[{0:Q2}]     -> FormatException
+[{0:Q}]      -> FormatException
+[{0:z9}]     -> FormatException
+```
+
+Those three sentences decide every case above:
+
+1. **A standard specifier is ONE letter followed only by digits.** Anything else is a picture.
+   The old test asked only "is the first character a letter", which sent `abc` into the numeric
+   path and refused with "a numeric format specifier this interpreter does not implement" --
+   a hole where the reference answers.
+2. **A standard-shaped specifier that names no standard format RAISES FormatException.** `Q2` and
+   `z9` are letters plus digits, so they are standard-shaped; the reference throws rather than
+   printing them, and a C# `catch` clause has to see that.
+3. **A picture with no digit placeholder contributes nothing of the number but its sign.**
+   `0.ToString("(###)")` is `()` -- `#` means "a digit or NOTHING", so a zero writes no digit at
+   all -- and `(-42).ToString("abc")` is `-abc`.
+
+Suite after: `formatws`/`formatspec` (20 and 7 items) same, 86 same / 0 differ / 0 refused.
+
+## String order is the OS's order, because it is the reference's order
+
+`typeof(Tester).GetMethods(...).OrderBy(m => m.Name)` came out in a different order from the
+reference -- `GetIndexTest` before `GetIndexError_Null` -- while `String.Compare` on the two names
+answered correctly. Two separate facts, measured separately:
+
+```
+Comparer<string>.Default.Compare("a","A")  reference -1   ours 1     (ordinal puts 'a' after 'A')
+"GetIndexError_Null".CompareTo("GetIndexTest") -> the reference sorts by the same collation
+```
+
+`String.Compare` and `String.CompareTo` are **culture-sensitive** in the reference;
+`CompareOrdinal` is the one that is not. And `orderby` does not call `String.Compare` -- it reaches
+`GenericComparer<T>.Compare`, whose IL is `constrained. !0; callvirt IComparable<T>.CompareTo`,
+i.e. `String.CompareTo`. That is why fixing `Compare` moved nothing until `CompareTo` was changed.
+
+The order itself is not re-derivable from the code points, so this runtime does not try: it asks
+the same source .NET Framework asks, `CompareStringEx` with the user default locale, resolved at
+run time (`CompareStringExW` is not an exported name -- the export is undecorated `CompareStringEx`;
+`GetProcAddress` on the decorated one fails with 127). Ordinal stays as the fallback for an
+unpaired surrogate, which the OS refuses to collate.
+
+Measured after: `sortord.cs` (Comparer/CompareTo/Compare/OrderBy/Array.Sort over case, prefix and
+length cases) same, and `dtest-007`'s test list is now in the reference's order.
+
+## `String.Join` asks the ELEMENT's type, not the shape of its cell
+
+```
+Join(",", new object[]{true, false, 1})   reference "True,False,1"   ours "\u0001,"
+```
+
+A boxed `true` was read by its payload (one code unit, value 1) instead of by its type, so the
+join printed a control character. `format_any` dispatches on the type NAME a box carries, which is
+exactly what `Join(string, object[])` needs -- but only for an element that IS an object: a raw
+numeric cell (`int[]` joined, no box at all) has no type to ask and is formatted by `fmt_prim`.
+Asking `format_any` for those refused `NullReferenceException (ToString on null)` in seven suite
+programs; the suite caught it in one run.
+
+## Open: `Select` with a VALUE-type result loses `OrderBy`'s order
+
+Measured, and it is the next work item, not a guess:
+
+```
+foreach (var s in src.OrderBy(x => x))                        "cab" -> "abc"   correct
+foreach (var b in src.OrderBy(x => x).Select(x => F(x)))      "cab"            UNSORTED
+foreach (var s in src.OrderBy(x => x).Select(x => H(x)))      "abc"            correct
+```
+
+`F` returns `bool`, `H` returns `string`; the source, the key and the sort are identical, so the
+difference is downstream of the sort. `Enumerable.Select`'s IL takes the fast path
+`if (source is Iterator<TSource> iterator) return iterator.Select(selector);`, and the ordered
+enumerable IS an `Iterator<T>` -- so this is `Iterator<T>.Select<TResult>` and its `Selector<TResult>`
+wrapper, a generic METHOD on a generic TYPE whose result type is a value type. `dispatch_up_chain`
+matches a method by name, arity and parameter SHAPE across instantiations, which is the prime
+suspect. The same shape in user code (a generic class with a value-type field, a generic method
+over `bool`/`int`/`string`) is byte-identical, so it is not generic layout in general.

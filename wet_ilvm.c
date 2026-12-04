@@ -1015,6 +1015,10 @@ static int enc_type_name(wet_ilvm *vm, uint32_t tk, int im, char *out, size_t ca
 static int type_token_tostring(wet_ilvm *vm, wet_rt *rt, wobj *tt, wet_ilv *out);
 static int dto_tostring_impl(wet_ilvm *vm, wet_rt *rt, wet_ilv recv, const char *spec,
                              wet_ilv *out);
+/* The reference's culture-sensitive string order, asked of the source it asks: the OS collation
+ * (CompareStringExW, which .NET Framework itself calls). Ordinal order is NOT a substitute --
+ * measured: the reference sorts "a" BEFORE "A" and ordinal puts it after. */
+static int os_collate(const int64_t *s, int sn, const int64_t *t, int tn);
 
 /* UTF-8 (which is how the locale's strings are read) to the code units a string holds. */
 static int u8_units(const char *s, int64_t *u, int cap) {
@@ -1085,10 +1089,28 @@ static int i_str_compareto(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv 
         return 0;
     }
     wobj *x = obj_of(&a[0]), *y = obj_of(&a[1]);
+    /* String.CompareTo is culture-sensitive in the reference, and it is what
+     * GenericComparer<string>.Compare reaches, i.e. what `orderby` and Array.Sort(string[]) actually
+     * call -- so an ordinal answer here reordered a whole corpus test even though String.Compare had
+     * been fixed. Measured: `typeof(T).GetMethods(...).OrderBy(m => m.Name)` came out in a
+     * different order from the reference until this line used the OS collation too. */
+    int64_t *ux = (int64_t *)malloc((size_t)(x->n + 1) * sizeof *ux);
+    int64_t *uy = (int64_t *)malloc((size_t)(y->n + 1) * sizeof *uy);
+    int cr = INT32_MIN;
+    if (ux && uy) {
+        for (int32_t i = 0; i < x->n; i++) ux[i] = x->v[i].i & 0xFFFF;
+        for (int32_t i = 0; i < y->n; i++) uy[i] = y->v[i].i & 0xFFFF;
+        cr = os_collate(ux, x->n, uy, y->n);
+    }
+    free(ux); free(uy);
+    if (cr != INT32_MIN) {
+        out->kind = ILV_I4; out->i = cr; out->d = 0;
+        return 1;
+    }
     int k = 0, nx = x->n, ny = y->n, lim = nx < ny ? nx : ny;
     while (k < lim) {
-        int64_t ux = x->v[k].i & 0xFFFF, uy = y->v[k].i & 0xFFFF;
-        if (ux != uy) { out->kind = ILV_I4; out->i = (ux < uy) ? -1 : 1; out->d = 0; return 1; }
+        int64_t vx = x->v[k].i & 0xFFFF, vy = y->v[k].i & 0xFFFF;
+        if (vx != vy) { out->kind = ILV_I4; out->i = (vx < vy) ? -1 : 1; out->d = 0; return 1; }
         k++;
     }
     out->kind = ILV_I4;
@@ -1290,14 +1312,23 @@ static int i_str_format(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *ou
              * formatted. Positive is right-aligned, negative is left-aligned, and the width
              * counts the CHARACTERS of the result -- `string.Format("{0,10}|", 42)` is eight
              * spaces then "42", and `"{0,-10}|"` is "42" then eight. */
+            /* WHITESPACE, measured against the reference rather than read off the docs (they do
+             * not say): `{0, -6}` and `{0 ,-6}` and `{0,-6 }` are all accepted, `{0 }` is accepted,
+             * `{0 :D3}` is accepted with the space swallowed before the colon, and `{ 0}` throws
+             * FormatException -- so spaces are skipped at every point EXCEPT before the index.
+             * After the colon they are NOT skipped: `{0: D3}` formats Int32 with the custom format
+             * " D3" and prints " D3", which is what the reference prints. */
+            while (j < f->n && f->v[j].i == ' ') j++;
             int align = 0;
             if (j < f->n && f->v[j].i == ',') {
                 j++;
+                while (j < f->n && f->v[j].i == ' ') j++;
                 int negw = 0;
                 if (j < f->n && (f->v[j].i == '-' || f->v[j].i == '+')) {
                     negw = (f->v[j].i == '-');
                     j++;
                 }
+                while (j < f->n && f->v[j].i == ' ') j++;
                 int wd = 0, wdig = 0;
                 while (j < f->n && f->v[j].i >= '0' && f->v[j].i <= '9') {
                     wd = wd * 10 + (int)(f->v[j].i - '0');
@@ -1306,6 +1337,7 @@ static int i_str_format(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *ou
                 }
                 if (!wdig) { rc = intrin_raise(vm, rt, "System.FormatException"); break; }
                 align = negw ? -wd : wd;
+                while (j < f->n && f->v[j].i == ' ') j++;
             }
             char fspec[24] = {0};
             int have_spec = 0;
@@ -1317,6 +1349,7 @@ static int i_str_format(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *ou
                 fspec[sl2] = 0;
                 have_spec = 1;
             }
+            while (j < f->n && f->v[j].i == ' ') j++;
             if (j >= f->n || f->v[j].i != '}') { rc = intrin_raise(vm, rt, "System.FormatException"); break; }
             if (idx >= nargs) { rc = intrin_raise(vm, rt, "System.FormatException"); break; }
             wet_ilv one = args[idx], text;
@@ -1636,10 +1669,27 @@ static int i_str_ends(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out)
  * rather than hidden. */
 static int i_str_compare(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     (void)rt;
+    if (getenv("WET_TRACE")) fprintf(stderr, "[strcompare] hit n=%d\n", n);
     if (n < 2 || !is_str(&a[0]) || !is_str(&a[1])) { fail(vm, "String.CompareTo needs two strings"); return 0; }
     const wobj *s = obj_of(&a[0]), *t = obj_of(&a[1]);
-    int32_t m = s->n < t->n ? s->n : t->n;
+    /* String.Compare(string, string) is CULTURE-SENSITIVE in the reference: "a" sorts before "A",
+     * and what it asks is the OS collation this host has. Ordinal is used only if the OS refuses
+     * the comparison (a string with an unpaired surrogate), and String.CompareOrdinal keeps its
+     * own entry so a program that asks for ordinal still gets it. */
+    int64_t *us = (int64_t *)malloc((size_t)(s->n + 1) * sizeof *us);
+    int64_t *ut = (int64_t *)malloc((size_t)(t->n + 1) * sizeof *ut);
     int r = 0;
+    if (us && ut) {
+        for (int32_t i = 0; i < s->n; i++) us[i] = s->v[i].i & 0xFFFF;
+        for (int32_t i = 0; i < t->n; i++) ut[i] = t->v[i].i & 0xFFFF;
+        r = os_collate(us, s->n, ut, t->n);
+        if (r == INT32_MIN) r = 0, (void)0;
+        else { free(us); free(ut);
+               out->kind = ILV_I4; out->i = r; out->d = 0; return 1; }
+    }
+    free(us); free(ut);
+    int32_t m = s->n < t->n ? s->n : t->n;
+    r = 0;
     for (int32_t i = 0; i < m && !r; i++) {
         if (s->v[i].i < t->v[i].i) r = -1;
         else if (s->v[i].i > t->v[i].i) r = 1;
@@ -2122,22 +2172,32 @@ static int i_str_join(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out)
             }
             for (int32_t k = 0; k < sep->n; k++) u[len++] = sep->v[k].i;
         }
-        if (arr->v[i].kind == ILV_REF && !obj_of(&arr->v[i])) continue;   /* a null element joins as "" */
+        /* A null element joins as "". `null` reaches this loop as ILV_REF with no object; a slot
+         * that is neither a number nor an object (a default-initialised array hole) joins as ""
+         * too, because its ToString would be a NullReferenceException on a value that is not
+         * there -- and the reference joins it as the empty string. */
+        if (!obj_of(&arr->v[i]) && arr->v[i].kind != ILV_I4 && arr->v[i].kind != ILV_I8 &&
+            arr->v[i].kind != ILV_R8)
+            continue;
         const wobj *e = obj_of(&arr->v[i]);
-        if (!e) {
-            /* Join(string, object[]) on a numeric array: each element's ToString is the type's
-             * own default formatting, which fmt_prim already answers exactly. Anything else (an
-             * arbitrary object's ToString) still needs a virtual dispatch and is refused. */
-            wet_ilv cellv = arr->v[i], text;
-            int pri = cellv.kind == ILV_I4 ? PRI_I4 : cellv.kind == ILV_I8 ? PRI_I8
-                    : cellv.kind == ILV_R8 ? PRI_R8 : 0;
-            if (!pri) {
-                free(u);
-                fail(vm, "String.Join over an array whose elements are neither strings nor numbers: "
-                         "Join(string, object[]) would need each element's virtual ToString");
-                return 0;
-            }
-            if (!fmt_prim(vm, rt, pri, cellv, &text)) { free(u); return 0; }
+        if (!e || e->kind != WOBJ_STR) {
+            /* Join(string, object[]) calls each element's ToString. Reading a BOX by its payload
+             * instead of by its type printed a boxed `true` as the control character 0x01 (the
+             * payload read as one string code unit) -- measured: Join(",", new object[]{true,
+             * false, 1}) is "True,False,1". format_any dispatches on the type name, which is what
+             * a box carries. */
+            wet_ilv text;
+            wet_ilv cell = arr->v[i];
+            if (!obj_of(&cell)) {
+                /* A raw numeric CELL has no object to ask: format it as the number it is. Asking
+                 * format_any sent it to the value's own ToString, which needs a box to name the
+                 * type and refused "ToString on null" for an int[] it had just been handed. */
+                int pri = cell.kind == ILV_I4 ? PRI_I4 : cell.kind == ILV_I8 ? PRI_I8
+                        : cell.kind == ILV_R8 ? PRI_R8 : 0;
+                if (!pri) { free(u); fail(vm, "String.Join: an element is neither a string nor a "
+                                              "number and carries no object to format"); return 0; }
+                if (!fmt_prim(vm, rt, pri, cell, &text)) { free(u); return 0; }
+            } else if (!format_any(vm, rt, cell, "", &text)) { free(u); return 0; }
             e = obj_of(&text);
             if (!e) { free(u); fail(vm, "String.Join: formatting an element produced no string"); return 0; }
         }
@@ -8766,6 +8826,64 @@ static void host_locale_name(char *out, size_t cap) {
     }
 }
 
+#if defined(_WIN32)
+/* CompareStringEx is the entry point the reference's culture comparison ends at. It is resolved at
+ * run time rather than declared: the SDK declares CompareStringEx as a macro that becomes ...W only
+ * under UNICODE, and this translation unit is narrow-char, so a hand-written prototype leaves an
+ * import the default link line does not satisfy. GetProcAddress costs one lookup for the life of
+ * the process and keeps the build free of a new import library. */
+typedef int (WINAPI *cmpexw_fn)(LPCWSTR, DWORD, LPCWSTR, int, LPCWSTR, int, void *, void *, LPARAM);
+static cmpexw_fn g_cmpexw;
+static int os_collate(const int64_t *s, int sn, const int64_t *t, int tn) {
+    if (!g_cmpexw) {
+        /* kernel32 forwards this to KernelBase on modern Windows, and on this host the forward is
+         * not resolvable by name from kernel32: try the module that implements it as well. */
+        HMODULE k = GetModuleHandleW(L"kernel32.dll");
+        if (k) g_cmpexw = (cmpexw_fn)(void *)GetProcAddress(k, "CompareStringEx");
+        if (!g_cmpexw) {
+            HMODULE kb = GetModuleHandleW(L"KernelBase.dll");
+            if (kb) g_cmpexw = (cmpexw_fn)(void *)GetProcAddress(kb, "CompareStringEx");
+        }
+        if (!g_cmpexw) {
+            HMODULE kb = LoadLibraryW(L"KernelBase.dll");
+            if (kb) g_cmpexw = (cmpexw_fn)(void *)GetProcAddress(kb, "CompareStringEx");
+        }
+        if (!g_cmpexw) {
+            if (getenv("WET_TRACE"))
+                fprintf(stderr, "[collate] unresolved: k32=%p kb=%p err=%lu\n",
+                        (void *)GetModuleHandleW(L"kernel32.dll"),
+                        (void *)GetModuleHandleW(L"KernelBase.dll"),
+                        (unsigned long)GetLastError());
+            return INT32_MIN;
+        }
+    }
+    wchar_t *ws = (wchar_t *)malloc((size_t)(sn + 1) * sizeof(wchar_t));
+    wchar_t *wt = (wchar_t *)malloc((size_t)(tn + 1) * sizeof(wchar_t));
+    if (!ws || !wt) { free(ws); free(wt); return INT32_MIN; }
+    for (int i = 0; i < sn; i++) ws[i] = (wchar_t)(s[i] & 0xFFFF);
+    for (int i = 0; i < tn; i++) wt[i] = (wchar_t)(t[i] & 0xFFFF);
+    int r = g_cmpexw(LOCALE_NAME_USER_DEFAULT, 0, ws, sn, wt, tn, NULL, NULL, 0);
+    free(ws);
+    free(wt);
+    if (!r) {
+        if (getenv("WET_TRACE")) fprintf(stderr, "[collate] CompareStringEx failed err=%lu\n",
+                                         (unsigned long)GetLastError());
+        return INT32_MIN;                          /* the caller keeps its ordinal answer */
+    }
+    if (getenv("WET_TRACE")) fprintf(stderr, "[collate] sn=%d tn=%d -> %d\n", sn, tn, r - 2);
+    return r - 2;                                  /* CSTR_LESS_THAN..CSTR_GREATER_THAN -> -1..1 */
+}
+#else
+static int os_collate(const int64_t *s, int sn, const int64_t *t, int tn) {
+    int m = sn < tn ? sn : tn;
+    for (int i = 0; i < m; i++) {
+        if (s[i] < t[i]) return -1;
+        if (s[i] > t[i]) return 1;
+    }
+    return sn < tn ? -1 : (sn > tn ? 1 : 0);
+}
+#endif
+
 static void wet_culture_from_host(wet_culture *c) {
     memset(c, 0, sizeof *c);
     loc_str(LOCALE_SDECIMAL, c->dec, sizeof c->dec);
@@ -9086,9 +9204,25 @@ static int fmt_custom(wet_ilvm *vm, wet_rt *rt, wet_ilv v, const char *spec, int
     int bl = 0;
     if (neg) buf[bl++] = '-';
     for (int i = 0; i < npre; i++) buf[bl++] = pre[i];
+    /* A picture with NO digit placeholder contributes nothing of the number but its sign -- measured
+     * against the reference: 42.ToString("abc") is "abc" and (-42).ToString("abc") is "-abc";
+     * 42.ToString(" D3") is " D3" (the '3' there is a literal, not a digit placeholder). */
+    if (intzeros + inthash + fraczeros + frachash == 0) {
+        for (int i = 0; i < nsuf; i++) buf[bl++] = suf[i];
+        for (int i = 0; i < pct; i++) buf[bl++] = '%';
+        buf[bl] = 0;
+        int64_t u2[512];
+        for (int i = 0; i < bl; i++) u2[i] = (unsigned char)buf[i];
+        *out = mk_str(vm, rt, u2, bl);
+        return 1;
+    }
     int minint = intzeros;
     int digits_int = whole < nd ? whole : nd;
     if (digits_int < minint) digits_int = minint;
+    /* '#' means "a digit, or NOTHING AT ALL": 0.ToString("###") is the empty string and
+     * 0.ToString("(###)") is "()", while a '0' placeholder always writes a digit. Measured against
+     * the reference; the value is zero exactly when its whole part is the single digit 0. */
+    if (intzeros == 0 && whole == 1 && nd == 1 && dig[0] == '0') digits_int = 0;
     int rr = digits_int - 1;                 /* position of the leading written digit */
     for (int pos = rr; pos >= 0; pos--) {
         int idx = e10 - pos;
@@ -9176,19 +9310,32 @@ static int num_format(wet_ilvm *vm, wet_rt *rt, const wet_ilv *vin, const char *
     /* A picture of the number is not a standard specifier: a standard one STARTS with a letter
      * ("F2", "N0") and a picture does not ("0.00", "#,##0.0", "$#,##0"). Scanning anywhere in the
      * specifier for a placeholder read the 0 in "F0" as a picture. */
-    if (spec[0] && !((spec[0] >= 'A' && spec[0] <= 'Z') || (spec[0] >= 'a' && spec[0] <= 'z')))
+    /* A STANDARD specifier is ONE letter and then only digits -- nothing else. Measured against
+     * the reference: "abc" and "Db" are custom pictures that print their own letters ("Db" is
+     * "Db"), while "Q", "Q2" and "z9" are standard-shaped and throw FormatException because no
+     * such standard specifier exists. Reading any leading letter as standard refused "abc", which
+     * the reference answers. */
+    int std_shape = 0;
+    if (spec[0] && ((spec[0] >= 'A' && spec[0] <= 'Z') || (spec[0] >= 'a' && spec[0] <= 'z'))) {
+        std_shape = 1;
+        for (const char *q = spec + 1; *q; q++)
+            if (*q < '0' || *q > '9') { std_shape = 0; break; }
+    }
+    if (!std_shape)
         return fmt_custom(vm, rt, v, spec, flt, out);
     char letter = spec[0];
     int prec = -1;
-    if (spec[0] && spec[1]) {
-        if (spec[1] < '0' || spec[1] > '9') {
-            fail(vm, "a numeric format specifier this interpreter does not implement");
-            return 0;
-        }
+    if (spec[1]) {
         prec = atoi(spec + 1);
         if (prec > 99) prec = 99;
     }
     char L = (letter >= 'a' && letter <= 'z') ? (char)(letter - 32) : letter;
+    /* Measured: `42.ToString("Q2")` throws FormatException, so a C# catch clause sees it. */
+    if (L != 'D' && L != 'X' && L != 'F' && L != 'E' && L != 'G' && L != 'N' && L != 'P' && L != 'C' &&
+        L != 'R' && L != 'B' && L != 'M') {
+        int rr2 = intrin_raise(vm, rt, "System.FormatException");
+        return rr2;
+    }
     /* "x" is "X" with LOWERCASE digits, and nothing else about it changes: `255.ToString("x4")` is
      * "00ff", not "00FF". Folding the case above alone made the two specifiers identical, which is a
      * wrong value with no refusal. */
