@@ -1129,6 +1129,97 @@ static int u8_units(const char *s, int64_t *u, int cap) {
     return n;
 }
 
+/* The zero kind of a field declared `!vi` -- the CLI's answer is the kind of the type ARGUMENT
+ * that `!vi` means, and that argument belongs to the field's DECLARING type, not to the object's
+ * own type: `class A<T1> { T1 a; class B<T2> : A<T2> { T1 b; } }` binds `b`'s `!0` through
+ * `A<T2>` while the object is a `C<T3>`. So walk the base chain, substituting each TypeSpec's
+ * `VAR i` from the argument list in hand (that is why the Extends column is read WITH its tag:
+ * only a TypeSpec carries the arguments). Returns 0 when the chain cannot be followed, and the
+ * caller then keeps its previous answer instead of inventing one. */
+static int field_var_kind(wet_ilvm *vm, const wobj *o, uint32_t vi, uint32_t drow, int dimg) {
+    uint32_t t = o->type_row;
+    int img = (int)o->img;
+    uint32_t a[8];
+    int8_t ai[8];
+    int n = objgen_of(o, a, ai);
+    if (n > 8) n = 8;
+    for (int depth = 0; depth < 16 && t; depth++) {
+        if (t == drow && img == dimg) {
+            if ((int)vi >= n) return 0;
+            uint32_t at2 = a[vi];
+            if ((at2 >> 24) == 0xFF) {
+                switch (at2 & 0xFF) {
+                case 0x02: case 0x04: case 0x05: case 0x06: case 0x07:
+                case 0x08: case 0x09: case 0x0C: return ILV_I4;
+                case 0x0A: case 0x0B: return ILV_I8;
+                case 0x0D: return ILV_R8;
+                case 0x0E: case 0x12: case 0x1C: case 0x14: case 0x1D: return ILV_REF;
+                default: return ILV_VOID;
+                }
+            }
+            return 0;
+        }
+        if (img < 0 || img >= (int)vm->nimg) return 0;
+        const uint8_t *ib = (img == (int)vm->cur) ? vm->buf : vm->img[img].buf;
+        size_t il = (img == (int)vm->cur) ? vm->len : vm->img[img].len;
+        if (!ib) return 0;
+        uint32_t tok = wet_netmeta_type_extends_tok(ib, il, t);
+        if (!tok) return 0;
+        uint32_t tag = tok & 3u, row = tok >> 2;
+        if (tag == 0) { t = row; n = 0; continue; }
+        if (tag != 2) return 0;
+        const uint8_t *tb = NULL;
+        size_t tn = 0;
+        if (!wet_netmeta_typespec_blob(ib, il, row, &tb, &tn) || tn < 3 || tb[0] != 0x15) return 0;
+        size_t k = 2;                                  /* 0x15, kind */
+        uint32_t coded = 0;
+        if ((tb[k] & 0x80) == 0) coded = tb[k++];
+        else if ((tb[k] & 0xC0) == 0x80 && k + 1 < tn) { coded = ((uint32_t)(tb[k] & 0x3F) << 8) | tb[k + 1]; k += 2; }
+        else return 0;
+        uint32_t argc = 0;
+        if (k >= tn) return 0;
+        if ((tb[k] & 0x80) == 0) argc = tb[k++];
+        else if ((tb[k] & 0xC0) == 0x80 && k + 1 < tn) { argc = ((uint32_t)(tb[k] & 0x3F) << 8) | tb[k + 1]; k += 2; }
+        else return 0;
+        if (argc > 8) return 0;
+        uint32_t na[8];
+        int8_t ni[8];
+        for (uint32_t q = 0; q < argc; q++) {
+            if (k >= tn) return 0;
+            uint8_t e = tb[k++];
+            if (e == 0x13) {
+                uint32_t ix = 0;
+                if (k >= tn) return 0;
+                if ((tb[k] & 0x80) == 0) ix = tb[k++];
+                else if ((tb[k] & 0xC0) == 0x80 && k + 1 < tn) { ix = ((uint32_t)(tb[k] & 0x3F) << 8) | tb[k + 1]; k += 2; }
+                else return 0;
+                if ((int)ix >= n) return 0;
+                na[q] = a[ix];
+                ni[q] = ai[ix];
+            } else if (e == 0x11 || e == 0x12) {
+                uint32_t ix = 0;
+                if (k >= tn) return 0;
+                if ((tb[k] & 0x80) == 0) ix = tb[k++];
+                else if ((tb[k] & 0xC0) == 0x80 && k + 1 < tn) { ix = ((uint32_t)(tb[k] & 0x3F) << 8) | tb[k + 1]; k += 2; }
+                else return 0;
+                if ((ix & 3u) != 0) return 0;
+                na[q] = 0x02000000u | (ix >> 2);
+                ni[q] = (int8_t)img;
+            } else if (e <= 0x1C) {
+                na[q] = 0xFF000000u | e;
+                ni[q] = (int8_t)img;
+            } else return 0;
+        }
+        if ((coded & 3u) != 0) return 0;
+        uint32_t base_row = coded >> 2;
+        if (!base_row) return 0;
+        t = base_row;
+        for (uint32_t q = 0; q < argc; q++) { a[q] = na[q]; ai[q] = ni[q]; }
+        n = (int)argc;
+    }
+    return 0;
+}
+
 static int is_str(const wet_ilv *v) {
     wobj *o = obj_of(v);
     return o && o->kind == WOBJ_STR;
@@ -24358,6 +24449,19 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                          * followed refused on a non-reference (measured: kind=1 I4 0, declared Object). */
                         memset(&dv, 0, sizeof dv);
                         dv.kind = (frow <= (uint32_t)rt->nfields) ? rt->fkind[frow] : ILV_VOID;
+                        /* `!n` has no kind of its own: ask the DECLARING type's instantiation. */
+                        if (rt->fsig[frow]) {
+                            const uint8_t *fb = NULL;
+                            size_t fn = 0;
+                            if (wet_netmeta_blob(vm->buf, vm->len, rt->fsig[frow], &fb, &fn) &&
+                                fn >= 3 && fb[0] == 0x06 && fb[1] == 0x13) {
+                                uint32_t vi = 0;
+                                if (fb[2] & 0x80) { if (fn >= 4) vi = ((uint32_t)(fb[2] & 0x3F) << 8) | fb[3]; }
+                                else vi = fb[2];
+                                int vk = field_var_kind(vm, o, vi, rt->fdecl[frow], (int)o->img);
+                                if (vk) dv.kind = (uint8_t)vk;
+                            }
+                        }
                         if (dv.kind == ILV_VOID) dv.kind = ILV_REF;
                     } else
                         dv = copy_val(vm, rt, o->v[slot]);
