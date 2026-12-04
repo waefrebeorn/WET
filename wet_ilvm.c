@@ -17961,6 +17961,14 @@ static void fill_systemtime(wet_ilvm *vm, wet_rt *rt, wobj *parent, const char *
  * StandardBias@84, DaylightName@88 (32), DaylightDate@152, DaylightBias@168, TimeZoneKeyName@172
  * (128 wide chars), DynamicDaylightTimeDisabled@428. Fields are set by name; a name this struct
  * does not have is simply not set. */
+static int i_security_object_for_frame(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)vm; (void)rt; (void)a; (void)n;
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_REF;                 /* a null reference, which is what "no descriptor" is */
+    out->i = 0;
+    return 1;
+}
+
 static int i_get_dynamic_timezone_info(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     (void)n;
     memset(out, 0, sizeof *out);
@@ -18390,6 +18398,14 @@ static const wet_intrin g_intrin[] = {
     /* Measured: [nobody] row=7266 fq='System.Security.CodeAccessSecurityEngine' nargs=0 -- not
      * SecurityManager, which is where the name suggests it lives. */
     {"System.Security.CodeAccessSecurityEngine", "QuickCheckForAllDemands", 0, 0, i_quick_check_all_demands, 0},
+    /* Measured from referencesource (codeaccesssecurityengine.cs, SecurityRuntime):
+     * GetSecurityObjectForFrame(ref StackCrawlMark, bool) -> FrameSecurityDescriptor, and the caller
+     * is PermissionSet::RevertAssert, which reverts the frame's asserts when the descriptor is
+     * non-null and does nothing when it is null. This VM leaves no state for Assert/Deny/PermitOnly,
+     * so no frame carries a descriptor: null is the measured truth, not a stand-in for a permission
+     * set we could not build. */
+    {"System.Security.SecurityRuntime", "GetSecurityObjectForFrame", 2, 0, i_security_object_for_frame, 0},
+    {"System.Security.SecurityRuntime", "GetSecurityObjectForFrame", 1, 0, i_security_object_for_frame, 0},
     {"Microsoft.Win32.Win32Native", "SetErrorMode_VistaAndOlder", 1, 0, i_set_error_mode, 0},
     /* Measured: [nobody] row=337 fq='Microsoft.Win32.UnsafeNativeMethods' nargs=1 -- NOT Win32Native. */
     {"Microsoft.Win32.UnsafeNativeMethods", "GetDynamicTimeZoneInformation", 1, 0, i_get_dynamic_timezone_info, 0},
