@@ -4867,6 +4867,105 @@ static int i_asm_gettype3(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *
     return 1;
 }
 
+static int make_instance_of_row(wet_ilvm *vm, wet_rt *rt, uint32_t row, int img, wet_ilv *out);
+
+/* `RuntimeType::CreateInstanceDefaultCtor(bool, bool, bool, ref StackCrawlMark)`: the InternalCall
+ * mscorlib's own Activator/CreateInstanceSlow IL lands on once it has decided that a default
+ * constructor may run. The receiver is a Type handle, so the answer is the allocate-and-run-default-
+ * ctor that `make_instance_of_row` already gives -- no need to read RuntimeType's private fields,
+ * which this runtime's handles do not carry (measured: the IL then refuses at `ldfld` of
+ * `m_handle`, slot 4, on an object with zero slots).
+ *
+ * This is what `new T()` compiles to under `where T : new()`:
+ *     ldtoken !!T / call Type.GetTypeFromHandle / call Activator.CreateInstance / castclass !!T
+ * so ten programs in the Mono corpus stop here, not in their own IL. */
+static int i_rtype_newdefault(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)n;
+    wet_ilv v0 = a[0];
+    wet_ilv *c0 = cell_of(&v0);
+    wobj *tt = obj_of(c0 ? c0 : &v0);
+    if (!tt) { fail(vm, "CreateInstanceDefaultCtor on a null type handle"); return 0; }
+    if (tt->ek != 0xFF || !tt->type_row) {
+        char why[192];
+        snprintf(why, sizeof why,
+                 "CreateInstanceDefaultCtor: the type handle carries no type row (ek=0x%02X row=%u)",
+                 (unsigned)tt->ek, (unsigned)tt->type_row);
+        fail(vm, why);
+        return 0;
+    }
+    return make_instance_of_row(vm, rt, tt->type_row, (int)tt->img, out);
+}
+
+/* The token that a VAR/MVAR TypeSpec is BOUND to by the instantiation in flight, or 0.
+ *
+ * This is the rule `newarr` already carries inline for `new T[n]`, lifted so `castclass`/`unbox.any`
+ * can ask the same question: `(T)o` and `(T[])o` must agree about which kind T is, or a program can
+ * allocate a T and then fail to cast the very object it made. `!n` takes the targ frame that OWNS
+ * the running method's declaring type (a nested instantiation's frame is not it), `!!n` takes the
+ * gbind frame; a bound argument is often a PRIMITIVE MARKER (0xFF000008 for Int32) rather than a row.
+ * Returns 0 when nothing is bound, which the callers must treat as "cannot answer" and not as
+ * "does not fit". */
+/* ECMA-335 element type -> this runtime's primitive id. A bound generic argument arrives as a
+ * `0xFF0000ee` marker whose low byte is the ELEMENT TYPE, while a box records the runtime's own PRI_*
+ * id: measured, a boxed int is `kind=4 pri=7` and 7 is PRI_I4, so comparing the marker byte with
+ * `pri` directly said "different type" for the int the program had just boxed. */
+static int pri_of_ecma(uint8_t e) {
+    switch (e) {
+    case 0x02: return PRI_BOOL;
+    case 0x03: return PRI_CHAR;
+    case 0x04: return PRI_I1;
+    case 0x05: return PRI_U1;
+    case 0x06: return PRI_I2;
+    case 0x07: return PRI_U2;
+    case 0x08: return PRI_I4;
+    case 0x09: return PRI_U4;
+    case 0x0A: return PRI_I8;
+    case 0x0B: return PRI_U8;
+    case 0x0C: return PRI_R4;
+    case 0x0D: return PRI_R8;
+    default: return 0;
+    }
+}
+
+static uint32_t bound_var_token(wet_ilvm *vm, wet_rt *rt, uint32_t token, int *img_out) {
+    *img_out = (int)vm->cur;
+    uint32_t vtok = token;
+    const uint8_t *eb = NULL;
+    size_t el = 0;
+    if ((vtok >> 24) == 0x1B &&
+        wet_netmeta_typespec_blob(vm->buf, vm->len, vtok & 0x00FFFFFFu, &eb, &el) &&
+        el == 2 && (eb[0] == 0x13 || eb[0] == 0x1E))
+        vtok = ((eb[0] == 0x13) ? 0x13000000u : 0x1E000000u) | eb[1];
+    uint8_t vt = (uint8_t)(vtok >> 24);
+    if (vt != 0x13 && vt != 0x1E) return 0;
+    uint32_t vi = vtok & 0x00FFFFFFu;
+    int nfr = (vt == 0x13) ? vm->ntarg : vm->ngbind;
+    uint32_t own_now = 0;
+    int own_img_now = -1;
+    if (vm->mrow && vm->mrow <= rt->nmethods) {
+        own_now = rt->mtype[vm->mrow];
+        own_img_now = vm->mimg;
+    }
+    for (int pass = 0; pass < 2; pass++)
+        for (int fr = nfr - 1; fr >= 0; fr--) {
+            if (pass == 0) {
+                if (vt != 0x13 || !own_now) continue;
+                if (vm->targ[fr].owner != own_now || vm->targ[fr].owner_img != own_img_now) continue;
+            }
+            const int32_t *tn = (vt == 0x13) ? vm->targ[fr].t : vm->gbind[fr].t;
+            const int8_t *ti = (vt == 0x13) ? vm->targ[fr].img : vm->gbind[fr].img;
+            int nn = (vt == 0x13) ? vm->targ[fr].n : vm->gbind[fr].n;
+            if (vi >= (uint32_t)nn) continue;
+            uint32_t tk3 = (uint32_t)tn[vi];
+            uint8_t tb3 = (uint8_t)(tk3 >> 24);
+            if (tb3 == 0x01 || tb3 == 0x02 || tb3 == 0xFF) {
+                *img_out = (tb3 == 0xFF) ? (int)vm->cur : (int)ti[vi];
+                return tk3;
+            }
+        }
+    return 0;
+}
+
 /* FieldInfo.FieldType: the Type a FieldDef row declares. The handle carries (row, image); the
  * signature blob carries the element type (II.23.2.4), so the answer is read from metadata, not
  * guessed from the field's name. Primitives, `class`/`valuetype` tokens and TypeRefs resolve; a
@@ -16536,6 +16635,7 @@ static const wet_intrin g_intrin[] = {
     {"System.Reflection.MethodBase", "GetMethodFromHandle", 2, 0, i_getmethodfromhandle, 1},
     {"System.Reflection.MethodInfo", "GetGenericArguments", 0, 1, i_member_getgenericargs, 1},
     {"System.Reflection.RuntimeAssembly", "get_FullName", 0, 1, i_asm_fullname, 1},
+    {"System.RuntimeType", "CreateInstanceDefaultCtor", 4, 1, i_rtype_newdefault, 1},
     {"System.Reflection.RuntimeAssembly", "GetType", 3, 0, i_asm_gettype3, 1},
     {"System.Reflection.RuntimeAssembly", "GetType", 4, 0, i_asm_gettype3, 1},
     {"System.Reflection.Assembly", "get_FullName", 0, 1, i_asm_fullname, 1},
@@ -26465,6 +26565,54 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                         break;
                     }
                 }
+                /* `(T)o` / `unbox.any T` where T is a type PARAMETER: the target is not a name at
+                 * all, it is whatever the instantiation bound. Without this, `new T()` (which
+                 * compiles to Activator.CreateInstance + castclass/unbox.any !!T) allocated an
+                 * instance of the bound class and then raised InvalidCastException on its own
+                 * object -- measured on gtest-052, 10 programs in the Mono corpus. */
+                {
+                    int bimg_v = 0;
+                    uint32_t btok_v = b ? bound_var_token(vm, rt, in.token, &bimg_v) : 0;
+                    if (btok_v) {
+                        uint8_t bt8 = (uint8_t)(btok_v >> 24);
+                        int okv = 0;
+                        if (bt8 == 0xFFu) {
+                            uint8_t pe8 = (uint8_t)(btok_v & 0xFF);
+                            if (b->kind == WOBJ_BOX && b->n > 0 && pri_of_ecma(pe8) &&
+                                (int)b->pri == pri_of_ecma(pe8)) {
+                                f.st[f.sp - 1] = copy_val(vm, rt, b->v[0]);
+                                break;
+                            }
+                            /* 0xFF00000E is `string` and 0xFF00001C is `object`: a bound argument
+                             * for those is a MARKER, not a row, and the object is a reference that
+                             * has to be judged by what it is. `(string)o` for T=string is the first
+                             * line of unboxany.cs and it answered ICE before this. */
+                            if (pe8 == 0x0E && b->kind == WOBJ_STR) { okv = 1; }
+                            else if (pe8 == 0x1C) { okv = 1; }
+                        } else if (b->type_row && (int)b->img == bimg_v &&
+                                   (b->type_row == (btok_v & 0x00FFFFFFu) ||
+                                    is_a(rt, b->type_row, (btok_v & 0x00FFFFFFu)))) {
+                            okv = 1;
+                        } else {
+                            /* A string (and any object this runtime builds without a type row of
+                             * its own) has no row to compare, so the binding's NAME is the test --
+                             * `(string)o` for T=string is exactly what unboxany.cs line 1 asks,
+                             * and refusing it by row alone turned a SAME into an ICE. */
+                            char nb9[2 * WET_NET_NAME_MAX + 2] = "";
+                            if (name_in_image9(vm, btok_v, bimg_v, nb9, sizeof nb9) && nb9[0] &&
+                                obj_fits_name(vm, b, nb9))
+                                okv = 1;
+                        }
+                        if (okv) break;
+                        int rzv = raise_bcl(vm, rt, &f, (b && as_i(&uv) != 0)
+                                                          ? "System.InvalidCastException"
+                                                          : "System.NullReferenceException",
+                                            "", &pc, &esc);
+                        if (rzv < 0) { ok = 0; break; }
+                        if (rzv == 0) { ok = 3; break; }
+                        continue;
+                    }
+                }
                 char tn[2 * WET_NET_NAME_MAX + 2];
                 tn[0] = 0;
                 int named = type_name_of_token(vm, in.token, tn, sizeof tn) && tn[0];
@@ -26826,6 +26974,13 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                             int near_ok2 = vm->ngbind > 0 && (int)idx2 < vm->gbind[vm->ngbind - 1].n;
                             if (mvar2 && near_ok2) {
                                 tk2 = vm->gbind[vm->ngbind - 1].t[idx2];
+                                /* The IMAGE matters as much as the row: a `!!T` bound to the
+                                 * program's type row 3 inside mscorlib's Activator made a type
+                                 * handle that said "row 3, image 1", so the instance was built from
+                                 * mscorlib's row 3 and then `unbox.any !!T` refused it as a
+                                 * different type. Measured: bound=0x02000003 row=3 img=1 while the
+                                 * program's X is row 3 of image 0. */
+                                bimg2 = (int)vm->gbind[vm->ngbind - 1].img[idx2];
                                 okbind = 1;
                             } else if (!mvar2 && meth_ok2) {
                                 tk2 = vm->targ[vm->ntarg - 1].t[idx2];

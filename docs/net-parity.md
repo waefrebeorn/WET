@@ -6131,3 +6131,43 @@ reading the last argument as "the assembly" would have looked at a bool and refu
 `TypeLoadException` per `throwOnError`; nested-type spelling (`Outer+Inner`) is NOT handled yet and will
 report "no type named".
 
+### `new T()` under `where T : new()`: the allocation worked and the cast refused the object it made
+
+The largest single refusal cluster in the corpus (10 programs) was this:
+
+    REFUSED: ldfld of field slot 4 on an object of kind 0xFF with 0 slot(s)
+
+Three defects sat behind it, each found by measuring the next one:
+
+**1. `RuntimeType::CreateInstanceDefaultCtor` had no body.** `new T()` is not a `newobj` at all -- C#
+compiles it to `ldtoken !!T / call Type.GetTypeFromHandle / call Activator.CreateInstance /
+castclass !!T`, so mscorlib's own reflection creates the object. The InternalCall that does the
+allocation (row 4515) is now answered with `make_instance_of_row`, i.e. allocate the row the type
+handle names and run its default constructor, instead of reading `RuntimeType`'s private fields --
+which this runtime's handles do not carry.
+
+**2. `ldtoken !!T` recorded the row but not the IMAGE.** A `!!T` bound to the program's type row 3,
+reached from inside mscorlib's Activator, built a handle saying "row 3, image 1" -- mscorlib's row 3 --
+so the instance was allocated as the wrong type and the program's own cast rejected it. Measured:
+`bound=0x02000003` with the object `row=3 img=1` while the program's `X` is row 3 of image 0. One line
+(`bimg2 = vm->gbind[...].img[idx2]`) and the allocation lands in the right image.
+
+**3. `unbox.any !!T` had no notion of a bound argument.** `(T)o` is `unbox.any` for a generic T, and for
+a type PARAMETER the target is not a name at all -- it is whatever the instantiation bound. The rule
+`newarr` already carried inline (targ owns `!n` by declaring type, gbind owns `!!n`, a bound argument
+may be a `0xFF0000ee` primitive marker) is now a shared `bound_var_token`, and `unbox.any` uses it.
+Two measurements were needed to get it right, and both are why it took three edits:
+
+* a boxed int is `kind=4 pri=7`, and 7 is `PRI_I4` -- **not** the ECMA byte 0x08, so comparing the
+  marker byte against `pri` said "different type" for the int the program had just boxed (`pri_of_ecma`
+  now translates);
+* `string` and `object` bind as markers `0xFF00000E` / `0xFF00001C` and their objects are references
+  with no type row, so the test falls back to what the object IS.
+
+The suite caught the second mistake instead of the corpus: `unboxany.cs` went SAME -> DIFFER
+(`line 1: CLR "text", interpreter "ICE"`) the moment the row comparison was trusted alone, and it is
+what forced the name fallback. Verified after: `Hello World` for gtest-052, suite **92/92**.
+
+    corpus  414 same / 6 differ / 123 refused  ->  416 same / 6 differ / 123 refused
+    moved   gtest-052 REFUSED -> SAME, gtest-567 REFUSED -> SAME
+
