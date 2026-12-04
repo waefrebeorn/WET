@@ -4923,13 +4923,21 @@ static int i_type_getmethodimpl(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet
         return 0;
     }
     uint32_t bf = 0;
-    if (n >= 3) bf = (uint32_t)as_i(&a[2]);
+    /* BindingFlags only when a[2] actually IS an integer. `GetMethod(name, Type[])` passes the
+     * parameter-type ARRAY at that position, and reading a handle as an integer invented flags --
+     * `GetMethod("M", new[]{typeof(int)})` then matched a PRIVATE method where the desktop's
+     * public-only lookup answers null. */
+    if (n >= 3 && obj_of(&a[2]) == NULL && (a[2].kind == ILV_I4 || a[2].kind == ILV_I8))
+        bf = (uint32_t)as_i(&a[2]);
     int allow_nonpub = (bf & 0x20u) != 0;              /* BindingFlags.NonPublic */
     int only_static = (bf & 0x08u) != 0 && !(bf & 0x04u);
     int only_inst = (bf & 0x04u) != 0 && !(bf & 0x08u);
     uint32_t trow = tt->type_row;
     int timg = (int)tt->img;
     wet_rt *trt = rt_for(vm, timg);
+    if (wet_tr())
+        fprintf(stderr, "[getm-in] want='%s' n=%d trow=%u timg=%d trt=%p ntypes=%d\n", want, n,
+                (unsigned)trow, timg, (void *)trt, trt ? trt->ntypes : -1);
     if (!trt || !trow || trow > (uint32_t)trt->ntypes) {
         fail(vm, "GetMethodImpl on a type this runtime does not have in a loaded image");
         return 0;
@@ -4954,10 +4962,22 @@ static int i_type_getmethodimpl(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet
             npnames++;
         }
     }
-    wet_netmeta_method ms[64];
+    /* The method table can be long: `Console` has 126 methods, and a fixed 64-slot buffer read only
+     * the first 64 -- `WriteLine` was never looked at, so `typeof(Console).GetMethod("WriteLine",
+     * new[]{typeof(string)})` answered null where the desktop answers the method. Size it from the
+     * type's own method range. */
+    static wet_netmeta_method ms[4096];
+    int mcap = (int)(trt->types[trow - 1].methods_last - trt->types[trow - 1].methods_first) + 2;
+    if (mcap > 4096) mcap = 4096;
+    if (mcap < 1) mcap = 1;
     int save = vm->cur, sw = (timg != save);
     if (sw && !img_switch(vm, timg)) { fail(vm, "GetMethodImpl: cannot switch image"); return 0; }
-    int nm = wet_netmeta_methods(vm->buf, vm->len, &trt->types[trow - 1], ms, 64);
+    int nm = wet_netmeta_methods(vm->buf, vm->len, &trt->types[trow - 1], ms, mcap);
+    if (wet_tr())
+        fprintf(stderr, "[getm-nm] nm=%d type='%s' ntypes=%d first='%s' ra=%u rb=%u\n", nm,
+                trt->types[trow - 1].name, trt->ntypes, nm > 0 ? ms[0].name : "-",
+                (unsigned)trt->types[trow - 1].methods_first,
+                (unsigned)trt->types[trow - 1].methods_last);
     int found = -1;
     for (int i = 0; i < nm && found < 0; i++) {
         int is_static = (ms[i].flags & 0x0010u) != 0;

@@ -6591,3 +6591,24 @@ Measured after both: suite 92/92; corpus **428 same / 6 differ / 111 refused**, 
 inside mscorlib, which is the binder refusing a signature it cannot match rather than the runtime
 losing a value.
 
+### `GetMethod` read 64 methods of a 126-method type, and invented its flags
+
+Two wrong answers in `Type.GetMethod`, both measured against the desktop with one probe over
+`typeof(Console).GetMethod("WriteLine", new[]{typeof(string)})`:
+
+* The method list was a fixed 64-slot buffer. `Console` has 126 methods, so only the first 64 were
+  scanned and `WriteLine` was never a candidate -- the desktop's answer was `null` here, i.e. "there
+  is no such method". The buffer is now sized from the type's own method range
+  (`methods_last - methods_first`), capped at 4096.
+* BindingFlags were read from `a[2]` unconditionally, but `GetMethod(name, Type[])` puts the
+  PARAMETER-TYPE ARRAY there. Reading a handle as an integer invented flags, and
+  `GetMethod("M", new[]{typeof(int)})` matched a PRIVATE method where the desktop's public-only
+  lookup answers null. Flags are only read when that argument really is an integer.
+
+Measured after: own-type two-argument lookup -> null (as the desktop), `Console` two- and
+five-argument lookups -> `WriteLine` with one parameter (as the desktop). Suite unchanged at 92/92.
+
+Still different: `GetMethod(name)` with no parameter types and several overloads. The desktop raises
+`AmbiguousMatchException`; this runtime returns the first name match. That is a wrong answer where a
+refusal belongs, and it is the next thing to fix on this path.
+
