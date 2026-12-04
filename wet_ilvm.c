@@ -9195,6 +9195,21 @@ static int i_string_ctor_arr(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_il
     if (n < 2) { fail(vm, "String..ctor with no array"); return 0; }
     wobj *arr = obj_of(&a[1]);
     if (!arr && a[1].kind == ILV_I4 && a[1].i == 0) { *out = mk_str(vm, rt, NULL, 0); return 1; }
+    /* A PINNED buffer with an explicit start and length: the length IS stated (a[2] start, a[3]
+     * length), so the pointer form is copyable -- unlike the width-less `char*` form the comment
+     * above refuses. Measured need: a StringBuilder marshalled to a raw UTF-16 buffer reaches here
+     * from `ToString()`. */
+    if (!arr && a[1].kind == ILV_RAW && a[1].i && n >= 4) {
+        int64_t st = as_i(&a[2]), ln = as_i(&a[3]);
+        if (st < 0 || ln < 0) { fail(vm, "String..ctor(char*,int,int): a negative index or length"); return 0; }
+        const wchar_t *pw = (const wchar_t *)(intptr_t)a[1].i + st;
+        int64_t *u = (int64_t *)malloc(sizeof(int64_t) * (size_t)(ln ? ln : 1));
+        if (!u) { fail(vm, "out of memory"); return 0; }
+        for (int64_t i = 0; i < ln; i++) u[i] = (int64_t)(pw[i] & 0xFFFF);
+        *out = mk_str(vm, rt, u, (int)ln);
+        free(u);
+        return 1;
+    }
     if (!arr || arr->kind != WOBJ_ARR) { fail(vm, "String..ctor with something that is not a char array"); return 0; }
     int len = (int)arr->n;
     int64_t *sl = (int64_t *)malloc(sizeof(int64_t) * (size_t)(len ? len : 1));
@@ -9211,6 +9226,21 @@ static int i_string_ctor_arr3(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_i
     if (n < 4) { fail(vm, "String..ctor(char[],int,int) with too few arguments"); return 0; }
     wobj *arr = obj_of(&a[1]);
     int start = (int)as_i(&a[2]), cnt = (int)as_i(&a[3]);
+    if (!arr && a[1].kind == ILV_RAW && a[1].i) {
+        /* A pinned UTF-16 buffer with explicit start and count: same rule as the two-argument
+         * form -- the length is stated by the arguments, so the copy is exact. */
+        if (start < 0 || cnt < 0) {
+            fail(vm, "String..ctor(char*,int,int): a negative index or count");
+            return 0;
+        }
+        const wchar_t *pw = (const wchar_t *)(intptr_t)a[1].i + start;
+        int64_t *u2 = (int64_t *)malloc(sizeof(int64_t) * (size_t)(cnt ? cnt : 1));
+        if (!u2) { fail(vm, "out of memory"); return 0; }
+        for (int i2 = 0; i2 < cnt; i2++) u2[i2] = (int64_t)(pw[i2] & 0xFFFF);
+        *out = mk_str(vm, rt, u2, cnt);
+        free(u2);
+        return 1;
+    }
     if (!arr || arr->kind != WOBJ_ARR) {
         if (cnt == 0) { *out = mk_str(vm, rt, NULL, 0); return 1; }
         fail(vm, "String..ctor(char[],int,int) with something that is not a char array");
@@ -17396,6 +17426,17 @@ static int obj_field_slot(wet_ilvm *vm, wet_rt *rt, const char *type_full, const
     return slot;
 }
 
+/* SecurityManager.QuickCheckForAllDemands: a full-trust host grants the demand without a stack
+ * walk, which is exactly what the desktop does outside a sandbox. It answers `true` and never
+ * pretended to check anything. */
+static int i_quick_check_all_demands(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)vm; (void)rt; (void)a; (void)n;
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_I4;
+    out->i = 1;
+    return 1;
+}
+
 /* win32 GetFullPathName into the caller's StringBuilder. The framework hands the CLR the
  * StringBuilder itself and the CLR writes into its pinned char buffer; here the same effect is
  * reached by writing the characters into the object's existing `m_ChunkChars` array and setting
@@ -18002,6 +18043,9 @@ static const wet_intrin g_intrin[] = {
     {"System.String", "IndexOfAny", 2, 1, i_string_indexofany, 0},
     {"System.String", "IndexOfAny", 3, 1, i_string_indexofany, 0},
     {"Microsoft.Win32.Win32Native", "GetFullPathName", 4, 0, i_get_full_path_name, 0},
+    {"System.Security.SecurityManager", "QuickCheckForAllDemands", 1, 0, i_quick_check_all_demands, 0},
+    {"System.Security.SecurityManager", "QuickCheckForAllDemands", 2, 0, i_quick_check_all_demands, 0},
+    {"System.Security.SecurityManager", "QuickCheckForAllDemands", 3, 0, i_quick_check_all_demands, 0},
     {"System.Environment", "GetVersion", 0, 0, i_env_getversion, 1},
     /* NOT registered yet: filling OSVERSIONINFO in field order made `dtest-005` reach further and
      * then die with an UNHANDLED System.ArgumentException, i.e. a wrong struct is worse than the
