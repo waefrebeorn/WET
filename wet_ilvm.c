@@ -17936,9 +17936,6 @@ static int intrin_self_contained(const wet_intrin *e) {
 
 static int intrin_find(const char *type, const char *method, int nparams) {
     for (size_t i = 0; i < sizeof g_intrin / sizeof g_intrin[0]; i++) {
-        if (getenv("WET_INTR") && !strcmp(method, "GetVersion"))
-            fprintf(stderr, "[intr] want type='%s' method='%s' n=%d | try type='%s' m='%s' n=%d\n",
-                    type, method, nparams, g_intrin[i].type, g_intrin[i].method, g_intrin[i].nargs);
         if (strcmp(g_intrin[i].type, type) || strcmp(g_intrin[i].method, method)) continue;
         if (g_intrin[i].nargs != nparams) continue;
         return (int)i + 2;                     /* 0 = none, 1 = Object::.ctor no-op */
