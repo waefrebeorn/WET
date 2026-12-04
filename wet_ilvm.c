@@ -27643,6 +27643,14 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                  * the wrong image is a wrong value, so the mismatched case refuses here by name
                  * until it is wired through the switch the way `ldsfld` is. */
                 uint32_t frow = field_row_any(vm, rt, in.token, &fok, &fkey0, &fimg0);
+                if (wet_tr()) {
+                    wet_ilv rcv = f.st[f.sp - 1];
+                    wobj *ro = obj_of(&rcv);
+                    fprintf(stderr, "[ldfld] frow=%u fimg=%d rcv.kind=%d rcv.i=%lld robj=%d rn=%d rtrow=%u\n",
+                            (unsigned)frow, fimg0, (int)rcv.kind, (long long)rcv.i,
+                            ro ? (int)ro->kind : -1, ro ? (int)ro->n : -1,
+                            ro ? (unsigned)ro->type_row : 0u);
+                }
                 if (!fok) { ok = 0; break; }
                 /* A FieldDef row is numbered in the image that DECLARES the field (II.22.15); a
                  * MemberRef in another image resolves to that declaration across the module
@@ -27935,6 +27943,10 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                 }
                 if (direct) { fail(vm, "ldflda through an address that is already the field"); ok = 0; break; }
                 o = unbox_val(o);
+                if (wet_tr())
+                    fprintf(stderr, "[ldflda] frow=%u slot=%d o.kind=%d o.n=%d o.trow=%u\n",
+                            (unsigned)(in.token & 0x00FFFFFFu), slot, (int)o->kind, (int)o->n,
+                            (unsigned)o->type_row);
                 /* A STRING is the one object whose IL-declared fields are not field slots here: the
                  * reference stores `m_stringLength` and `m_firstChar`, while this runtime stores the
                  * code units and nothing else (`n` is the length). `&s.m_firstChar` therefore has to
