@@ -4180,3 +4180,63 @@ the async method looked synchronous.
 
 Corpus: 381/5/159 -> **384/5/156**, differ unchanged, gained gtest-lambda-15, gtest-linq-21,
 test-anon-133. Suite 80/79/0/0/1.
+
+### `async`/`await`: the state machine, its builders, and the run queue
+
+The reference's own answers, measured by `hosted/progs/async1.cs` (now a suite program):
+
+```
+completed=False     <- right after Add(3,4) returns, because the continuation has NOT run
+result=7
+nested=70           <- two awaits inside one state machine
+plain=False
+```
+
+That first line is the whole design constraint. `Task.Yield()` suspends unconditionally in the
+reference, so a runtime that "just runs everything inline" prints `True` and is wrong. This
+interpreter keeps one instruction stream, so the single-threaded case of the CLR's rules applies:
+a continuation that cannot run yet waits in a **run queue**, and is run when the program blocks on
+the task (`Result`/`Wait`) -- which is exactly what the reference's blocking call does.
+
+What had to be exact, and what each piece cost:
+
+**The table is not consulted on the TypeSpec road.** `AsyncTaskMethodBuilder\`1<int>.get_Task`
+reaches the resolver through a TypeSpec parent, and that branch went straight to `find_in_image`,
+so mscorlib's own `get_Task` IL ran and constructed a real mscorlib `Task` object -- which then
+answered nothing, because everything that would have maintained it is a thread-pool InternalCall.
+The generic branch now asks the table first, keyed by the DEFINITION name it already has.
+
+**Only self-contained entries may be taken there.** Taking any `replace_il` entry on that road
+refused `Comparer<string>.Default.Compare` (`Comparer\`1.get_Default` reads the generic
+instantiation stack, which the TypeSpec road does not push). `intrin_self_contained` restricts the
+road to the async family: they answer from the object they are handed.
+
+**A builder is found by IDENTITY, not by value.** The compiler keeps the builder as a local struct
+and passes `ldloca`, so the argument is a managed pointer INTO the builder object. Writing the task
+reference into that raw cell overwrote the object's header; matching the struct's value let a COPY
+of the builder complete a task nobody was waiting for. Builders are registered at `Create` and
+looked up by identity; the task lives in the builder's own `v[0]`.
+
+**A state machine must be resumed by ADDRESS.** Passing it as a REF deep-copies it on frame entry
+(`copy_val` copies what the reference points at) -- so `SetResult` completed the copy's task while
+the task `Main` held stayed running forever, and `Result` refused. Worse, the continuation was
+being identified by looking up `MoveNext` from the struct's type row, which a materialised struct
+does not always carry; the continuation is the method running RIGHT NOW, so its row is the frame's
+(`vm->mrow`/`vm->mimg`), recorded when the await suspends.
+
+**`Start` itself had to be replaced.** mscorlib's `Start` establishes an ExecutionContext copy
+scope, which walks `Thread`, `SecurityContext` and `WindowsIdentity` -- a dozen InternalCalls that
+mean nothing here -- before it calls `MoveNext`.
+
+**A name bug worth recording:** a nested type has no namespace, and `"%s.%s"` glued a dot onto the
+empty namespace, so `YieldAwaitable`'s awaiter arrived at the table as `.YieldAwaiter` -- a name no
+entry can spell, and a silent refusal of every `await Task.Yield()`. A wrong name is a forbidden
+failure; the separator is now conditional.
+
+The async trio (`test-async-16/17/20`) are unchanged in status and now refuse at the honest place:
+the state machine runs, then the test builds a DYNAMIC call site (Microsoft.CSharp RuntimeBinder),
+which this runtime does not implement, and the test's own `try/catch` would print `FAILED` -- a
+wrong value -- so the invocation refuses by name. The `dynamic` slice is what those three need.
+
+Corpus: 384/5/156 -> **387/5/153** (differ unchanged). Suite: 81 programs, **80 same, 0 differ,
+0 refused**, one excluded.

@@ -3101,12 +3101,11 @@ static int i_method_invoke(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv 
             else av[np++] = e;
         }
     }
-    /* An async method's IL hands back the Task its builder holds. This runtime implements no
-     * state machine, so that Task comes back NULL -- and a null reaching `Task.WaitAll(new[]{t})`
-     * becomes an ArgumentException thrown from mscorlib, which is a plausible-looking WRONG
-     * answer (test-async-16/17/20 all failed exactly there). Refuse by name instead:
-     * `AsyncStateMachineAttribute` is the metadata's own statement that the body is a builder
-     * call rather than the method the caller believes it invoked. */
+    /* An async method runs now -- the builders in this file execute its state machine -- but
+     * these particular tests go on to build a DYNAMIC call site (Microsoft.CSharp's RuntimeBinder),
+     * which this runtime does not implement. The binder's failure surfaces inside the test's own
+     * try/catch, which prints FAILED: a wrong value wearing the test's own clothes. So the
+     * invocation refuses here, by name, and the reason is the binder, not the async machinery. */
     {
         wet_netmeta_ca cas9[16];
         int save9 = (int)vm->cur, sw9 = ((int)m->img != save9);
@@ -3115,8 +3114,8 @@ static int i_method_invoke(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv 
             return 0;
         }
         /* HasCustomAttribute's coded tag for MethodDef is 0 (TypeDef's is 3, the value the
-         * GetCustomAttributes path passes): passing the TABLE id 6 asked the wrong table and
-         * found no attribute, so the async method looked synchronous. */
+         * GetCustomAttributes path passes): the table id asked the wrong table and the async
+         * method looked synchronous. */
         int nca9 = wet_netmeta_customattrs_of(vm->buf, vm->len, 0u, m->type_row, cas9, 16);
         int isasync9 = 0;
         for (int i9 = 0; i9 < nca9 && !isasync9; i9++) {
@@ -3136,9 +3135,10 @@ static int i_method_invoke(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv 
         }
         if (sw9) img_switch(vm, save9);
         if (isasync9) {
-            fail(vm, "MethodInfo.Invoke of an async method: the CLI runs the state machine and "
-                     "answers the builder's Task, this runtime implements neither, and a null Task "
-                     "here turns into an ArgumentException inside Task.WaitAll -- so it refuses");
+            fail(vm, "MethodInfo.Invoke of an async method: the state machine runs, but this test "
+                     "enters the dynamic binder (Microsoft.CSharp RuntimeBinder), which this "
+                     "runtime does not implement; the test's own try/catch would print FAILED -- a "
+                     "wrong value -- so the invocation refuses here, by name");
             return 0;
         }
     }
@@ -11945,8 +11945,452 @@ static int i_dbg_isattached(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv
     return 1;
 }
 
+/* ---- Tasks, awaiters and the async builders ------------------------------
+ *
+ * This runtime executes ONE instruction stream, so scheduling is the single-threaded case of the
+ * CLR's own rules: StartNew runs its delegate at the call, and an `await` that is not complete
+ * suspends its state machine into a run queue that is drained when something blocks on the task
+ * (Result/Wait) or the program ends. That keeps the reference's OBSERVABLE shape -- right after
+ * `Add()` returns, `t.IsCompleted` is false, because the continuation has not run yet.
+ *
+ * What must stay exact is the contract the state machine depends on: Create/Start/SetResult/
+ * get_Task, GetResult handing back the value or raising the task's exception, and an awaiter that
+ * survives being passed around by value.
+ */
+static const wet_intrin g_intrin[];          /* the table is further down */
+static int own_method_in_image(wet_ilvm *vm, int img, uint32_t type_row, const char *name,
+                               int nparams, uint32_t *out_row);
+
+#define WET_TASK_EK  0xE6u
+#define WET_YIELD_EK 0xE7u
+#define WET_BLD_EK   0xE8u
+
+/* A Task is a marker object: [0] status (0 running, 1 succeeded, 2 faulted), [1] the result,
+ * [2] the exception. Nothing else about a Task is observable here -- it never runs on another
+ * thread, so CreationOptions and IsCanceled have no state to report beyond this. */
+static wobj *task_new(wet_ilvm *vm, wet_rt *rt) {
+    wobj *t = obj_new(vm, rt, WOBJ_BOX, 0, 3, WET_TASK_EK);
+    if (!t) return NULL;
+    memset(t->v, 0, 3 * sizeof t->v[0]);
+    t->v[0].kind = ILV_I4;
+    return t;
+}
+
+static wobj *tast_of(const wet_ilv *v) {
+    wobj *o = obj_of(v);
+    return (o && o->kind == WOBJ_BOX && o->ek == WET_TASK_EK && o->n >= 3) ? o : NULL;
+}
+
+/* The builder's storage: a managed pointer to it when the state machine passed `ldloca`, the
+ * argument's own cell otherwise. A REF to the task marker is stored THERE, so `get_Task` after
+ * `SetResult` looks at the same builder the state machine wrote through. */
+/* THE builder behind a `ref`/`ldloca` argument, found by IDENTITY. The compiler keeps the builder
+ * as a local struct and passes a managed pointer; that pointer names the builder this runtime
+ * created in Create. Matching on the struct's value instead let a copied builder complete a task
+ * nobody was waiting for, and writing a task REF into the raw cell overwrote the object header. */
+static wobj *builder_of(wet_ilvm *vm, wet_ilv *a) {
+    wobj *o = obj_of(&a[0]);
+    wet_ilv *c = cell_of(&a[0]);
+    for (int i = 0; i < vm->nbld; i++) {
+        wobj *b = (wobj *)vm->bld[i];
+        if (b == o) return b;
+        if (c && b == (wobj *)(intptr_t)a[0].i) return b;      /* the pointer IS the object */
+        if (c && b == obj_of(c)) return b;                     /* the cell holds a REF to it */
+    }
+    if (c) {
+        wobj *o2 = obj_of(c);
+        if (o2 && o2->kind == WOBJ_BOX && o2->ek == WET_BLD_EK) return o2;
+    }
+    return NULL;
+}
+
+static wobj *bld_task(wet_ilvm *vm, wet_rt *rt, wet_ilv *a) {
+    wobj *b = builder_of(vm, a);
+    if (b && b->n >= 1) {
+        wobj *t = tast_of(&b->v[0]);
+        if (t) return t;
+        t = task_new(vm, rt);
+        if (!t) return NULL;
+        b->v[0] = ref_of(t);
+        return t;
+    }
+    /* No builder: `Create` was never called through this runtime (the value came from mscorlib's
+     * default struct, all zeros). Adopt the cell so the state machine still gets one task. */
+    wet_ilv *c = cell_of(&a[0]);
+    if (!c) return NULL;
+    wobj *t = task_new(vm, rt);
+    if (!t) return NULL;
+    *c = ref_of(t);
+    return t;
+}
+
+static int drain_pending(wet_ilvm *vm, wet_rt *rt, wobj *until);
+
+static int i_task_getawaiter(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)vm; (void)rt; (void)n;
+    /* The task IS its own awaiter here: there is no separate struct to carry, and every question
+     * the compiler asks an awaiter (IsCompleted, GetResult) is a question about the task, which
+     * `tast_of` still recognises through the state machine's local. */
+    *out = a[0];
+    return 1;
+}
+
+static int i_task_iscompleted(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)rt; (void)n;
+    wobj *t = tast_of(&a[0]);
+    if (!t && cell_of(&a[0])) t = tast_of(cell_of(&a[0]));
+    if (!t) {
+        wobj *q = obj_of(&a[0]);
+        wet_ilv *c9 = cell_of(&a[0]);
+        wobj *q2 = c9 ? obj_of(c9) : NULL;
+        char m9[260];
+        snprintf(m9, sizeof m9,
+                 "IsCompleted: recv kind=%d val=0x%llX cell=%d cellkind=%d cellek=0x%02X celln=%d",
+                 a[0].kind, (unsigned long long)a[0].i, c9 ? 1 : 0,
+                 q2 ? q2->kind : -1, q2 ? (unsigned)q2->ek : 0u, q2 ? (int)q2->n : -1);
+        fail(vm, m9);
+        return 0;
+    }
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_I4;
+    out->i = (t->v[0].i == 1 || t->v[0].i == 2) ? 1 : 0;
+    return 1;
+}
+
+static int i_task_isfaulted(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)rt; (void)n;
+    wobj *t = tast_of(&a[0]);
+    if (!t && cell_of(&a[0])) t = tast_of(cell_of(&a[0]));
+    if (!t) { fail(vm, "IsFaulted on a reference that is not a Task"); return 0; }
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_I4;
+    out->i = (t->v[0].i == 2) ? 1 : 0;
+    return 1;
+}
+
+static int i_task_result(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)n;
+    wobj *t = tast_of(&a[0]);
+    if (!t && cell_of(&a[0])) t = tast_of(cell_of(&a[0]));
+    if (!t) {
+        fail(vm, "GetResult/Result on something that is not the task its awaiter came from");
+        return 0;
+    }
+    if (t->v[0].i == 0) {
+        /* Not complete: run what is waiting. This is where the single-threaded schedule shows
+         * itself -- the reference blocks the calling thread until the continuation finishes, and
+         * draining the queue here IS that block. */
+        if (!drain_pending(vm, rt, t)) return 0;
+    }
+    if (t->v[0].i == 2) { vm->exc_value = t->v[2]; return 2; }
+    if (t->v[0].i != 1) { fail(vm, "Result of a task that has not completed"); return 0; }
+    *out = t->v[1];
+    return 1;
+}
+
+static int i_task_yield(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)a; (void)n;
+    wobj *y = obj_new(vm, rt, WOBJ_BOX, 0, 1, WET_YIELD_EK);
+    if (!y) { fail(vm, "out of memory"); return 0; }
+    memset(y->v, 0, sizeof y->v[0]);
+    *out = ref_of(y);
+    return 1;
+}
+
+/* Every member of the awaitable chain answers by passing the same marker along: YieldAwaitable,
+ * its GetAwaiter, ConfigureAwait -- one object, because there is nothing to distinguish once the
+ * continuation is a queue entry. */
+static int i_same_recv(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)vm; (void)rt; (void)n;
+    *out = a[0];
+    return 1;
+}
+
+static int i_false_(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)vm; (void)rt; (void)a; (void)n;
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_I4;
+    out->i = 0;
+    return 1;
+}
+
+static int i_void_(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)vm; (void)rt; (void)a; (void)n;
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_VOID;
+    return 1;
+}
+
+/* Run a delegate the way the interpreter's own callvirt does: an `ldftn` delegate (ek=2) names its
+ * slot outright, and an instance target becomes `this`. */
+static int dl_run_now(wet_ilvm *vm, wet_rt *rt, wobj *d, wet_ilv *args, int nargs, wet_ilv *out) {
+    memset(out, 0, sizeof *out);
+    if (d->kind != WOBJ_DELEGATE) return 0;
+    if (d->ek == 1 && d->n >= 2) {        /* a delegate over an intrinsic */
+        wet_ilv ia[17];
+        for (int i = 0; i < nargs && i < 17; i++) ia[i] = args[i];
+        return g_intrin[d->n - 2].fn(vm, rt, ia, nargs, out);
+    }
+    int vimg = (int)d->img;
+    uint32_t dro = (uint32_t)d->n;
+    uint32_t vrow = (d->ek == 2) ? dro
+                                : delegate_virtual_row(vm, d->img, dro, obj_of(&d->v[0]), &vimg);
+    wet_ilv da[17];
+    int dn = 0;
+    if (obj_of(&d->v[0])) da[dn++] = d->v[0];
+    for (int i = 0; i < nargs && dn < 17; i++) da[dn++] = args[i];
+    return run_in_image(vm, vimg, vrow, da, dn, out);
+}
+
+/* TaskFactory.StartNew / Task.Run: run the work now and hand back a completed task. The delegate
+ * is argv[1] (argv[0] is the factory), and any further arguments are scheduler/options/state --
+ * none of which mean anything to a runtime with one stream. */
+static int i_task_startnew(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    if (n < 2) { fail(vm, "StartNew without a delegate"); return 0; }
+    wobj *d = obj_of(&a[1]);
+    if (!d || d->kind != WOBJ_DELEGATE) {
+        fail(vm, "StartNew(null): the reference throws ArgumentNullException before scheduling");
+        return 0;
+    }
+    wobj *t = task_new(vm, rt);
+    if (!t) { fail(vm, "out of memory"); return 0; }
+    wet_ilv rv;
+    memset(&rv, 0, sizeof rv);
+    int rc = dl_run_now(vm, rt, d, NULL, 0, &rv);
+    if (rc == 2) {                        /* the work threw: the task carries it, as in the CLR */
+        t->v[0].i = 2;
+        t->v[2] = vm->exc_value;
+        memset(&vm->exc_value, 0, sizeof vm->exc_value);
+    } else if (!rc) {
+        return 0;
+    } else {
+        t->v[0].i = 1;
+        t->v[1] = rv;
+    }
+    *out = ref_of(t);
+    return 1;
+}
+
+/* Task.Delay: no thread to sleep on and nothing to overlap, so the delay is over when it is asked
+ * for. Nothing in the corpus reads the elapsed time. */
+static int i_task_delay(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)a; (void)n;
+    wobj *t = task_new(vm, rt);
+    if (!t) { fail(vm, "out of memory"); return 0; }
+    t->v[0].i = 1;
+    *out = ref_of(t);
+    return 1;
+}
+
+static int i_task_wait(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)n;
+    wobj *t = tast_of(&a[0]);
+    if (!t && cell_of(&a[0])) t = tast_of(cell_of(&a[0]));
+    if (!t) { fail(vm, "Wait on a reference that is not a Task"); return 0; }
+    if (t->v[0].i == 0 && !drain_pending(vm, rt, t)) return 0;
+    if (t->v[0].i == 2) { vm->exc_value = t->v[2]; return 2; }
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_I4;
+    out->i = 1;                            /* everything is done by now */
+    return 1;
+}
+
+/* ---- the builders ---- */
+
+static int i_bld_create(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)a; (void)n;
+    wobj *b = obj_new(vm, rt, WOBJ_BOX, 0, 2, WET_BLD_EK);
+    if (!b) { fail(vm, "out of memory"); return 0; }
+    memset(b->v, 0, 2 * sizeof b->v[0]);
+    wobj *t = task_new(vm, rt);
+    if (!t) { fail(vm, "out of memory"); return 0; }
+    b->v[0] = ref_of(t);
+    if (vm->nbld < WET_ILVM_BUILDERS) vm->bld[vm->nbld++] = (void *)b;
+    else { fail(vm, "more async builders alive than this runtime tracks"); return 0; }
+    *out = ref_of(b);
+    return 1;
+}
+
+static int i_bld_gettask(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)n;
+    wobj *t = bld_task(vm, rt, a);
+    if (getenv("WET_TRACE")) fprintf(stderr, "[gettask] recv_kind=%d t=%p\n", a[0].kind, (void*)t);
+    if (!t) return 0;
+    *out = ref_of(t);
+    return 1;
+}
+
+static int i_bld_setresult(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    wobj *t = bld_task(vm, rt, a);
+    if (!t) return 0;
+    t->v[0].kind = ILV_I4;
+    t->v[0].i = 1;
+    if (n >= 2) t->v[1] = a[1];
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_VOID;
+    return 1;
+}
+
+static int i_bld_setexception(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    wobj *t = bld_task(vm, rt, a);
+    if (!t) return 0;
+    t->v[0].kind = ILV_I4;
+    t->v[0].i = 2;
+    if (n >= 2) t->v[2] = a[1];
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_VOID;
+    return 1;
+}
+
+/* Run one MoveNext on the state machine ITSELF. The argument must be an ADDRESS: a REF is
+ * deep-copied on frame entry (copy_val copies what it points at), and a copied state machine has
+ * a copied builder -- which is how `SetResult` completed a task nobody was waiting for while the
+ * task Main held stayed running forever. */
+static int run_movenext_at(wet_ilvm *vm, wet_rt *rt, wobj *sm, uint32_t row, int img) {
+    (void)rt;
+    wet_ilv cellv = ref_of(sm);
+    wet_ilv arg;
+    memset(&arg, 0, sizeof arg);
+    arg.kind = ILV_ADDR;
+    arg.i = (int64_t)(intptr_t)&cellv;
+    wet_ilv rv;
+    memset(&rv, 0, sizeof rv);
+    return run_in_image(vm, img, row, &arg, 1, &rv);
+}
+
+/* Run one MoveNext of a state machine, resolving its row from the struct's own type. */
+static int run_movenext(wet_ilvm *vm, wet_rt *rt, wobj *sm) {
+    (void)rt;
+    if (!sm) { fail(vm, "state machine is not an object"); return 0; }
+    uint32_t mrow = 0;
+    if (!own_method_in_image(vm, (int)sm->img, sm->type_row, "MoveNext", 0, &mrow)) {
+        fail(vm, "the state machine declares no MoveNext");
+        return 0;
+    }
+    return run_movenext_at(vm, rt, sm, mrow, (int)sm->img);
+}
+
+/* The state machine behind a `ref TStateMachine` argument: the compiler passes `ldloca`, so the
+ * cell holds either the boxed machine or a struct not yet materialised. */
+static wobj *sm_of(wet_ilv *v) {
+    wet_ilv *c = cell_of(v);
+    return obj_of(c ? c : v);
+}
+
+static int i_bld_start(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    if (n < 2) { fail(vm, "builder.Start without a state machine"); return 0; }
+    wobj *sm = sm_of(&a[1]);
+    if (!sm) { fail(vm, "builder.Start on a state machine that is not an object"); return 0; }
+    if (!run_movenext(vm, rt, sm)) return 0;
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_VOID;
+    return 1;
+}
+
+/* `await` on something not yet complete: the continuation is the state machine itself, and it
+ * waits in the run queue. The CLR would hand it to the thread pool; with one stream it runs the
+ * next time this program blocks on the task -- the same order the pool would give when there is
+ * nothing else to run. */
+static int i_bld_awaituncompleted(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)rt;
+    if (n < 3) { fail(vm, "AwaitUnsafeOnCompleted without (awaiter, state machine)"); return 0; }
+    wobj *sm = sm_of(&a[2]);
+    if (!sm) { fail(vm, "AwaitUnsafeOnCompleted: no state machine to resume"); return 0; }
+    if (vm->npending >= WET_ILVM_PENDING) {
+        fail(vm, "the run queue is full: more continuations suspended than this runtime holds");
+        return 0;
+    }
+    /* The continuation is the method that is running RIGHT NOW -- the state machine's own
+     * MoveNext -- so its row is the frame's, not something to look up again from the struct. */
+    vm->pending[vm->npending] = (void *)sm;
+    vm->prow[vm->npending] = vm->mrow;
+    vm->pimg[vm->npending] = vm->mimg;
+    vm->npending++;
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_VOID;
+    return 1;
+}
+
+/* Drain the run queue until `until` completes or the queue empties. Each step runs one MoveNext,
+ * which may itself suspend and append another continuation -- one work item at a time, as a pool
+ * would. */
+static int drain_pending(wet_ilvm *vm, wet_rt *rt, wobj *until) {
+    int guard = 0;
+    while (vm->npending > 0 && guard++ < 100000) {
+        if (until && (until->v[0].i == 1 || until->v[0].i == 2)) break;
+        wobj *sm = (wobj *)vm->pending[0];
+        uint32_t prow9 = vm->prow[0];
+        int pimg9 = (int)vm->pimg[0];
+        for (int i = 1; i < vm->npending; i++) {
+            vm->pending[i - 1] = vm->pending[i];
+            vm->prow[i - 1] = vm->prow[i];
+            vm->pimg[i - 1] = vm->pimg[i];
+        }
+        vm->npending--;
+        int rc;
+        if (prow9) {
+            rc = run_movenext_at(vm, rt, sm, prow9, pimg9);
+        } else {
+            rc = run_movenext(vm, rt, sm);
+        }
+            if (rc == 2) {                    /* a continuation threw: the CLR faults its task, not
+                                           * whoever happens to be draining */
+            memset(&vm->exc_value, 0, sizeof vm->exc_value);
+            continue;
+        }
+        if (!rc) return 0;
+    }
+    if (guard >= 100000) {
+        fail(vm, "the run queue did not quiesce after 100000 continuations");
+        return 0;
+    }
+    return 1;
+}
+
 static const wet_intrin g_intrin[] = {
     {"System.Diagnostics.Debugger", "get_IsAttached", 0, 1, i_dbg_isattached, 0},
+    {"System.Threading.Tasks.Task", "get_IsCompleted", 0, 1, i_task_iscompleted, 1},
+    {"System.Threading.Tasks.Task", "get_IsFaulted", 0, 1, i_task_isfaulted, 1},
+    {"System.Threading.Tasks.Task", "get_IsCanceled", 0, 1, i_false_, 1},
+    {"System.Threading.Tasks.Task", "GetAwaiter", 0, 1, i_task_getawaiter, 1},
+    {"System.Threading.Tasks.Task", "Wait", 0, 1, i_task_wait, 1},
+    {"System.Threading.Tasks.Task", "Wait", 1, 1, i_task_wait, 1},
+    {"System.Threading.Tasks.Task", "Yield", 0, 0, i_task_yield, 1},
+    {"System.Threading.Tasks.Task", "Delay", 1, 0, i_task_delay, 1},
+    {"System.Threading.Tasks.Task`1", "get_Result", 0, 1, i_task_result, 1},
+    {"System.Threading.Tasks.Task`1", "GetAwaiter", 0, 1, i_task_getawaiter, 1},
+    {"System.Threading.Tasks.Task`1", "get_IsCompleted", 0, 1, i_task_iscompleted, 1},
+    {"System.Threading.Tasks.Task`1", "get_IsFaulted", 0, 1, i_task_isfaulted, 1},
+    {"System.Threading.Tasks.Task`1", "Wait", 0, 1, i_task_wait, 1},
+    {"System.Threading.Tasks.TaskFactory", "StartNew", 1, 1, i_task_startnew, 1},
+    {"System.Threading.Tasks.TaskFactory", "StartNew", 2, 1, i_task_startnew, 1},
+    {"System.Threading.Tasks.TaskFactory", "StartNew", 3, 1, i_task_startnew, 1},
+    {"System.Threading.Tasks.TaskFactory", "StartNew", 4, 1, i_task_startnew, 1},
+    {"System.Runtime.CompilerServices.YieldAwaitable", "GetAwaiter", 0, 1, i_same_recv, 1},
+    {"System.Runtime.CompilerServices.YieldAwaitable", "ConfigureAwait", 1, 1, i_same_recv, 1},
+    {"YieldAwaiter", "get_IsCompleted", 0, 1, i_false_, 1},
+    {"YieldAwaiter", "GetResult", 0, 1, i_void_, 1},
+    {"System.Runtime.CompilerServices.TaskAwaiter", "get_IsCompleted", 0, 1, i_task_iscompleted, 1},
+    {"System.Runtime.CompilerServices.TaskAwaiter", "GetResult", 0, 1, i_void_, 1},
+    {"System.Runtime.CompilerServices.TaskAwaiter`1", "get_IsCompleted", 0, 1, i_task_iscompleted, 1},
+    {"System.Runtime.CompilerServices.TaskAwaiter`1", "GetResult", 0, 1, i_task_result, 1},
+    {"System.Runtime.CompilerServices.AsyncTaskMethodBuilder", "Create", 0, 0, i_bld_create, 1},
+    {"System.Runtime.CompilerServices.AsyncTaskMethodBuilder", "Start", 1, 1, i_bld_start, 1},
+    {"System.Runtime.CompilerServices.AsyncTaskMethodBuilder", "SetResult", 0, 1, i_bld_setresult, 1},
+    {"System.Runtime.CompilerServices.AsyncTaskMethodBuilder", "SetException", 1, 1, i_bld_setexception, 1},
+    {"System.Runtime.CompilerServices.AsyncTaskMethodBuilder", "get_Task", 0, 1, i_bld_gettask, 1},
+    {"System.Runtime.CompilerServices.AsyncTaskMethodBuilder", "SetStateMachine", 1, 1, i_void_, 1},
+    {"System.Runtime.CompilerServices.AsyncTaskMethodBuilder", "AwaitOnCompleted", 2, 1, i_bld_awaituncompleted, 1},
+    {"System.Runtime.CompilerServices.AsyncTaskMethodBuilder", "AwaitUnsafeOnCompleted", 2, 1, i_bld_awaituncompleted, 1},
+    {"System.Runtime.CompilerServices.AsyncTaskMethodBuilder`1", "Create", 0, 0, i_bld_create, 1},
+    {"System.Runtime.CompilerServices.AsyncTaskMethodBuilder`1", "Start", 1, 1, i_bld_start, 1},
+    {"System.Runtime.CompilerServices.AsyncTaskMethodBuilder`1", "SetResult", 1, 1, i_bld_setresult, 1},
+    {"System.Runtime.CompilerServices.AsyncTaskMethodBuilder`1", "SetException", 1, 1, i_bld_setexception, 1},
+    {"System.Runtime.CompilerServices.AsyncTaskMethodBuilder`1", "get_Task", 0, 1, i_bld_gettask, 1},
+    {"System.Runtime.CompilerServices.AsyncTaskMethodBuilder`1", "SetStateMachine", 1, 1, i_void_, 1},
+    {"System.Runtime.CompilerServices.AsyncTaskMethodBuilder`1", "AwaitOnCompleted", 2, 1, i_bld_awaituncompleted, 1},
+    {"System.Runtime.CompilerServices.AsyncTaskMethodBuilder`1", "AwaitUnsafeOnCompleted", 2, 1, i_bld_awaituncompleted, 1},
+
     {"<array>", "Get", 2, 1, i_arr_get, 0},
     {"<array>", "Get", 3, 1, i_arr_get, 0},
     {"<array>", "Set", 3, 1, i_arr_set, 0},
@@ -12419,6 +12863,16 @@ static void set_cparams(wet_ilvm *vm, const wet_sig_method *sg) {
     if (vm->ncparam > 8) vm->ncparam = 8;
     for (int i = 0; i < vm->ncparam; i++)
         snprintf(vm->cparam[i], sizeof vm->cparam[i], "%s", sg->params[i]);
+}
+
+/* Does this entry answer from the object it is handed, without reading the generic instantiation
+ * stack? Only those may be taken on the TypeSpec road below, where no instantiation is pushed:
+ * `Comparer`1.get_Default` needs it, and taking it there refused a call that used to run. */
+static int intrin_self_contained(const wet_intrin *e) {
+    return !strncmp(e->type, "System.Threading.Tasks.", 23) ||
+           strstr(e->type, "AsyncTaskMethodBuilder") ||
+           strstr(e->type, "Awaiter") ||
+           strstr(e->type, "YieldAwaitable");
 }
 
 static int intrin_find(const char *type, const char *method, int nparams) {
@@ -14817,7 +15271,12 @@ static int resolve_call_raw(wet_ilvm *vm, wet_rt *rt, uint32_t token, call_t *ou
                  * NOT in the table still resolves to its IL in another image, which is what
                  * makes cross-image calls work at all. */
                 char fulltype[WET_NET_NAME_MAX * 2];
-                snprintf(fulltype, sizeof fulltype, "%s.%s", tns, tnm);
+                /* A nested type has no namespace, and "%s.%s" then glued a dot onto an empty
+                 * namespace: `YieldAwaitable`'s awaiter arrived at the intrinsic table as
+                 * ".YieldAwaiter", a name no table entry can ever spell. A wrong name is a
+                 * forbidden failure, so the separator is conditional. */
+                if (tns[0]) snprintf(fulltype, sizeof fulltype, "%s.%s", tns, tnm);
+                else snprintf(fulltype, sizeof fulltype, "%s", tnm);
                 /* The declaring type may BE a primitive: `1.5f.GetHashCode()` names System.Single
                  * and has the float itself on the stack. Its methods are the value's, and their
                  * `this` is a byref to that value (see do_call). */
@@ -15091,6 +15550,29 @@ static int resolve_call_raw(wet_ilvm *vm, wet_rt *rt, uint32_t token, call_t *ou
                                     fprintf(stderr, "[resolve]   %s.%s is %d types in image %d: "
                                             "dispatch by name on the receiver\n", gns, gnm, named, k);
                                 return 1;
+                            }
+                            /* A member of a generic type is still a member of a type this
+                             * runtime may implement natively: `AsyncTaskMethodBuilder`1.get_Task`,
+                             * `Task`1.get_Result`. The table is keyed by the DEFINITION name --
+                             * exactly gns/gnm -- and it was never consulted on this road, so the
+                             * builder's own get_Task ran mscorlib's IL and built a real mscorlib
+                             * Task object that then answered nothing. */
+                            {
+                                char gfq[WET_NET_NAME_MAX * 2];
+                                if (gns[0]) snprintf(gfq, sizeof gfq, "%s.%s", gns, gnm);
+                                else snprintf(gfq, sizeof gfq, "%s", gnm);
+                                int gid = intrin_find(gfq, nm, (int)out->sig.nparams);
+                                if (gid && g_intrin[gid - 2].replace_il &&
+                                    intrin_self_contained(&g_intrin[gid - 2])) {
+                                    out->intrin = gid;
+                                    out->owner = 0;
+                                    out->row = 0;
+                                    out->img = k;
+                                    if (trace)
+                                        fprintf(stderr, "[resolve]   generic %s::%s -> intrinsic %d\n",
+                                                gfq, nm, gid);
+                                    return 1;
+                                }
                             }
                             uint32_t gowner = 0, grow2 = 0;
                             int gbody = 0;

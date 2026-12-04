@@ -11,6 +11,12 @@
 #ifndef WET_ILVM_H
 #define WET_ILVM_H
 
+/* How many suspended continuations one run may hold. A state machine that suspends and is never
+ * resumed is a deadlock the reference would share, so the queue only has to be deep enough for the
+ * corpus's widest fan-out; overflowing it is a refusal, never a silent drop. */
+#define WET_ILVM_PENDING 256
+#define WET_ILVM_BUILDERS 64
+
 #include "wet_cil.h"
 #include "wet_netmeta.h"
 
@@ -166,6 +172,18 @@ typedef struct {
      * into "this opcode put it there". Set on every frame entry, restored on exit. */
     uint32_t mrow;
     int8_t   mimg;
+    /* The run queue: continuations of suspended state machines, drained when the program blocks
+     * on a task. Opaque here (wobj lives in the .c), so the array is void *. */
+    void    *pending[WET_ILVM_PENDING];
+    uint32_t prow[WET_ILVM_PENDING];   /* the MoveNext row each continuation resumes */
+    int8_t   pimg[WET_ILVM_PENDING];
+    int      npending;
+    /* The async builders this run created, by identity. A builder is a struct the compiler keeps
+     * as a local and passes by managed pointer, so `<address> == builder object` is how SetResult
+     * and get_Task find the ONE builder the state machine writes through -- matching on the
+     * struct's VALUE would let a copy complete a task nobody is waiting for. */
+    void    *bld[WET_ILVM_BUILDERS];
+    int      nbld;
 } wet_ilvm;
 
 /* Register another assembly whose types and methods calls may resolve into. Image 0 is the
