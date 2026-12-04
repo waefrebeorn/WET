@@ -23181,6 +23181,27 @@ static int do_call(wet_ilvm *vm, frame *f, uint32_t token, wet_ilv *out) {
     uint32_t row = c.row;
     int dimg = c.img;
     wet_sig_method sg = c.sig;
+    /* Which argument is empty? CheckName's second argument carries the parameter NAME, and the
+     * message showed it as the literal `{0}` -- an unformatted resource -- so guessing which slot
+     * was blank cost two wrong conclusions. Print both slots as they arrive. */
+    if (getenv("WET_CHK") && row == 14076 && dimg == 1) {
+        for (int q = 1; q <= 3; q++) {
+            int si = f->sp - q;
+            if (si < 0) break;
+            wet_ilv v2 = f->st[si];
+            wobj *so = obj_of(&v2);
+            char tb[160];
+            tb[0] = 0;
+            int slen = -1;
+            if (so && so->kind == WOBJ_STR) {
+                slen = so->n;
+                int k = 0;
+                for (; k < 120 && k < so->n; k++) tb[k] = (char)(so->v[k].i & 0xFF);
+                tb[k] = 0;
+            }
+            fprintf(stderr, "[chk] depth %d: kind=%d strlen=%d '%s'\n", q, v2.kind, slen, tb);
+        }
+    }
     /* An instance method pops its `this` as well: the HASTHIS bit (II.23.2.1) in the
      * calling convention is what says so. Counting only the declared parameters left the
      * receiver on the stack and shifted every argument -- inside a constructor that meant
