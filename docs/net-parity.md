@@ -5349,3 +5349,18 @@ the **MethodDef** row; that number was then read as a TypeDef row and answered `
 had its mapping (ek 0xFF -> `System.RuntimeType`); a method handle needs the same one level up:
 ek 0xFD -> `System.Reflection.RuntimeMethodInfo`, and `RuntimeConstructorInfo` when the row's name is
 `.ctor`/`.cctor`, because `MethodBase`'s own members (IsFamily, Attributes) live there.
+
+`recv_runtime_type` now holds that mapping for every dispatch site (the `call` path and the
+`callvirt` path each had their own copy of the ek 0xFF case), and it covers a PARAMETER handle
+(ek 0xFC) too: its `type_row` is a Param row, which as a TypeDef row is `<Module>` -- the reason
+`p.Attributes` refused. `ParameterInfo.Attributes` is then answered from the Param row's Flags
+column, which IS `ParameterAttributes` (In 1, Out 2, Optional 0x10, HasDefault 0x1000), the same
+way `get_Name`/`get_Position` already answer from that row.
+
+One measurement worth keeping: when the helper moved to the `call` site it was initialised with
+`drimg = dimg` instead of `drimg = ro->img`, and four suite programs (`collections2`, `dict`,
+`everyday`, `generics`) turned SAME->REFUSED with `'get_Current' ... type '?'` -- a mscorlib row
+number paired with the program's image. The suite caught it because the suite is small and every
+program in it is a gate; that is what the suite is for.
+
+Corpus **406 same** (was 404), 9 differ, 130 refused; suite back to 92/92.

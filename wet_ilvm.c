@@ -4934,6 +4934,26 @@ static int i_param_name(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *ou
     *out = mk_str(vm, rt, u, len);
     return 1;
 }
+/* ParameterInfo.Attributes: the Param row's Flags column is exactly ParameterAttributes (In 1,
+ * Out 2, Optional 0x10, HasDefault 0x1000, ...), so no cache and no field walk is needed. */
+static int i_param_attributes(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)rt;
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_I4;
+    wobj *o = (n >= 1) ? obj_of(&a[0]) : NULL;
+    if (!o || o->ek != 0xFC) {
+        fail(vm, "ParameterInfo.get_Attributes on something that is not a parameter");
+        return 0;
+    }
+    int save = vm->cur, sw = ((int)o->img != save);
+    if (sw && !img_switch(vm, (int)o->img)) { fail(vm, "get_Attributes: cannot switch image"); return 0; }
+    uint32_t fl = 0;
+    wet_netmeta_param_at(vm->buf, vm->len, o->type_row, NULL, 0, &fl, NULL);
+    if (sw) img_switch(vm, save);
+    out->i = fl;
+    return 1;
+}
+
 static int i_param_position(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     (void)rt; (void)n;
     wobj *o = obj_of(&a[0]);
@@ -15418,6 +15438,7 @@ static const wet_intrin g_intrin[] = {
     {"System.Reflection.MethodBase", "get_Attributes", 0, 0, i_method_attributes, 1},
     {"System.Reflection.MethodInfo", "get_Attributes", 0, 0, i_method_attributes, 1},
     {"System.Reflection.ParameterInfo", "get_Position", 0, 0, i_param_position, 1},
+    {"System.Reflection.ParameterInfo", "get_Attributes", 0, 1, i_param_attributes, 1},
     {"System.RuntimeType", "GetMember", 1, 1, i_type_getmembers, 0},
     {"System.RuntimeType", "GetMember", 2, 1, i_type_getmembers, 0},
     {"System.RuntimeType", "GetMembers", 0, 1, i_type_getmembers, 0},
@@ -19149,6 +19170,36 @@ static uint32_t explicit_any_impl(wet_ilvm *vm, int timg, uint32_t trow, const c
     return cands == 1 ? found : 0;
 }
 
+/* The runtime TYPE an object dispatches through, when the object is a HANDLE and not an instance:
+ * a type token (ek 0xFF) is a System.Type object, and a method handle (ek 0xFD) is a
+ * RuntimeMethodInfo/RuntimeConstructorInfo. In both cases `type_row` means something else (the type
+ * DESCRIBED, or the MethodDef row), so dispatching on it as a TypeDef row finds an unrelated type's
+ * members -- `get_IsFamily` on a MethodInfo answered from <Module>. */
+static void recv_runtime_type(wet_ilvm *vm, const wobj *o, uint32_t *row, int *img) {
+    if (!o) return;
+    uint32_t r = 0;
+    int i2 = (int)o->img;
+    if (o->ek == 0xFF) {
+        if (type_row_of_name(vm, "System", "RuntimeType", &r, &i2, NULL, 0)) { *row = r; *img = i2; }
+    } else if (o->ek == 0xFD) {
+        const char *mtn = "RuntimeMethodInfo";
+        if ((int)o->img == (int)vm->cur) {
+            wet_netmeta_method mm2;
+            if (o->type_row && wet_netmeta_method_at(vm->buf, vm->len, o->type_row, &mm2) &&
+                (!strcmp(mm2.name, ".ctor") || !strcmp(mm2.name, ".cctor")))
+                mtn = "RuntimeConstructorInfo";
+        }
+        if (type_row_of_name(vm, "System.Reflection", mtn, &r, &i2, NULL, 0)) { *row = r; *img = i2; }
+    } else if (o->ek == 0xFC) {
+        /* A PARAMETER handle's `type_row` is a Param row number. Read as a TypeDef row it landed on
+         * <Module>, which is why `p.Attributes` on a ParameterInfo refused (gtest-262). */
+        if (type_row_of_name(vm, "System.Reflection", "RuntimeParameterInfo", &r, &i2, NULL, 0)) {
+            *row = r;
+            *img = i2;
+        }
+    }
+}
+
 static int dispatch_in_image(wet_ilvm *vm, const call_t *c, uint32_t rtype, int img,
                              uint32_t *row, int *target_img) {
     /* `Type.FindMembers` walks a type's member table through mscorlib's own reflection IL, which
@@ -20980,33 +21031,7 @@ static int do_call(wet_ilvm *vm, frame *f, uint32_t token, wet_ilv *out) {
          * inside EqualityComparer.CreateComparer became a refusal. */
         uint32_t drtype = ro->type_row;
         int drimg = (int)ro->img;
-        if (ro->ek == 0xFF) {
-            uint32_t rtr = 0;
-            int rti = drimg;
-            if (type_row_of_name(vm, "System", "RuntimeType", &rtr, &rti, NULL, 0)) {
-                drtype = rtr;
-                drimg = rti;
-            }
-        } else if (ro->ek == 0xFD) {
-            /* A METHOD handle's `type_row` is a MethodDef row, not a TypeDef row: dispatching on it
-             * looked up MethodBase.IsFamily on whatever type happened to carry that row number
-             * (`<Module>`), and answered "no body on the runtime type chain". The object is a
-             * RuntimeMethodInfo (or, for a constructor, a RuntimeConstructorInfo) -- one level of
-             * inheritance deeper, where MethodBase's own members live. */
-            const char *mtn = "RuntimeMethodInfo";
-            if ((int)ro->img == (int)vm->cur) {
-                wet_netmeta_method mm2;
-                if (ro->type_row && wet_netmeta_method_at(vm->buf, vm->len, ro->type_row, &mm2) &&
-                    (!strcmp(mm2.name, ".ctor") || !strcmp(mm2.name, ".cctor")))
-                    mtn = "RuntimeConstructorInfo";
-            }
-            uint32_t rtr = 0;
-            int rti = (int)ro->img;
-            if (type_row_of_name(vm, "System.Reflection", mtn, &rtr, &rti, NULL, 0)) {
-                drtype = rtr;
-                drimg = rti;
-            }
-        }
+        recv_runtime_type(vm, ro, &drtype, &drimg);
         if (!dispatch_in_image(vm, &c, drtype, drimg, &row, &dimg)) return 0;
     }
     int pushed = gen_push(vm, c.mv, c.mimg, c.nmv); /* a MethodSpec call binds the callee's !!T's */
@@ -23418,14 +23443,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                  * A type handle is never an instance of the type it describes. */
                 uint32_t drowv = o->type_row;
                 int dimgv = (int)o->img;
-                if (o->ek == 0xFF) {
-                    uint32_t rtr2 = 0;
-                    int rti2 = dimgv;
-                    if (type_row_of_name(vm, "System", "RuntimeType", &rtr2, &rti2, NULL, 0)) {
-                        drowv = rtr2;
-                        dimgv = rti2;
-                    }
-                }
+                recv_runtime_type(vm, o, &drowv, &dimgv);
                 if (!dispatch_in_image(vm, &c, drowv, dimgv, &target, &timg)) { ok = 0; break; }
                 if (wet_tr())
                     fprintf(stderr, "[cv] %.40s kind=%d ek=0x%02X row=%u img=%u -> drow=%u dimg=%d tgt=%u\n",
