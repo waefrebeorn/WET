@@ -10379,6 +10379,13 @@ static int i_culture_getbyname(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_
         wet_ilv *pc0 = cell_of(&a[0]);
         if (pc0) sv = obj_of(pc0);
     }
+    /* A BOXED argument is the value it boxes: mscorlib reaches this intrinsic with an LCID that
+     * travelled through `object`, and the box is not "neither a culture name nor an LCID" -- it is
+     * the LCID. Twelve programs refused on that wording (dtest-005, dtest-008, dtest-011, ...). */
+    if (sv && sv->kind == WOBJ_BOX && sv->n >= 1) {
+        if (sv->v[0].kind == ILV_I4) { a[0] = sv->v[0]; sv = NULL; }
+        else if (is_str(&sv->v[0])) sv = obj_of(&sv->v[0]);
+    }
     if (a[0].kind == ILV_I4 && !sv) {
         /* The OTHER public overload is `GetCultureInfo(int culture)` -- an LCID. The OS turns one
          * into a locale name, so the same table answers; LCID 0x7F is the invariant culture and
@@ -10404,7 +10411,9 @@ static int i_culture_getbyname(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_
         if (!sv || sv->kind != WOBJ_STR) {
             char w0[160];
             snprintf(w0, sizeof w0, "CultureInfo.GetCultureInfo on something that is neither a "
-                     "culture name nor an LCID (kind=%d)", (int)a[0].kind);
+                     "culture name nor an LCID (kind=%d objkind=%d n=%d ek=0x%02X row=%u)", (int)a[0].kind,
+                     sv ? (int)sv->kind : -1, sv ? (int)sv->n : -1, sv ? (unsigned)sv->ek : 0u,
+                     sv ? (unsigned)sv->type_row : 0u);
             fail(vm, w0);
             return 0;
         }
@@ -25889,7 +25898,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                      * row and no instantiation of its own: the binding in flight says what it is.
                      * Without this the box kept row 0 AND pri 0, so `GetType` answered nothing
                      * (gtest-220) and `"T: " + default(T)` printed "" instead of "0" (gtest-244). */
-                    if (tbl == 0x1B && b->n >= 1 && b->v[0].kind == ILV_REF && !obj_of(&b->v[0])) {
+                    if (!b->type_row && !b->pri && tbl == 0x1B) {
                         const uint8_t *tb3 = NULL;
                         size_t tbn3 = 0;
                         if (wet_netmeta_typespec_blob(vm->buf, vm->len, r, &tb3, &tbn3) && tbn3 >= 2 &&
@@ -25897,7 +25906,9 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                             uint32_t ix3 = (tb3[1] & 0x80) ? ((((uint32_t)(tb3[1] & 0x3F)) << 8) | tb3[2])
                                                           : tb3[1];
                             char nm3[WET_NET_NAME_MAX];
-                            if (tparam_name(vm, ix3, nm3, sizeof nm3)) {
+                            nm3[0] = 0;
+                            int ok3 = tparam_name(vm, ix3, nm3, sizeof nm3);
+                            if (ok3) {
                                 int p3 = prim_of_name(nm3);
                                 if (p3) b->pri = (uint8_t)p3;
                                 /* `default(T)` for a value type leaves the slot null in this

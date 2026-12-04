@@ -5702,3 +5702,23 @@ Two wrong nulls, both measured from the value rather than guessed:
 Measured: `gtest-244` `T: 0` (was `""`), `gtest-261` `(3.)` (was a refusal), `gtest-220` unchanged,
 corpus **407 / 8 differ / 130 refused** (was 406 / 9 / 130). `gtest-220`'s third line (`o.c`, the
 field whose `T1` is A's parameter rather than C's) is still the open differ.
+
+### Two measured negatives, one small positive
+
+- Letting the binding OVERRIDE a box's existing `pri`/`type_row` (instead of filling them only when
+  both are zero) costs six programs: suite 92 -> 90 same, corpus 407 -> 401 with 14 differ. A box of
+  a generic INSTANTIATION already knows its type from the TypeSpec; the binding's answer is for the
+  bare-parameter case only. Reverted.
+- `gtest-039` (`Monkey {0} from {1}` printing `3.14000010490417`) is not a formatter defect: the
+  box arrives with `pri=12` (Double) because the boxed `float` was widened to `r8` before boxing AND
+  the binding did not resolve `!2`. The globals are `ntarg=1, ngbind=0` at that point, so neither
+  stack held `Monkey<float,float>`'s arguments. That is the next lever, and it is the same one
+  `ldtoken !T` and `constrained.` need.
+- `CultureInfo.GetCultureInfo` refusing on a BOXED argument was measured as `objkind=-1`: the
+  argument is a null reference, not a box, so unboxing does not fix those twelve programs either --
+  the refusal names the real symptom (a null culture name produced upstream). The unboxing is kept
+  because a boxed LCID is still a legal argument, and the refusal message now prints the object's
+  kind, length, ek and row.
+
+Measured after both reverts: suite 92/92, corpus **407 / 8 differ / 130 refused**.
+
