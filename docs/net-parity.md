@@ -5666,3 +5666,21 @@ CLI raises `NullReferenceException` (a box cannot hold a null), and printing "0"
 So `ldnull` + `Invoke` stay held back until the source of that null is found: it is the same hunt as
 `gtest-220`, now with two named witnesses (`box` over a null string, `GetType` on a boxed null) and
 one shared question -- which value should not be null.
+
+### `gtest-220` reads the field the OTHER way: `ldflda` + `ldobj`
+
+`Cons<T,U>.ToString` concatenates `U cdr`, whose declared name is `!1`, so the "a null reference
+concatenates as empty" rule missed it (it tested the parameter name for `object`/`class `/`string`).
+Extending that rule to any null REFERENCE made `gtest-261` print `(3.)` -- the right answer -- but
+then `gtest-220` refused with `NullReferenceException (GetType on null)`, so the null there is not
+being produced by the path `field_var_kind` fixed.
+
+The reason is visible in the IL: `o.a.GetType()` compiles to `ldflda a`, `ldobj T1`, `box T1`,
+`callvirt GetType`. It is **`ldflda`/`ldobj`**, not `ldfld` -- so the zero-kind rule added to the
+`ldfld` site never runs for it, and an unwritten slot still answers a null reference which `box`
+then wraps. The same rule has to be applied where a slot is read through an address.
+
+So the two witnesses are one step apart in the same instruction family, and neither is a wrong value
+in a box: `ldfld` now answers the zero of the declaring type's instantiation, and `ldflda`/`ldobj`
+must do the same before `ldnull` + `Invoke` (and the null-concatenation rule) can be committed
+without a regression.
