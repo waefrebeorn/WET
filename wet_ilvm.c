@@ -33249,6 +33249,14 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                         if (okt2 && orow2) {
                             c.owner = orow2;
                             c.img = oimg2;
+                            /* The owner came from the TypeSpec, not from `resolve_call`, so any row
+                             * it answered for the METHOD was read against the wrong image (or was
+                             * never answered at all). Zero it: the code below then CHOSES the
+                             * constructor in the repaired image and refuses if it cannot -- instead
+                             * of running whatever row happened to be in `c.row`. Measured: without
+                             * this, `new Stack`1()` from System.Core allocated an instance, called
+                             * no constructor, and `Push` saw a NULL array. */
+                            c.row = 0;
                         }
                     }
                 }
@@ -33303,7 +33311,19 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                 o->img = (uint8_t)dimg;
                 uint32_t ctor = c.row;
                 int cimg = dimg;
-                if (!ctor && !dispatch_method(vm, trt, &c, c.owner, &ctor, &cimg)) {
+                /* dispatch_method reads the metadata of the image that is CURRENT -- vm->buf. With
+                 * vm->cur still the CALLER's image it matched an unrelated mscorlib row: measured,
+                 * `new Stack`1()` resolved its constructor to mscorlib row 554 and ran that body
+                 * instead of System.dll's 9378, leaving the instance uninitialised. Switch to the
+                 * owner's image for the search and put the caller's back afterwards. */
+                int dsave = (int)vm->cur, dsw = 0;
+                if (!ctor && dimg != dsave) {
+                    vm->img[dsave].rt = vm->rt;
+                    if (img_switch(vm, (uint8_t)dimg)) dsw = 1;
+                }
+                int dokc = ctor ? 1 : dispatch_method(vm, trt, &c, c.owner, &ctor, &cimg);
+                if (dsw) img_switch(vm, (uint8_t)dsave);
+                if (!dokc) {
                     if (!vm->error) {
                         char why[160];
                         snprintf(why, sizeof why, "newobj '%s' on type row %u: the constructor could "
@@ -33339,7 +33359,12 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                  * of `new Dictionary<int,string>()` are what `!0` means inside its own IL. */
                 int npushed = gbind_push_owned(vm, c.mv, c.mimg, c.nmv, c.owner, c.img);
                 int tps = targ_push_owned(vm, c.ta, c.taimg, c.nta, c.owner, c.img);
+                if (fld_trace_on())
+                    fprintf(stderr, "[ctor] tok=0x%08X owner=%u ctor=%u cimg=%d np=%d\n", in.token,
+                            c.owner, ctor, cimg, np);
                 int rr = run_in_image(vm, cimg, ctor, argv, np + 1, &rv);
+                if (fld_trace_on())
+                    fprintf(stderr, "[ctor] rr=%d\n", rr);
                 if (tps) targ_pop(vm);
                 if (npushed) gen_pop(vm);
                 if (rr == 2) {

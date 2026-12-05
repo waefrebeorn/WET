@@ -8520,3 +8520,21 @@ The correct behaviour, per this repo's own rule (a wrong value is worse than a r
 `newobj`'s owner cannot be resolved, REFUSE -- never push an unconstructed instance. And the
 resolution itself must be fixed for 0x0A00120A, which is the same "parent TypeSpec under a generic
 context" path the narrowed `asm_load_once` was added for; it evidently does not cover this token.
+
+### FIXED: `dispatch_method` was searching the CALLER's metadata for the OWNER's type row
+
+`[ctor] tok=0x0A00120A owner=966 ctor=554 cimg=1` against
+`[ctor] tok=0x0A00120B owner=966 ctor=9378 cimg=3` -- the same type row, two different
+"constructors", one of them mscorlib row 554. The cause is that `dispatch_method` reads
+`vm->buf` (the CURRENT image) for the type's flags and method table: with `vm->cur` still the
+caller's image, a System.dll row was matched against mscorlib's metadata and answered a row that
+means something else entirely. The object was then built and its real constructor never ran -- which
+is what `Stack`1::Push` saw as a NULL array.
+
+The `newobj` case now switches to the owner's image around the dispatch and restores the caller's
+afterwards. Result: `gtest-etree-05` gets past `Stack`1` construction (the NRE is gone) and stops at
+a clean `REFUSED: dispatch: 'get_Count' ... type 'System.Linq.Expressions.Compiler.VariableBinder'`;
+`etree-03/20` stop at `method row 4819 (GetSignature) has no body`. Corpus 503/5/35/3, suite 92/92.
+
+This was a WRONG VALUE, not a refusal: any `newobj` whose type lived in another image could run an
+unrelated body as its constructor. Worth remembering when reading the remaining refusals.
