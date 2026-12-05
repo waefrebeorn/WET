@@ -8559,3 +8559,30 @@ So the argument slots of a static generic method are being filled as if the meth
 method (or the callee frame starts one slot early). Measured, not assumed: the refusal now prints the
 owner, the owner image, the runtime type row, the type count, the current image and the method row,
 so the next run of any similar failure is self-describing.
+
+### FIXED: `ldvirtftn` did not pop its object, so every later argument in the frame was shifted by one
+
+ECMA-335 III.4.15 is explicit: `ldvirtftn` is `..., obj -> ..., ftn`. The handler pushed the token and
+left `obj` on the stack, so a frame grew by one value at every `ldarg.0; dup; ldvirtftn; newobj Func`
+and every subsequent argument in that frame moved one slot.
+
+Measured in `System.Linq.Expressions.ExpressionVisitor::VisitListInit` with a per-instruction stack dump
+(`WET_OP_TRACE=5039`):
+
+```
+[op] il_0019 25 sp=4 |3 r646(this) |2 r328 |1 r607 |0 r583
+[op] il_001A 07 sp=5 |4 r646 |3 r646 |2 r328 |1 r607      <- ldvirtftn: 5 -> 6, net +1 (wrong)
+[op] il_0020 73 sp=6 |5 v1 |4 r646 |3 r646 |2 r328
+[op] il_0025 28 sp=5 |4 k6(delegate) |3 r646 |2 r328 ...
+```
+
+`call Visit(ReadOnlyCollection<T>, Func<T,T>)` then received `this` (the visitor, r646) in the
+`ReadOnlyCollection` slot -- which is what the old refusal reported as
+`dispatch: 'get_Count' ... rtype=646 VariableBinder`. After the pop, `gtest-etree-05` gets past that
+wall and stops at `method row 4819 (GetSignature) has no body`, as `etree-03/20` already did.
+Corpus 503/5/35/3, suite 92/92 -- the counts did not move, but this was a stack-shape bug that
+silently shifted arguments, i.e. a wrong-value generator, not a refusal.
+
+How it was read: ildasm from the .NET 4.8.1 SDK (`ildasm /text /item:...`) confirmed the IL, our own
+ildump agreed with it byte for byte, and then the per-instruction dump named the exact opcode whose
+stack delta was wrong. Two independent decoders plus the spec, not a guess.

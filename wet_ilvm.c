@@ -27463,6 +27463,10 @@ static int resolve_call_raw(wet_ilvm *vm, wet_rt *rt, uint32_t token, call_t *ou
         vm->mspec_arity = -1;
         if (!msok) return 0;
         if ((int)vm->cur != msimg && vm->img[msimg].rt) img_switch(vm, msimg);
+        if (trace)
+            fprintf(stderr, "[resolve] MethodSpec %u -> '%s' row=%u cc=0x%02X np=%u hasthis=%d\n",
+                    row, out->name, (unsigned)out->row, (unsigned)out->sig.cc,
+                    (unsigned)out->sig.nparams, (out->sig.cc & 0x20) ? 1 : 0);
         if (!parse_geninst(vm, inst, ilen, out->mv, &out->nmv)) {
             if (wet_tr()) {
                 fprintf(stderr, "[geninst] fail len=%zu bytes:", ilen);
@@ -30092,6 +30096,18 @@ static int do_call(wet_ilvm *vm, frame *f, uint32_t token, wet_ilv *out) {
     if (np > 16) { fail(vm, "call with more than 16 arguments"); return 0; }
     for (int i = 0; i < np; i++) argv[i] = f->st[f->sp - np + i];
     f->sp -= np;
+    if (trace_on() && np >= 1 && np <= 4) {
+        fprintf(stderr, "[argv] mrow=%u '%s' np=%d:", (unsigned)vm->mrow, c.name, np);
+        for (int i = 0; i < np; i++) {
+            wobj *ao = obj_of(&argv[i]);
+            if (ao)
+                fprintf(stderr, " %d:kind=%d type=%u img=%d", i, (int)ao->kind,
+                        (unsigned)ao->type_row, (int)ao->img);
+            else
+                fprintf(stderr, " %d:val kind=%d", i, (int)argv[i].kind);
+        }
+        fprintf(stderr, "\n");
+    }
     wet_ilv rv;
     memset(&rv, 0, sizeof rv);
     /* A primitive's OWN method through `call` has the value on the stack, not an object:
@@ -30662,8 +30678,18 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
         /* Per-instruction stack trace for ONE method body: `WET_OP_TRACE=<MethodDef row>`.
          * A stack-shape refusal names the instruction that reports it, not the one that caused
          * it; this is how the cause is read instead of guessed. */
-        if (trace_on() && g_op_row == (int)row)
-            fprintf(stderr, "[op] il_%04X %02X sp=%d\n", pc, op, f.sp);
+        if (trace_on() && g_op_row == (int)row) {
+            fprintf(stderr, "[op] il_%04X %02X sp=%d", pc, op, f.sp);
+            for (int q = f.sp - 1; q >= 0 && q >= f.sp - 4; q--) {
+                wobj *qo = obj_of(&f.st[q]);
+                if (qo)
+                    fprintf(stderr, " |%d k%d r%u i%d", q, (int)qo->kind, (unsigned)qo->type_row,
+                            (int)qo->img);
+                else
+                    fprintf(stderr, " |%d v%d", q, (int)f.st[q].kind);
+            }
+            fprintf(stderr, "\n");
+        }
 
         /* A stack-shape refusal must name the instruction that reports it: "stack underflow" alone
          * sent the reader back through a 4k-line call trace to find the opcode (measured on the C#
@@ -36643,7 +36669,15 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                  * delegate built from it holds (target, token), and this runtime resolves the token
                  * on the receiver's chain at INVOKE time, so `G g = new G(b.F);` where b holds a D
                  * prints D. A reader that bound the token statically would print B -- this is
-                 * measured, not assumed. */
+                 * measured, not assumed.
+                 *
+                 * It CONSUMES the object: ECMA-335 III.4.15 is `..., obj -> ..., ftn`. Pushing
+                 * without popping left one extra value on the stack, so every later argument in
+                 * the frame was shifted by one -- measured in ExpressionVisitor::VisitListInit,
+                 * where `ldarg.0; dup; ldvirtftn; newobj Func` then `call Visit` handed the
+                 * callee the visitor's own `this` in the ReadOnlyCollection parameter slot. */
+                NEED(1);
+                f.sp--;
                 push_i4(&f, (int64_t)in.token);
                 break;
             case 0x16:                                                        /* constrained. */
