@@ -7698,3 +7698,20 @@ gtest-056/072 -- but its first four lines are checked by hand (both programs pri
 names, and the clock's own format matches to the character).
 
 Corpus 546: **493 same / 6 differ / 44 refused / 3 excluded**; suite 92/92.
+
+### A scheduled task is not a Created task -- record the framework's own flag
+
+`test-async-56` calls `Start()` and then `RunSynchronously()` on the task an `async Task<int>` returned,
+expecting `InvalidOperationException` from both; this runtime returned normally and reported 1. The
+reference throws because `Task.Start` refuses a task that has already been scheduled, and every one of
+those checks reads `m_stateFlags` -- so the fix is not an intrinsic that guesses, it is the flag: a
+marker produced by the async builder records `TASK_STATE_WAITINGFORACTIVATION` (0x2000000,
+referencesource Task.cs) in the same mscorlib slot the framework reads, and mscorlib's own IL then
+throws exactly as it does on the desktop. `Status` reports `WaitingForActivation` (1) for it, and
+`i_bld_setresult` now goes through `task_set_state`, so the framework field moves with the runtime's own
+state cell instead of drifting from it (`Status` said `RanToCompletion` while the field said nothing).
+
+Corpus 546: **494 same / 5 differ / 44 refused / 3 excluded**; suite 92/92. The five that remain are
+named: `test-455`/`gtest-iter-14` print a struct hash built from a MethodTable pointer, `test-437` needs
+the runtime's unstable native sort order for duplicate enum values, and `dtest-007`/`dtest-050` are the
+System.Core DLR cluster.

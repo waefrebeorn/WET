@@ -19163,6 +19163,23 @@ static int task_state_of(wet_ilvm *vm, wobj *t) {
     return 0;
 }
 
+/* A task an async method has already SCHEDULED is not "Created" in the framework's sense: the
+ * reference's Task.Start/RunSynchronously throw InvalidOperationException unless the task is still
+ * Created, and its Status is WaitingForActivation. Measured: test-async-56 calls Start() on the task
+ * an `async Task<int>` returned, the desktop throws and this runtime answered normally (returned 1)
+ * because the marker's m_stateFlags cell was all zeros. Recording the framework's own flag
+ * (TASK_STATE_WAITINGFORACTIVATION = 0x2000000, referencesource Task.cs) lets mscorlib's OWN IL take
+ * the decision instead of this runtime guessing at it. */
+static void task_mark_waiting(wet_ilvm *vm, wobj *t) {
+    if (!t || t->kind != WOBJ_BOX || t->ek != WET_TASK_EK) return;
+    if (task_state_of(vm, t) != 0) return;
+    int fs = t->type_row ? task_flags_slot_of_type(vm, t->type_row, (int)t->img) : -1;
+    if (fs >= 3 && fs < (int)t->n) {
+        t->v[fs].kind = ILV_I4;
+        t->v[fs].i = 0x2000000;                        /* WAITINGFORACTIVATION */
+    }
+}
+
 static wobj *task_through_refs(wet_ilvm *vm, const wet_ilv *v) {
     const wet_ilv *c = v;
     for (int i = 0; i < 6 && c; i++) {
@@ -19341,10 +19358,15 @@ static int i_task_getstatus(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv
     wobj *t = task_through_refs(vm, &a[0]);
     if (!t) { fail(vm, "Status on a reference that is not a Task"); return 0; }
     int st = task_state_of(vm, t);
-    static const int map[4] = { 0, 5, 7, 6 };
+    if (st == 0) {
+        int fs = t->type_row ? task_flags_slot_of_type(vm, t->type_row, (int)t->img) : -1;
+        if (fs >= 3 && fs < (int)t->n && t->v[fs].kind == ILV_I4 && (t->v[fs].i & 0x2000000))
+            st = 4;                                    /* WaitingForActivation */
+    }
+    static const int map[5] = { 0, 5, 7, 6, 1 };
     memset(out, 0, sizeof *out);
     out->kind = ILV_I4;
-    out->i = (st >= 0 && st <= 3) ? map[st] : 0;
+    out->i = (st >= 0 && st <= 4) ? map[st] : 0;
     return 1;
 }
 
@@ -19884,6 +19906,7 @@ static int i_bld_gettask(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *o
     wobj *t = bld_task(vm, rt, a);
     if (wet_tr()) fprintf(stderr, "[gettask] recv_kind=%d t=%p\n", a[0].kind, (void*)t);
     if (!t) return 0;
+    task_mark_waiting(vm, t);
     *out = ref_of(t);
     return 1;
 }
@@ -19891,8 +19914,10 @@ static int i_bld_gettask(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *o
 static int i_bld_setresult(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     wobj *t = bld_task(vm, rt, a);
     if (!t) return 0;
-    t->v[0].kind = ILV_I4;
-    t->v[0].i = 1;
+    /* task_set_state, not a bare write of the runtime's own cell: the mscorlib field has to move
+     * with it, or a framework body that asks (Status, Start, RunSynchronously) sees a task that
+     * never completed. */
+    task_set_state(vm, t, 1);
     if (n >= 2) t->v[1] = a[1];
     memset(out, 0, sizeof *out);
     out->kind = ILV_VOID;
