@@ -8636,10 +8636,19 @@ static int i_modhandle_resolvetype(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, 
         if (!resolve_obj(vm, mrt2 ? mrt2 : rt, &a[0], mrow, &mh, &direct)) mh = deref_obj(a[0]);
         wet_ilv mv;
         int got = mh ? struct_field_of(vm, mh, mrow, mimg, "m_ptr", &mv) : -1;
-        if (getenv("WET_MDDBG"))
+        if (getenv("WET_MDDBG")) {
             fprintf(stderr, "[rt] mrow=%u mimg=%d mh=%s n=%d ak=%d got=%d mvk=%d mvi=%lld\n",
                     mrow, mimg, mh ? "y" : "n", mh ? (int)mh->n : -1, (int)a[0].kind, got,
                     (int)mv.kind, (long long)mv.i);
+            for (int k = 0; k < 4 && k < vm->nimg; k++) {
+                const uint8_t *ib = (k == (int)vm->cur) ? vm->buf : vm->img[k].buf;
+                size_t il = (k == (int)vm->cur) ? vm->len : vm->img[k].len;
+                char an[96] = "";
+                if (ib) wet_netmeta_assembly_name(ib, il, an, sizeof an);
+                fprintf(stderr, "[rt] img[%d] asm='%s' len=%zu cur=%d\n", k, an, il,
+                        (k == (int)vm->cur));
+            }
+        }
         if (mh && got == 1) {
             wobj *mod = obj_of(&mv);
             if (!mod && mv.kind == ILV_I8 && mv.i) mod = (wobj *)(intptr_t)mv.i;
