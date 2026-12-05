@@ -30429,6 +30429,14 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                             o ? (unsigned)o->type_row : 0, o ? (unsigned)o->img : 0, (int)vm->cur,
                             (unsigned)r, fits, (unsigned)rt->ntypes,
                             (r && r <= rt->ntypes) ? rt->types[r - 1].name : "?");
+                /* A multicast delegate is an ARRAY here (dl_is_list), and the compiler casts
+                 * Delegate.Combine's result straight back to the delegate type:
+                 * `d = (TestDelegate)Delegate.Combine(d, temp)`. The list IS a delegate, so the
+                 * cast succeeds exactly when the target type is one -- measured on test-anon-57,
+                 * where the cast answered InvalidCastException on `kind=2 ek=0xFD`. */
+                if (o && !fits && o->kind == WOBJ_ARR && dl_is_list(o) && r && r <= rt->ntypes &&
+                    type_is_delegate(vm, r, (int)vm->cur))
+                    fits = 1;
                 if (o && o->ek == 0xFF && !fits && r && r <= rt->ntypes) {
                     const char *cn = rt->types[r - 1].name;
                     if (!strcmp(cn, "RuntimeType") || !strcmp(cn, "Type") ||
