@@ -8294,6 +8294,24 @@ static int i_method_getparameters(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, w
     *out = ref_of(arr);
     return 1;
 }
+static wobj *handle_token_of(wet_ilv v);
+/* ---- System.RuntimeTypeHandle::GetElementType (InternalCall, mscorlib MethodDef row 4575) ------
+ * An array's Type in this runtime IS its element token carrying `pri == 2` (see the `ldtoken int32[]`
+ * path), so the element is that token with the marker cleared -- no lookup. Anything that is not an
+ * array answers null, which is what the desktop returns for a non-array handle. */
+static int i_rth_getelementtype(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_REF;
+    if (n < 1) { fail(vm, "RuntimeTypeHandle.GetElementType with no type"); return 0; }
+    wobj *tt = handle_token_of(a[0]);
+    if (!tt) { fail(vm, "RuntimeTypeHandle.GetElementType on something that is not a type handle"); return 0; }
+    if (tt->pri != 2 || !tt->type_row) return 1;      /* not an array: null, as the desktop answers */
+    wobj *el = mk_type_token(vm, rt, tt->type_row, (int)tt->img);
+    if (!el) { fail(vm, "out of memory"); return 0; }
+    *out = ref_of(el);
+    return 1;
+}
+
 /* ---- System.RuntimeMethodHandle::GetMethodDef (InternalCall, mscorlib MethodDef row 4694) ------
  * The answer is an int32 METADATA TOKEN, not a pointer: measured from the only consumer,
  * `RuntimeParameterInfo.GetParameters` (row 18481), which stores the result and hands it straight to
@@ -23605,6 +23623,7 @@ static const wet_intrin g_intrin[] = {
      /* System.Signature::GetSignature fills the managed Signature object from the member's
       * signature blob; 5 DECLARED arguments (void*, int32, RuntimeMethodHandleInternal,
       * IRuntimeMethodInfo, RuntimeType). */
+     {"System.RuntimeTypeHandle", "GetElementType", 1, 0, i_rth_getelementtype, 0},
      {"System.RuntimeMethodHandle", "GetMethodDef", 1, 0, i_rtmh_getmethoddef, 0},
      {"System.Signature", "GetSignature", 5, 0, i_signature_getsignature, 1},
      /* The CONSTRUCTOR and the Runtime* flavours declare GetParameters themselves: without these

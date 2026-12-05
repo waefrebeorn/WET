@@ -8621,3 +8621,12 @@ After those fixes all three stop at `newobj System.Reflection.Emit.DynamicMethod
 System.Core, called from `LambdaCompiler::.ctor` row 5925). Expression-tree compilation emits IL into
 a DynamicMethod; that is a subsystem this runtime does not have, so these three are not a small
 InternalCall away and are recorded as such rather than chased.
+
+### NEW CAPABILITY: `RuntimeTypeHandle::GetElementType` (row 4575)
+
+`gtest-exmethod-01` no longer stops there. An array's Type in this runtime already IS its element token
+carrying `pri == 2`, so the element is that token and the marker -- no lookup, and a non-array handle
+answers null exactly as the desktop does. The next wall on both it and `test-397` is
+`ModuleHandle._GetMetadataImport` (row 4816): that InternalCall hands mscorlib a `MetadataImport`
+struct whose every consumer is itself an InternalCall (GetParamDefProps, GetTypeDefProps, ...), so it is
+a subsystem rather than one function. Recorded, not attempted blind.
