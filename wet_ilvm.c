@@ -27218,6 +27218,11 @@ static int i_grovel_nrlang(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv 
 static int i_type_getattrs(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     if (n < 1) { fail(vm, "GetCustomAttributes with no receiver"); return 0; }
     wobj *tt = type_token(a[0], 0xFF);
+    /* A generic parameter's attributes hang off a GENERICPARAM row, whose HasCustomAttribute tag is
+     * 19 (II.24.2.6), not off a TypeDef. `[A] T` in test-partial-26 is exactly that row, and reading
+     * tag 3 instead would have searched TypeDef row N. */
+    if (tt && is_gparam_token(tt))
+        return attrs_build(vm, rt, 19u, (uint32_t)tt->etok, (int)tt->eimg, out);
     if (!tt || !tt->type_row) { fail(vm, "GetCustomAttributes on a token that names no type row"); return 0; }
     return attrs_build(vm, rt, 3u, tt->type_row, (int)tt->img, out);
 }
@@ -29780,7 +29785,14 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                      * string, and testing only the row sent those calls to dispatch, which found
                      * String::get_Length -- a native property with no IL body -- and refused a
                      * call the intrinsic table answers exactly. */
-                    int sid = intrin_find("System.String", c.name, (int)c.sig.nparams);
+                    /* A GENERIC PARAMETER's Type object has `type_row == 0` on purpose (its row is a
+                     * GenericParam row, not a TypeDef one), so it used to fall into this String
+                     * branch: `ga[0].GetCustomAttributes(false)` was looked up as
+                     * System.String::GetCustomAttributes and refused, which stopped test-partial-26
+                     * at the second attribute read. A generic parameter IS a System.Type, so its
+                     * virtual targets are Type's. */
+                    const char *sown = is_gparam_token(o) ? "System.Type" : "System.String";
+                    int sid = intrin_find(sown, c.name, (int)c.sig.nparams);
                     if (!sid) {
                         {
                             /* The message used to say "String::%s" no matter what the callee was,
@@ -29806,9 +29818,9 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                                         (int)self.kind, (long long)self.i);
                             snprintf(why2, sizeof why2,
                                      "callvirt on a %s receiver (token 0x%08X, kind %d): no intrinsic "
-                                     "covers %s::%s/%u", own2[0] ? own2 : "System.String",
+                                     "covers %s::%s/%u", own2[0] ? own2 : sown,
                                      (unsigned)in.token, (int)self.kind,
-                                     own2[0] ? own2 : "System.String", c.name,
+                                     own2[0] ? own2 : sown, c.name,
                                      (unsigned)c.sig.nparams);
                             fail(vm, why2);
                         }

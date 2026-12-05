@@ -7209,3 +7209,19 @@ of which looked like working code because both returned a plausible number:
 
 Corpus: **472 same / 14 differ / 59 refused** (three REFUSED → SAME, no other program changed).
 Suite 92/92. `test-358` now prints `1.97626258336499E-323` twice, byte-identical to the reference.
+
+### A generic parameter is a `System.Type`, and its attributes hang off a GenericParam row
+
+`test-partial-26` called `ga[0].GetCustomAttributes(false)` on the answer to
+`MethodInfo.GetGenericArguments()`. The runtime already modelled a generic parameter as a Type
+object with `type_row == 0` and its GenericParam row in `etok` — but "no type row" is also the test
+for "this is a string", so the callvirt branch looked the method up as
+`System.String::GetCustomAttributes/1`, found nothing, and refused. Two corrections:
+
+- the callvirt string branch now keys on whether the receiver is a **generic parameter** (then it is
+  `System.Type`, and Type's virtual targets are the ones to look up) rather than on the absence of a
+  type row;
+- `i_type_getattrs` reads attributes from where a generic parameter's actually live: the
+  HasCustomAttribute **tag 19** (GenericParam row), not tag 3 (TypeDef row).
+
+Corpus: **473 same / 14 differ / 58 refused**. Suite 92/92.
