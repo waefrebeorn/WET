@@ -11688,6 +11688,35 @@ static int i_datetime_tryparseexact(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n,
     return dt_parseexact_impl(vm, rt, a, n, out, 0);
 }
 
+/* DateTime.Now / UtcNow are the host's clock in the host's zone, answered here for the same reason
+ * ToLocalTime is. MEASURED (gtest-056): mscorlib's own get_Now reaches its cached TimeZoneInfo ->
+ * TryGetTimeZoneByRegistryKey -> PermissionSet.AddPermission -> PermissionToken.GetToken ->
+ * Hashtable.get_Item, and the permission token is null because no assembly here carries declarative
+ * security -- the CLR's answer to that lookup is ArgumentNullException, correctly thrown, for a
+ * question this runtime should never have asked. Kind is part of the value: Now is Local, UtcNow is
+ * Utc (0x8000.../0x4000... in dateData's top bits). */
+static int i_datetime_now(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)a; (void)n;
+    time_t now = time(NULL);
+    struct tm g = *gmtime(&now);
+    struct tm l = g;
+    l.tm_isdst = -1;
+    time_t lt = mktime(&l);
+    if (lt == (time_t)-1) l = g;
+    uint64_t ticks = (uint64_t)dt_ticks_of(l.tm_year + 1900, l.tm_mon + 1, l.tm_mday, l.tm_hour,
+                                           l.tm_min, l.tm_sec, 0);
+    return dt_make(vm, rt, ticks | 0x8000000000000000ull, out);
+}
+
+static int i_datetime_utcnow(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)a; (void)n;
+    time_t now = time(NULL);
+    struct tm g = *gmtime(&now);
+    uint64_t ticks = (uint64_t)dt_ticks_of(g.tm_year + 1900, g.tm_mon + 1, g.tm_mday, g.tm_hour,
+                                           g.tm_min, g.tm_sec, 0);
+    return dt_make(vm, rt, ticks | 0x4000000000000000ull, out);
+}
+
 static int i_datetime_touniversaltime(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     (void)n;
     uint64_t dd;
@@ -19654,6 +19683,8 @@ static const wet_intrin g_intrin[] = {
     {"System.DateTimeOffset", "get_Millisecond", 0, 1, i_dto_milli, 1},
     {"System.DateTimeOffset", "get_DayOfWeek", 0, 1, i_dto_dow, 1},
     {"System.DateTimeOffset", "get_DayOfYear", 0, 1, i_dto_doy, 1},
+    {"System.DateTime", "get_Now", 0, 1, i_datetime_now, 1},
+    {"System.DateTime", "get_UtcNow", 0, 1, i_datetime_utcnow, 1},
     {"System.DateTimeOffset", "get_Now", 0, 1, i_dto_now, 1},
     {"System.DateTimeOffset", "get_UtcNow", 0, 1, i_dto_utcnow, 1},
     {"System.DateTimeOffset", "get_MinValue", 0, 1, i_dto_min, 1},
@@ -32122,6 +32153,22 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
         if (!vm->exc_row) {
             vm->exc_row = row;
             vm->exc_pc = pc;
+        }
+        /* The frames the exception went through, taken HERE because this is the last moment they
+         * still exist: by the time the outermost frame returns, every one of them has been popped
+         * and `frames: (depth 0)` was all the reader got (measured: gtest-056's
+         * ArgumentNullException out of mscorlib row 14466). The raise path records its own stack,
+         * but an exception that ORIGINATED in mscorlib -- or in a native check inside this
+         * runtime -- never passed through it. */
+        if (!vm->exc_depth) {
+            int d = (int)vm->depth;
+            if (d < 0) d = 0;
+            if (d > 64) d = 64;
+            vm->exc_depth = d;
+            if (d > 0) {
+                memcpy(vm->exc_stkrow, vm->stkrow, sizeof(uint32_t) * (size_t)d);
+                memcpy(vm->exc_stkimg, vm->stkimg, sizeof(uint8_t) * (size_t)d);
+            }
         }
         if (trace_on()) fprintf(stderr, "[esc] row=%u at il_%04X depth=%d\n", row, pc, vm->depth);
         vm->exc_escaped = 1;
