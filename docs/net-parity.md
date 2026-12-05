@@ -7371,3 +7371,30 @@ Two more came out of printing what the decoder built:
 
 Corpus **481 same / 15 differ / 49 refused** (test-492, test-329, test-39, test-273 REFUSED → SAME),
 suite 92/92.
+
+### Culture data, one native at a time -- and an assembly object that has to be ONE object
+
+`dtest-046`/`dtest-035` walk mscorlib's culture machinery, and each refusal named the next native:
+
+- **`CultureInfo.nativeGetLocaleInfoExInt(string, int)`** is `GetLocaleInfoEx` with
+  `LOCALE_RETURN_NUMBER`; the answer is the number the OS writes into the buffer, 0 for a field it
+  does not know (the reference's own default). `nativeGetLocaleInfoEx(string, int)` — the sibling in
+  *this* mscorlib build — answers the field as a **string** (2 arguments, not a buffer).
+- **`DateTime.LegacyParseMode()`** is an InternalCall the CLR answers from the AppDomain's compat
+  configuration; its default is FALSE, which is why `DateTimeFormatInfo.InitPreferExistingTokens`
+  returns false unless a legacy switch is set (referencesource: datetimeformatinfo.cs).
+- **`CalendarData.nativeGetCalendars(string, int, CalendarId[])`** — three arguments, and the second
+  is the locale's default calendar, handed in by the framework's own caller. One calendar is
+  answered, the id it was given (or the OS's `LOCALE_ICALENDARTYPE` when that says nothing).
+- **`Type.GetGenericArguments` on an OPEN definition** was a refusal ("stores one row per open
+  type"): the answer is the definition's own generic parameters, which this runtime already builds
+  Type objects for (`mk_gparam_token` — the GenericParam row and its image), the same ones
+  `MethodInfo.GetGenericArguments` answers. `gtest-385` becomes SAME.
+
+And one that was not a native at all: **`RuntimeAssembly` handles must be ONE object per image**.
+mscorlib's `CultureInfo.CheckDomainSafetyObject` compares `obj.GetType().Assembly` with
+`typeof(CultureInfo).Assembly` using `!=` — plain reference equality, since `Assembly` overloads
+nothing — and a fresh handle per call made the same assembly unequal to itself, raising
+InvalidOperationException from inside `CultureInfo`'s constructor.
+
+Corpus **482 same / 15 differ / 48 refused**, suite 92/92.

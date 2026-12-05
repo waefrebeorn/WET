@@ -3779,7 +3779,15 @@ static int i_type_declaringtype(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet
  * object with one known fact, not a stand-in that pretends to be more. */
 static int type_field_slot_named(wet_ilvm *vm, uint32_t trow, int timg, const char *nm);
 
+/* ONE ASSEMBLY OBJECT PER IMAGE, because identity is observable: `a.GetType().Assembly` is
+ * compared with `!=` (plain reference equality) by mscorlib's own CultureInfo.CheckDomainSafetyObject,
+ * and a fresh object per call made two handles of the same Assembly unequal -- which raised
+ * InvalidOperationException("our domain only") from inside CultureInfo's constructor (dtest-046). The
+ * interpreter is single-threaded, so a file-scope table is enough. */
+static wobj *g_asm_objs[64];
+
 static wobj *asm_obj_for_image(wet_ilvm *vm, wet_rt *rt, int img) {
+    if (img >= 0 && img < 64 && g_asm_objs[img]) return g_asm_objs[img];
     uint32_t row = 0;
     int rimg = -1;
     char why[64];
@@ -3803,6 +3811,7 @@ static wobj *asm_obj_for_image(wet_ilvm *vm, wet_rt *rt, int img) {
      * the program's image and refused. The represented image is pri; o->img stays the row's. */
     o->img = (uint8_t)rimg;
     o->pri = img;
+    if (img >= 0 && img < 64) g_asm_objs[img] = o;      /* identity, see above */
     return o;
 }
 
@@ -8155,9 +8164,15 @@ static int i_type_getgenericargs(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, we
         return 0;
     }
     if (!tt->pri) {
-        fail(vm, "Type.GetGenericArguments on an open generic definition: this runtime stores one "
-                 "row per open type and has no Type objects for its parameters");
-        return 0;
+        /* AN OPEN DEFINITION'S ARGUMENTS ARE ITS OWN GENERIC PARAMETERS, and this runtime already
+         * builds Type objects for those -- the same ones `MethodInfo.GetGenericArguments` answers
+         * (mk_gparam_token: the GenericParam row and its image). `typeof(Dictionary<,>)` asks this,
+         * and so does mscorlib's own culture machinery (dtest-046/035, gtest-385). */
+        if (!tt->type_row) {
+            fail(vm, "Type.GetGenericArguments on a handle that names no TypeDef row");
+            return 0;
+        }
+        return gparams_to_array(vm, rt, 0, tt->type_row, (int)tt->img, out);
     }
     int na = (int)tt->n / 2;
     wobj *arr = obj_new(vm, rt, WOBJ_ARR, 0, (uint8_t)(na ? na : 1), ILV_REF);
@@ -14026,6 +14041,117 @@ static void loc_str(unsigned lctype, char *out, size_t cap) {
         int n = WideCharToMultiByte(CP_UTF8, 0, w, -1, out, (int)cap - 1, NULL, NULL);
         if (n > 0) out[n - 1] = 0;
     }
+}
+
+#ifndef LOCALE_RETURN_NUMBER
+#define LOCALE_RETURN_NUMBER 0x20000000       /* the SDK macro is defined as this LCTYPE flag */
+#endif
+
+/* `CultureInfo.nativeGetLocaleInfoEx(string localeName, int field)` in .NET Framework mscorlib
+ * answers a STRING (its sibling `nativeGetLocaleInfoExInt` answers the number). The OS is the table:
+ * `GetLocaleInfoEx` writes the field as UTF-16, and the string is made from those units. An unknown
+ * field answers null, which is what the reference's own callers check for. */
+static int i_getlocaleinfoex_str(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    if (n < 2) { fail(vm, "nativeGetLocaleInfoEx without a name and a field"); return 0; }
+    wchar_t name[LOCALE_NAME_MAX_LENGTH + 1];
+    int nl = 0;
+    wobj *s = obj_of(&a[0]);
+    if (s && s->kind == WOBJ_STR) {
+        for (int i = 0; i < s->n && i < LOCALE_NAME_MAX_LENGTH; i++) name[nl++] = (wchar_t)as_i(&s->v[i]);
+    }
+    name[nl] = 0;
+    const wchar_t *ln = nl ? name : LOCALE_NAME_USER_DEFAULT;
+    wchar_t w[256];
+    int c = GetLocaleInfoEx(ln, (LCTYPE)(unsigned)as_i(&a[1]), w, 256);
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_REF;
+    if (c <= 0) return 1;                           /* null */
+    int64_t u[256];
+    int len = 0;
+    for (int i = 0; i < c && w[i]; i++) u[len++] = (int64_t)(uint16_t)w[i];
+    *out = mk_str(vm, rt, u, len);
+    return 1;
+}
+
+#ifndef LOCALE_ICALENDARTYPE
+#define LOCALE_ICALENDARTYPE 0x00000009          /* the locale's default calendar, as a CAL_* id */
+#endif
+
+/* `CultureInfo.nativeGetCalendars(string localeName, CalendarId[] calendars)`: the host answers how
+ * many calendars the locale has and writes their ids into the array. This runtime knows exactly one
+ * -- the locale's default calendar, which is the id `GetLocaleInfoEx(LOCALE_ICALENDARTYPE)` reports
+ * and the same CAL_* numbering `CalendarId` uses (GREGORIAN = 1, JAPAN = 3, HIJRI = 6, ...). The
+ * count is what mscorlib loops over, so answering 1 means "one calendar, and it is this one". */
+static int i_getcalendars(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)rt;
+    if (n < 3) { fail(vm, "nativeGetCalendars without a name, a calendar id and an array"); return 0; }
+    wchar_t name[LOCALE_NAME_MAX_LENGTH + 1];
+    int nl = 0;
+    wobj *s = obj_of(&a[0]);
+    if (s && s->kind == WOBJ_STR) {
+        for (int i = 0; i < s->n && i < LOCALE_NAME_MAX_LENGTH; i++) name[nl++] = (wchar_t)as_i(&s->v[i]);
+    }
+    name[nl] = 0;
+    const wchar_t *ln = nl ? name : LOCALE_NAME_USER_DEFAULT;
+    /* The second argument IS the locale's default calendar, handed in by the framework's own
+     * caller (CalendarData.m_calendarId). The OS is asked only to confirm it when the caller's
+     * value says nothing. */
+    int calid = (int)as_i(&a[1]);
+    wchar_t w[8];
+    if (GetLocaleInfoEx(ln, (LCTYPE)(LOCALE_ICALENDARTYPE | LOCALE_RETURN_NUMBER), w, 8) > 0 &&
+        calid <= 0)
+        memcpy(&calid, w, 4);
+    if (calid <= 0) calid = 1;
+    wobj *arr = obj_of(&a[2]);
+    if (arr && arr->kind == WOBJ_ARR && arr->n > 0) {
+        arr->v[0].kind = ILV_I4;
+        arr->v[0].i = calid;
+    }
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_I4;
+    out->i = 1;
+    return 1;
+}
+
+/* `DateTime.LegacyParseMode()` is an InternalCall/* `DateTime.LegacyParseMode()` is an InternalCall the CLR answers from the AppDomain's compat
+ * configuration (`legacyParseMode`), and its default in a plain desktop CLR is FALSE -- which is why
+ * `DateTimeFormatInfo.InitPreferExistingTokens` returns false unless a legacy switch is set. There is
+ * no switch here, so the honest answer is the default one, not a guess about formatting.
+ * (referencesource: datetimeformatinfo.cs, `preferExistingTokens = InitPreferExistingTokens()`,
+ * `#if !FEATURE_CORECLR ret = DateTime.LegacyParseMode();`.) */
+static int i_dt_legacyparsemode(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)vm; (void)rt; (void)a; (void)n;
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_I4;
+    out->i = 0;
+    return 1;
+}
+
+/* `CultureInfo.nativeGetLocaleInfoExInt(string localeName, int field)`/* `CultureInfo.nativeGetLocaleInfoExInt(string localeName, int field)` (mscorlib row 11933):
+ * `GetLocaleInfoEx` with LOCALE_RETURN_NUMBER writes the value as a NUMBER into the buffer, and the
+ * answer is that number (0 when the field is unknown, which is the reference's own default). A NULL
+ * locale name means "the user default", exactly as LOCALE_NAME_USER_DEFAULT does. */
+static int i_getlocaleinfoex_int(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)rt;
+    if (n < 2) { fail(vm, "nativeGetLocaleInfoExInt without a name and a field"); return 0; }
+    wchar_t name[LOCALE_NAME_MAX_LENGTH + 1];
+    int nl = 0;
+    wobj *s = obj_of(&a[0]);
+    if (s && s->kind == WOBJ_STR) {
+        for (int i = 0; i < s->n && i < LOCALE_NAME_MAX_LENGTH; i++) name[nl++] = (wchar_t)as_i(&s->v[i]);
+    }
+    name[nl] = 0;
+    const wchar_t *ln = nl ? name : LOCALE_NAME_USER_DEFAULT;
+    int field = (int)as_i(&a[1]);
+    wchar_t w[8];
+    int c = GetLocaleInfoEx(ln, (LCTYPE)((unsigned)field | LOCALE_RETURN_NUMBER), w, 8);
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_I4;
+    if (c <= 0) { out->i = 0; return 1; }
+    int iv = 0;
+    memcpy(&iv, w, 4);
+    out->i = iv;
+    return 1;
 }
 
 static int loc_int(unsigned lctype, int dflt) {
@@ -21303,6 +21429,10 @@ static const wet_intrin g_intrin[] = {
     {"System.Globalization.CultureInfo", "InternalGetDefaultLocaleName", 2, 0, i_getdefaultlocalename, 1},
     {"System.Globalization.CultureInfo", "InternalGetDefaultLocaleName", 1, 0, i_getdefaultlocalename, 1},
     {"System.Globalization.CultureInfo", "InternalGetSystemDefaultUILanguage", 0, 0, i_get_system_ui_lang, 1},
+    {"System.Globalization.CultureInfo", "nativeGetLocaleInfoExInt", 2, 0, i_getlocaleinfoex_int, 1},
+    {"System.DateTime", "LegacyParseMode", 0, 0, i_dt_legacyparsemode, 1},
+    {"System.Globalization.CalendarData", "nativeGetCalendars", 3, 0, i_getcalendars, 1},
+    {"System.Globalization.CultureInfo", "nativeGetLocaleInfoEx", 2, 0, i_getlocaleinfoex_str, 1},
     {"System.Globalization.CultureInfo", "InternalGetSystemDefaultUILanguage", 1, 0, i_get_system_ui_lang, 1},
     {"System.Globalization.CultureInfo", "InternalGetUserDefaultUILanguage", 0, 0, i_get_system_ui_lang, 1},
     {"System.Globalization.CultureInfo", "InternalGetUserDefaultUILanguage", 1, 0, i_get_system_ui_lang, 1},
@@ -31486,12 +31616,36 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                             f.st[f.sp - 1] = copy_val(vm, rt, v0);
                             break;
                         }
+                        /* A STRUCT KEPT IN AN ORDINARY OBJECT is the same question asked in the
+                         * other representation -- `bcl_obj_make` builds one when an intrinsic
+                         * hands out a value type (a DateTime, a TimeSpan). ldobj's answer is the
+                         * value, so its slots are copied: sharing the object would give the copy
+                         * reference semantics, and refusing was refusing to read a struct the
+                         * runtime itself had built (dtest-005/011, System.DateTime::ToString). */
+                        if (o0 && o0->kind == WOBJ_OBJ && o0->type_row) {
+                            wet_rt *rtv = rt_for(vm, (int)o0->img);
+                            if (rtv && o0->type_row <= (uint32_t)rtv->ntypes &&
+                                rtv->isval[o0->type_row]) {
+                                int nn2 = o0->n > 0 ? o0->n : 1;
+                                wobj *c2 = obj_new(vm, rt, WOBJ_OBJ, o0->type_row, nn2, 0);
+                                if (!c2) { fail(vm, "out of memory"); ok = 0; break; }
+                                c2->img = o0->img;
+                                c2->ek = o0->ek;
+                                for (int q7 = 0; q7 < o0->n; q7++) c2->v[q7] = o0->v[q7];
+                                f.st[f.sp - 1] = ref_of(c2);
+                                break;
+                            }
+                        }
                         {
                             char wz[160];
+                            wet_rt *rtq = o0 ? rt_for(vm, (int)o0->img) : NULL;
                             snprintf(wz, sizeof wz, "ldobj on a value that is not a managed pointer "
-                                     "(kind=%d ek=0x%02X type_row=%u img=%d)",
+                                     "(kind=%d ek=0x%02X type_row=%u img=%d ntypes=%d isval=%d)",
                                      o0 ? (int)o0->kind : -1, o0 ? (unsigned)o0->ek : 0,
-                                     o0 ? (unsigned)o0->type_row : 0, o0 ? (int)o0->img : -1);
+                                     o0 ? (unsigned)o0->type_row : 0, o0 ? (int)o0->img : -1,
+                                     rtq ? (int)rtq->ntypes : -1,
+                                     (rtq && o0 && o0->type_row && o0->type_row <= (uint32_t)rtq->ntypes)
+                                         ? (int)rtq->isval[o0->type_row] : -1);
                             fail(vm, wz);
                         }
                         ok = 0;
