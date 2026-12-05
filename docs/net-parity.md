@@ -7829,3 +7829,22 @@ lookup but the reference's own ordering, measured on `probe-enum4/5`:
 
 Switching to the unsigned order would fix `-3` and break `-2`: both arrays agree on which index the
 search hits, they disagree on WHICH NAME sits there. Named as a known DIFFER; the value is correct.
+
+### An array remembers the TypeSpec row it was created from -- but not in `type_row`
+
+`test-684` is SAME and the corpus reads **497 same / 5 differ / 41 refused / 3 excluded**.
+`bar = (double[,][]) foo.Clone()` refused with "an array here records only its element kind
+(ek=0x04)"; the array in fact recorded rank 2, element size 8 and one element, and the clone had
+`type_row=0`. The TypeSpec blob decode was never even tried (`blob0=0x00`), because the identity
+check asked `bo->type_row == r4` and the creation path never stored a TypeSpec row anywhere.
+
+Storing the row in `type_row` had already been tried and REVERTED once: that field is where an
+object's TYPE NAME is read from, so a TypeSpec row there made the cast answer
+InvalidCastException -- a wrong answer where the desktop succeeds. Measured again here, and the
+lesson stands. Instead the object now has its own pair, `stok`/`simg` ("the TypeSpec token this
+array was CREATED from, and its image"), set from `c.arr_spec` -- which the call resolver had been
+filling in all along -- and copied by `Array.Clone`, because a clone is the same array TYPE.
+
+A cast to that same row in that same image is an identity; nothing about the element is guessed
+from the row, and a cast naming a DIFFERENT row that denotes the same shape still refuses rather
+than comparing names.

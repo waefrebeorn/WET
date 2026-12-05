@@ -197,6 +197,10 @@ typedef struct {
     uint8_t  esz;       /* array element size in CLR bytes; 0 = not known (see elem_size) */
     int32_t  etok;      /* array element type TOKEN (0 when the element is a generic variable) */
     uint8_t  eimg;      /* the image etok belongs to */
+    int32_t  stok;      /* ARRAY ONLY: the TypeSpec token the array was CREATED from (0 = none).
+                         * A cast to that same row in that same image is an identity; the SHAPE is
+                         * never read from it, because another row can name the same array type. */
+    uint8_t  simg;      /* the image stok belongs to */
     int16_t  gin;       /* 0 = none; else 1 + the index of this object's instantiation */
     uint8_t *xb;        /* explicit-layout storage: the struct's BYTES, NULL for every normal type */
     uint32_t xn;        /* how many bytes xb holds */
@@ -4932,6 +4936,10 @@ static int i_arr_clone(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out
     d->etok = src->etok;
     d->eimg = src->eimg;
     d->img = src->img;
+    /* A clone is the same array TYPE, so it keeps the TypeSpec it was created from: the cast
+     * `(double[,][]) foo.Clone()` names that row and must find it. */
+    d->stok = src->stok;
+    d->simg = src->simg;
     for (int64_t i = 0; i < src->n; i++) d->v[i] = src->v[i];
     *out = ref_of(d);
     return 1;
@@ -31842,6 +31850,11 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                     if (ok == 0) break;
                     wobj *a = obj_new_mdarr(vm, rt, c.arr_ek, c.arr_esz, rank, dims, total);
                     if (!a) { fail(vm, "out of memory"); ok = 0; break; }
+                    /* The TypeSpec this array was BUILT from, kept OUTSIDE type_row: that field
+                     * is where the object's TYPE NAME is read from, and a TypeSpec row is not a
+                     * TypeDef row -- storing it there once made `(double[,][]) foo.Clone()` answer
+                     * InvalidCastException instead of refusing (measured on test-684). */
+                    if (c.arr_spec) { a->stok = (int32_t)c.arr_spec; a->simg = c.arr_spec_img; }
                     /* The TypeSpec this array was BUILT from, recorded on the object. It is a
                      * sufficient identity for a later cast -- `(double[,][]) foo.Clone()` names
                      * the same row the array was created from, so the cast is a comparison of
@@ -33426,7 +33439,12 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                         int ano4 = 0;
                         uint32_t et4 = 0;                 /* the target's element token, for the message */
                         int bimg4 = -1;
-                        if (tbl4 == 0x1B && bo->type_row && bo->type_row == r4 &&
+                        if (tbl4 == 0x1B && bo->stok && (uint32_t)bo->stok == in.token &&
+                            (int)bo->simg == (int)vm->cur) {
+                            /* The array was BUILT from this very TypeSpec row in this very image,
+                             * by `new T[a,b]` or by Clone of such an array: identity. */
+                            aok = 1;
+                        } else if (tbl4 == 0x1B && bo->type_row && bo->type_row == r4 &&
                             (int)bo->img == (int)vm->cur) {
                             /* The array was BUILT from this very TypeSpec -- same row, same image
                              * -- so the cast is an identity, not a shape question. `Array.Clone`
@@ -33794,10 +33812,13 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                                      "castclass/isinst of an array to '%s' (token 0x%08X): an "
                                      "array here records only its element kind (ek=0x%02X), and "
                                      "that kind is not the one this target names [blob0=0x%02X "
-                                     "etok=0x%08X eimg=%u et4=0x%08X]",
+                                     "etok=0x%08X eimg=%u et4=0x%08X] "
+                                     "[arr row=%u img=%u rank=%u esz=%u n=%d]",
                                      own4, (unsigned)in.token, (unsigned)bo->ek,
                                      (unsigned)(sb4 ? sb4[0] : 0), (unsigned)bo->etok,
-                                     (unsigned)bo->eimg, (unsigned)et4);
+                                     (unsigned)bo->eimg, (unsigned)et4,
+                                     (unsigned)bo->type_row, (unsigned)bo->img,
+                                     (unsigned)bo->rank, (unsigned)bo->esz, (int)bo->n);
                             fail(vm, d4);
                             }                     ok = 0;
                         break;
