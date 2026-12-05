@@ -8399,3 +8399,20 @@ being copied (boxed/copied as a value) or the receiver slot is re-read after a g
 Next measurement: print `objref` at the `ldfld` inside `Push` and compare with `2349015821408`.
 Equal -> the store was later zeroed or the slot read is from a different layout; different -> this is
 a receiver/copy bug in generic call dispatch, which is where the real money is.
+
+### THE RECEIVER IS A DIFFERENT OBJECT: 2112833449056 constructed, 2112833448352 used
+
+```
+[fslot] tok=0x0A0007FD slot=0 mrow=9378 sp=3 top=2112826876736 under=2112833449056   (.ctor writes into 9056)
+[fslot] tok=0x0A0007FE slot=1 mrow=9394 sp=1 top=2112833448352 under=0              (Push reads from  8352)
+```
+
+Two distinct objects, 704 bytes apart, both alive. `.ctor` fills `...9056`; `Push` is invoked on
+`...8352`. So nothing is lost and nothing is mis-resolved: **`newobj` hands the constructor one object
+and pushes a different one**, or the receiver is copied somewhere between `newobj` and the call.
+That is the whole bug, and it is not Stack-specific -- it is every `new X()` whose result is then
+called from generic or expression-tree context.
+
+Next measurement: in `newobj`, print the pointer the allocation returns, the pointer pushed on the
+stack, and the receiver the `.ctor` frame actually receives (`f.st[0]` as the `this` of the ctor).
+Three numbers, one run; whichever two differ names the copy.

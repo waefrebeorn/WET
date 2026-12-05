@@ -33433,8 +33433,11 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                 do {
                 int slot = field_slot(vm, rt, frow);
                 if (fld_trace_on())
-                    fprintf(stderr, "[fslot] tok=0x%08X row=%u slot=%d mrow=%u\n", in.token, frow,
-                            slot, (unsigned)vm->mrow);
+                    fprintf(stderr,
+                            "[fslot] tok=0x%08X row=%u slot=%d mrow=%u sp=%d top=%lld under=%lld\n",
+                            in.token, frow, slot, (unsigned)vm->mrow, f.sp,
+                            (long long)f.st[f.sp - 1].i,
+                            f.sp >= 2 ? (long long)f.st[f.sp - 2].i : 0LL);
                 if (slot < 0) { ok = 0; break; }
                 wobj *o = NULL;
                 wet_ilv *direct = NULL;
@@ -33574,8 +33577,11 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                 if (!fok) { ok = 0; break; }
                 int slot = field_slot(vm, rt, frow);
                 if (fld_trace_on())
-                    fprintf(stderr, "[fslot] tok=0x%08X row=%u slot=%d mrow=%u\n", in.token, frow,
-                            slot, (unsigned)vm->mrow);
+                    fprintf(stderr,
+                            "[fslot] tok=0x%08X row=%u slot=%d mrow=%u sp=%d top=%lld under=%lld\n",
+                            in.token, frow, slot, (unsigned)vm->mrow, f.sp,
+                            (long long)f.st[f.sp - 1].i,
+                            f.sp >= 2 ? (long long)f.st[f.sp - 2].i : 0LL);
                 if (slot < 0) { ok = 0; break; }
                 wet_ilv val = f.st[f.sp - 1];          /* value on top, object beneath it */
                 if (fld_trace_on())
