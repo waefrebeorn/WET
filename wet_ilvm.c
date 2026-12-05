@@ -8633,11 +8633,26 @@ static int i_modhandle_resolvetype(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, 
     uint32_t mrow = 0;
     int mimg = 0;
     if (type_row_by_fullname(vm, "System.ModuleHandle", &mrow, &mimg)) {
-        wobj *mh = deref_obj(a[0]);
+        /* A struct local only becomes a wobj with its slots on first touch: `deref_obj` alone gave a
+         * value whose field slots did not exist, so the `m_ptr` read answered nothing and `img` fell
+         * back to the executing image (mscorlib) even for the caller's own assembly. resolve_obj is
+         * the same materialisation ldfld/stfld use. */
+        wobj *mh = NULL;
+        wet_ilv *direct = NULL;
+        wet_rt *mrt2 = ((int)vm->cur == mimg) ? rt : rt_for(vm, mimg);
+        if (!resolve_obj(vm, mrt2 ? mrt2 : rt, &a[0], mrow, &mh, &direct)) mh = deref_obj(a[0]);
         wet_ilv mv;
-        if (mh && struct_field_of(vm, mh, mrow, mimg, "m_ptr", &mv)) {
+        int got = mh ? struct_field_of(vm, mh, mrow, mimg, "m_ptr", &mv) : -1;
+        if (getenv("WET_MDDBG"))
+            fprintf(stderr, "[rt] mrow=%u mimg=%d mh=%s n=%d ak=%d got=%d mvk=%d mvi=%lld\n",
+                    mrow, mimg, mh ? "y" : "n", mh ? (int)mh->n : -1, (int)a[0].kind, got,
+                    (int)mv.kind, (long long)mv.i);
+        if (mh && got == 1) {
             wobj *mod = obj_of(&mv);
             if (!mod && mv.kind == ILV_I8 && mv.i) mod = (wobj *)(intptr_t)mv.i;
+            if (getenv("WET_MDDBG"))
+                fprintf(stderr, "[rt] mod=%s kind=%d pri=%d img=%d\n", mod ? "y" : "n",
+                        mod ? (int)mod->kind : -1, mod ? (int)mod->pri : -1, mod ? (int)mod->img : -1);
             if (mod) img = (int)mod->pri;        /* pri = the image the module IS (see md_buf) */
         }
     }
