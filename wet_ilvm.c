@@ -5265,6 +5265,174 @@ static int i_gparam_constraints(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet
  * so the comparison is by name, which is the same identity the types themselves have. Used by
  * `castclass` against `T[]`: the token is SZARRAY !0 and names no row at all, so the only thing the
  * cast can ask is what the array holds. */
+/* Byte offset of field ROW `frow` inside the value type at TypeDef `trow`, plus that field's size
+ * and its signature's element code. Sequential layout (ECMA-335 I.8.6.1.2): fields in declaration
+ * order, each at its natural alignment -- the same walk wet_layout_type does for the whole struct,
+ * done field by field so one field's offset can be named. Answers 0 when the row is not an
+ * instance field of that type or a size cannot be computed honestly. */
+static int struct_field_off_by_row(wet_ilvm *vm, wet_rt *rt, uint32_t trow, uint32_t frow,
+                                   int *off, int *fsz, uint8_t *fek) {
+    if (!rt || trow < 1 || trow > (uint32_t)rt->ntypes) return 0;
+    wet_netmeta_field fs[128];
+    int cnt = wet_netmeta_fields(vm->buf, vm->len, &rt->types[trow - 1], fs, 128);
+    if (cnt <= 0) return 0;
+    int base = 0;
+    for (int i = 0; i < cnt; i++) {
+        if (!fs[i].row) continue;
+        wet_layout fl;
+        memset(&fl, 0, sizeof fl);
+        if (!wet_layout_field(vm->buf, vm->len, fs[i].row, &fl) || fl.refused) return 0;
+        int a = fl.align > 0 ? fl.align : 1;
+        base = (base + a - 1) / a * a;
+        if (getenv("WET_LAYOUT"))
+            fprintf(stderr, "[layout] type=%u field row=%u name='%s' off=%d size=%d align=%d\n",
+                    (unsigned)trow, (unsigned)fs[i].row, fs[i].name, base, fl.size, fl.align);
+        if (fs[i].row == frow) {
+            const uint8_t *sg = NULL;
+            size_t sgn = 0;
+            if (!wet_netmeta_field_sig_blob(vm->buf, vm->len, fs[i].row, &sg, &sgn) || sgn < 1)
+                return 0;
+            *off = base;
+            *fsz = fl.size;
+            *fek = sg[0];
+            return 1;
+        }
+        base += fl.size;
+    }
+    return 0;
+}
+
+/* The ADDRESS of a field of a struct held through a native pointer, for `ldflda` on `&ptr->field`.
+ * The answer is ILV_RAW at that byte address -- the same kind `localloc` buffers carry, so `ldind`
+ * and a by-ref call already know how to read it. 1 = answered, 0 = not a native pointer,
+ * -1 = refused. */
+static int ldflda_native_addr(wet_ilvm *vm, wet_rt *rt, uint32_t frow, wet_ilv *slot) {
+    if (slot->kind != ILV_I8 && slot->kind != ILV_RAW) return 0;
+    if (obj_of(slot)) return 0;
+    uintptr_t addr = (uintptr_t)slot->i;
+    const uint8_t *base = NULL;
+    size_t blen = 0;
+    for (int i = 0; i < vm->nimg; i++) {
+        const uint8_t *b = vm->img[i].buf;
+        size_t n = vm->img[i].len;
+        if (b && addr >= (uintptr_t)b && addr < (uintptr_t)b + n) { base = b; blen = n; break; }
+    }
+    if (!base) {
+        fail(vm, "ldflda through a native pointer that is in no loaded image");
+        return -1;
+    }
+    uint32_t decl = (frow && frow <= (uint32_t)rt->nfields) ? rt->fdecl[frow] : 0;
+    int off = 0, sz = 0;
+    uint8_t ek = 0;
+    if (!decl || !struct_field_off_by_row(vm, rt, decl, frow, &off, &sz, &ek)) {
+        fail(vm, "ldflda through a native pointer: the field's offset cannot be laid out");
+        return -1;
+    }
+    if ((size_t)(addr - (uintptr_t)base) + (size_t)off + (size_t)sz > blen) {
+        fail(vm, "ldflda through a native pointer runs past the end of the image");
+        return -1;
+    }
+    slot->kind = ILV_RAW;
+    slot->i = (int64_t)(addr + (uintptr_t)off);
+    slot->d = 0;
+    return 1;
+}
+
+/* `ldfld` where the object on the stack is a NATIVE POINTER, i.e. C#'s `ptr->field` in unsafe
+ * code. ECMA-335 III.4.7 lets the object be a native pointer to a value type, and the framework's
+ * code-page reader needs exactly that: it reads CodePageDataFileHeader's fields through the
+ * pointer UnmanagedMemoryStream.PositionPointer answered (measured on test-358, refused as
+ * "ldfld ... on a null reference (arg kind=2)"). The bytes are read out of the mapped image the
+ * address falls inside, and an address outside every loaded image is REFUSED -- reading it would
+ * be inventing a value. 1 = answered, 0 = not a native pointer, -1 = refused (message already
+ * set). */
+static int ldfld_native_read(wet_ilvm *vm, wet_rt *rt, uint32_t frow, wet_ilv *slot) {
+    if (slot->kind != ILV_I8 && slot->kind != ILV_RAW) return 0;
+    if (obj_of(slot)) return 0;                 /* a real reference: not this path */
+    uintptr_t addr = (uintptr_t)slot->i;
+    const uint8_t *base = NULL;
+    size_t blen = 0;
+    for (int i = 0; i < vm->nimg; i++) {
+        const uint8_t *b = vm->img[i].buf;
+        size_t n = vm->img[i].len;
+        if (b && addr >= (uintptr_t)b && addr < (uintptr_t)b + n) { base = b; blen = n; break; }
+    }
+    if (!base) {
+        char w[220];
+        snprintf(w, sizeof w, "ldfld of field row %u through a native pointer 0x%llX that is in no "
+                 "loaded image: reading it would be inventing bytes",
+                 (unsigned)frow, (unsigned long long)(unsigned long)addr);
+        fail(vm, w);
+        return -1;
+    }
+    uint32_t decl = (frow && frow <= (uint32_t)rt->nfields) ? rt->fdecl[frow] : 0;
+    int off = 0, sz = 0;
+    uint8_t ek = 0;
+    if (!decl || !struct_field_off_by_row(vm, rt, decl, frow, &off, &sz, &ek)) {
+        char w[220];
+        snprintf(w, sizeof w, "ldfld of field row %u through a native pointer: its declaring type "
+                 "(row %u) or its offset cannot be laid out", (unsigned)frow, (unsigned)decl);
+        fail(vm, w);
+        return -1;
+    }
+    if ((size_t)(addr - (uintptr_t)base) + (size_t)off + (size_t)sz > blen) {
+        fail(vm, "ldfld through a native pointer runs past the end of the image");
+        return -1;
+    }
+    const uint8_t *q = base + (addr - (uintptr_t)base) + off;
+    wet_ilv r;
+    memset(&r, 0, sizeof r);
+    switch (ek) {
+    case 0x02: r.kind = ILV_I4; r.i = (int64_t)(int8_t)q[0]; break;          /* bool  */
+    case 0x03: r.kind = ILV_I4; r.i = (int64_t)(int16_t)(q[0] | (q[1] << 8)); break; /* char */
+    case 0x04: r.kind = ILV_I4; r.i = (int64_t)(int8_t)q[0]; break;          /* int8  */
+    case 0x05: r.kind = ILV_I4; r.i = (int64_t)q[0]; break;                  /* uint8 */
+    case 0x06: r.kind = ILV_I4; r.i = (int64_t)(int16_t)(q[0] | (q[1] << 8)); break;
+    case 0x07: r.kind = ILV_I4; r.i = (int64_t)(uint16_t)(q[0] | (q[1] << 8)); break;
+    case 0x08: r.kind = ILV_I4; r.i = (int64_t)(int32_t)((uint32_t)q[0] | ((uint32_t)q[1] << 8) |
+                       ((uint32_t)q[2] << 16) | ((uint32_t)q[3] << 24)); break;
+    case 0x09: {
+        uint64_t v = 0;
+        for (int i = 0; i < 8; i++) v |= (uint64_t)q[i] << (8 * i);
+        r.kind = ILV_I8; r.i = (int64_t)v;
+        break;
+    }
+    case 0x0A:                                                              /* native int */
+    case 0x0B: {                                                            /* uint64 */
+        uint64_t v = 0;
+        for (int i = 0; i < 8; i++) v |= (uint64_t)q[i] << (8 * i);
+        r.kind = ILV_I8; r.i = (int64_t)v;
+        break;
+    }
+    case 0x0C: {                                                            /* float */
+        uint32_t u = (uint32_t)q[0] | ((uint32_t)q[1] << 8) | ((uint32_t)q[2] << 16) |
+                     ((uint32_t)q[3] << 24);
+        float fv; memcpy(&fv, &u, sizeof fv);
+        r.kind = ILV_R8; r.d = (double)fv;
+        break;
+    }
+    case 0x0D: {                                                            /* double */
+        uint64_t u = 0;
+        for (int i = 0; i < 8; i++) u |= (uint64_t)q[i] << (8 * i);
+        double dv; memcpy(&dv, &u, sizeof dv);
+        r.kind = ILV_R8; r.d = dv;
+        break;
+    }
+    default: {
+        char w[200];
+        snprintf(w, sizeof w, "ldfld through a native pointer: field row %u has element type 0x%02X, "
+                 "which this raw read does not decode", (unsigned)frow, (unsigned)ek);
+        fail(vm, w);
+        return -1;
+    }
+    }
+    *slot = r;
+    if (getenv("WET_NATFLD"))
+        fprintf(stderr, "[natfld] row=%u ek=0x%02X off=%d size=%d addr=%p -> kind=%d\n",
+                (unsigned)frow, (unsigned)ek, off, sz, (void *)(uintptr_t)addr, (int)r.kind);
+    return 1;
+}
+
 /* Is the type a token names a VALUE type? +1 yes, 0 no, -1 not answerable. The metadata flag
  * (`isval`, per TypeDef row) is the reference's own test -- the same column ClassLayout and the
  * extended-type flags feed. The image is switched because a token may name a type in another
@@ -27599,7 +27767,13 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                     case 0xD1: push_i4(&f, (int64_t)(uint16_t)a.i); break;           /* u2 */
                     case 0xD2: push_i4(&f, (int64_t)(uint8_t)a.i); break;            /* u1 */
                     case 0xD3: push_i8(&f, a.i); break;                              /* i  */
-                    case 0xE0: push_i4(&f, (int64_t)(uint32_t)a.i); break;           /* u  */
+                    /* conv.u is NATIVE-sized (ECMA-335 III.4.6): zero-extend an i4, leave an i8
+                     * alone. Truncating here threw away the top half of a pointer the framework had
+                     * just formed -- `&header->CodePages` then conv.u -- and the next ldfld read a
+                     * struct through 0xDCAB677C instead of an address in the mapped image
+                     * (measured on test-358). */
+                    case 0xE0: push_i8(&f, (a.kind == ILV_I8 || a.kind == ILV_RAW)
+                                           ? a.i : (int64_t)(uint32_t)a.i); break;   /* u  */
                     default: break;
                     }
                 }
@@ -29563,6 +29737,15 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                 break;
             }
             case 0x7B: {                                                       /* ldfld */
+                /* `ptr->field` in unsafe code: the object is a NATIVE POINTER, and the bytes are
+                 * read out of the mapped image. Done before the image switch below because a raw
+                 * read needs no image context of its own. */
+                if (f.sp >= 1) {
+                    int rn = ldfld_native_read(vm, rt, (uint32_t)(in.token & 0x00FFFFFFu),
+                                               &f.st[f.sp - 1]);
+                    if (rn < 0) { ok = 0; break; }
+                    if (rn > 0) break;
+                }
                 NEED(1);
                 int fok = 1;
                 uint64_t fkey0 = 0;
@@ -29870,6 +30053,14 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                 if (slot < 0) { ok = 0; break; }
                 wobj *o = NULL;
                 wet_ilv *direct = NULL;
+                /* `&ptr->field` on a native pointer: raw memory, so the answer is ILV_RAW. */
+                if ((f.st[f.sp - 1].kind == ILV_I8 || f.st[f.sp - 1].kind == ILV_RAW) &&
+                    !obj_of(&f.st[f.sp - 1])) {
+                    int rn = ldflda_native_addr(vm, rt, (uint32_t)(in.token & 0x00FFFFFFu),
+                                                &f.st[f.sp - 1]);
+                    if (rn < 0) { ok = 0; break; }
+                    if (rn > 0) break;
+                }
                 if (!resolve_obj(vm, rt, &f.st[f.sp - 1], rt->fdecl[in.token & 0x00FFFFFFu], &o, &direct)) {
                     fail(vm, "NullReferenceException (ldflda on a null reference)");
                     ok = 0; break;
