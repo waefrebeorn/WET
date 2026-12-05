@@ -7945,3 +7945,24 @@ Two traps, both measured rather than reasoned:
 A non-decimal literal, a static read and an instance read now refuse BY NAME with what they would
 need (the Constant table, the type's static storage, the object's slot) instead of dying three
 frames down inside mscorlib.
+
+### A field read through reflection follows the field, not the flag word
+
+`RuntimeFieldHandle::GetValue` now answers all three shapes, and nine field reads measured against the
+desktop agree byte for byte (const int / const string / const double, static int / static string /
+static decimal, instance int / double / decimal, each with the right BOXED type):
+
+- **constant** -- any element type, from the Constant table (has-constant tag 0 = Field). The
+  integer-only decoder in `wet_netmeta` was not enough: a `const string` fell through to the field's
+  static storage, which for a literal is EMPTY, so the intrinsic returned no value at all and the
+  interpreter died with `stack underflow: opcode 0x0D needs 1, the stack has 0` on the very next
+  instruction of `RtFieldInfo.UnsafeGetValue`. `wet_netmeta_field_constant_raw` returns the blob, and
+  a string is UTF-16LE out of it. When the element type is one this runtime does not decode the
+  answer is a named refusal, never a fall-through -- falling through is what produced the underflow.
+- **static** -- the type's static storage through `static_slot_k`, which runs the .cctor first, as
+  `ldsfld` does.
+- **instance** -- the target object's slot through `field_slot`, with the null target and
+  out-of-range slot named separately.
+
+A value-type read is boxed on the way out (a decimal cell is a reference to a WOBJ_VAL, so its box is
+the one-slot wrapper the decimal-constant path already built); a reference read is returned as is.

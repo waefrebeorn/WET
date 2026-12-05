@@ -2251,6 +2251,43 @@ int wet_netmeta_field_constant(const uint8_t *buf, size_t len, uint32_t field_ro
     return 0;
 }
 
+/* A FIELD's constant, RAW: the element type plus the blob as stored. `wet_netmeta_field_constant`
+ * above only decodes INTEGERS, so a `const string` or a `const double` field read through
+ * reflection had nothing to answer with and fell through to the field's static storage -- which for
+ * a literal is empty, so the call returned no value at all (measured as a stack underflow in
+ * RtFieldInfo.UnsafeGetValue on the very next instruction). HasConstant tags (II.24.2.6): 0 Field,
+ * 1 Param. */
+int wet_netmeta_field_constant_raw(const uint8_t *buf, size_t len, uint32_t field_row, uint8_t *etype,
+                                   const uint8_t **bp_out, size_t *bn_out) {
+    const netimg *img = NULL;
+    const char *why = "ok";
+    if (!field_row || !(img = net_load(buf, len, &why))) return 0;
+    const deftables *d = &img->d;
+    if (!d->nrows[T_CONSTANT] || !d->rowsize[T_CONSTANT]) return 0;
+    size_t rs = d->rowsize[T_CONSTANT];
+    size_t pw = codedsz(d, &CODED_HASCONSTANT);
+    int bw = d->wide_blob ? 4 : 2;
+    for (uint32_t row = 1; row <= d->nrows[T_CONSTANT]; row++) {
+        size_t o = d->off[T_CONSTANT] + (size_t)(row - 1) * rs;
+        uint32_t ty32 = 0;
+        if (!rd_u8(img->tbl, img->tblsz, o, &ty32)) return 0;
+        int ok = 1;
+        uint32_t parent = rd_idx(img->tbl, img->tblsz, o + 2, pw == 4, &ok);
+        if (!ok) return 0;
+        if ((parent & 0x3u) != 0u || (parent >> 2) != field_row) continue;
+        uint32_t bidx = rd_idx(img->tbl, img->tblsz, o + 2 + pw, bw == 4, &ok);
+        if (!ok) return 0;
+        const uint8_t *bp = NULL;
+        size_t bn = 0;
+        if (!wet_netmeta_blob(buf, len, bidx, &bp, &bn) || !bp) return 0;
+        if (etype) *etype = (uint8_t)ty32;
+        if (bp_out) *bp_out = bp;
+        if (bn_out) *bn_out = bn;
+        return 1;
+    }
+    return 0;
+}
+
 /* A PARAMETER's constant (table 0x0B, HasConstant tag 1). `[Optional][DefaultParameterValue(1)]
  * int u` keeps its 1 here and nowhere else, so `ParameterInfo.DefaultValue` cannot be answered
  * without this read. The blob is returned as-is: the element type decides how to read it, and a

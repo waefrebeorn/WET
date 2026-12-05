@@ -22228,6 +22228,34 @@ static int i_runtimehelpers_ensurestack(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, in
  * default uses with tag 4. Anything else refuses BY NAME: a static read needs the type's static
  * storage and an instance read needs the object's slot, and neither is guessed at here.
  */
+/* Reflection answers an OBJECT: a value-type field is boxed on the way out (a decimal cell is a
+ * reference to a WOBJ_VAL, and its box is a one-slot wrapper -- the same shape the decimal constant
+ * path builds). A reference cell is returned as it is. */
+static wet_ilv *static_slot_k(wet_ilvm *vm, wet_rt *rt, uint32_t frow, uint64_t key);
+static int field_slot(wet_ilvm *vm, wet_rt *rt, uint32_t frow);
+static wet_ilv rfh_box(wet_ilvm *vm, wet_rt *rt, wet_ilv v) {
+    if (v.kind == ILV_REF) {
+        wobj *o = obj_of(&v);
+        if (o && o->kind == WOBJ_VAL && o->type_row) {
+            wobj *bx = obj_new(vm, rt, WOBJ_BOX, o->type_row, 1, 0x11);
+            if (bx) {
+                bx->img = o->img;
+                bx->v[0] = ref_of(o);
+                return ref_of(bx);
+            }
+        }
+        return v;
+    }
+    uint8_t pt = (v.kind == ILV_I4) ? 0x08 : (v.kind == ILV_I8) ? 0x0A
+               : (v.kind == ILV_R8) ? 0x0D : 0;
+    if (!pt) return v;
+    wobj *bx = obj_new(vm, rt, WOBJ_BOX, 0, 1, pt);
+    if (!bx) return v;
+    bx->v[0] = v;
+    bx->pri = (uint8_t)pri_of_elem(pt);
+    return ref_of(bx);
+}
+
 static int i_rfh_getvalue(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     if (n < 1) { fail(vm, "RuntimeFieldHandle.GetValue with no field handle"); return 0; }
     wobj *fh = obj_of(&a[0]);
@@ -22269,6 +22297,132 @@ static int i_rfh_getvalue(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *
             memcpy(cbytes, cp, 16);
             gotca = 1;
         }
+    }
+    /* A constant of any other element type comes from the Constant table; a static field from the
+     * type's static storage (running its .cctor first, as `ldsfld` does); an instance field from
+     * the target object's slot. Which of the three it is comes from the RUNTIME's own field tables
+     * (`rt->fstatic`/`rt->fdecl`), not from the flag word read above -- that word came back without
+     * the Literal bit on a field that is plainly literal. */
+    if (!gotca) {
+        wet_ilv got;
+        int have = 0;
+        memset(&got, 0, sizeof got);
+        uint8_t ctype = 0;
+        const uint8_t *cbp = NULL;
+        size_t cbn = 0;
+        int hasc = wet_netmeta_field_constant_raw(vm->buf, vm->len, (uint32_t)fh->type_row, &ctype,
+                                                 &cbp, &cbn);
+        if (hasc) {
+            switch (ctype) {
+            case 0x02:                                                 /* BOOLEAN */
+                got.kind = ILV_I4; got.i = (cbn >= 1 && cbp[0]) ? 1 : 0; have = 1; break;
+            case 0x04: case 0x05:                                      /* I1, U1 */
+                if (cbn >= 1) { got.kind = ILV_I4;
+                    got.i = (ctype == 0x04) ? (int8_t)cbp[0] : (int64_t)cbp[0]; have = 1; }
+                break;
+            case 0x03: case 0x06: case 0x07:                           /* CHAR, I2, U2 */
+                if (cbn >= 2) { int32_t q = (int32_t)(cbp[0] | (cbp[1] << 8));
+                    got.kind = ILV_I4; got.i = (ctype == 0x06) ? (int16_t)q : (int64_t)q; have = 1; }
+                break;
+            case 0x08: case 0x09:                                      /* I4, U4 */
+                if (cbn >= 4) { uint32_t u = (uint32_t)cbp[0] | ((uint32_t)cbp[1] << 8) |
+                                              ((uint32_t)cbp[2] << 16) | ((uint32_t)cbp[3] << 24);
+                    got.kind = ILV_I4; got.i = (ctype == 0x08) ? (int64_t)(int32_t)u : (int64_t)u;
+                    have = 1; }
+                break;
+            case 0x0A: case 0x0B: {                                    /* I8, U8 */
+                if (cbn >= 8) { uint64_t u = 0;
+                    for (int k = 7; k >= 0; k--) u = (u << 8) | cbp[k];
+                    got.kind = ILV_I8; got.i = (int64_t)u; have = 1; }
+                break;
+            }
+            case 0x0C:                                                 /* R4 */
+                if (cbn >= 4) { uint32_t u = (uint32_t)cbp[0] | ((uint32_t)cbp[1] << 8) |
+                                              ((uint32_t)cbp[2] << 16) | ((uint32_t)cbp[3] << 24);
+                    float fv; memcpy(&fv, &u, 4);
+                    got.kind = ILV_R8; got.d = (double)fv; have = 1; }
+                break;
+            case 0x0D: {                                               /* R8 */
+                if (cbn >= 8) { uint64_t u = 0;
+                    for (int k = 7; k >= 0; k--) u = (u << 8) | cbp[k];
+                    double dv; memcpy(&dv, &u, 8);
+                    got.kind = ILV_R8; got.d = dv; have = 1; }
+                break;
+            }
+            case 0x0E: {                                               /* STRING, UTF-16LE */
+                int nu = (int)(cbn / 2);
+                if (nu > 1024) nu = 1024;
+                static __thread int64_t uu[1024];
+                for (int k = 0; k < nu; k++)
+                    uu[k] = (int64_t)(uint32_t)(cbp[2 * k] | (cbp[2 * k + 1] << 8));
+                got = mk_str(vm, rt, uu, nu);
+                have = (got.kind == ILV_REF);
+                break;
+            }
+            default: break;
+            }
+            if (!have) {
+                char cm[200];
+                snprintf(cm, sizeof cm, "RuntimeFieldHandle.GetValue on FieldDef row %u: its Constant "
+                         "row has element type 0x%02X, which this runtime does not decode",
+                         (unsigned)fh->type_row, (unsigned)ctype);
+                if (sw) img_switch(vm, save);
+                fail(vm, cm);
+                goto rfh_refuse;
+            }
+            if (wet_tr())
+                fprintf(stderr, "[fgetv] FieldDef %u constant etype=0x%02X\n",
+                        (unsigned)fh->type_row, (unsigned)ctype);
+        }
+        if (!have) {
+            wet_rt *frt = rt_get(vm);
+            int frow2 = (int)fh->type_row;
+            int is_static = (frt && frow2 > 0 && frow2 <= (int)frt->nfields &&
+                             frt->fdecl[frow2] && frt->fstatic[frow2]);
+            if (is_static) {
+                wet_ilv *cell = static_slot_k(vm, frt, (uint32_t)frow2, 0);
+                if (!cell) { if (sw) img_switch(vm, save); goto rfh_refuse; }
+                got = *cell;
+                have = (got.kind != 0);
+                if (wet_tr())
+                    fprintf(stderr, "[fgetv] FieldDef %u static cell kind=%d\n", (unsigned)frow2,
+                            (int)got.kind);
+            } else {
+                int slot = field_slot(vm, frt ? frt : rt, (uint32_t)frow2);
+                wobj *tgt = (n > 1) ? obj_of(&a[1]) : NULL;
+                if (slot < 0) { if (sw) img_switch(vm, save); goto rfh_refuse; }
+                if (!tgt) {
+                    if (sw) img_switch(vm, save);
+                    fail(vm, "RuntimeFieldHandle.GetValue: an instance field read with a null target");
+                    goto rfh_refuse;
+                }
+                if (slot >= tgt->n) {
+                    char sm[180];
+                    snprintf(sm, sizeof sm, "RuntimeFieldHandle.GetValue: field slot %d of FieldDef %d "
+                             "is past the %d slot(s) the target has", slot, frow2, (int)tgt->n);
+                    if (sw) img_switch(vm, save);
+                    fail(vm, sm);
+                    goto rfh_refuse;
+                }
+                got = tgt->v[slot];
+                have = (got.kind != 0);
+                if (wet_tr())
+                    fprintf(stderr, "[fgetv] FieldDef %u instance slot %d kind=%d\n", (unsigned)frow2,
+                            slot, (int)got.kind);
+            }
+        }
+        if (sw) img_switch(vm, save);
+        if (have) { *out = rfh_box(vm, rt, got); return 1; }
+        {
+            char fm2[240];
+            snprintf(fm2, sizeof fm2, "RuntimeFieldHandle.GetValue on FieldDef row %u: no Constant row, "
+                     "and the field's storage is still its zero value -- the runtime knows the field "
+                     "[static=%d] but has nothing to read", (unsigned)fh->type_row,
+                     (rt_get(vm) && (int)fh->type_row > 0 &&
+                      (int)fh->type_row <= (int)rt_get(vm)->nfields) ? (int)rt_get(vm)->fstatic[fh->type_row] : -1);
+            fail(vm, fm2);
+        }
+        goto rfh_refuse;
     }
     if (sw) img_switch(vm, save);
     if (gotca) {
@@ -22319,6 +22473,7 @@ static int i_rfh_getvalue(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *
                             : ((fl & 0x0010u) ? "the type's static storage" : "the object's slot"));
         fail(vm, fm);
     }
+rfh_refuse:
     return 0;
 }
 
