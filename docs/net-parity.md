@@ -7296,3 +7296,22 @@ framework's own initialisers needed, each measured by the refusal that followed 
 Corpus: **476 same / 15 differ / 54 refused** (`test-async-80` and `test-async-61` REFUSED → SAME;
 `test-async-56` REFUSED → DIFFER, which is the direction the policy asks for, and no program
 regressed). Suite 92/92.
+
+### `Interlocked.Exchange` was registered at an arity no overload has
+
+The table held `{"System.Threading.Interlocked", "Exchange", 0, ...}` — zero parameters — while every
+Exchange overload is `(ref T, T)`. A `call` resolved the normal way therefore found no intrinsic, ran
+no body (the MethodDef is native), and left the caller **one value short**: the next instruction in
+mscorlib's `Task::FinishContinuations` was `stloc.0` and underflowed
+(`stack underflow: opcode 0x0A ... il_0010`, test-async-55). `intrin_find_loose` had been rescuing the
+call sites that went through the bodyless-MethodDef road, which is why nothing caught it sooner.
+
+Fixing the arity exposed the second half: an **unwritten field's value is the type's default, not
+"void"**. `Interlocked.Exchange(ref m_continuationObject, sentinel)` on a field that was never written
+answered a zeroed `wet_ilv` (kind ILV_VOID), and the caller's push is `rv.kind != ILV_VOID` — so the
+answer was dropped again, identically. Exchange and CompareExchange now answer the default of the
+value being exchanged when the slot is empty, which is exactly the field's declared type.
+
+Corpus totals unchanged (476/15/54): test-async-55 runs further and stops at a different wall
+(`ldind` on a null reference in `TaskCompletionSource.SetResult`), but both are contract fixes measured
+to matter, and both are recorded in `docs/net-parity.md` rather than reverted.

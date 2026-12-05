@@ -20510,7 +20510,15 @@ static int i_interlocked_exchange(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, w
     if (n < 2) { fail(vm, "Interlocked.Exchange without a location and a value"); return 0; }
     wet_ilv *cell = cell_of(&a[0]);
     if (!cell) { fail(vm, "Interlocked.Exchange on something that is not a managed pointer"); return 0; }
-    *out = *cell;
+    /* A FIELD THAT WAS NEVER WRITTEN IS STILL OF THE EXCHANGED TYPE, and its value is that type's
+     * default -- not "void". Zeroed storage here carries kind ILV_VOID, and handing that back made
+     * the caller drop the result: `Interlocked.Exchange(ref m_continuationObject, sentinel)` in
+     * Task::FinishContinuations stored its answer into a local, the push was skipped because the
+     * kind said void, and the next instruction underflowed (test-async-55). The value being
+     * exchanged names the type, so an empty slot answers its default. */
+    wet_ilv old = *cell;
+    if (old.kind == ILV_VOID) { old = a[1]; old.i = 0; old.d = 0; }
+    *out = old;
     *cell = a[1];
     return 1;
 }
@@ -20520,8 +20528,10 @@ static int i_interlocked_compareexchange(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, i
     if (n < 3) { fail(vm, "Interlocked.CompareExchange without a location, a value and a comparand"); return 0; }
     wet_ilv *cell = cell_of(&a[0]);
     if (!cell) { fail(vm, "Interlocked.CompareExchange on something that is not a managed pointer"); return 0; }
-    *out = *cell;
-    if (cell->kind == a[2].kind && cell->i == a[2].i) *cell = a[1];
+    wet_ilv old = *cell;
+    if (old.kind == ILV_VOID) { old = a[1]; old.i = 0; old.d = 0; }
+    *out = old;
+    if (old.kind == a[2].kind && old.i == a[2].i) *cell = a[1];
     return 1;
 }
 
@@ -21017,7 +21027,12 @@ static const wet_intrin g_intrin[] = {
     {"System.Threading.Monitor", "TryEnter", 2, 0, i_mon_enter2, 1},
     {"System.Threading.Monitor", "TryEnter", 3, 0, i_mon_try1, 1},
     {"System.Threading.Monitor", "TryEnter", 4, 0, i_mon_enter4, 1},
-    {"System.Threading.Interlocked", "Exchange", 0, 0, i_interlocked_exchange, 0},
+    /* ONE ENTRY PER ARITY THE METADATA ACTUALLY DECLARES. The np=0 entry matched nothing: every
+     * Exchange overload takes (ref T, T), and `intrin_find_loose` only rescued the call sites that
+     * happen to pass 2 arguments through the bodyless-MethodDef road. A `call` resolved the normal
+     * way found no intrinsic, ran no body, and left the caller one value short -- the stack
+     * underflow at stloc.0 in Task::FinishContinuations (test-async-55). */
+    {"System.Threading.Interlocked", "Exchange", 2, 0, i_interlocked_exchange, 0},
     {"System.Threading.Interlocked", "CompareExchange", 0, 0, i_interlocked_compareexchange, 0},
     {"System.RuntimeMethodHandle", "IsDynamicMethod", 0, 0, i_rmh_isdynamic, 0},
     {"System.RuntimeMethodHandle", "GetCallerType", 0, 0, i_rmh_getcallertype, 0},
@@ -27501,6 +27516,9 @@ static int do_call(wet_ilvm *vm, frame *f, uint32_t token, wet_ilv *out) {
          * bug that hangs instead of stopping. */
         if (ir == 2) return 2;
         if (ir != 1) return 0;
+        if (wet_tr())
+            fprintf(stderr, "[intrin] %s.%s ret='%s' np=%d rvkind=%d\n", it->type, it->method,
+                    sg.ret, (int)sg.nparams, (int)rv.kind);
         if (!strcmp(sg.ret, "void")) { memset(out, 0, sizeof *out); return 1; }
         *out = rv;
         return 1;
