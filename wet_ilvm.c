@@ -8819,8 +8819,9 @@ static int i_mdimport_memberrefprops(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n
         return 0;
     }
     if (getenv("WET_MDDBG"))
-        fprintf(stderr, "[mref] trow=%u timg=%d ca=%p n=%d ak=%d blen=%zu\n",
-                trow, timg, (void *)ca, (int)ca->n, (int)a[2].kind, blen);
+        fprintf(stderr, "[mref] trow=%u timg=%d ca=%p n=%d ak=%d blen=%zu cell=%p objof=%p\n",
+                trow, timg, (void *)ca, (int)ca->n, (int)a[2].kind, blen,
+                (void *)cell_of(&a[2]), (void *)obj_of(&a[2]));
     return 1;
 }
 
@@ -8886,9 +8887,18 @@ static int i_mdimport_cattrprops(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, we
         return 0;
     }
     if (!ca->img) ca->img = (uint8_t)timg;
+    if (getenv("WET_MDDBG")) {
+        wet_ilv *cc = cell_of(&a[3]);
+        fprintf(stderr, "[cap] ca=%p cell=%p cellk=%d cellobj=%p\n", (void *)ca, (void *)cc,
+                cc ? (int)cc->kind : -1, cc ? (void *)obj_of(cc) : NULL);
+    }
     wet_ilv lv, pv;
     memset(&lv, 0, sizeof lv); lv.kind = ILV_I4; lv.i = (int64_t)blen;
     memset(&pv, 0, sizeof pv); pv.kind = ILV_I8; pv.i = (int64_t)(intptr_t)blob;
+    if (getenv("WET_MDDBG"))
+        fprintf(stderr, "[cap2] after fill n=%d v0k=%d v0i=%lld v1k=%d v1i=%llX\n", (int)ca->n,
+                (int)ca->v[0].kind, (long long)ca->v[0].i, (int)ca->v[1].kind,
+                (unsigned long long)(uint64_t)ca->v[1].i);
     if (!set_struct_field(vm, ca, trow, timg, "m_length", lv) ||
         !set_struct_field(vm, ca, trow, timg, "m_constArray", pv)) {
         fail(vm, "GetCustomAttributeProps: ConstArray has no m_length/m_constArray field");
@@ -31285,6 +31295,12 @@ static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_i
     int8_t save_img = vm->mimg;
     vm->mrow = row;
     vm->mimg = (int8_t)vm->cur;
+    if (row == 18044u && getenv("WET_MDDBG") && nargs > 0) {
+        wet_ilv *cc = cell_of(&args[0]);
+        fprintf(stderr, "[gi] a0k=%d a0i=%llX cell=%p cellk=%d cellobj=%p\n", (int)args[0].kind,
+                (unsigned long long)(uint64_t)args[0].i, (void *)cc, cc ? (int)cc->kind : -1,
+                cc ? (void *)obj_of(cc) : NULL);
+    }
     int r = run_body(vm, row, args, nargs, result);
     vm->mrow = save_row;
     vm->mimg = save_img;
@@ -34798,8 +34814,16 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                              (int)f.st[f.sp - 1].kind, ov ? ov->ek : 0, ov ? ov->type_row : 0,
                              ov ? (int)ov->img : -1, ov ? 1 : 0, ov ? (int)ov->kind : -1, (int)op,
                              (unsigned long long)(uint64_t)f.st[f.sp - 1].i);
-                    snprintf(w + strlen(w), sizeof w - strlen(w), " mrow=%u d=%d",
-                             (unsigned)vm->stkrow[vm->depth], (int)vm->depth);
+                    snprintf(w + strlen(w), sizeof w - strlen(w),
+                             " mrow=%u d=%d nargs=%d arg0k=%d a0d=%lld a0i=%llX",
+                             (unsigned)vm->stkrow[vm->depth], (int)vm->depth, (int)f.nargs,
+                             (int)f.arg[0].kind, (long long)f.arg[0].d,
+                             (unsigned long long)(uint64_t)f.arg[0].i);
+                    snprintf(w + strlen(w), sizeof w - strlen(w), " chain=");
+                    for (int dd = (int)vm->depth; dd >= 0 && dd > (int)vm->depth - 5; dd--) {
+                        snprintf(w + strlen(w), sizeof w - strlen(w), "%u,",
+                                 (unsigned)vm->stkrow[dd]);
+                    }
                     fail(vm, w);
                     ok = 0;
                     break;
