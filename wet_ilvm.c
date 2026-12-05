@@ -8642,6 +8642,29 @@ static int struct_field_of(wet_ilvm *vm, wobj *o, uint32_t trow, int timg, const
  * constructor of that type, or null. CustomAttribute's record reader needs it to instantiate the
  * attribute. MethodDef rows give both facts: `flags & 0x10` is static (MethodAttributes.Static), and
  * a method with no Param rows has no parameters. */
+/* RuntimeMethodHandle.IsCAVisibleFromDecoratedType(ctor, decoratedType, attrAssembly, sourceAssembly):
+ * a SECURITY visibility test. The desktop answers `true` unless partial trust is involved -- it is
+ * the same posture as AptcaCheck, and this runtime has no partial trust, so the honest answer is the
+ * one full trust produces. */
+/* RuntimeAssembly.GetToken(RuntimeAssembly): the assembly's metadata token. ECMA-335 II.22 gives the
+ * Assembly table one row per assembly and a module's manifest declares exactly one, so the token is
+ * 0x20000000 | 1 -- the same value in every image, which is why no image lookup is needed. */
+static int i_asm_gettoken(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)vm; (void)rt; (void)a; (void)n;
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_I4;
+    out->i = 0x20000001;
+    return 1;
+}
+
+static int i_rmh_cavisible(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)vm; (void)rt; (void)a; (void)n;
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_I4;
+    out->i = 1;
+    return 1;
+}
+
 static int i_rth_getdefaultctor(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     memset(out, 0, sizeof *out);
     if (n < 1) { fail(vm, "RuntimeTypeHandle.GetDefaultConstructor with no handle"); return 0; }
@@ -8670,7 +8693,17 @@ static int i_rth_getdefaultctor(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet
     for (int i = 0; i < nm; i++) {
         if (strcmp(ms[i].name, ".ctor")) continue;
         if (ms[i].flags & 0x0010u) continue;                  /* static */
-        if (ms[i].param_first < ms[i].param_last) continue;    /* takes parameters */
+        /* Param rows are NOT a reliable parameter count: a zero-parameter ctor can still be
+         * bracketed by rows of its neighbours, so ask the SIGNATURE (II.23.2.1: a MethodDefSig is
+         * the calling-convention byte, an optional generic count, then the parameter count). */
+        const uint8_t *sg = NULL;
+        size_t sgl = 0;
+        if (!wet_netmeta_blob(vm->buf, vm->len, ms[i].sig_idx, &sg, &sgl) || sgl < 2) continue;
+        size_t so = 1;
+        uint32_t pc = 0;
+        if ((sg[0] & 0x10u) && !rd_cu(sg, sgl, &so, &pc)) continue;   /* generic: skip the count */
+        if (!rd_cu(sg, sgl, &so, &pc)) continue;
+        if (pc != 0) continue;                                        /* takes parameters */
         out->kind = ILV_REF;
         out->i = (int64_t)(intptr_t)mk_row_token(vm, trt ? trt : rt, ms[i].row, timg, 0xFD);
         found = 1;
@@ -24337,7 +24370,9 @@ static const wet_intrin g_intrin[] = {
      {"System.Reflection.RuntimeModule", "ResolveType", 3, 0, i_modhandle_resolvetype, 1},
      {"System.Reflection.RuntimeAssembly", "AptcaCheck", 2, 0, i_asm_aptcacheck, 0},
      {"System.IntPtr", "ToPointer", 0, 0, i_intptr_topointer, 1},
-     {"System.RuntimeTypeHandle", "GetDefaultConstructor", 1, 0, i_rth_getdefaultctor, 1},
+     {"System.RuntimeTypeHandle", "GetDefaultConstructor", 0, 0, i_rth_getdefaultctor, 1},
+     {"System.RuntimeMethodHandle", "IsCAVisibleFromDecoratedType", 4, 0, i_rmh_cavisible, 1},
+     {"System.Reflection.RuntimeAssembly", "GetToken", 1, 0, i_asm_gettoken, 1},
      {"System.Reflection.MetadataImport", "GetMemberRefProps", 2, 0, i_mdimport_memberrefprops, 1},
      /* mscorlib calls the native DIRECTLY from 18107 (measured), so the underscore name is the one
       * that has to be answered: scope, token, out ConstArray. */
