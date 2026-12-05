@@ -8634,6 +8634,68 @@ static int struct_field_of(wet_ilvm *vm, wobj *o, uint32_t trow, int timg, const
  * it throws only when a partially-trusted caller is not allowed to use the attribute's assembly. This
  * runtime is full trust -- the same posture as the desktop tests, which run un-hosted -- so the check
  * passes and answers nothing. That is the CLR's own behaviour under full trust, not a bypass. */
+/* System.IntPtr.ToPointer(): the pointer VALUE the IntPtr holds, nothing more. mscorlib reaches it
+ * through `ldflda m_constArray; call ToPointer`, and that address-of-a-field-of-a-native-int path
+ * answered 0 (measured: the `add`/`ldind.u1` that follows received int 0 where the blob's address
+ * belongs). Answering the primitive directly is exact: no layout is involved in a cast. */
+/* RuntimeTypeHandle.GetDefaultConstructor(RuntimeTypeHandle): the parameterless INSTANCE
+ * constructor of that type, or null. CustomAttribute's record reader needs it to instantiate the
+ * attribute. MethodDef rows give both facts: `flags & 0x10` is static (MethodAttributes.Static), and
+ * a method with no Param rows has no parameters. */
+static int i_rth_getdefaultctor(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    memset(out, 0, sizeof *out);
+    if (n < 1) { fail(vm, "RuntimeTypeHandle.GetDefaultConstructor with no handle"); return 0; }
+    wet_ilv v = a[0];
+    if (v.kind == ILV_ADDR) { wet_ilv *c = cell_of(&v); if (c) v = *c; }
+    wobj *h = obj_of(&v);
+    uint32_t trow = 0;
+    int timg = (int)vm->cur;
+    if (h && h->ek == 0xFF) { trow = h->type_row; timg = (int)h->img; }
+    else if (h && h->v && h->n >= 1) {
+        wobj *in = obj_of(&h->v[0]);
+        if (in && in->ek == 0xFF) { trow = in->type_row; timg = (int)in->img; }
+    }
+    if (!trow) { fail(vm, "RuntimeTypeHandle.GetDefaultConstructor: the handle names no type"); return 0; }
+    int save = (int)vm->cur, sw = 0;
+    if (timg != save) {
+        vm->img[save].rt = vm->rt;
+        if (img_switch(vm, timg)) sw = 1;
+    }
+    wet_rt *trt = rt_for(vm, timg);
+    wet_netmeta_type t;
+    wet_netmeta_method ms[64];
+    int nm = (trt && wet_netmeta_type_at(vm->buf, vm->len, trow, &t))
+                 ? wet_netmeta_methods(vm->buf, vm->len, &t, ms, 64) : 0;
+    int found = 0;
+    for (int i = 0; i < nm; i++) {
+        if (strcmp(ms[i].name, ".ctor")) continue;
+        if (ms[i].flags & 0x0010u) continue;                  /* static */
+        if (ms[i].param_first < ms[i].param_last) continue;    /* takes parameters */
+        out->kind = ILV_REF;
+        out->i = (int64_t)(intptr_t)mk_row_token(vm, trt ? trt : rt, ms[i].row, timg, 0xFD);
+        found = 1;
+        break;
+    }
+    if (sw) { vm->img[timg].rt = vm->rt; img_switch(vm, save); }
+    if (!found) memset(out, 0, sizeof *out);                    /* null: no such constructor */
+    return 1;
+}
+
+static int i_intptr_topointer(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)rt;
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_I8;
+    if (n < 1) return 1;
+    wet_ilv *cell = (a[0].kind == ILV_ADDR) ? cell_of(&a[0]) : NULL;
+    if (cell) out->i = cell->i;
+    else if (a[0].kind == ILV_I8) out->i = a[0].i;
+    else {
+        wobj *o = obj_of(&a[0]);
+        if (o && o->v && o->n > 0) out->i = o->v[0].i;
+    }
+    return 1;
+}
+
 static int i_asm_aptcacheck(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     (void)rt;
     (void)a;
@@ -24274,6 +24336,8 @@ static const wet_intrin g_intrin[] = {
      {"System.ModuleHandle", "ResolveType", 3, 0, i_modhandle_resolvetype, 1},
      {"System.Reflection.RuntimeModule", "ResolveType", 3, 0, i_modhandle_resolvetype, 1},
      {"System.Reflection.RuntimeAssembly", "AptcaCheck", 2, 0, i_asm_aptcacheck, 0},
+     {"System.IntPtr", "ToPointer", 0, 0, i_intptr_topointer, 1},
+     {"System.RuntimeTypeHandle", "GetDefaultConstructor", 1, 0, i_rth_getdefaultctor, 1},
      {"System.Reflection.MetadataImport", "GetMemberRefProps", 2, 0, i_mdimport_memberrefprops, 1},
      /* mscorlib calls the native DIRECTLY from 18107 (measured), so the underscore name is the one
       * that has to be answered: scope, token, out ConstArray. */
@@ -31297,9 +31361,13 @@ static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_i
     vm->mimg = (int8_t)vm->cur;
     if (row == 18044u && getenv("WET_MDDBG") && nargs > 0) {
         wet_ilv *cc = cell_of(&args[0]);
-        fprintf(stderr, "[gi] a0k=%d a0i=%llX cell=%p cellk=%d cellobj=%p\n", (int)args[0].kind,
-                (unsigned long long)(uint64_t)args[0].i, (void *)cc, cc ? (int)cc->kind : -1,
-                cc ? (void *)obj_of(cc) : NULL);
+        wobj *ob = cc ? obj_of(cc) : NULL;
+        fprintf(stderr, "[gi] a0k=%d cell=%p cellk=%d obj=%p row=%u n=%d v0k=%d v0i=%lld v1k=%d "
+                "v1i=%llX\n", (int)args[0].kind, (void *)cc, cc ? (int)cc->kind : -1, (void *)ob,
+                ob ? ob->type_row : 0, ob ? (int)ob->n : -1, ob && ob->n > 0 ? (int)ob->v[0].kind : -9,
+                ob && ob->n > 0 ? (long long)ob->v[0].i : 0,
+                ob && ob->n > 1 ? (int)ob->v[1].kind : -9,
+                ob && ob->n > 1 ? (unsigned long long)(uint64_t)ob->v[1].i : 0);
     }
     int r = run_body(vm, row, args, nargs, result);
     vm->mrow = save_row;
@@ -34819,7 +34887,11 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                              (unsigned)vm->stkrow[vm->depth], (int)vm->depth, (int)f.nargs,
                              (int)f.arg[0].kind, (long long)f.arg[0].d,
                              (unsigned long long)(uint64_t)f.arg[0].i);
-                    snprintf(w + strlen(w), sizeof w - strlen(w), " chain=");
+                    snprintf(w + strlen(w), sizeof w - strlen(w), " stk=[");
+                    for (int si = f.sp - 1; si >= 0 && si > f.sp - 5; si--)
+                        snprintf(w + strlen(w), sizeof w - strlen(w), "%d:0x%llX ", (int)f.st[si].kind,
+                                 (unsigned long long)(uint64_t)f.st[si].i);
+                    snprintf(w + strlen(w), sizeof w - strlen(w), "] chain=");
                     for (int dd = (int)vm->depth; dd >= 0 && dd > (int)vm->depth - 5; dd--) {
                         snprintf(w + strlen(w), sizeof w - strlen(w), "%u,",
                                  (unsigned)vm->stkrow[dd]);
