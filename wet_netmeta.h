@@ -321,6 +321,8 @@ uint32_t wet_netmeta_type_flags(const uint8_t *buf, size_t len, uint32_t typedef
 
 /* A TypeRef row's namespace and name (II.22.38: ResolutionScope, Name, Namespace).
  * Returns 1 on success. */
+int wet_netmeta_typeref_scope(const uint8_t *buf, size_t len, uint32_t row, uint32_t *table,
+                              uint32_t *idx);
 int wet_netmeta_typeref_name(const uint8_t *buf, size_t len, uint32_t row, char *ns,
                              size_t nscap, char *name, size_t cap);
 

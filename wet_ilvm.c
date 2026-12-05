@@ -17310,6 +17310,23 @@ static void task_set_state(wet_ilvm *vm, wobj *t, int st) {
     }
 }
 
+/* The task behind a value, following MANAGED POINTERS.
+ *
+ * The compiler passes an awaiter struct to a struct method BY ADDRESS (`ldflda <>u__1`), and the
+ * awaiter this runtime builds is the task itself, so the value can be an address whose cell is a
+ * reference to the task -- two indirections before anything task-shaped appears. One dereference
+ * was not enough: `IsCompleted: recv kind=5 ... cellkind=5 cellek=0x00 celln=2` (measured on
+ * test-async-10/12/14). The walk is bounded because a cycle here must refuse, not hang. */
+static wobj *task_through_refs(const wet_ilv *v) {
+    const wet_ilv *c = v;
+    for (int i = 0; i < 6 && c; i++) {
+        wobj *o = obj_of(c);
+        if (o && o->kind == WOBJ_BOX && o->ek == WET_TASK_EK && o->n >= 3) return o;
+        c = cell_of(c);
+    }
+    return NULL;
+}
+
 static wobj *tast_of(const wet_ilv *v) {
     wobj *o = obj_of(v);
     return (o && o->kind == WOBJ_BOX && o->ek == WET_TASK_EK && o->n >= 3) ? o : NULL;
@@ -17382,10 +17399,30 @@ static int i_task_getawaiter(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_il
     return 1;
 }
 
+/* `ConfiguredTaskAwaitable[<T>].ConfiguredTaskAwaiter.GetResult`.
+ *
+ * The awaiter here IS the task (`i_task_getawaiter` answers the task), so the question is the
+ * task's. The name is ambiguous in metadata -- a nested type's name carries no arity, so the
+ * awaiter inside the generic ConfiguredTaskAwaitable<T> and the one inside the non-generic
+ * ConfiguredTaskAwaitable are both `ConfiguredTaskAwaiter` -- and the non-generic one returns
+ * `void`. Answering the call from the receiver instead of the name is what keeps those two apart:
+ * a task marker means this is the generic awaiter, whose result is `!0` (measured: without this,
+ * `GetResult` ran the void body, pushed nothing, and the state machine's `String.Concat` refused
+ * with "too few arguments" on test-async-10/12/14). */
+static int i_task_result(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out);
+
+static int i_cfg_awaiter_result(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    wobj *t = task_through_refs(&a[0]);
+    if (!t) {
+        fail(vm, "ConfiguredTaskAwaiter.GetResult on something that is not a task");
+        return 0;
+    }
+    return i_task_result(vm, rt, a, n, out);
+}
+
 static int i_task_iscompleted(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     (void)rt; (void)n;
-    wobj *t = tast_of(&a[0]);
-    if (!t && cell_of(&a[0])) t = tast_of(cell_of(&a[0]));
+    wobj *t = task_through_refs(&a[0]);
     if (!t) {
         wobj *q = obj_of(&a[0]);
         wet_ilv *c9 = cell_of(&a[0]);
@@ -19116,6 +19153,12 @@ static const wet_intrin g_intrin[] = {
     {"System.Threading.Tasks.TaskFactory", "StartNew", 4, 1, i_task_startnew, 1},
     {"System.Runtime.CompilerServices.YieldAwaitable", "GetAwaiter", 0, 1, i_same_recv, 1},
     {"System.Runtime.CompilerServices.YieldAwaitable", "ConfigureAwait", 1, 1, i_same_recv, 1},
+    {"ConfiguredTaskAwaiter", "GetResult", 0, 1, i_cfg_awaiter_result, 1},
+    {"ConfiguredTaskAwaiter", "get_IsCompleted", 0, 1, i_task_iscompleted, 1},
+    {"System.Runtime.CompilerServices.ConfiguredTaskAwaitable", "GetAwaiter", 0, 1,
+     i_task_getawaiter, 1},
+    {"System.Runtime.CompilerServices.ConfiguredTaskAwaitable`1", "GetAwaiter", 0, 1,
+     i_task_getawaiter, 1},
     {"YieldAwaiter", "get_IsCompleted", 0, 1, i_false_, 1},
     {"YieldAwaiter", "GetResult", 0, 1, i_void_, 1},
     {"System.Runtime.CompilerServices.TaskAwaiter", "get_IsCompleted", 0, 1, i_task_iscompleted, 1},
@@ -21496,6 +21539,29 @@ static int type_implements(wet_ilvm *vm, int img, uint32_t row, const char *fq) 
  * by name, or a TypeSpec's class part. The base of `GenericEqualityComparer`1` is written
  * `EqualityComparer`1<!0>` -- a TypeSpec -- and a walk that only understood TypeDef/TypeRef
  * stopped there and answered "not an instance of EqualityComparer`1". */
+/* The ONE type nested directly inside `parent` that is called `nm`, in image `img`.
+ *
+ * A nested type's metadata name carries no arity -- `ConfiguredTaskAwaiter` inside the generic
+ * `ConfiguredTaskAwaitable<TResult>` is spelled exactly like the one inside the non-generic
+ * `ConfiguredTaskAwaitable` -- so a name lookup answers "2 types" and the resolver gave up and let
+ * dispatch ask the receiver. The receiver had been created from that same ambiguous answer, so it
+ * was the NON-generic awaiter: its `GetResult` returns `void` where the call site declares `!0`,
+ * the call pushed nothing, and the next `String.Concat` refused with "too few arguments"
+ * (measured on test-async-10/12/14). The enclosing TypeRef is the disambiguator. */
+static uint32_t typedef_nested_child(wet_ilvm *vm, int img, uint32_t parent, const char *nm) {
+    wet_rt *r = rt_for(vm, img);
+    if (!r || !parent) return 0;
+    uint32_t found = 0;
+    int hits = 0;
+    for (uint32_t i = 1; i <= (uint32_t)r->ntypes; i++) {
+        if ((uint32_t)r->types[i - 1].enclosing != parent) continue;
+        if (strcmp(r->types[i - 1].name, nm)) continue;
+        found = i;
+        hits++;
+    }
+    return hits == 1 ? found : 0;
+}
+
 static int open_type_of_token(wet_ilvm *vm, uint32_t tok, uint32_t *row, int *img) {
     uint32_t tbl = (tok >> 24) & 0xFF, r = tok & 0x00FFFFFFu;
     if (tbl == 0x02) { *row = r; *img = vm->cur; return 1; }
@@ -21504,6 +21570,19 @@ static int open_type_of_token(wet_ilvm *vm, uint32_t tok, uint32_t *row, int *im
         char why[128];
         why[0] = 0;
         if (!wet_netmeta_typeref_name(vm->buf, vm->len, r, ns, sizeof ns, nm, sizeof nm)) return 0;
+        /* A nested TypeRef names its ENCLOSING type in its scope; resolve that first and ask for
+         * the child, which is the only way two same-named nested types can be told apart. */
+        {
+            uint32_t stab = 0, srow = 0;
+            if (wet_netmeta_typeref_scope(vm->buf, vm->len, r, &stab, &srow) && srow) {
+                uint32_t prow = 0;
+                int pimg = -1;
+                if (open_type_of_token(vm, 0x01000000u | srow, &prow, &pimg) && prow) {
+                    uint32_t cr = typedef_nested_child(vm, pimg, prow, nm);
+                    if (cr) { *row = cr; *img = pimg; return 1; }
+                }
+            }
+        }
         return type_row_of_name(vm, ns, nm, row, img, why, sizeof why);
     }
     if (tbl == 0x1B) {

@@ -2652,6 +2652,31 @@ int wet_netmeta_typeref_name(const uint8_t *buf, size_t len, uint32_t row, char 
     return 1;
 }
 
+/* A TypeRef's ResolutionScope. A NESTED type is named by a TypeRef whose scope is ANOTHER
+ * TypeRef -- that is how the assembly says which `ConfiguredTaskAwaiter` it means, and without it
+ * the two nested types of that name (one inside the generic ConfiguredTaskAwaitable<TResult>, one
+ * inside the non-generic ConfiguredTaskAwaitable) are indistinguishable, because a nested type's
+ * own name carries no arity. Returns 0 when the scope is not a TypeRef (the type is top-level). */
+int wet_netmeta_typeref_scope(const uint8_t *buf, size_t len, uint32_t row, uint32_t *table,
+                              uint32_t *idx) {
+    const netimg *img = NULL;
+    const char *why = "ok";
+    if (!(img = net_load(buf, len, &why))) return 0;
+    const deftables *d = &img->d;
+    if (!row || row > d->nrows[T_TYPEREF] || !d->rowsize[T_TYPEREF]) return 0;
+    size_t rs = d->rowsize[T_TYPEREF];
+    size_t o = d->off[T_TYPEREF] + (size_t)(row - 1) * rs;
+    int ok = 1;
+    uint32_t v = rd_idx(img->tbl, img->tblsz, o, d->wide_str, &ok);
+    if (!ok) return 0;
+    /* ResolutionScope is {Module, ModuleRef, AssemblyRef, TypeRef} with two tag bits, so tag 3 is
+     * the nested case: the value above 2 bits is the ENCLOSING TypeRef's row. */
+    static const int tabs[4] = {T_MODULE, T_MODULEREF, T_ASSEMBLYREF, T_TYPEREF};
+    if (table) *table = (uint32_t)tabs[v & 3u];
+    if (idx) *idx = v >> 2;
+    return (v & 3u) == 3u;
+}
+
 int wet_netmeta_token_name(const uint8_t *buf, size_t len, uint32_t token, char *dst,
                            size_t cap) {
     uint32_t table = (token >> 24) & 0xFF, row = token & 0x00FFFFFFu;
