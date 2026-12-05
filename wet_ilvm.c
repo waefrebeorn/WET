@@ -31218,6 +31218,9 @@ static int do_call(wet_ilvm *vm, frame *f, uint32_t token, wet_ilv *out) {
         int drimg = (int)ro->img;
         recv_runtime_type(vm, ro, &drtype, &drimg);
         if (!dispatch_in_image(vm, &c, drtype, drimg, &row, &dimg)) return 0;
+        if (getenv("WET_MDDBG"))
+            fprintf(stderr, "[disp] name=%s recv=(%u,%d) asked=(%u,%d) -> row=%u img=%d\n",
+                    c.name, ro->type_row, (int)ro->img, drtype, drimg, row, dimg);
     }
     int pushed = gbind_push_owned(vm, c.mv, c.mimg, c.nmv, c.owner, c.img); /* a MethodSpec call binds the callee's !!T's */
     int tpushed = 0;
