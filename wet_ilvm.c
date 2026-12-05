@@ -21906,7 +21906,18 @@ static uint32_t typedef_nested_child(wet_ilvm *vm, int img, uint32_t parent, con
 
 static int open_type_of_token(wet_ilvm *vm, uint32_t tok, uint32_t *row, int *img) {
     uint32_t tbl = (tok >> 24) & 0xFF, r = tok & 0x00FFFFFFu;
-    if (tbl == 0x02) { *row = r; *img = vm->cur; return 1; }
+    if (tbl == 0x02) {
+        /* A TypeDef token belongs to the image the TOKEN came from, and a caller that already
+         * knows which image that is says so through *img. Answering `vm->cur` read the row out of
+         * whatever image happened to be executing: measured on the DLR's
+         * `typeof(Func<CallSite,...>).GetMethod("Invoke")`, whose stamped argument is
+         * 0x0200013A (System.Core's row 314, CallSite) and whose row was resolved against
+         * mscorlib instead -- the parameter then came back as a generic parameter and the DLR
+         * threw FirstArgumentMustBeCallSite. */
+        *row = r;
+        if (*img < 0 || *img >= vm->nimg) *img = vm->cur;
+        return 1;
+    }
     if (tbl == 0x01) {
         char ns[WET_NET_NAME_MAX], nm[WET_NET_NAME_MAX];
         char why[128];
@@ -24825,7 +24836,16 @@ static int cctor_run_once(wet_ilvm *vm, wet_rt *rt, uint32_t trow) {
         if (getenv("WET_CCTOR")) {
             fprintf(stderr, "[cctor] trow=%u pushed=%d ntarg=%d key_decl=%u nkey=%d owners=", (unsigned)trow,
                     tpushed, vm->ntarg, (unsigned)vm->key_decl, vm->nkey_targ);
-            for (int q = 0; q < vm->ntarg; q++) fprintf(stderr, "%u,", (unsigned)vm->targ[q].owner);
+            for (int q = 0; q < vm->ntarg; q++) {
+                fprintf(stderr, "%u", (unsigned)vm->targ[q].owner);
+                if ((uint32_t)vm->targ[q].owner == trow) {
+                    fprintf(stderr, "[");
+                    for (int z = 0; z < vm->targ[q].n; z++)
+                        fprintf(stderr, "0x%08X/%d ", (unsigned)vm->targ[q].t[z], (int)vm->targ[q].img[z]);
+                    fprintf(stderr, "]");
+                }
+                fprintf(stderr, ",");
+            }
             fprintf(stderr, "\n");
         }
         int rr = run_in_image(vm, vm->cur, ms[k].row, NULL, 0, &rv);
