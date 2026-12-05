@@ -6985,3 +6985,62 @@ With all three, `Encoding.GetEncoding(437)` finds 437 at index 33 of 109 entries
 SBCS encoding; the three programs now stop further in, at `SBCSCodePageEncoding.LoadManagedCodePage`
 wanting `Win32Native.CreateFileMapping` for the shared `prcp.nlp` section. Measured: corpus
 **467 same / 14 differ / 64 refused**, suite **92/92** — no count moved, because the wall moved.
+
+## The shared section, read from the metadata instead of from the IL
+
+`nativeCreateOpenFileMapping` answers **the mapped address**, not a status code. Its own metadata
+says so: row 12121's signature is `00 03 0F 05 0E 08 10 18` — static, three parameters, return
+`0F 05` = `int32*` — i.e. `static extern unsafe int* nativeCreateOpenFileMapping(string, int,
+out IntPtr)`. `GetSharedMemory` (sig `20 01 0F 05 08`, also `int32*`) returns the local the call
+filled: `ldloc.2; ret`. Reading that as "return the HRESULT" inverted the contract; answering `1`
+made the caller add its offsets to 1 and dereference 0x10201.
+
+Two rules follow, and they are symmetric:
+
+- **The return kind must be I8.** An I4 cell holding a 64-bit address truncates at the caller's
+  first `add` — measured: the deref went through 0x89E20200 instead of 0x21D6FD30000.
+- **`stind.*` takes a native int as well as a managed pointer** (III.4.9), exactly as `ldind.*`
+  does. Refusing one while accepting the other stopped the section's own initialization marker.
+
+Then `GetFileType` answers as the OS answers it (this process's stdout is a pipe: handle 740 → 3),
+and `System.Mda.IsStreamWriterBufferedDataLostEnabled` answers false, because an MDA only runs when
+a debugger session enables it (Microsoft Learn, "streamWriterBufferedDataLost MDA") — it changes no
+correct program's output. The codepage table is now **filled from `prcp.nlp`** into the real
+section, and `Encoding.GetEncoding(437)` hands `Console.Out` a genuine SBCS encoding.
+
+## A name-keyed intrinsic must not answer for a body it did not model
+
+`Encoding.GetBytes` was refused on an encoding "this runtime does not model" — but
+`SBCSCodePageEncoding::GetBytes` is IL this interpreter had just finished preparing the tables for.
+Two rules:
+
+- **A `callvirt` names the receiver's runtime type** (III.4.2). When that type declares the method
+  itself **with IL**, that declaration is the target; a base-type intrinsic may answer only for a
+  bodyless (abstract/native) declaration, which is exactly what a marker encoding has.
+- **An encoding we do not model may still be one the framework models.** `GetBytes`/`GetString`
+  delegate to the receiver's own declaration (depth-capped, so a delegation that comes back to the
+  same body refuses instead of looping) rather than refusing a call the framework can run or
+  inventing bytes for a page whose tables nobody read.
+
+Two more members of the same family, each answerable:
+
+- `String.CopyTo(int, char[], int, int)` — the one String method that writes into a caller's buffer.
+  Its checks and their **order** are the reference's: null destination, then the three negative
+  indices, then the two ranges, because a caller with two faults sees the first one the reference
+  checks and a different exception name is a wrong answer even when a refusal is defensible.
+- `Buffer.InternalBlockCopy(Array, int, Array, int, int)` — the InternalCall behind `Buffer.BlockCopy`,
+  a **byte** copy between primitive arrays. Our arrays carry one element per cell, so the copy is
+  element-wise and only where the byte arithmetic is exact (same element size, offsets and count
+  whole multiples of it); a raw byte copy between `int[]` and `byte[]` refuses rather than treating
+  a cell as a byte range.
+
+Measured: **test-358, test-partial-31, test-xml-027 moved REFUSED → DIFFER** — the direction the
+census is supposed to move first. Corpus **467 same / 17 differ / 61 refused**, suite **92/92**.
+
+Next wall, named by measurement: test-358 now reaches `EncoderNLS.GetBytes` and delegates into
+`SBCSCodePageEncoding::GetBytes`, which returns 0 bytes — so the writer flushes an empty buffer and
+prints nothing where the reference prints `1.97626258336499E-323` twice. The call arrives through a
+MemberRef (`c.row == 0`, `cc=0x20`, 5 parameters) whose arguments read
+`(ref, addr, i4, addr, i4, ref)`, while the delegated body took a 5-parameter signature whose
+parameter list has not yet been read from the blob: **dump the MemberRef's signature** before
+touching the delegation again — with a name+arity key, "same name, same arity" is not "same method".

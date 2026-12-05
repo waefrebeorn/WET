@@ -1013,6 +1013,9 @@ static int trace_on(void) {
 }
 
 static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_ilv *result);
+static int find_method_in_image_by_name(wet_ilvm *vm, int img, uint32_t tyrow, const char *mname,
+                                        int nparams, uint32_t *row_out, int *img_out,
+                                        char *why, size_t whycap);
 
 
 /* ---- intrinsics -------------------------------------------------------------------
@@ -1381,6 +1384,69 @@ static int i_str_chars(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out
     if (idx < 0 || idx >= s->n) return intrin_raise(vm, rt, "System.IndexOutOfRangeException");
     out->kind = ILV_I4;
     out->i = s->v[idx].i;
+    return 1;
+}
+
+/* Buffer.InternalBlockCopy(Array src, int srcOffset, Array dst, int dstOffset, int count): the
+ * InternalCall behind Buffer.BlockCopy, whose documented contract is a BYTE copy between primitive
+ * arrays. This runtime's arrays carry one ELEMENT per cell, not raw bytes, so the copy is
+ * element-wise and only where the byte arithmetic is exact: both arrays primitive, the SAME element
+ * size, and offsets and count that are whole numbers of elements. A raw byte copy between int[] and
+ * byte[] is a real contract too, and it refuses here rather than treating a cell as a byte range. */
+static int i_buffer_internalblockcopy(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)n;
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_VOID;
+    wobj *s = obj_of(&a[0]), *d = obj_of(&a[2]);
+    if (!s || s->kind != WOBJ_ARR || !d || d->kind != WOBJ_ARR)
+        return intrin_raise(vm, rt, "System.ArgumentException");
+    int64_t so = as_i(&a[1]), doff = as_i(&a[3]), ct = as_i(&a[4]);
+    if (s->esz == 0 || d->esz == 0 || s->esz != d->esz || so < 0 || doff < 0 || ct < 0 ||
+        so % s->esz || doff % d->esz || ct % s->esz) {
+        char w[256];
+        snprintf(w, sizeof w,
+                 "Buffer.InternalBlockCopy: a byte range that is not a whole number of elements of "
+                 "one size (src esz=%u dst esz=%u srcOff=%lld dstOff=%lld count=%lld)",
+                 (unsigned)s->esz, (unsigned)d->esz, (long long)so, (long long)doff, (long long)ct);
+        fail(vm, w);
+        return 0;
+    }
+    int64_t se = so / s->esz, de = doff / d->esz, nel = ct / s->esz;
+    if (se > s->n || nel > s->n - se || de > d->n || nel > d->n - de)
+        return intrin_raise(vm, rt, "System.ArgumentException");
+    if (s == d && de > se) {
+        for (int64_t k = nel - 1; k >= 0; k--) d->v[de + k] = s->v[se + k];   /* memmove */
+    } else {
+        for (int64_t k = 0; k < nel; k++) d->v[de + k] = s->v[se + k];
+    }
+    return 1;
+}
+
+/* String.CopyTo(int sourceIndex, char[] destination, int destinationIndex, int count): the one
+ * String method that WRITES into a caller's buffer instead of answering a value, and every
+ * StreamWriter/EncodingNLS path that builds a buffer uses it. The checks and their ORDER are the
+ * reference's (referencesource mscorlib/system/string.cs, CopyTo): null destination first, then
+ * the three negative indices, then the two ranges -- because a caller that passes two faults at
+ * once sees the FIRST one the reference checks, and a different name of exception is a wrong
+ * answer even when the refusal itself is defensible. */
+static int i_str_copyto(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)n;
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_VOID;
+    if (!is_str(&a[0])) return intrin_raise(vm, rt, "System.NullReferenceException");
+    wobj *s = obj_of(&a[0]);
+    wobj *dst = obj_of(&a[2]);
+    if (!dst || dst->kind != WOBJ_ARR)
+        return intrin_raise(vm, rt, "System.ArgumentNullException");
+    int64_t si = as_i(&a[1]), di = as_i(&a[3]), ct = as_i(&a[4]);
+    if (ct < 0 || si < 0 || di < 0 || s->n - si < ct)
+        return intrin_raise(vm, rt, "System.ArgumentOutOfRangeException");
+    if (dst->n - di < ct)
+        return intrin_raise(vm, rt, "System.ArgumentException");
+    for (int64_t k = 0; k < ct; k++) {
+        dst->v[di + k].kind = ILV_I4;
+        dst->v[di + k].i = s->v[si + k].i;
+    }
     return 1;
 }
 
@@ -9780,10 +9846,52 @@ static int i_enc_get_unicode(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_il
  * decodes a slice. The culture-name parser reaches both, and so does every stream reader. A range
  * that runs past either array is a refusal: the reference throws ArgumentOutOfRangeException, and
  * clamping it would be exactly the silent wrong answer this repo forbids. */
+/* An encoding this runtime does not model may still be one the FRAMEWORK models: a codepage
+ * encoding built from prcp.nlp declares GetBytes/GetString itself, with IL, over the section's
+ * tables -- IL this interpreter had just finished filling (LoadManagedCodePage). Delegating to
+ * that declaration is the honest answer; the alternatives are refusing a call the framework can
+ * run, or inventing bytes for a page whose tables nobody read. */
+static int enc_delegate_to_framework(wet_ilvm *vm, wet_ilv *a, int n, wet_ilv *out, const char *name) {
+    static int depth = 0;
+    wobj *o = obj_of(&a[0]);
+    if (!o || !o->type_row || n < 1) return 0;
+    char why[128];
+    uint32_t row = 0;
+    if (!find_method_in_image_by_name(vm, (int)o->img, o->type_row, name, n - 1, &row, NULL, why,
+                                      sizeof why))
+        return 0;
+    if (depth >= 2) {
+        fail(vm, "encoding delegation recursed: the same call answered by the same body twice");
+        return 0;
+    }
+    if (getenv("WET_ENC")) {
+        fprintf(stderr, "[enc] %s delegated to the framework's own row=%u  args:", name,
+                (unsigned)row);
+        for (int q = 0; q < n; q++)
+            fprintf(stderr, " [%d]k=%d i=%lld", q, (int)a[q].kind, (long long)a[q].i);
+        fprintf(stderr, "\n");
+    }
+    depth++;
+    wet_ilv res;
+    memset(&res, 0, sizeof res);
+    int ok = run(vm, row, a, n, &res);
+    depth--;
+    if (!ok) return 0;
+    if (getenv("WET_ENC"))
+        fprintf(stderr, "[enc]   %s returned kind=%d i=%lld\n", name, (int)res.kind,
+                (long long)res.i);
+    *out = res;
+    return 1;
+}
+
 static int i_enc_getbytes5(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     if (n < 6) { fail(vm, "Encoding.GetBytes with a segment needs (chars, index, count, bytes, byteIndex)"); return 0; }
     int cp = enc_cp_of_marker(obj_of(&a[0]));
-    if (!cp) { fail(vm, "Encoding.GetBytes on an encoding this runtime does not model"); return 0; }
+    if (!cp) {
+        if (enc_delegate_to_framework(vm, a, n, out, "GetBytes")) return 1;
+        fail(vm, "Encoding.GetBytes on an encoding this runtime does not model");
+        return 0;
+    }
     /* Two overloads share this arity: `(string, int, int, byte[], int)` and
      * `(char[], int, int, byte[], int)`. Both are a run of UTF-16 CODE UNITS in, bytes out -- the
      * difference is only which object carries the units, and the reference encoders agree because
@@ -9832,7 +9940,11 @@ static int i_enc_getbytes5(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv 
 static int i_enc_getstring3(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     if (n < 4) { fail(vm, "Encoding.GetString with a segment needs (bytes, index, count)"); return 0; }
     int cp = enc_cp_of_marker(obj_of(&a[0]));
-    if (!cp) { fail(vm, "Encoding.GetString on an encoding this runtime does not model"); return 0; }
+    if (!cp) {
+        if (enc_delegate_to_framework(vm, a, n, out, "GetString")) return 1;
+        fail(vm, "Encoding.GetString on an encoding this runtime does not model");
+        return 0;
+    }
     wobj *bytes = obj_of(&a[1]);
     if (!bytes || bytes->kind != WOBJ_ARR) { fail(vm, "Encoding.GetString: the byte[] argument is not an array"); return 0; }
     int index = (int)a[2].i, count = (int)a[3].i;
@@ -9863,7 +9975,11 @@ static int i_enc_getstring3(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv
 static int i_enc_getbytes(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     if (n < 2) { fail(vm, "Encoding.GetBytes with no string argument"); return 0; }
     int cp = enc_cp_of_marker(obj_of(&a[0]));
-    if (!cp) { fail(vm, "Encoding.GetBytes on an encoding this runtime does not model"); return 0; }
+    if (!cp) {
+        if (enc_delegate_to_framework(vm, a, n, out, "GetBytes")) return 1;
+        fail(vm, "Encoding.GetBytes on an encoding this runtime does not model");
+        return 0;
+    }
     wobj *s = obj_of(&a[1]);
     int len = (s && s->kind == WOBJ_STR) ? (int)s->n : 0;
     int cap = len * 3 + 4;
@@ -9885,7 +10001,11 @@ static int i_enc_getbytes(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *
 static int i_enc_getstring(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     if (n < 2) { fail(vm, "Encoding.GetString with no byte array"); return 0; }
     int cp = enc_cp_of_marker(obj_of(&a[0]));
-    if (!cp) { fail(vm, "Encoding.GetString on an encoding this runtime does not model"); return 0; }
+    if (!cp) {
+        if (enc_delegate_to_framework(vm, a, n, out, "GetString")) return 1;
+        fail(vm, "Encoding.GetString on an encoding this runtime does not model");
+        return 0;
+    }
     wobj *arr = obj_of(&a[1]);
     if (!arr || arr->kind != WOBJ_ARR) {
         memset(out, 0, sizeof *out);
@@ -18096,7 +18216,7 @@ static int dl_run_now(wet_ilvm *vm, wet_rt *rt, wobj *d, wet_ilv *args, int narg
     memset(out, 0, sizeof *out);
     if (d->kind != WOBJ_DELEGATE) return 0;
     if (d->ek == 1 && d->n >= 2) {        /* a delegate over an intrinsic */
-        wet_ilv ia[17];
+                    wet_ilv ia[17];
         for (int i = 0; i < nargs && i < 17; i++) ia[i] = args[i];
         return g_intrin[d->n - 2].fn(vm, rt, ia, nargs, out);
     }
@@ -20183,6 +20303,8 @@ static const wet_intrin g_intrin[] = {
     {"System.String", "get_Length", 0, 1, i_str_length, 0},
     {"System.String", "IsAscii", 0, 1, i_str_isascii, 0},
     {"System.String", "get_Chars", 1, 1, i_str_chars, 0},
+    {"System.String", "CopyTo", 4, 1, i_str_copyto, 0},
+    {"System.Buffer", "InternalBlockCopy", 5, 1, i_buffer_internalblockcopy, 1},
     {"System.Decimal", "FCallAddSub", 3, 0, i_dec_addsub, 1},
     {"System.Decimal", "FCallCompare", 2, 0, i_dec_compare, 1},
     {"System.Decimal", "FCallMultiply", 2, 0, i_dec_mul, 1},
@@ -21253,7 +21375,7 @@ static int write_object_tostring(wet_ilvm *vm, wet_rt *rt, wet_ilv v) {
     }
     wet_ilv argv[2];
     argv[0] = v;
-    wet_ilv rv;
+                    wet_ilv rv;
     memset(&rv, 0, sizeof rv);
     int rs = g_intrin[sid - 2].fn(vm, rt, argv, 1, &rv);
     if (rs != 1) return 0;
@@ -26858,6 +26980,10 @@ static int do_call(wet_ilvm *vm, frame *f, uint32_t token, wet_ilv *out) {
                 (int)c.prim, row, c.intrin, np, (int)argv[0].kind, (void *)obj_of(&argv[0]), c.name);
     if (c.intrin >= 2) {                       /* a native method the runtime owns */
         const wet_intrin *it = &g_intrin[c.intrin - 2];
+        if (getenv("WET_ENC"))
+            fprintf(stderr, "[enccall] %s.%s np=%d recv_type_row=%u\n", it->type, it->method, np,
+                    (obj_of(&argv[0]) && obj_of(&argv[0])->type_row)
+                        ? (unsigned)obj_of(&argv[0])->type_row : 0u);
         set_cparams(vm, &sg);
         int ir = it->fn(vm, rt, argv, np, &rv);
         /* 1 = answered, 2 = raised (catchable), anything else = REFUSED with vm->error set.
@@ -27177,7 +27303,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                 fprintf(stderr, "[nobody] row=%u fq='%s' name='%s' nargs=%d sid=%d\n", (unsigned)row,
                         fq9, m.name, nargs, sid9);
             if (sid9 >= 2) {
-                wet_ilv rv9;
+                    wet_ilv rv9;
                 memset(&rv9, 0, sizeof rv9);
                 int rs9 = g_intrin[sid9 - 2].fn(vm, rt, (wet_ilv *)(uintptr_t)args, nargs, &rv9);
                 if (rs9 == 1) {
@@ -28465,7 +28591,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                             }
                         }
                         /* The method row is cimg's, which is NOT always the calling image: a
-                         * TypeRef-resolved constrained type carries its own row space. */
+                    * TypeRef-resolved constrained type carries its own row space. */
                         int rr = iid >= 2
                                      ? g_intrin[iid - 2].fn(vm, rt, cargv, npc0 + 1, &crv)
                                      : run_in_image(vm, cimg >= 0 ? cimg : (int)c.img, ctarget,
@@ -28549,6 +28675,29 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                 }
                 wet_ilv self = f.st[f.sp - np - 1];
                 wobj *o = obj_of(&self);
+                /* A `callvirt` names the receiver's RUNTIME type (ECMA-335 III.4.2), and a
+                 * name-keyed intrinsic must not answer for a type it does not model when that type
+                 * declares the method itself WITH IL. Measured: a codepage encoding built from
+                 * prcp.nlp reached one of the later intrinsic dispatch paths and was refused by
+                 * `Encoding.GetBytes`, though SBCSCodePageEncoding::GetBytes is a body this
+                 * runtime was perfectly able to run. The guard sits here, before every branch of
+                 * callvirt's dispatch, so no later path can bypass it; a marker encoding (type
+                 * Encoding itself) declares no body and keeps the module. */
+                if (c.intrin >= 2 && o && o->type_row &&
+                    !strncmp(g_intrin[c.intrin - 2].type, "System.Text.Encoding", 20)) {
+                    char why3[128];
+                    uint32_t mrow3 = 0;
+                    if (find_method_in_image_by_name(vm, (int)o->img, o->type_row, c.name,
+                                                     (int)c.sig.nparams, &mrow3, NULL, why3,
+                                                     sizeof why3)) {
+                        if (wet_tr())
+                            fprintf(stderr, "[callvirt] %s -> the receiver's own row=%u\n",
+                                    c.name, (unsigned)mrow3);
+                        c.intrin = 0;
+                        c.row = mrow3;
+                        c.img = (int)o->img;
+                    }
+                }
                 if (!o) {
                     if (wet_tr())
                         fprintf(stderr, "[callvirt] null receiver for '%s' np=%d kind=%d i=%lld off=%u\n",
@@ -28937,7 +29086,17 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                                 c.name);
                     c.intrin = 0;
                 }
+                /* A `callvirt` names the receiver's RUNTIME type (ECMA-335 III.4.2). When the
+                 * receiver's own type declares the method, that declaration is the target: a codepage
+                 * encoding built from prcp.nlp answers GetBytes in its own IL, from the section's
+                 * tables, and a base-type intrinsic answering instead refused a call the framework
+                 * had already prepared (measured on test-358). A marker encoding has no declaration
+                 * of its own -- ownrow == the resolved row -- so the module stays in charge of it. */
                 if (c.intrin >= 2) {                        /* a native method on any receiver */
+                    if (getenv("WET_ENC"))
+                        fprintf(stderr, "[enc] %s.%s np=%d recv_type_row=%u\n",
+                                g_intrin[c.intrin - 2].type, g_intrin[c.intrin - 2].method, np,
+                                (o && o->type_row) ? (unsigned)o->type_row : 0u);
                     wet_ilv argv[17];
                     for (int i = 0; i < np + 1; i++) argv[i] = f.st[f.sp - np - 1 + i];
                     f.sp -= np + 1;
@@ -29333,7 +29492,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                 if (o->ek == 0xFF) {
                     int sidt = intrin_find("System.Type", c.name, np);
                     if (sidt) {
-                        wet_ilv targv[17];
+                    wet_ilv targv[17];
                         for (int i = 0; i < np + 1; i++) targv[i] = f.st[f.sp - np - 1 + i];
                         f.sp -= np + 1;
                         wet_ilv trv;
@@ -29396,7 +29555,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                         }
                     }
                     if (sid3) {
-                        wet_ilv oargv[17];
+                    wet_ilv oargv[17];
                         for (int i = 0; i < np + 1; i++) oargv[i] = f.st[f.sp - np - 1 + i];
                         f.sp -= np + 1;
                         wet_ilv orv;
@@ -29956,8 +30115,11 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                 if (wet_tr()) {
                     wet_ilv rcv = f.st[f.sp - 1];
                     wobj *ro = obj_of(&rcv);
-                    fprintf(stderr, "[ldfld] frow=%u fimg=%d rcv.kind=%d rcv.i=%lld robj=%d rn=%d rtrow=%u\n",
-                            (unsigned)frow, fimg0, (int)rcv.kind, (long long)rcv.i,
+                    char fnm2[96];
+                    fnm2[0] = 0;
+                    wet_netmeta_field_name(vm->buf, vm->len, frow, fnm2, sizeof fnm2);
+                    fprintf(stderr, "[ldfld] frow=%u '%s' fimg=%d rcv.kind=%d rcv.i=%lld robj=%d rn=%d rtrow=%u\n",
+                            (unsigned)frow, fnm2, fimg0, (int)rcv.kind, (long long)rcv.i,
                             ro ? (int)ro->kind : -1, ro ? (int)ro->n : -1,
                             ro ? (unsigned)ro->type_row : 0u);
                 }
