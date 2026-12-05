@@ -318,6 +318,11 @@ int wet_netmeta_parent_has_attr(const uint8_t *buf, size_t len, uint32_t parent_
 
 /* The same walk, also returning the matched row's #Blob index (the CA value), so a caller can read
  * what the attribute actually says instead of only whether it is there. */
+/* Every CustomAttribute row for one parent (tag,row) -- the unfiltered list behind
+ * MetadataImport.EnumCustomAttributes. Returns the count written to `rows`. */
+int wet_netmeta_parent_attrs(const uint8_t *buf, size_t len, uint32_t parent_tag, uint32_t parent_row,
+                             uint32_t *rows, int cap);
+
 int wet_netmeta_parent_attr_blob(const uint8_t *buf, size_t len, uint32_t parent_tag,
                                  uint32_t parent_row, const char *attr_name, uint32_t *value_idx);
 

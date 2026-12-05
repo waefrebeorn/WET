@@ -8682,3 +8682,19 @@ Corpus stayed 504/5/34/3: both consumers now walk one step further, to
 `MetadataImport.EnumCustomAttributes` -> `_Enum` (rows 18080 / 18077), the raw metadata enumerator. That
 is the next wall and it is a different subsystem (attribute enumeration), so it is recorded rather than
 guessed at.
+
+### IN PROGRESS: `MetadataImport.EnumCustomAttributes` -- matched, but its `out` struct is not reachable
+
+The intrinsic is reached (the refusal text below is its own), and the row walk behind it is written:
+`wet_netmeta_parent_attrs(tag, row)` returns every CustomAttribute row for a parent, using the 5-bit
+HasCustomAttribute tag (MethodDef 0, Field 1, TypeRef 2, TypeDef 3, Param 4, MemberRef 6, Module 7,
+Property 9, Event 10, TypeSpec 13, Assembly 14) -- the table id is NOT the tag, which is why the switch
+is spelled out. `_Enum`'s IL (`ldarg.0; ldc.i4 0x0C000000; ldarg.1; ldarg.2; call`) also confirms
+`scope` is the struct's own ADDRESS, so no native scope has to be modelled.
+
+What is missing: the result argument. Measured shape `ak=5 cp=1 rk=-1` -- an ADDRESS with a live cell
+whose value is still not a REF after up to four dereferences. So the byref chain for an `out` struct in
+this interpreter terminates somewhere `cell_of` does not follow, and the next measurement is what that
+cell holds (its kind and `i`) rather than another guess.
+
+Gate: corpus 504/5/34/3 and suite 92/92 unchanged -- both programs still refuse, one wall further in.

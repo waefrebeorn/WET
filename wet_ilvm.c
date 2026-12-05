@@ -8304,6 +8304,20 @@ static int i_method_getparameters(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, w
  * `MetadataEnumResult.get_Length` / `get_Item` are managed IL over the struct, so filling
  * `largeResult` (the array field) and `length` is enough -- the small fixed buffer is never read
  * once `largeResult` is non-null. */
+/* An `out` struct argument arrives as a chain of ADDRESSES (a byref to a local that itself holds a
+ * byref), and `obj_of` only answers for a REF: measured as ak=5 with a live cell whose value was
+ * still not a REF. Dereference the chain before asking for the object. */
+static wobj *deref_obj(wet_ilv v) {
+    for (int i = 0; i < 4; i++) {
+        wobj *o = obj_of(&v);
+        if (o) return o;
+        wet_ilv *c = cell_of(&v);
+        if (!c) return NULL;
+        v = *c;
+    }
+    return NULL;
+}
+
 static int set_struct_field(wet_ilvm *vm, wobj *o, uint32_t trow, int timg, const char *name,
                             wet_ilv val) {
     if (!o || !o->v) return 0;
@@ -8356,8 +8370,7 @@ static int i_mdimport_enumparams(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, we
     out->i = 0;
     if (n < 3) { fail(vm, "MetadataImport.EnumParams with too few arguments"); return 0; }
     uint32_t tok = (uint32_t)as_i(&a[2]);
-    wet_ilv *cp = cell_of(&a[1]);
-    wobj *res = obj_of(cp ? cp : &a[1]);
+    wobj *res = deref_obj(a[1]);
     if (!res || !res->v) { fail(vm, "MetadataImport.EnumParams: the result struct is not writable"); return 0; }
     uint32_t mrow = tok & 0x00FFFFFFu;
     wet_netmeta_method md;
@@ -8389,6 +8402,71 @@ static int i_mdimport_enumparams(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, we
     if (!set_struct_field(vm, res, res->type_row, (int)res->img, "largeResult", ref_of(arr)) ||
         !set_struct_field(vm, res, res->type_row, (int)res->img, "length", lv)) {
         fail(vm, "MetadataImport.EnumParams: MetadataEnumResult has no largeResult/length field");
+        return 0;
+    }
+    out->i = 1;
+    return 1;
+}
+
+/* MetadataImport.EnumCustomAttributes(int parentToken, out MetadataEnumResult result).
+ * The IL passes this, 0x0C000000, arg1, arg2 straight to `_Enum(native int scope, int type, int
+ * parent, ref result)` -- so scope is the struct's own address (a byref where a native int is
+ * declared, legal IL) and `type` is the CustomAttribute table. The tag below is HasCustomAttribute's
+ * 5-bit encoding of the parent's metadata table (II.22), NOT the table id. */
+static int i_mdimport_enumcattrs(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_I4;
+    out->i = 0;
+    if (n < 3) { fail(vm, "MetadataImport.EnumCustomAttributes with too few arguments"); return 0; }
+    uint32_t tok = (uint32_t)as_i(&a[1]);
+    wet_ilv *cp = cell_of(&a[2]);
+    wobj *res = deref_obj(a[2]);
+    if (!res || !res->v) {
+        char wz[200];
+        snprintf(wz, sizeof wz,
+                 "EnumCustomAttributes: the result struct is not writable (ak=%d cp=%d rk=%d rn=%d)",
+                 (int)a[2].kind, cp ? 1 : 0, res ? (int)res->kind : -1, res ? (int)res->n : -1);
+        fail(vm, wz);
+        return 0;
+    }
+    uint32_t table = tok >> 24, prow = tok & 0x00FFFFFFu;
+    int tag = -1;
+    switch (table) {
+    case 0x06: tag = 0; break;      /* MethodDef   */
+    case 0x04: tag = 1; break;      /* Field       */
+    case 0x01: tag = 2; break;      /* TypeRef     */
+    case 0x02: tag = 3; break;      /* TypeDef     */
+    case 0x08: tag = 4; break;      /* Param       */
+    case 0x0A: tag = 6; break;      /* MemberRef   */
+    case 0x00: tag = 7; break;      /* Module      */
+    case 0x17: tag = 9; break;      /* Property    */
+    case 0x14: tag = 10; break;     /* Event       */
+    case 0x1B: tag = 13; break;     /* TypeSpec    */
+    case 0x20: tag = 14; break;     /* Assembly    */
+    default: break;
+    }
+    if (tag < 0) {
+        fail(vm, "EnumCustomAttributes: this token's table has no HasCustomAttribute tag");
+        return 0;
+    }
+    uint32_t rows[32];
+    int cnt = wet_netmeta_parent_attrs(vm->buf, vm->len, (uint32_t)tag, prow, rows, 32);
+    wobj *arr = obj_new(vm, rt, WOBJ_ARR, 0, (uint8_t)(cnt ? cnt : 1), ILV_I4);
+    if (!arr) { fail(vm, "out of memory"); return 0; }
+    arr_elem_type(vm, arr, "System", "Int32");
+    arr->n = (uint32_t)cnt;
+    for (int i = 0; i < cnt; i++) {
+        arr->v[i].kind = ILV_I4;
+        arr->v[i].i = (int64_t)(0x0C000000u | rows[i]);   /* a CustomAttribute token */
+        arr->v[i].d = 0;
+    }
+    wet_ilv lv;
+    memset(&lv, 0, sizeof lv);
+    lv.kind = ILV_I4;
+    lv.i = cnt;
+    if (!set_struct_field(vm, res, res->type_row, (int)res->img, "largeResult", ref_of(arr)) ||
+        !set_struct_field(vm, res, res->type_row, (int)res->img, "length", lv)) {
+        fail(vm, "EnumCustomAttributes: MetadataEnumResult has no largeResult/length field");
         return 0;
     }
     out->i = 1;
@@ -23752,6 +23830,7 @@ static const wet_intrin g_intrin[] = {
      {"System.ModuleHandle", "_GetMetadataImport", 1, 0, i_modhandle_getmdimport, 0},
      {"System.Reflection.MetadataImport", "EnumParams", 2, 0, i_mdimport_enumparams, 1},
      {"System.Reflection.MetadataImport", "GetDefaultValue", 2, 0, i_mdimport_getdefaultvalue, 1},
+     {"System.Reflection.MetadataImport", "EnumCustomAttributes", 2, 0, i_mdimport_enumcattrs, 1},
      {"System.RuntimeMethodHandle", "GetMethodDef", 1, 0, i_rtmh_getmethoddef, 0},
      {"System.Signature", "GetSignature", 5, 0, i_signature_getsignature, 1},
      /* The CONSTRUCTOR and the Runtime* flavours declare GetParameters themselves: without these

@@ -2380,6 +2380,31 @@ int wet_netmeta_customattrs(const uint8_t *buf, size_t len, uint32_t typedef_row
  * carries NeutralResourcesLanguageAttribute, and that question has to be answered from metadata, not
  * guessed -- the measured answer for these programs is "no attribute", and a runtime that says so
  * without looking would be guessing. */
+/* Every CustomAttribute row whose parent is (tag, row), WITHOUT filtering by attribute name:
+ * `MetadataImport.EnumCustomAttributes(ref result, int parentToken)` asks for the whole list and the
+ * managed side resolves each ctor afterwards. Same row walk as parent_attr_blob, one fewer condition.
+ * HasCustomAttribute is 5 tag bits; the CALLER maps a metadata table to its tag (II.22). */
+int wet_netmeta_parent_attrs(const uint8_t *buf, size_t len, uint32_t parent_tag, uint32_t parent_row,
+                             uint32_t *rows, int cap) {
+    const netimg *img = NULL;
+    const char *why = "ok";
+    if (!parent_row || !rows || cap < 1 || !(img = net_load(buf, len, &why))) return 0;
+    const deftables *d = &img->d;
+    if (!d->nrows[T_CUSTOMATTRIBUTE] || !d->rowsize[T_CUSTOMATTRIBUTE]) return 0;
+    size_t rs = d->rowsize[T_CUSTOMATTRIBUTE];
+    size_t pw = hca_wid(d);
+    int n = 0;
+    for (uint32_t row = 1; row <= d->nrows[T_CUSTOMATTRIBUTE] && n < cap; row++) {
+        size_t o = d->off[T_CUSTOMATTRIBUTE] + (size_t)(row - 1) * rs;
+        int ok = 1;
+        uint32_t parent = rd_idx(img->tbl, img->tblsz, o, pw == 4, &ok);
+        if (!ok) break;
+        if ((parent & 0x1Fu) != parent_tag || (parent >> 5) != parent_row) continue;
+        rows[n++] = row;
+    }
+    return n;
+}
+
 int wet_netmeta_parent_attr_blob(const uint8_t *buf, size_t len, uint32_t parent_tag,
                                  uint32_t parent_row, const char *attr_name,
                                  uint32_t *value_idx) {
