@@ -16340,6 +16340,20 @@ static int enc_type_name(wet_ilvm *vm, uint32_t tk, int im, char *out, size_t ca
 
 static int type_token_tostring(wet_ilvm *vm, wet_rt *rt, wobj *tt, wet_ilv *out) {
     char full[WET_NET_NAME_MAX * 2];
+    /* A Type object for a GENERIC PARAMETER has no TypeDef row at all -- it carries the GenericParam
+     * row in etok/eimg (mk_gparam_token). Its ToString is the parameter's own name, which is exactly
+     * what an expression tree prints for `typeof(T)` (`Expression.Parameter(typeof(T), "x")` and the
+     * debug strings built from it). Without this the name came from row 0 and refused. */
+    if (is_gparam_token(tt)) {
+        wet_netmeta_gparam gp;
+        memset(&gp, 0, sizeof gp);
+        int save = vm->cur, sw = ((int)tt->eimg != save);
+        if (sw && !img_switch(vm, (int)tt->eimg)) return 0;
+        int okg = wet_netmeta_gparam_row(vm->buf, vm->len, (uint32_t)tt->etok, &gp);
+        if (sw) img_switch(vm, save);
+        if (!okg || !gp.name[0]) return 0;
+        return mk_str_u8(vm, rt, gp.name, out);
+    }
     if (!type_full_in(vm, (int)tt->img, tt->type_row, full, sizeof full)) return 0;
     if (tt->pri == 1 && tt->n >= 2) {
         /* Type.ToString() of an instantiation is the OPEN name plus its arguments in brackets:
@@ -16407,7 +16421,17 @@ static int i_obj_tostring(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *
      * because the token fell through to "an object with no type row". */
     if (o->kind == WOBJ_BOX && o->ek == 0xFF) {
         if (type_token_tostring(vm, rt, o, out)) return 1;
-        fail(vm, "ToString of a type token whose type is not in any loaded image");
+        {
+            char why[300];
+            snprintf(why, sizeof why,
+                     "ToString of a type token whose type is not in any loaded image "
+                     "[tr=%u img=%d n=%d ek=0x%02X v0=0x%llX v1=0x%llX pri=%d mrow=%u mimg=%d]",
+                     (unsigned)o->type_row, (int)o->img, (int)o->n, (unsigned)o->ek,
+                     o->n > 0 ? (unsigned long long)o->v[0].i : 0ull,
+                     o->n > 1 ? (unsigned long long)o->v[1].i : 0ull, (int)o->pri,
+                     (unsigned)vm->mrow, (int)vm->mimg);
+            fail(vm, why);
+        }
         return 0;
     }
     /* The three value types whose ToString is a HOST SERVICE here, not mscorlib IL: a TimeSpan or
