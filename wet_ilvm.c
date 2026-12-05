@@ -27925,7 +27925,44 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                     f.st[f.sp++] = ref_of(d);
                     break;
                 }
-                if (!c.owner) { fail(vm, "newobj on a type outside this assembly"); ok = 0; break; }
+                if (!c.owner) {
+                    /* The declaring type did not resolve, so the ctor could not be run at all.
+                     * Ask the token's PARENT: a MemberRef names its class, and that class may be a
+                     * TypeRef into another image (measured on Delegate::CreateDelegate:
+                     * `new ArgumentException(string, string)` arrived here with owner row 0). */
+                    uint32_t ctok2 = 0;
+                    /* A MethodDef ctor names its declaring type in its own row's TypeDef link
+                     * (II.22.26): measured, `newobj` of MethodDef 0x0600099E -- a 2-parameter
+                     * .ctor in mscorlib -- resolved with owner row 0, so no ctor could run. */
+                    if ((in.token >> 24) == 0x06u) {
+                        uint32_t tr5 = 0;
+                        if (type_of_method(vm->buf, vm->len, in.token & 0x00FFFFFFu, &tr5) && tr5) {
+                            c.owner = tr5;
+                            c.img = (int)vm->cur;
+                        }
+                    }
+                    if (!c.owner && (in.token >> 24) == 0x0Au &&
+                        wet_netmeta_memberref(vm->buf, vm->len, in.token & 0x00FFFFFFu, &ctok2,
+                                              NULL, 0, NULL)) {
+                        uint32_t orow2 = 0;
+                        int oimg2 = (int)vm->cur;
+                        if (open_type_of_token(vm, ctok2, &orow2, &oimg2) && orow2) {
+                            c.owner = orow2;
+                            c.img = oimg2;
+                        }
+                    }
+                }
+                if (!c.owner) {
+                    char wn[220];
+                    snprintf(wn, sizeof wn,
+                             "newobj on a type outside this assembly [token=0x%08X table=0x%02X "
+                             "name='%s' np=%d mrow=%u mimg=%d]",
+                             (unsigned)in.token, (unsigned)((in.token >> 24) & 0xFF), c.name,
+                             (int)c.sig.nparams, (unsigned)vm->mrow, (int)vm->mimg);
+                    fail(vm, wn);
+                    ok = 0;
+                    break;
+                }
                 int np = (int)c.sig.nparams;
                 if (np + 1 > 16) { fail(vm, "newobj with more than 16 arguments"); ok = 0; break; }
                 if (f.sp < np) { fail(vm, "newobj with too few arguments on the stack"); ok = 0; break; }
