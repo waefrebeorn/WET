@@ -4074,6 +4074,21 @@ static int i_asm_getresstream(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_i
     if (foff + blen > vm->len)
         RESFAIL("GetManifestResourceStream('%s'): %zu bytes at offset %zu run past the image",
                 nmb, blen, foff);
+    /* MEASURED: the bytes at the row's offset begin with a 4-byte LENGTH (mscorlib's
+     * codepages.nlp: 612764 at offset 390040, and 390040 + 4 + 612764 is exactly the end of the
+     * 1002808-byte block). It is used only when the arithmetic is exact, so a resource that is not
+     * length-prefixed is still read as-is rather than shifted by four invented bytes. */
+    if (blen >= 4) {
+        uint32_t pre = (uint32_t)vm->buf[foff] | ((uint32_t)vm->buf[foff + 1] << 8) |
+                       ((uint32_t)vm->buf[foff + 2] << 16) | ((uint32_t)vm->buf[foff + 3] << 24);
+        if ((size_t)pre + 4 == blen) {
+            if (wet_tr())
+                fprintf(stderr, "[res] '%s' is length-prefixed (%u bytes): data at offset+4\n",
+                        nmb, (unsigned)pre);
+            foff += 4;
+            blen = (size_t)pre;
+        }
+    }
     /* The bytes as a byte[] -- element kind 0x05 (ELEMENT_TYPE_U1), one byte wide. */
     wobj *arr = obj_new(vm, rt, WOBJ_ARR, 0, (int32_t)blen, 0x05);
     if (!arr) { if (sw) img_switch(vm, save); fail(vm, "out of memory"); return 0; }
@@ -5276,6 +5291,36 @@ static int struct_field_off_by_row(wet_ilvm *vm, wet_rt *rt, uint32_t trow, uint
     wet_netmeta_field fs[128];
     int cnt = wet_netmeta_fields(vm->buf, vm->len, &rt->types[trow - 1], fs, 128);
     if (cnt <= 0) return 0;
+    /* An EXPLICIT layout has no sequential walk at all: the offsets are the FieldLayout rows
+     * (ECMA-335 II.22.16). mscorlib's CodePageDataFileHeader is exactly this -- measured, it puts
+     * TableName at 0, Version at 0x20, CodePageCount at 0x28 and the index array at 44, while a
+     * sequential walk put them at 0/2/4/6/8 and read the file's TEXT as an index. */
+    if (is_explicit_layout(vm, trow)) {
+        uint32_t xoff = 0;
+        int xfound = 0;
+        if (!wet_netmeta_field_layout_offset(vm->buf, vm->len, frow, &xoff, &xfound) || !xfound)
+            return 0;
+        for (int i = 0; i < cnt; i++) {
+            if (fs[i].row != frow) continue;
+            wet_layout fl;
+            memset(&fl, 0, sizeof fl);
+            if (!wet_layout_field(vm->buf, vm->len, frow, &fl) || fl.refused) return 0;
+            const uint8_t *sg = NULL;
+            size_t sgn = 0;
+            /* A FIELD signature begins with the FIELD calling convention byte 0x06 (ECMA-335
+             * II.23.2.4); the element type is the byte AFTER it. Reading sg[0] made every `int`
+             * field look like an `int16`, and CodePageIndex.Offset came back as the low half of
+             * 120904 sign-extended (-10168) instead of the offset (measured on test-358). */
+            if (!wet_netmeta_field_sig_blob(vm->buf, vm->len, frow, &sg, &sgn) || sgn < 2 ||
+                sg[0] != 0x06)
+                return 0;
+            *off = (int)xoff;
+            *fsz = fl.size;
+            *fek = sg[1];
+            return 1;
+        }
+        return 0;
+    }
     int base = 0;
     for (int i = 0; i < cnt; i++) {
         if (!fs[i].row) continue;
@@ -5284,17 +5329,25 @@ static int struct_field_off_by_row(wet_ilvm *vm, wet_rt *rt, uint32_t trow, uint
         if (!wet_layout_field(vm->buf, vm->len, fs[i].row, &fl) || fl.refused) return 0;
         int a = fl.align > 0 ? fl.align : 1;
         base = (base + a - 1) / a * a;
-        if (getenv("WET_LAYOUT"))
-            fprintf(stderr, "[layout] type=%u field row=%u name='%s' off=%d size=%d align=%d\n",
-                    (unsigned)trow, (unsigned)fs[i].row, fs[i].name, base, fl.size, fl.align);
+        if (getenv("WET_LAYOUT")) {
+            const uint8_t *sgd = NULL;
+            size_t sgn2 = 0;
+            unsigned ek2 = 0xFF;
+            if (wet_netmeta_field_sig_blob(vm->buf, vm->len, fs[i].row, &sgd, &sgn2) && sgn2 > 1)
+                ek2 = sgd[1];
+            fprintf(stderr, "[layout] type=%u field row=%u name='%s' off=%d size=%d align=%d "
+                    "sig=0x%02X\n", (unsigned)trow, (unsigned)fs[i].row, fs[i].name, base, fl.size,
+                    fl.align, ek2);
+        }
         if (fs[i].row == frow) {
             const uint8_t *sg = NULL;
             size_t sgn = 0;
-            if (!wet_netmeta_field_sig_blob(vm->buf, vm->len, fs[i].row, &sg, &sgn) || sgn < 1)
+            if (!wet_netmeta_field_sig_blob(vm->buf, vm->len, fs[i].row, &sg, &sgn) || sgn < 2 ||
+                sg[0] != 0x06)
                 return 0;
             *off = base;
             *fsz = fl.size;
-            *fek = sg[0];
+            *fek = sg[1];
             return 1;
         }
         base += fl.size;
@@ -5428,8 +5481,9 @@ static int ldfld_native_read(wet_ilvm *vm, wet_rt *rt, uint32_t frow, wet_ilv *s
     }
     *slot = r;
     if (getenv("WET_NATFLD"))
-        fprintf(stderr, "[natfld] row=%u ek=0x%02X off=%d size=%d addr=%p -> kind=%d\n",
-                (unsigned)frow, (unsigned)ek, off, sz, (void *)(uintptr_t)addr, (int)r.kind);
+        fprintf(stderr, "[natfld] row=%u ek=0x%02X off=%d size=%d addr=%p -> kind=%d val=%lld\n",
+                (unsigned)frow, (unsigned)ek, off, sz, (void *)(uintptr_t)addr, (int)r.kind,
+                (long long)r.i);
     return 1;
 }
 
@@ -27038,6 +27092,15 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
     }
     if (trace_on()) fprintf(stderr, "[enter] img=%d row=%u %s depth=%d ntarg=%d ngbind=%d\n",
                             vm->cur, row, m.name, vm->depth, vm->ntarg, vm->ngbind);
+    if (getenv("WET_ARGS")) {
+        /* The argument VALUES, for a method whose own body throws: `UNHANDLED: NotSupportedException`
+         * with no message does not say which codepage was asked for. */
+        fprintf(stderr, "[args] %s row=%u nargs=%d:", m.name ? m.name : "?", (unsigned)row, nargs);
+        for (int q = 0; q < nargs && q < 6; q++)
+            fprintf(stderr, " [%d]k=%d i=%lld d=%g", q, (int)args[q].kind, (long long)args[q].i,
+                    args[q].d);
+        fprintf(stderr, "\n");
+    }
     if (getenv("WET_ESRC") && m.name && strstr(m.name, "EventSource")) {
         fprintf(stderr, "[esrc] enter %s row=%u img=%d ring:", m.name, row, (int)vm->cur);
         for (int ci = 1; ci < 128 && ci <= vm->callringn; ci++) {

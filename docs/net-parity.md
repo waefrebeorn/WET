@@ -6959,3 +6959,29 @@ otherwise the table 0x0B value boxed per its element type.
 Order: add `wet_netmeta_param_constant` beside `wet_netmeta_field_constant` -> verify with a probe on
 a parameter that HAS a default (`optional-01` exists for exactly this) -> then either give the proxy
 a real payload or make the parameter accessors intrinsics. Do not answer `m_noMetadata = false`.
+
+## A field's offset is metadata, and a field's type is not the first byte of its signature
+
+Reading mscorlib's own code page table (`codepages.nlp`) put two layout facts under the knife, and
+both had been assumed rather than read:
+
+- **`CodePageDataFileHeader` and `CodePageIndex` are EXPLICIT layouts.** Their offsets are the
+  FieldLayout rows (II.22.16), not a sequential walk: the header puts `TableName` at 0, `Version`
+  at 0x20, `CodePageCount` at 0x28 and the index array at 44, while the sequential walk produced
+  0/2/4/6/8 and read the file's UTF-16 name text as an index entry. `CodePageIndex` is
+  `char CodePageName[16]` at 0, `short CodePage` at 0x20, `short ByteCount` at 0x22 and
+  `int Offset` at 0x24 — 40 bytes, which the measured pointer stride of 40 confirmed.
+- **A FIELD signature starts with the FIELD calling convention byte 0x06**, and the element type
+  is the byte after it (II.23.2.4). Taking the first byte as the type made every `int` field look
+  like an `int16`: `CodePageIndex.Offset` came back as the low half of 120904 sign-extended,
+  **-10168**, instead of the offset. The read itself was four bytes wide; only the decode was two.
+
+And the resources block stores each resource **length-prefixed**: at mscorlib's `codepages.nlp`
+offset 390040 the first four bytes are 612764, and 390040 + 4 + 612764 is exactly the end of the
+1002808-byte block. The prefix is used only when that arithmetic is exact, so a resource that is
+not prefixed is read as-is rather than shifted by four invented bytes.
+
+With all three, `Encoding.GetEncoding(437)` finds 437 at index 33 of 109 entries and builds the real
+SBCS encoding; the three programs now stop further in, at `SBCSCodePageEncoding.LoadManagedCodePage`
+wanting `Win32Native.CreateFileMapping` for the shared `prcp.nlp` section. Measured: corpus
+**467 same / 14 differ / 64 refused**, suite **92/92** — no count moved, because the wall moved.
