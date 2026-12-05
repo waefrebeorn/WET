@@ -3443,6 +3443,13 @@ static int type_row_of_name(wet_ilvm *vm, const char *tns, const char *tnm, uint
             const wet_netmeta_type *ts = wet_netmeta_types_get(vm->buf, vm->len);
             int nt = ts ? wet_netmeta_types_cached(vm->buf, vm->len, NULL) : 0;
             for (int i = 0; i < nt; i++) {
+                if (getenv("WET_TS") && k == 1 && !strcmp(ts[i].ns, "System.Collections.Generic"))
+                    fprintf(stderr, "[ts-gen] i=%d name='%s' row=%u\n", i, ts[i].name, (unsigned)ts[i].row);
+                if (getenv("WET_TS") && k == 1 && !strncmp(ts[i].ns, "System.Collections.Generic", 26) && !strcmp(ts[i].ns, "System.Collections.Generic") && !ts[i].name[0])
+                    fprintf(stderr, "[ts-noname] i=%d row=%u\n", i, (unsigned)ts[i].row);
+                if (getenv("WET_TS") && k == 1 && i >= 2985 && i <= 2996)
+                    fprintf(stderr, "[ts-near] i=%d ns='%s' name='%s' row=%u\n", i, ts[i].ns,
+                            ts[i].name, (unsigned)ts[i].row);
                 if (getenv("WET_TS") && !strncmp(ts[i].name, "Stack", 5))
                     fprintf(stderr, "[ts-scan] img=%d i=%d ns='%s' name='%s' row=%u\n", k, i,
                             ts[i].ns, ts[i].name, (unsigned)ts[i].row);

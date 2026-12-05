@@ -8253,3 +8253,27 @@ different route (a TypeRef row in the same image), never through the name table.
 Next: read `wet_netmeta_types()` and find what makes it skip a TypeDef -- the count for mscorlib
 (3356) against the TypeDef row count is the first number to compare, and a type whose row is followed
 by a GenericParam row is the first shape to suspect.
+
+### CORRECTION: the nested types were the NON-generic Stack's, and the table is not dropping generics wholesale
+
+The conclusion two entries up was WRONG and is retracted. `StackEnumerator` / `StackDebugView` /
+`SyncStack` belong to **`System.Collections.Stack`, the non-generic one** (row 1170,
+`ns='System.Collections' name='Stack'`, `ildump #type 1170` agrees), not to `Stack`1`. I had read a
+`tail -8` of the scan and mistaken a truncated list for evidence.
+
+What the full tables actually say:
+
+- Generic types ARE in the table WITH their arity suffix: `Comparer`1`, `Dictionary`2`, `List`1`,
+  `KeyValuePair`2`, `IEnumerable`1`, ... 42 distinct names in `System.Collections.Generic`.
+- Missing from that same namespace: `Stack`1`, `Queue`1`, `HashSet`1`, `SortedList`2`,
+  `SortedDictionary`2`, `SortedSet`1`, `LinkedList`1`, `KeyedCollection`2`, `Collection`1`,
+  `ReadOnlyCollection`1`. Every one of those is a type a program creates with `new`.
+- mscorlib has exactly 3356 TypeDefs (`#type 3356` exists, `#type 3360` does not), so the table is
+  not truncated -- the rows are there and their NAMES are wrong or empty.
+
+So `type_row_fill` mis-reads a specific subset of rows, and the subset is not random: it is the
+collection types that a program constructs. Next measurement: take `Stack`1`'s own row (find it by
+`nested_in` from a nested type that is definitely its own, e.g. `Stack`1+Enumerator`) and compare
+what `ildump #type` prints for that row against what the in-memory table holds for it -- `ildump`
+reads the same metadata through `wet_netmeta`, so a disagreement localises the bug to
+`type_row_fill`'s name read (string-heap offset) rather than to the table walk.
