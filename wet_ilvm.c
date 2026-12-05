@@ -24822,6 +24822,12 @@ static int cctor_run_once(wet_ilvm *vm, wet_rt *rt, uint32_t trow) {
             for (int i = 0; i < nn; i++) { tt[i] = vm->key_targ[i]; ti[i] = vm->key_targ_img[i]; }
             tpushed = targ_push_owned(vm, tt, ti, nn, trow, (int)vm->cur);
         }
+        if (getenv("WET_CCTOR")) {
+            fprintf(stderr, "[cctor] trow=%u pushed=%d ntarg=%d key_decl=%u nkey=%d owners=", (unsigned)trow,
+                    tpushed, vm->ntarg, (unsigned)vm->key_decl, vm->nkey_targ);
+            for (int q = 0; q < vm->ntarg; q++) fprintf(stderr, "%u,", (unsigned)vm->targ[q].owner);
+            fprintf(stderr, "\n");
+        }
         int rr = run_in_image(vm, vm->cur, ms[k].row, NULL, 0, &rv);
         if (tpushed) targ_pop(vm);
         rt->cinit_busy[trow] = 0;
@@ -29189,6 +29195,14 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                 int n = wet_netmeta_us_string(vm->buf, vm->len, in.token & 0x00FFFFFFu, u16, 1024);
                 if (n < 0) { fail(vm, "ldstr with an unreadable #US index"); ok = 0; break; }
                 if (n == 1024) { fail(vm, "ldstr literal longer than the 1024-character buffer"); ok = 0; break; }
+                if (getenv("WET_LDSTR")) {
+                    char asc[64];
+                    int k = 0;
+                    for (int q = 0; q < n && k < 63; q++) asc[k++] = (u16[q] < 128) ? (char)u16[q] : '?';
+                    asc[k] = 0;
+                    fprintf(stderr, "[ldstr] img=%d row=%u '%s'\n", (int)vm->cur,
+                            (unsigned)(in.token & 0x00FFFFFFu), asc);
+                }
                 /* String literals are interned: the CLR hands back the SAME object for the same
                  * text, so ReferenceEquals("x", "x") is true even across methods and across
                  * repeated executions of one ldstr. Allocating per execution made it false --
