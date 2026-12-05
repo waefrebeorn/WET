@@ -623,6 +623,103 @@ int wet_netmeta_assembly_name(const uint8_t *buf, size_t len, char *out, size_t 
     return 1;
 }
 
+/* The assembly's PUBLIC KEY blob, straight out of its own Assembly row: [HashAlgId(4)][Major(2)]
+ * [Minor(2)][Build(2)][Rev(2)][Flags(4)][PublicKey(blob)][Name(str)]...  -- the same column the
+ * display name's PublicKeyToken is hashed from. An assembly with no key has a zero blob index, and
+ * the CLR's Assembly.GetPublicKey answers null for it; 0 is returned here with *n = 0 and the caller
+ * says null, which is the same answer without inventing a zero-length key. */
+/* The assembly's four version numbers, in the order its Assembly row stores them (Major, Minor,
+ * Build, Revision -- each a u16 right behind HashAlgId(4)). They are the numbers `Assembly.GetName()`
+ * reports, and the ones RuntimeAssembly's GetVersion native writes through its ref arguments. */
+/* The assembly's CULTURE from its own Assembly row (the string column right behind Name). A zero
+ * index means "neutral", which RuntimeAssembly.GetLocale answers as an EMPTY string -- not null. */
+/* The assembly's HashAlgId (the Assembly row's first column, a u32). RuntimeAssembly.GetHashAlgorithm
+ * answers it as an AssemblyHashAlgorithm; the value is the metadata's own, not a default. */
+/* The assembly's Flags column (u32 behind the four version numbers): AssemblyNameFlags. */
+int wet_netmeta_assembly_flags(const uint8_t *buf, size_t len, uint32_t *fl) {
+    const netimg *img = NULL;
+    const char *why = "ok";
+    if (!(img = net_load(buf, len, &why))) return 0;
+    const deftables *d = &img->d;
+    if (!d->nrows[T_ASSEMBLY] || !d->rowsize[T_ASSEMBLY]) return 0;
+    uint32_t v = 0;
+    if (!rd_u32(buf, len, d->off[T_ASSEMBLY] + 12, &v)) return 0;
+    if (fl) *fl = v;
+    return 1;
+}
+
+int wet_netmeta_assembly_hashalg(const uint8_t *buf, size_t len, uint32_t *alg) {
+    const netimg *img = NULL;
+    const char *why = "ok";
+    if (!(img = net_load(buf, len, &why))) return 0;
+    const deftables *d = &img->d;
+    if (!d->nrows[T_ASSEMBLY] || !d->rowsize[T_ASSEMBLY]) return 0;
+    uint32_t v = 0;
+    if (!rd_u32(buf, len, d->off[T_ASSEMBLY], &v)) return 0;
+    if (alg) *alg = v;
+    return 1;
+}
+
+int wet_netmeta_assembly_culture(const uint8_t *buf, size_t len, char *out, size_t cap) {
+    const netimg *img = NULL;
+    const char *why = "ok";
+    if (!out || !cap || !(img = net_load(buf, len, &why))) return 0;
+    const deftables *d = &img->d;
+    if (!d->nrows[T_ASSEMBLY] || !d->rowsize[T_ASSEMBLY]) return 0;
+    size_t o = d->off[T_ASSEMBLY] + 16;
+    size_t blobwid = d->wide_blob ? 4u : 2u;
+    size_t strwid = d->wide_str ? 4u : 2u;
+    int ok = 0;
+    (void)rd_idx(img->tbl, img->tblsz, o + blobwid, d->wide_str, &ok);   /* Name */
+    if (!ok) return 0;
+    uint32_t cidx = rd_idx(img->tbl, img->tblsz, o + blobwid + strwid, d->wide_str, &ok);
+    if (!ok) return 0;
+    if (!cidx) { out[0] = 0; return 1; }
+    const char *cs = heap_str(img, cidx);
+    if (!cs) return 0;
+    copy_name(out, cap, cs);
+    return 1;
+}
+
+int wet_netmeta_assembly_versions(const uint8_t *buf, size_t len, uint16_t *maj, uint16_t *min,
+                                  uint16_t *bld, uint16_t *rev) {
+    const netimg *img = NULL;
+    const char *why = "ok";
+    if (!(img = net_load(buf, len, &why))) return 0;
+    const deftables *d = &img->d;
+    if (!d->nrows[T_ASSEMBLY] || !d->rowsize[T_ASSEMBLY]) return 0;
+    size_t o = d->off[T_ASSEMBLY] + 4;
+    uint32_t v = 0;
+    if (!rd_u32(buf, len, o, &v)) return 0;               /* Major | Minor << 16 */
+    if (maj) *maj = (uint16_t)(v & 0xFFFFu);
+    if (min) *min = (uint16_t)(v >> 16);
+    if (!rd_u32(buf, len, o + 4, &v)) return 0;           /* Build | Revision << 16 */
+    if (bld) *bld = (uint16_t)(v & 0xFFFFu);
+    if (rev) *rev = (uint16_t)(v >> 16);
+    return 1;
+}
+
+int wet_netmeta_assembly_publickey(const uint8_t *buf, size_t len, uint8_t *out, size_t cap,
+                                   size_t *n) {
+    const netimg *img = NULL;
+    const char *why = "ok";
+    if (n) *n = 0;
+    if (!out || !(img = net_load(buf, len, &why))) return 0;
+    const deftables *d = &img->d;
+    if (!d->nrows[T_ASSEMBLY] || !d->rowsize[T_ASSEMBLY]) return 0;
+    size_t o = d->off[T_ASSEMBLY];
+    int ok = 0;
+    uint32_t idx = rd_idx(img->tbl, img->tblsz, o + 16, d->wide_blob, &ok);
+    if (!ok || !idx) return 0;
+    const uint8_t *bp = NULL;
+    size_t bl = 0;
+    if (!wet_netmeta_blob(buf, len, idx, &bp, &bl) || !bp || !bl) return 0;
+    if (cap < bl) return 0;
+    memcpy(out, bp, bl);
+    if (n) *n = bl;
+    return 1;
+}
+
 /* SHA-1 (FIPS 180-1). The only thing this runtime needs it for is the assembly display name:
  * PublicKeyToken is the LAST EIGHT BYTES of SHA1(PublicKey), reversed, in lowercase hex. It is
  * written out here because the alternative -- printing "null" for a strong-named assembly -- is a

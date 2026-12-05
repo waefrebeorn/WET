@@ -7480,3 +7480,25 @@ array-name branch must not fire for an element token of `0xFF000003` -- naming i
 "System.Char[]" where the CLR prints "A" (test-273, which was SAME and is SAME again).
 
 Corpus **485 / 16 / 44**, suite 92/92.
+
+### An Assembly answers from its own metadata -- and the answer channel is part of the contract
+
+`test-607` walks `AssemblyName`/`RuntimeAssembly` and refused one InternalCall at a time, so each was
+answered from the Assembly row of the image the handle names, and from nothing else:
+
+- **GetPublicKey** -- MEASURED as **two** arguments (`[nobody] row=17459 ... nargs=2`, and both arrive
+  as REFs: `k0=4 k1=4`), answering through its **return**. The blob is the row's own PublicKey column
+  (right behind Flags); an assembly with no key answers **null**, not a zero-length array.
+- **GetVersion** -- MEASURED as **five** arguments whose last four are `ref int` slots (row 17445's
+  wrapper is `ldarg.0; call ...; ldloca.s 0; ldloca.s 1; ldloca.s 2`). A byref argument does not always
+  arrive as a managed pointer here; `ldloca` reaches an intrinsic as a REF to the slot OBJECT, so a
+  writable argument is "a cell, or else the object's first cell" -- and a call with neither refuses
+  rather than dropping the answer.
+- **GetLocale** (2 args, out the return): the Culture column; a zero index is `neutral` and answers
+  **""**, which is not null.
+- **GetHashAlgorithm** (2 args) and **GetFlags** (2 args): the HashAlgId and Flags columns.
+- **GetManifestModule** (1 or 2 args): the image itself, the same `module_obj_for_image` object that
+  `Module.Assembly` points back at.
+
+Next wall: `GetMDStreamVersion` (row 4814). Corpus 485 / 16 / 44, suite 92/92 -- the chain is deeper
+but crosses no program yet, which is the honest state of it.

@@ -3799,6 +3799,166 @@ static int i_asm_getmodules(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv
     return 1;
 }
 
+static int asm_img_from_args(wet_ilvm *vm, wet_ilv *a, int n);
+
+/* A BYREF ARGUMENT'S SLOT. Not every byref arrives as a managed pointer: a `ref int` that the caller
+ * took with `ldloca` reaches an intrinsic as a REF to the slot OBJECT (measured on GetPublicKey,
+ * `k1=4 o1=1`), so the slot is the object's own first cell. Both shapes are the same thing -- a place
+ * a value can be written -- and a call that has neither still refuses rather than dropping the
+ * answer. */
+static wet_ilv *arg_byref_slot(wet_ilv *v) {
+    wet_ilv *c = cell_of(v);
+    if (c) return c;
+    wobj *o = obj_of(v);
+    if (o && (o->kind == WOBJ_BOX || o->kind == WOBJ_OBJ || o->kind == WOBJ_VAL) && o->n >= 1)
+        return &o->v[0];
+    return NULL;
+}
+
+/* RuntimeAssembly.GetVersion: MEASURED as five arguments (row 17444, `nargs=5`) whose last four are
+ * `ref int` slots the four numbers are written through -- row 17445's wrapper is
+ * `ldarg.0; call ...; ldloca.s 0; ldloca.s 1; ldloca.s 2; ...`. The numbers are the Assembly row's
+ * own version fields, so the answer is the metadata, not a guess. */
+static int i_asm_getversion(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)rt;
+    memset(out, 0, sizeof *out);
+    if (n < 5) { fail(vm, "GetVersion: expected five arguments"); return 0; }
+    int img = asm_img_from_args(vm, a, n);
+    if (img < 0 || img >= (int)vm->nimg) { fail(vm, "GetVersion: no assembly argument names an image"); return 0; }
+    int save = (int)vm->cur;
+    int sw = (img != save);
+    if (sw && !img_switch(vm, img)) { fail(vm, "GetVersion: cannot switch image"); return 0; }
+    uint16_t maj = 0, min = 0, bld = 0, rev = 0;
+    int got = wet_netmeta_assembly_versions(vm->buf, vm->len, &maj, &min, &bld, &rev);
+    if (sw) { vm->img[img].rt = vm->rt; img_switch(vm, save); }
+    if (!got) { fail(vm, "GetVersion: the image has no Assembly row"); return 0; }
+    uint16_t val[4] = { maj, min, bld, rev };
+    for (int i = 0; i < 4; i++) {
+        wet_ilv *sl = arg_byref_slot(&a[1 + i]);
+        if (!sl) { fail(vm, "GetVersion: a version argument has no slot to be written through"); return 0; }
+        sl->kind = ILV_I4;
+        sl->i = (int64_t)val[i];
+        sl->d = 0;
+    }
+    return 1;
+}
+
+/* RuntimeAssembly.GetManifestModule: the one module of a single-module assembly is the image
+ * itself, which is exactly what `module_obj_for_image` builds -- the same object `Module.Assembly`
+ * points back at, so the two handles agree. */
+static int i_asm_getmanifestmodule(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    int img = asm_img_from_args(vm, a, n);
+    if (img < 0 || img >= (int)vm->nimg) { fail(vm, "GetManifestModule: no assembly argument names an image"); return 0; }
+    wobj *mod = module_obj_for_image(vm, rt, img);
+    if (!mod) { fail(vm, "GetManifestModule: System.Reflection.RuntimeModule is not in any loaded image"); return 0; }
+    *out = ref_of(mod);
+    return 1;
+}
+
+/* RuntimeAssembly.GetFlags: the Assembly row's Flags column (AssemblyNameFlags), out the return. */
+static int i_asm_getflags(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)rt;
+    int img = asm_img_from_args(vm, a, n);
+    if (img < 0 || img >= (int)vm->nimg) { fail(vm, "GetFlags: no assembly argument names an image"); return 0; }
+    int save = (int)vm->cur;
+    int sw = (img != save);
+    if (sw && !img_switch(vm, img)) { fail(vm, "GetFlags: cannot switch image"); return 0; }
+    uint32_t fl = 0;
+    int got = wet_netmeta_assembly_flags(vm->buf, vm->len, &fl);
+    if (sw) { vm->img[img].rt = vm->rt; img_switch(vm, save); }
+    if (!got) { fail(vm, "GetFlags: the image has no Assembly row"); return 0; }
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_I4;
+    out->i = (int64_t)(int32_t)fl;
+    return 1;
+}
+
+/* RuntimeAssembly.GetHashAlgorithm: the Assembly row's HashAlgId. Registered at the same two-argument
+ * shape this mscorlib uses for the rest of the family (GetPublicKey, GetLocale), answering through the
+ * RETURN. */
+static int i_asm_gethashalg(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)rt;
+    int img = asm_img_from_args(vm, a, n);
+    if (img < 0 || img >= (int)vm->nimg) { fail(vm, "GetHashAlgorithm: no assembly argument names an image"); return 0; }
+    int save = (int)vm->cur;
+    int sw = (img != save);
+    if (sw && !img_switch(vm, img)) { fail(vm, "GetHashAlgorithm: cannot switch image"); return 0; }
+    uint32_t alg = 0;
+    int got = wet_netmeta_assembly_hashalg(vm->buf, vm->len, &alg);
+    if (sw) { vm->img[img].rt = vm->rt; img_switch(vm, save); }
+    if (!got) { fail(vm, "GetHashAlgorithm: the image has no Assembly row"); return 0; }
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_I4;
+    out->i = (int64_t)(int32_t)alg;
+    return 1;
+}
+
+/* RuntimeAssembly.GetLocale: MEASURED as two arguments (row 17446, `nargs=2`) and, like GetPublicKey
+ * above, it answers through its RETURN -- an internal native in this mscorlib, not the 1-argument
+ * shape the 4.0 reference source declares. A neutral assembly answers "" (its Culture index is 0),
+ * and null would be a different value. */
+static int i_asm_getlocale(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    int img = asm_img_from_args(vm, a, n);
+    if (img < 0 || img >= (int)vm->nimg) { fail(vm, "GetLocale: no assembly argument names an image"); return 0; }
+    int save = (int)vm->cur;
+    int sw = (img != save);
+    if (sw && !img_switch(vm, img)) { fail(vm, "GetLocale: cannot switch image"); return 0; }
+    char cul[256];
+    cul[0] = 0;
+    int got = wet_netmeta_assembly_culture(vm->buf, vm->len, cul, sizeof cul);
+    if (sw) { vm->img[img].rt = vm->rt; img_switch(vm, save); }
+    if (!got) { fail(vm, "GetLocale: the image has no Assembly row"); return 0; }
+    int64_t cu[WET_NET_NAME_MAX];
+    int cn = u8_units(cul, cu, WET_NET_NAME_MAX);
+    *out = mk_str(vm, rt, cu, cn);
+    return 1;
+}
+
+/* RuntimeAssembly.GetPublicKey: the assembly's OWN PublicKey blob, or null when it has none. The
+ * blob lives in the Assembly row of the image the handle names -- no other image can answer it, so a
+ * handle that names nothing refuses instead of borrowing the guest's key. */
+static int i_asm_getpublickey(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    int img = asm_img_from_args(vm, a, n);
+    if (img < 0 || img >= (int)vm->nimg) {
+        fail(vm, "GetPublicKey: no assembly argument names an image");
+        return 0;
+    }
+    int save = (int)vm->cur;
+    int sw = (img != save);
+    if (sw && !img_switch(vm, img)) { fail(vm, "GetPublicKey: cannot switch image"); return 0; }
+    uint8_t pk[1024];
+    size_t pkn = 0;
+    int got = wet_netmeta_assembly_publickey(vm->buf, vm->len, pk, sizeof pk, &pkn);
+    if (sw) { vm->img[img].rt = vm->rt; img_switch(vm, save); }
+    if (!got || !pkn) {
+        /* An assembly without a key answers NULL -- the CLR says the same, and a zero-length array
+         * would be a different value that compares unequal to it. The two arguments arrive as REFS
+         * (`k0=4 k1=4`, neither an address), so the answer goes out the RETURN, not through a slot. */
+        memset(out, 0, sizeof *out);
+        out->kind = ILV_REF;
+        return 1;
+    }
+    uint32_t brow = 0;
+    int bimg = (int)vm->cur;
+    if (!type_row_of_name(vm, "System", "Byte", &brow, &bimg, NULL, 0) || !brow) {
+        fail(vm, "GetPublicKey: System.Byte is not in any loaded image");
+        return 0;
+    }
+    wobj *arr = obj_new(vm, rt, WOBJ_ARR, 0, (int32_t)pkn, ILV_I4);
+    if (!arr) { fail(vm, "out of memory"); return 0; }
+    arr_elem_type(vm, arr, "System", "Byte");
+    arr->esz = 1;
+    arr->type_row = brow;
+    arr->img = (uint8_t)bimg;
+    for (size_t i = 0; i < pkn; i++) {
+        arr->v[i].kind = ILV_I4;
+        arr->v[i].i = (int64_t)pk[i];
+        arr->v[i].d = 0;
+    }
+    *out = ref_of(arr);
+    return 1;
+}
+
 /* Which image an Assembly native is talking about: an Assembly handle names it in `pri`, and the
  * STATIC natives take the assembly's file name instead, which can only be matched against the guest
  * path this runtime was told. -1 means "no idea", and every caller refuses on that rather than
@@ -21906,6 +22066,20 @@ static const wet_intrin g_intrin[] = {
     {"System.Reflection.Assembly", "GetModules", 0, 0, i_asm_getmodules, 0},
     {"System.Reflection.RuntimeAssembly", "GetModules", 0, 0, i_asm_getmodules, 0},
     {"System.Reflection.Assembly", "get_CodeBase", 0, 0, i_asm_getcodebase, 0},
+    /* MEASURED arity: this mscorlib's `RuntimeAssembly.GetPublicKey` takes TWO arguments
+     * (`[nobody] row=17459 ... nargs=2`), the second a `ref byte[]` the answer is written through --
+     * row 17460's wrapper is `ldnull; stloc.0; ldarg.0; call ...; ldloca.s 0; call ...; call
+     * GetPublicKey`. Registering 0/1 does not catch it: an intrinsic's arity is part of its
+     * contract. */
+    {"System.Reflection.RuntimeAssembly", "GetPublicKey", 2, 0, i_asm_getpublickey, 0},
+    {"System.Reflection.RuntimeAssembly", "GetVersion", 5, 0, i_asm_getversion, 0},
+    {"System.Reflection.RuntimeAssembly", "GetLocale", 2, 0, i_asm_getlocale, 0},
+    {"System.Reflection.RuntimeAssembly", "GetHashAlgorithm", 2, 0, i_asm_gethashalg, 0},
+    {"System.Reflection.RuntimeAssembly", "GetHashAlgorithm", 1, 0, i_asm_gethashalg, 0},
+    {"System.Reflection.RuntimeAssembly", "GetFlags", 1, 0, i_asm_getflags, 0},
+    {"System.Reflection.RuntimeAssembly", "GetFlags", 2, 0, i_asm_getflags, 0},
+    {"System.Reflection.RuntimeAssembly", "GetManifestModule", 1, 0, i_asm_getmanifestmodule, 0},
+    {"System.Reflection.RuntimeAssembly", "GetManifestModule", 2, 0, i_asm_getmanifestmodule, 0},
     {"System.Reflection.RuntimeAssembly", "GetCodeBase", 1, 0, i_asm_getcodebase, 0},
     {"System.Reflection.RuntimeAssembly", "GetCodeBase", 2, 0, i_asm_getcodebase, 0},
     {"System.Reflection.RuntimeAssembly", "GetCodeBase", 3, 0, i_asm_getcodebase, 0},

@@ -185,6 +185,19 @@ int wet_netmeta_methodimpl_body(const uint8_t *buf, size_t len, uint32_t class_r
  * order, so a loader can open the assemblies a program actually names instead of guessing.
  * Returns the number stored; `cap` bounds it. */
 int wet_netmeta_assembly_name(const uint8_t *buf, size_t len, char *out, size_t cap);
+/* The assembly's PublicKey blob from its own Assembly row (see the .c for the columns). 0 when the
+ * assembly carries none, with *n = 0 -- Assembly.GetPublicKey answers null then. */
+int wet_netmeta_assembly_publickey(const uint8_t *buf, size_t len, uint8_t *out, size_t cap,
+                                   size_t *n);
+/* Major, Minor, Build, Revision from the Assembly row (each a u16 behind HashAlgId). */
+int wet_netmeta_assembly_versions(const uint8_t *buf, size_t len, uint16_t *maj, uint16_t *min,
+                                  uint16_t *bld, uint16_t *rev);
+/* The assembly's Culture column; "neutral" (a zero index) answers an empty string. */
+int wet_netmeta_assembly_culture(const uint8_t *buf, size_t len, char *out, size_t cap);
+/* The Assembly row's HashAlgId (its first column). */
+int wet_netmeta_assembly_hashalg(const uint8_t *buf, size_t len, uint32_t *alg);
+/* The Assembly row's Flags column (AssemblyNameFlags). */
+int wet_netmeta_assembly_flags(const uint8_t *buf, size_t len, uint32_t *fl);
 
 /* The assembly DISPLAY name (`Assembly.FullName`): "Name, Version=M.m.b.r, Culture=neutral,
  * PublicKeyToken=null", exactly the shape the CLR prints. Returns 0 when the manifest declares a
