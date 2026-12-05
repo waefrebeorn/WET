@@ -31478,8 +31478,16 @@ static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_i
         wet_netmeta_method mm2;
         if (pc >= 0 && wet_netmeta_method_at(vm->buf, vm->len, row, &mm2) && mm2.rva &&
             nargs > pc + inst) {
-            fprintf(stderr, "[arity] %s row=%u declares %d param(s), call supplied %d\n", mm2.name,
+            fprintf(stderr, "[arity] %s row=%u declares %d param(s), call supplied %d:", mm2.name,
                     row, pc, nargs - inst);
+            for (int k = 0; k < nargs && k < 5; k++) {
+                wobj *ao = obj_of(&args[k]);
+                wet_ilv *ac = (args[k].kind == ILV_ADDR) ? cell_of(&args[k]) : NULL;
+                if (!ao && ac) ao = obj_of(ac);
+                fprintf(stderr, " [%d]k=%d row=%u img=%d kind=%d", k, (int)args[k].kind,
+                        ao ? ao->type_row : 0, ao ? (int)ao->img : -1, ao ? (int)ao->kind : -1);
+            }
+            fprintf(stderr, "\n");
         }
     }
     int r = run_body(vm, row, args, nargs, result);
