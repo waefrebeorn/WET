@@ -947,6 +947,11 @@ static wet_ilv copy_val(wet_ilvm *vm, wet_rt *rt, wet_ilv v) {
      * THIS image -- which is how `constrained. List`1/Enumerator<int>` read type row 3045 as a
      * type of the program's own. */
     n->img = o->img;
+    /* The INSTANTIATION travels too, for the same reason `img` does: a struct of a constructed
+     * generic type is copied by value on nearly every use (`ldloca; initobj Bar`1<int32>; ldloc`,
+     * then `box`), and a copy that dropped `gin` named the OPEN type -- gtest-205's boxed
+     * `Bar<int32>` printed "Bar`1" where the desktop prints "Bar`1[System.Int32]". */
+    n->gin = o->gin;
     for (int i = 0; i < o->n; i++) n->v[i] = copy_val(vm, rt, o->v[i]);
     return ref_of(n);
 }
@@ -19325,6 +19330,24 @@ static int i_task_iscompleted(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_i
     return 1;
 }
 
+/* `Task.Status`: the CLR's getter reads the Task's own m_stateFlags, and this runtime's task is a
+ * marker, not a framework Task -- so mscorlib's body read zeros and every finished task reported
+ * Created (0). Measured: an `async Task<int>` that returned 2 printed `status=Created` here and
+ * `status=RanToCompletion` on the desktop, and `test-async-14` returned 2 on that line. The marker's
+ * own convention is 0 created, 1 completed, 2 faulted, 3 canceled; TaskStatus packs the created
+ * states at 0..4 and the terminal ones at 5..7 (RanToCompletion 5, Canceled 6, Faulted 7). */
+static int i_task_getstatus(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)rt; (void)n;
+    wobj *t = task_through_refs(vm, &a[0]);
+    if (!t) { fail(vm, "Status on a reference that is not a Task"); return 0; }
+    int st = task_state_of(vm, t);
+    static const int map[4] = { 0, 5, 7, 6 };
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_I4;
+    out->i = (st >= 0 && st <= 3) ? map[st] : 0;
+    return 1;
+}
+
 static int i_task_isfaulted(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     (void)rt; (void)n;
     wobj *t = task_through_refs(vm, &a[0]);
@@ -21681,6 +21704,8 @@ static const wet_intrin g_intrin[] = {
     {"System.Threading.Tasks.Task`1", "GetAwaiter", 0, 1, i_task_getawaiter, 1},
     {"System.Threading.Tasks.Task`1", "get_IsCompleted", 0, 1, i_task_iscompleted, 1},
     {"System.Threading.Tasks.Task`1", "get_IsFaulted", 0, 1, i_task_isfaulted, 1},
+    {"System.Threading.Tasks.Task", "get_Status", 0, 1, i_task_getstatus, 1},
+    {"System.Threading.Tasks.Task`1", "get_Status", 0, 1, i_task_getstatus, 1},
     {"System.Threading.Tasks.Task`1", "Wait", 0, 1, i_task_wait, 1},
     {"System.Threading.Tasks.TaskFactory", "StartNew", 1, 1, i_task_startnew, 1},
     {"System.Threading.Tasks.TaskFactory", "StartNew", 2, 1, i_task_startnew, 1},
@@ -22765,7 +22790,25 @@ static int write_object_tostring(wet_ilvm *vm, wet_rt *rt, wet_ilv v) {
              * ILV_REF inside, so trusting ek here would have read a pointer as a small integer --
              * the "wrong value is worse than a refusal" case exactly. */
             if (o->v[0].kind == ILV_REF) {
-                if (obj_of(&o->v[0])) return write_object_tostring(vm, rt, o->v[0]);
+                wobj *iv8 = obj_of(&o->v[0]);
+                if (iv8) {
+                    /* A box around a struct of a CONSTRUCTED generic type: the BOX is the only
+                     * object that carries the instantiation, so unwrapping here named the OPEN type
+                     * -- gtest-205's boxed `Bar<int32>` printed "Bar`1" where the desktop prints
+                     * "Bar`1[System.Int32]". Keep the box as the receiver while the struct has no
+                     * ToString of its own, because ValueType::ToString IS "the type name". */
+                    uint32_t own8 = 0;
+                    if (o->gin > 0 && iv8->kind == WOBJ_VAL && iv8->gin <= 0 &&
+                        iv8->type_row == o->type_row &&
+                        !own_method_in_image(vm, (int)o->img, o->type_row, "ToString", 0, &own8)) {
+                        char full8b[WET_NET_NAME_MAX * 6];
+                        if (obj_full_name(vm, o, full8b, sizeof full8b)) {
+                            for (char *q = full8b; *q; q++) put_unit((unsigned long)(unsigned char)*q);
+                            return 1;
+                        }
+                    }
+                    return write_object_tostring(vm, rt, o->v[0]);
+                }
                 /* A slot of kind REFERENCE holding null is a NULL OBJECT, and the framework prints
                  * nothing for it. Falling through to the element-type byte printed "0", because
                  * ek said Int8 and the null slot reads as zero -- test-anon-155 measured exactly
@@ -31753,6 +31796,15 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                 if (c.nta > 0)
                     o->gin = (int16_t)objgen_record_class(c.owner, (int8_t)c.img, c.ta, c.taimg,
                                                           c.nta);
+                else if (c.nmv > 0 && (c.ctok >> 24) == 0x2Bu) {
+                    /* A generic TYPE's constructor arrives as a MethodSpec whose Instantiation IS
+                     * the type's arguments -- `newobj Bar`1<int32>::.ctor()` -- and ta stays empty
+                     * for it. Without this the instance had no instantiation, so a boxed
+                     * Bar<int32> printed "Bar`1" where the desktop prints
+                     * "Bar`1[System.Int32]" (gtest-205). */
+                    o->gin = (int16_t)objgen_record_class(c.owner, (int8_t)c.img, c.mv, c.mimg,
+                                                          c.nmv);
+                }
                 wet_ilv argv[17];
                 wet_ilv self = ref_of(o);          /* lives until the ctor returns */
                 argv[0] = isval ? addr_of(&self) : ref_of(o);
@@ -33839,6 +33891,21 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                     fprintf(stderr, "[box] tok=0x%08X brow=%u kind=%d\n", (unsigned)in.token,
                             brow, (int)v.kind);
                 if (brow) b->img = (uint8_t)bimg;
+                if (tbl == 0x1B && brow) {
+                    /* `box Bar`1<int32>` names a CLOSED type through a GENERICINST TypeSpec, and the
+                     * box kept only the OPEN row -- so ToString answered "Bar`1" where the desktop
+                     * prints "Bar`1[System.Int32]" (gtest-205 prints a boxed struct through
+                     * Console.WriteLine(u)). The instantiation is recorded on the object, exactly as
+                     * a constructed object records it, and obj_full_name appends it. */
+                    const uint8_t *tbG = NULL;
+                    size_t tbnG = 0;
+                    uint32_t gtt[4];
+                    int8_t gti[4];
+                    int gtn = 0;
+                    if (wet_netmeta_typespec_blob(vm->buf, vm->len, r, &tbG, &tbnG) &&
+                        genericinst_args(vm, tbG, tbnG, gtt, gti, 4, &gtn) && gtn > 0)
+                        b->gin = (int16_t)objgen_record(gtt, gti, gtn);
+                }
                 if (tbl != 0x02) {                  /* a CLI primitive: remember which one */
                     char nm[WET_NET_NAME_MAX];
                     if (wet_netmeta_token_name(vm->buf, vm->len, in.token, nm, sizeof nm))
@@ -34903,6 +34970,23 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                             z = obj_new(vm, trt, WOBJ_VAL, t, n > 0 ? n : 1, 0);
                             if (!z) { fail(vm, "out of memory"); ok = 0; break; }
                             z->img = (uint8_t)timg2;
+                        }
+                        /* `initobj Bar`1<int32>` names a CLOSED type through a GENERICINST
+                         * TypeSpec, and a struct's default instance then had no instantiation --
+                         * so a boxed Bar<int32> printed "Bar`1" where the desktop prints
+                         * "Bar`1[System.Int32]" (gtest-205; a struct with no ctor is created by
+                         * `ldloca; initobj`, never by newobj, which is why the newobj-side record
+                         * did not reach it). */
+                        if (!z->gin && (in.token >> 24) == 0x1Bu) {
+                            const uint8_t *tbG2 = NULL;
+                            size_t tbnG2 = 0;
+                            uint32_t g2t[4];
+                            int8_t g2i[4];
+                            int g2n = 0;
+                            if (wet_netmeta_typespec_blob(vm->buf, vm->len, in.token & 0xFFFFFFu,
+                                                          &tbG2, &tbnG2) &&
+                                genericinst_args(vm, tbG2, tbnG2, g2t, g2i, 4, &g2n) && g2n > 0)
+                                z->gin = (int16_t)objgen_record(g2t, g2i, g2n);
                         }
                         *cell = ref_of(z);
                         break;

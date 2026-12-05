@@ -7672,3 +7672,29 @@ binding in flight -- `gbind` for `1E`, `targ` for `13` -- and names the result (
 becomes its type's name), which is why a boxed `E` against `T = int` answers FALSE, as the desktop does.
 
 Corpus 546: **492 same / 9 differ / 43 refused / 2 excluded**; suite 92/92.
+
+### `Task.Status` is a native here, and an instantiation survives a copy
+
+`test-async-14` returned 2 on `t.Status != TaskStatus.RanToCompletion` for a task that had finished and
+whose `Result` was already right. Measured with a probe over the same `async Task<int>`: the desktop
+printed `status=RanToCompletion` and this runtime `status=Created`. The CLR's `Task.get_Status` reads the
+task's own `m_stateFlags`; this runtime's task is a MARKER object, so mscorlib's body read zeros and
+answered `Created` (0) for everything. It is a host service, like `IsCompleted`/`IsFaulted`, and now has
+an intrinsic: the marker's 0/1/2/3 (created/completed/faulted/canceled) maps onto TaskStatus 0 / 5 / 7 / 6.
+
+`gtest-205` printed `Bar\`1` (open) where the desktop prints `Bar\`1[System.Int32]` (closed) for a boxed
+struct. Three separate reasons, found in that order:
+
+- a struct with no constructor never goes through `newobj`; `new Bar<int>()` is
+  `ldloca; initobj Bar\`1<int32>`, so the instantiation has to be recorded there;
+- `initobj` hands the token to `zero_value`, which builds the shape but not the closure;
+- **`copy_val` copied the row, the image, the slot count and the element code, and not `gin`** -- and a
+  struct of a constructed generic is copied by value on nearly every use, so the closure was dropped
+  between `initobj` and `box`. The instantiation travels with the copy for the same reason the image
+  does: the pair (row, image) names the type and the arguments close it.
+
+`gtest-205` also prints `DateTime.Now` to the second, so it is EXCLUDED from the comparison like
+gtest-056/072 -- but its first four lines are checked by hand (both programs print the same five type
+names, and the clock's own format matches to the character).
+
+Corpus 546: **493 same / 6 differ / 44 refused / 3 excluded**; suite 92/92.
