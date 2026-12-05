@@ -21223,6 +21223,69 @@ static int i_param_defaultvalue(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet
     size_t have = okc ? bn : 0;
     if (sw) img_switch(vm, save);
     if (!okc) {
+        /* A DECIMAL default carries no Constant row -- decimal is not one of the constant element
+         * types ECMA-335 II.22.9 allows -- so C# puts it in
+         * DecimalConstantAttribute(scale, sign, hi, mid, lo) on the PARAMETER (measured on
+         * gtest-optional-01's `decimal d = decimal.MaxValue`: okc=0, and the desktop answers a
+         * decimal box). Answering DBNull here is a wrong value, not a missing one. */
+        uint32_t caidx = 0;
+        int gotca = 0;
+        uint8_t cbytes[16];
+        {
+            int sv4 = (int)vm->cur, sw4 = ((int)p->img != sv4);
+            if (sw4 && !img_switch(vm, (int)p->img)) {
+                fail(vm, "GetDefaultValue: cannot switch image");
+                return 0;
+            }
+            if (wet_netmeta_parent_attr_blob(vm->buf, vm->len, 4 /* HasCustomAttribute: Param */,
+                                             p->type_row,
+                                             "System.Runtime.CompilerServices.DecimalConstantAttribute",
+                                             &caidx)) {
+                const uint8_t *cp = NULL;
+                size_t cl = 0;
+                /* prolog 01 00, then scale (u8), sign (u8, 0x80 for negative in the byte overload
+                 * and 1 in the bool one), hi/mid/lo as u32 little-endian. */
+                if (wet_netmeta_blob(vm->buf, vm->len, caidx, &cp, &cl) && cl >= 16 &&
+                    cp[0] == 1 && cp[1] == 0) {
+                    memcpy(cbytes, cp, 16);
+                    gotca = 1;
+                }
+            }
+            if (sw4) img_switch(vm, sv4);
+        }
+        if (gotca) {
+            uint32_t hi = (uint32_t)cbytes[4] | ((uint32_t)cbytes[5] << 8) |
+                          ((uint32_t)cbytes[6] << 16) | ((uint32_t)cbytes[7] << 24);
+            uint32_t mid = (uint32_t)cbytes[8] | ((uint32_t)cbytes[9] << 8) |
+                           ((uint32_t)cbytes[10] << 16) | ((uint32_t)cbytes[11] << 24);
+            uint32_t lo = (uint32_t)cbytes[12] | ((uint32_t)cbytes[13] << 8) |
+                          ((uint32_t)cbytes[14] << 16) | ((uint32_t)cbytes[15] << 24);
+            uint32_t drow = 0;
+            int dimg = (int)vm->cur;
+            if (!type_row_by_fullname(vm, "System.Decimal", &drow, &dimg) || !drow) {
+                fail(vm, "GetDefaultValue: System.Decimal is not in a loaded image");
+                return 0;
+            }
+            wetdec dd;
+            memset(&dd, 0, sizeof dd);
+            dd.mag = ((unsigned __int128)hi << 64) | ((unsigned __int128)mid << 32) | lo;
+            dd.neg = cbytes[3] ? 1 : 0;
+            dd.scale = (int)cbytes[2];
+            int sv5 = (int)vm->cur, sw5 = (dimg != sv5);
+            if (sw5 && !img_switch(vm, dimg)) { fail(vm, "GetDefaultValue: cannot switch image"); return 0; }
+            wobj *val = obj_new(vm, rt, WOBJ_VAL, drow, 4, 0x11);
+            wobj *bx = NULL;
+            if (val) {
+                val->img = (uint8_t)dimg;
+                wetdec_store(val, dd);
+                bx = obj_new(vm, rt, WOBJ_BOX, drow, 1, 0x11);
+                if (bx) { bx->img = (uint8_t)dimg; bx->v[0] = ref_of(val); }
+            }
+            if (sw5) img_switch(vm, sv5);
+            if (!bx) { fail(vm, "GetDefaultValue: out of memory for the decimal"); return 0; }
+            *out = ref_of(bx);
+            return 1;
+        }
         /* NO Constant ROW MEANS `DBNull.Value`, not null and not a refusal: the desktop answers the
          * DBNull singleton, and that object is what its own HasDefaultValue compares against. It is
          * cached here because it IS a singleton there -- two different DBNull objects would compare

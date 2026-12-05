@@ -7634,3 +7634,19 @@ equal from metadata; they stay DIFFER by construction. `test-437`'s remaining li
 tie order described above.
 
 Corpus 546: **490 same / 11 differ / 43 refused / 2 excluded**; suite 92/92.
+
+### A decimal default is an ATTRIBUTE, not a Constant row
+
+`gtest-optional-01` returns 21 -- `info[0].DefaultValue.GetType() != typeof(decimal)` -- for
+`void TestC (decimal d = decimal.MaxValue)`. Measured with the existing `[pdef]` trace: the parameter's
+Constant row lookup answers `okc=0` for the decimal where the two before it answer `okc=1`. Decimal is
+not one of the constant element types ECMA-335 II.22.9 allows, so C# carries the default in
+`DecimalConstantAttribute(scale, sign, hi, mid, lo)` on the parameter, and `DefaultValue` answering
+DBNull was a wrong value rather than a missing one. The attribute's blob is prolog `01 00`, scale (u8),
+sign (u8), then hi, mid and lo as u32 little-endian; the walk is
+`wet_netmeta_parent_attr_blob(buf, len, 4 /* HasCustomAttribute: Param */, row, name, &blob_idx)`.
+The answer is a boxed `System.Decimal` so its `GetType()` is decimal, and the program's own
+`== decimal.MaxValue` check validates the field order -- 0xFFFFFFFF in all three words, and the run
+answers `ok`.
+
+Corpus 546: **491 same / 10 differ / 43 refused / 2 excluded**; suite 92/92.
