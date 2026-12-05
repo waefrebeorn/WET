@@ -269,6 +269,11 @@ typedef struct {
      * type itself", whose storage stays in `statics` above. */
     wet_staticblk *sblk;
     int nsblk, capsblk;
+    const uint8_t *for_buf;     /* the metadata buffer this runtime was BUILT from. Image slots
+                                 * cache a runtime by index, and a runtime built for one image's
+                                 * buffer has that image's type and field tables: serving it for a
+                                 * different image answered 4 types for a 5.5 MB mscorlib (measured,
+                                 * dtest-005) and every field row in it became a refusal. */
     wobj    **heap;             /* everything allocated, freed by wet_ilvm_free */
     int       nheap, capheap;
 } wet_rt;
@@ -449,6 +454,9 @@ static int rt_build(wet_ilvm *vm, wet_rt *rt) {
     return 1;
 }
 
+/* The field token being resolved, for diagnostics only (see field_slot). */
+static uint32_t g_field_tok_dbg;
+
 static wet_rt *rt_get(wet_ilvm *vm) {
     if (vm->rt) return (wet_rt *)vm->rt;
     wet_rt *rt = (wet_rt *)calloc(1, sizeof *rt);
@@ -457,6 +465,7 @@ static wet_rt *rt_get(wet_ilvm *vm) {
         free(rt);
         return NULL;
     }
+    rt->for_buf = vm->buf;
     vm->rt = rt;
     return rt;
 }
@@ -2639,7 +2648,6 @@ static int list_items(wet_ilvm *vm, wobj *o, wobj **items, int32_t *count) {
         slot++;
     }
     if ((int)o->img != save) {
-        vm->img[o->img].rt = vm->rt;
         img_switch(vm, save);
     }
     if (it < 0 || sz < 0 || it >= o->n || sz >= o->n) return 0;
@@ -3096,7 +3104,6 @@ static int type_row_of_name(wet_ilvm *vm, const char *tns, const char *tnm, uint
             }
         }
         if (k != save) {
-            vm->img[k].rt = vm->rt;
             img_switch(vm, save);
         }
     }
@@ -3270,7 +3277,6 @@ static int type_marker_row(wet_ilvm *vm, wet_ilv *a, uint32_t *row, wet_rt **rt2
 
 static void type_marker_done(wet_ilvm *vm, int save, int switched) {
     if (!switched) return;
-    vm->img[vm->cur].rt = vm->rt;
     img_switch(vm, save);
 }
 
@@ -3380,7 +3386,6 @@ static int i_type_getenumunderlying(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n,
         vm->img[save_img].rt = vm->rt;
         if (img_switch(vm, tt->img)) {
             ek = enum_underlying_et(vm, tt->type_row);
-            vm->img[tt->img].rt = vm->rt;
             img_switch(vm, save_img);
         }
     } else {
@@ -5352,7 +5357,7 @@ static int i_type_getmethodimpl(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet
     /* A closed Type handle keeps its arguments as (token, image) PAIRS in its slots (that is what
      * Type.GetGenericArguments reads), so the handle has to be stamped with them explicitly --
      * `tt->gin` is 0 for a Type, since a Type object is not an instance of the type it names. */
-    if (getenv("WET_GIN") && tt->pri && tt->n >= 2) {
+    if (tt->pri && tt->n >= 2) {
         uint32_t gt[4];
         int8_t gi[4];
         int gn = (int)tt->n / 2;
@@ -6928,7 +6933,6 @@ static int token_type_info(wet_ilvm *vm, wobj *tt, uint32_t *row, int *img, int 
     }
     *nparams = wet_netmeta_type_generic_params(vm->buf, vm->len, *row);
     if (*img != save) {
-        vm->img[*img].rt = vm->rt;
         img_switch(vm, save);
     }
     return 1;
@@ -6992,7 +6996,6 @@ static int token_full_name(wet_ilvm *vm, wobj *tt, char *out, size_t cap) {
     }
     int ok = wet_netmeta_token_name(vm->buf, vm->len, (0x02u << 24) | tt->type_row, out, cap);
     if ((int)tt->img != save) {
-        vm->img[tt->img].rt = vm->rt;
         img_switch(vm, save);
     }
     return ok;
@@ -7018,7 +7021,6 @@ static int i_type_isenum(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *o
     int isenum = etok && wet_netmeta_token_name(vm->buf, vm->len, etok, nm, sizeof nm) &&
                  !strcmp(nm, "System.Enum");
     if ((int)tt->img != save) {
-        vm->img[tt->img].rt = vm->rt;
         img_switch(vm, save);
     }
     out->kind = ILV_I4;
@@ -7063,7 +7065,6 @@ static int i_type_gettypecode(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_i
             vm->img[save_img].rt = vm->rt;
             if (img_switch(vm, tt->img)) {
                 et = enum_underlying_et(vm, tt->type_row);
-                vm->img[tt->img].rt = vm->rt;
                 img_switch(vm, save_img);
             }
         } else {
@@ -7443,7 +7444,6 @@ static int assignable_walk(wet_ilvm *vm, wobj *to, uint32_t row, int img, int de
         }
     }
     if (img != save) {
-        vm->img[img].rt = vm->rt;
         img_switch(vm, save);
     }
     return rc;
@@ -8082,7 +8082,6 @@ static int type_row_any(wet_ilvm *vm, uint32_t token, uint32_t *row, int *img) {
         vm->img[save].rt = vm->rt;
         if (img_switch(vm, im)) {
             ise = enum_is_row(vm, r);
-            vm->img[im].rt = vm->rt;
             img_switch(vm, save);
         }
     }
@@ -16134,7 +16133,6 @@ static int enum_tostring_in(wet_ilvm *vm, wet_rt *rt, uint32_t trow, int img, in
     if (!img_switch(vm, img)) return enum_tostring(vm, rt, trow, val, fmt, out);
     wet_rt *r2 = rt_get(vm);
     int ok = enum_tostring(vm, r2 ? r2 : rt, trow, val, fmt, out);
-    vm->img[img].rt = vm->rt;
     img_switch(vm, save);
     return ok;
 }
@@ -16634,7 +16632,6 @@ static int comparer_enum_row(wet_ilvm *vm, const wobj *c, uint32_t *row) {
         *row = (uint32_t)c->v[0].i & 0xFFFFFFu;
         ise = 1;
     }
-    vm->img[img].rt = vm->rt;
     img_switch(vm, save);
     return ise;
 }
@@ -19521,7 +19518,6 @@ static int write_object_tostring(wet_ilvm *vm, wet_rt *rt, wet_ilv v) {
         memset(&s, 0, sizeof s);
         int es = enum_tostring(vm, rt, row, as_i(&o->v[0]), 'G', &s);
         if (img < vm->nimg && img != save) {
-            vm->img[img].rt = vm->rt;
             img_switch(vm, save);
         }
         if (!es) return 0;
@@ -19532,7 +19528,6 @@ static int write_object_tostring(wet_ilvm *vm, wet_rt *rt, wet_ilv v) {
     int named = wet_netmeta_token_name(vm->buf, vm->len, 0x02000000u | row, fq, sizeof fq);
     int sid = named ? intrin_find(fq, "ToString", 0) : 0;
     if (img < vm->nimg && img != save) {
-        vm->img[img].rt = vm->rt;
         img_switch(vm, save);
     }
     if (!sid) {
@@ -19555,7 +19550,6 @@ static int write_object_tostring(wet_ilvm *vm, wet_rt *rt, wet_ilv v) {
         memset(&tv, 0, sizeof tv);
         int tr = rt2 ? call_tostring_override(vm, rt2, row, self, &tv) : 0;
         if (img < vm->nimg && img != save2) {
-            vm->img[img].rt = vm->rt;
             img_switch(vm, save2);
         }
         if (tr < 0) return 0;
@@ -19639,6 +19633,11 @@ int wet_ilvm_add_image(wet_ilvm *vm, const uint8_t *buf, size_t len) {
 
 static int img_switch(wet_ilvm *vm, int idx) {
     if (idx < 0 || idx >= vm->nimg) return 0;
+    /* A cached runtime belongs to the buffer it was built from. Serving one image's tables for
+     * another is the silent-corruption shape this project forbids, so drop a mismatched cache and
+     * let rt_build run again from the right bytes. */
+    if (vm->img[idx].rt && ((wet_rt *)vm->img[idx].rt)->for_buf != vm->img[idx].buf)
+        vm->img[idx].rt = NULL;
     vm->img[vm->cur].rt = vm->rt;
     vm->cur = idx;
     vm->buf = vm->img[idx].buf;
@@ -20024,7 +20023,6 @@ static int own_method_in_image(wet_ilvm *vm, int idx, uint32_t tyrow, const char
         }
     }
     if (idx != save) {
-        vm->img[idx].rt = vm->rt;
         img_switch(vm, save);
     }
     return found;
@@ -20046,7 +20044,6 @@ static int count_types_named_in_image(wet_ilvm *vm, int idx, const char *ns, con
         for (int i = 0; i < nt; i++)
             if (!strcmp(ts[i].name, name) && !strcmp(ts[i].ns, ns)) n++;
     }
-    vm->img[idx].rt = vm->rt;
     img_switch(vm, save);
     return n;
 }
@@ -20104,7 +20101,6 @@ static int method_on_row_in_image(wet_ilvm *vm, int idx, uint32_t tyrow, const c
         snprintf(why, whycap, "type row %u in image %d declares %d '%s' methods of %d "
                  "parameter(s): the overload cannot be chosen", tyrow, idx, cands, mname, nparams);
     if (idx != save) {
-        vm->img[idx].rt = vm->rt;
         img_switch(vm, save);
     }
     return found;
@@ -21084,7 +21080,6 @@ static int find_loose_in_image(wet_ilvm *vm, int idx, const char *ns, const char
         snprintf(why, whycap, "%s.%s.%s has %d overloads of %d parameter(s) and this call names "
                  "the type through a generic instantiation, so the overload cannot be chosen",
                  ns, name, mname, cands, nparams);
-    vm->img[idx].rt = vm->rt;
     img_switch(vm, save);
     return found;
 }
@@ -21112,7 +21107,12 @@ static uint32_t field_row_any(wet_ilvm *vm, wet_rt *rt, uint32_t token, int *ok,
     const char *err0 = vm->error;
     vm->error = NULL;
     uint32_t r0 = field_row_of_token(vm, rt, token, &ok0, key);
-    if (ok0 && r0) {
+    /* A row the running image does not HAVE cannot be the answer: measured on a MemberRef
+     * (0x0A00030F) in the program's own IL, field_row_of_token answered row 679 while the
+     * program image had 4 fields -- a mscorlib row wearing the program's rt, which then refused
+     * in field_slot with "nfields=4". Falling through lets the MemberRef's TypeRef parent be
+     * followed to the image that actually declares the field. */
+    if (ok0 && r0 && r0 <= (uint32_t)rt->nfields && rt->fdecl[r0]) {
         vm->error = err0;
         return r0;
     }
@@ -21142,7 +21142,6 @@ static uint32_t field_row_any(wet_ilvm *vm, wet_rt *rt, uint32_t token, int *ok,
                         for (int i = 0; i < nf; i++)
                             if (!strcmp(fs[i].name, nm)) { fr = fs[i].row; break; }
                     }
-                    vm->img[timg].rt = vm->rt;
                     img_switch(vm, save);
                     if (fr) { *fimg = timg; return fr; }
                 } else {
@@ -21542,7 +21541,6 @@ static int find_in_image(wet_ilvm *vm, int idx, const char *ns, const char *name
             if (ms != ms_small) free(ms);
         }
     }
-    vm->img[idx].rt = vm->rt;
     img_switch(vm, save);
     return found;
 }
@@ -21595,7 +21593,6 @@ static int run_in_image(wet_ilvm *vm, int idx, uint32_t row, const wet_ilv *argv
                  "%d argument(s))", row, idx, np);
         fail(vm, why);
     }
-    vm->img[idx].rt = vm->rt;
     img_switch(vm, save);
     vm->mrow = save_row;
     vm->mimg = save_img;
@@ -21988,7 +21985,6 @@ static void sig_type_name(wet_ilvm *vm, int img, const char *in, char *out, size
     }
     if (!ok) ok = wet_netmeta_token_name(vm->buf, vm->len, table | row, nm, sizeof nm);
     if (img != save) {
-        vm->img[img].rt = vm->rt;
         img_switch(vm, save);
         vm->rt = srt;
     }
@@ -22243,7 +22239,6 @@ static int resolve_call_raw(wet_ilvm *vm, wet_rt *rt, uint32_t token, call_t *ou
                         int hask = 0;
                         if (k != savek && img_switch(vm, k)) {
                             hask = method_by_row(vm, row, &mm) && mm.rva != 0;
-                            vm->img[vm->cur].rt = vm->rt;
                             img_switch(vm, savek);
                         } else hask = method_by_row(vm, row, &mm) && mm.rva != 0;
                         if (!hask) continue;
@@ -23058,7 +23053,6 @@ static uint32_t explicit_any_impl(wet_ilvm *vm, int timg, uint32_t trow, const c
         }
     }
     if (timg != save) {
-        vm->img[timg].rt = vm->rt;
         img_switch(vm, save);
     }
     return cands == 1 ? found : 0;
@@ -23123,7 +23117,6 @@ static int dispatch_in_image(wet_ilvm *vm, const call_t *c, uint32_t rtype, int 
     if (!img_switch(vm, img)) return 0;
     wet_rt *rt = rt_get(vm);
     int ok = rt ? dispatch_method(vm, rt, c, rtype, row, target_img) : 0;
-    vm->img[img].rt = vm->rt;
     img_switch(vm, save);
     return ok;
 }
@@ -23430,7 +23423,6 @@ static int dispatch_method(wet_ilvm *vm, wet_rt *rt, const call_t *c, uint32_t r
                 t2 = last2;
             }
             if (k != save) {
-                vm->img[k].rt = vm->rt;
                 img_switch(vm, save);
             }
         }
@@ -23649,8 +23641,15 @@ static int field_slot(wet_ilvm *vm, wet_rt *rt, uint32_t frow) {
         char wf2[260];
         snprintf(wf2, sizeof wf2,
                  "field token does not resolve to a field of this assembly [frow=%u nfields=%u "
-                 "cur=%d mrow=%u mimg=%d]", (unsigned)frow, (unsigned)rt->nfields, (int)vm->cur,
-                 (unsigned)vm->mrow, (int)vm->mimg);
+                 "cur=%d mrow=%u mimg=%d ftok=0x%08X ntypes=%u]", (unsigned)frow,
+                 (unsigned)rt->nfields, (int)vm->cur, (unsigned)vm->mrow, (int)vm->mimg,
+                 (unsigned)g_field_tok_dbg, (unsigned)rt->ntypes);
+        for (int ii = 0; ii < vm->nimg; ii++) {
+            wet_rt *ri = (wet_rt *)vm->img[ii].rt;
+            fprintf(stderr, "[fldbg] img%d rt=%s ntypes=%u nfields=%u size=%zu\n", ii,
+                    ri ? "y" : "n", ri ? (unsigned)ri->ntypes : 0u,
+                    ri ? (unsigned)ri->nfields : 0u, (size_t)vm->img[ii].len);
+        }
         fail(vm, wf2);
         return -1;
     }
@@ -26817,7 +26816,6 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                             if (img_switch(vm, cimg)) {
                                 wet_rt *rt3 = rt_get(vm);
                                 if (rt3) type_token_name(rt3, (uint32_t)o->v[0].i, tn, sizeof tn);
-                                vm->img[cimg].rt = vm->rt;
                                 img_switch(vm, save);
                             }
                         } else {
@@ -27530,7 +27528,6 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                     int named3 = wet_netmeta_token_name(vm->buf, vm->len, 0x02000000u | o->type_row,
                                                         fq3, sizeof fq3);
                     if ((int)o->img != save3) {
-                        vm->img[o->img].rt = vm->rt;
                         img_switch(vm, save3);
                     }
                     int sid3 = named3 ? intrin_find(fq3, c.name, np) : 0;
@@ -27560,7 +27557,6 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                         base2 = walk;
                         (void)base2;
                         if ((int)o->img != saveb) {
-                            vm->img[o->img].rt = vm->rt;
                             img_switch(vm, saveb);
                         }
                     }
@@ -28106,6 +28102,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                  * before the case ends. Reading the row as the running image's answered a
                  * DIFFERENT field (measured: `CallSite`1<!0>::Target` is row 1893 of System.Core,
                  * read with cur=0). */
+                g_field_tok_dbg = in.token;
                 int ldsave = (int)vm->cur;
                 int ldsw = 0;
                 wet_rt *ldrtsave = rt;      /* the frame's own runtime, restored with the image */
@@ -29995,7 +29992,6 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                             nv->v[1].d = 0;
                         }
                         if (sw11) {
-                            vm->img[nri].rt = vm->rt;
                             img_switch(vm, save11);
                         }
                         f.st[f.sp - 1] = ref_of(nv);
