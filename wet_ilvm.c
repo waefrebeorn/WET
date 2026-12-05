@@ -4744,6 +4744,31 @@ static int type_of_method(const uint8_t *buf, size_t len, uint32_t mrow, uint32_
     return 0;
 }
 
+/* The full name of a CLI primitive element code (II.23.1.16). A generic argument that is a
+ * PRIMITIVE is stored as `0xFF` + the element code -- there is no TypeDef token to carry -- so
+ * anything that has to answer a Type object for it must go through a name. */
+static const char *prim_full_name_e(uint8_t e) {
+    switch (e) {
+    case 0x02: return "System.Boolean";
+    case 0x03: return "System.Char";
+    case 0x04: return "System.SByte";
+    case 0x05: return "System.Byte";
+    case 0x06: return "System.Int16";
+    case 0x07: return "System.UInt16";
+    case 0x08: return "System.Int32";
+    case 0x09: return "System.UInt32";
+    case 0x0A: return "System.Int64";
+    case 0x0B: return "System.UInt64";
+    case 0x0C: return "System.Single";
+    case 0x0D: return "System.Double";
+    case 0x0E: return "System.String";
+    case 0x18: return "System.IntPtr";
+    case 0x19: return "System.UIntPtr";
+    case 0x1C: return "System.Object";
+    default: return NULL;
+    }
+}
+
 static int i_param_ptype(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     if (n < 1) { fail(vm, "get_ParameterType with no receiver"); return 0; }
     wobj *pp = obj_of(&a[0]);
@@ -4791,6 +4816,46 @@ static int i_param_ptype(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *o
         uint32_t trow = 0, owner = 0;
         if (ism) owner = mrow;
         else if (type_of_method(vm->buf, vm->len, mrow, &trow)) owner = trow;
+        /* FIRST: if this parameter's method handle carries a closed instantiation, the answer is
+         * that argument, not the open parameter. Measured with gprobe.exe: `Func<int,string,bool>
+         * .Invoke`'s first parameter printed "a type token whose type is not in any loaded image",
+         * i.e. the open `!0`, where the desktop answers System.Int32. */
+        if (pp->gin > 0) {
+            uint32_t ot[4];
+            int8_t oi[4];
+            int on2 = objgen_of(pp, ot, oi);
+            if (getenv("WET_PDBG"))
+                fprintf(stderr, "[ptype-sub] num=%u on=%d ot0=0x%08X oi0=%d gin=%d\n", (unsigned)num,
+                        on2, (unsigned)(on2 > 0 ? ot[0] : 0u), on2 > 0 ? (int)oi[0] : -1,
+                        (int)pp->gin);
+            if (on2 > 0 && (int)num < on2 && ot[num]) {
+                uint32_t tr3 = 0;
+                int ti3 = (int)oi[num];
+                int cur3 = (int)vm->cur;
+                int sw3 = 0;
+                if (ti3 >= 0 && ti3 != cur3) {
+                    vm->img[cur3].rt = vm->rt;
+                    if (img_switch(vm, ti3)) sw3 = 1;
+                }
+                int ok3;
+                if ((ot[num] >> 24) == 0xFFu) {
+                    const char *pf = prim_full_name_e((uint8_t)(ot[num] & 0xFFu));
+                    tr3 = 0;
+                    ti3 = (int)oi[num];
+                    ok3 = pf && type_row_by_fullname(vm, pf, &tr3, &ti3);
+                } else {
+                    ok3 = open_type_of_token(vm, ot[num], &tr3, &ti3);
+                }
+                if (sw3) { vm->img[ti3].rt = vm->rt; img_switch(vm, cur3); }
+                if (ok3 && tr3) {
+                    wobj *th3 = mk_type_token(vm, rt, tr3, ti3);
+                    if (!th3) { fail(vm, "out of memory"); return 0; }
+                    if (sw) { vm->img[(int)pp->img].rt = vm->rt; img_switch(vm, save); }
+                    *out = ref_of(th3);
+                    return 1;
+                }
+            }
+        }
         if (owner) {
             wet_netmeta_gparam g[32];
             int ng = wet_netmeta_generic_params(vm->buf, vm->len, ism ? 1 : 0, owner, g, 32);
@@ -4860,12 +4925,6 @@ static int i_param_ptype(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *o
         fail(vm, w);
     }
     return 0;
-    if (wet_tr()) {
-        wobj *o9 = obj_of(out);
-        fprintf(stderr, "[ptype-ok] prow=%u out.kind=%d outrow=%u outimg=%d\n",
-                (unsigned)pp->type_row, (int)out->kind, o9 ? (unsigned)o9->type_row : 0u,
-                o9 ? (int)o9->img : -1);
-    }
 }
 
 static int i_grovel_nrlang(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out);
@@ -5279,8 +5338,31 @@ static int i_type_getmethodimpl(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet
         fprintf(stderr, "[getm] type=%s row=%u img=%d want='%s' found row=%u name='%s' npar=%d\n",
                 own, (unsigned)trow, timg, want, (unsigned)ms[found].row, ms[found].name, npnames);
     }
+    if (getenv("WET_PDBG"))
+        fprintf(stderr, "[getm-tt] row=%u img=%d ek=0x%02X gin=%d n=%d cur=%d\n",
+                (unsigned)tt->type_row, (int)tt->img, (unsigned)tt->ek, (int)tt->gin, (int)tt->n,
+                (int)vm->cur);
     wobj *m = mk_row_token(vm, rt, ms[found].row, timg, 0xFD);
     if (!m) { fail(vm, "out of memory"); return 0; }
+    /* A method OF a closed generic type carries that type's arguments: the desktop's
+     * `typeof(Func<int,string,bool>).GetMethod("Invoke")` answers a handle whose parameters are
+     * already substituted (System.Int32, System.String). Without the stamp the parameter type came
+     * back as the OPEN `!0` -- measured with gprobe.exe, and it is what made the DLR's
+     * `pis[0].ParameterType == typeof(CallSite)` false in every dynamic program. */
+    /* A closed Type handle keeps its arguments as (token, image) PAIRS in its slots (that is what
+     * Type.GetGenericArguments reads), so the handle has to be stamped with them explicitly --
+     * `tt->gin` is 0 for a Type, since a Type object is not an instance of the type it names. */
+    if (getenv("WET_GIN") && tt->pri && tt->n >= 2) {
+        uint32_t gt[4];
+        int8_t gi[4];
+        int gn = (int)tt->n / 2;
+        if (gn > 4) gn = 4;
+        for (int j = 0; j < gn; j++) {
+            gt[j] = (uint32_t)tt->v[2 * j].i;
+            gi[j] = (int8_t)tt->v[2 * j + 1].i;
+        }
+        m->gin = (int16_t)objgen_record_class(tt->type_row, (int8_t)tt->img, gt, gi, gn);
+    }
     *out = ref_of(m);
     return 1;
 }
@@ -6327,10 +6409,10 @@ static int i_method_getparameters(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, w
     if (sw && !img_switch(vm, (int)m->img)) { fail(vm, "GetParameters: cannot switch image"); return 0; }
     int okm = wet_netmeta_method_at(vm->buf, vm->len, m->type_row, &md);
     if (getenv("WET_PDBG"))
-        fprintf(stderr, "[gpdbg] mrow=%u mimg=%d okm=%d name='%s' params=%u..%u sig=%u\n",
+        fprintf(stderr, "[gpdbg] mrow=%u mimg=%d okm=%d name='%s' params=%u..%u sig=%u gin=%d\n",
                 (unsigned)m->type_row, (int)m->img, okm, okm ? md.name : "-",
                 okm ? (unsigned)md.param_first : 0u, okm ? (unsigned)md.param_last : 0u,
-                okm ? (unsigned)md.sig_idx : 0u);
+                okm ? (unsigned)md.sig_idx : 0u, (int)m->gin);
     if (!okm) { if (sw) img_switch(vm, save); fail(vm, "GetParameters: method row missing"); return 0; }
     uint32_t first = md.param_first, last = md.param_last;
     int cnt = 0;
@@ -6350,6 +6432,13 @@ static int i_method_getparameters(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, w
     for (int i = 0; i < cnt; i++) {
         wobj *p = mk_row_token(vm, rt, rows[i], (int)m->img, 0xFC);
         if (!p) { fail(vm, "out of memory"); return 0; }
+        /* The parameter belongs to THIS method handle, and a handle taken from a CLOSED generic type
+         * (`typeof(Func<int,string,bool>).GetMethod("Invoke")`) carries that instantiation. Without
+         * it, `ParameterType` on such a parameter answered the OPEN `!0` -- a Type with no row --
+         * and the DLR's `pis[0].ParameterType == typeof(CallSite)` was false, which made
+         * ContractUtils.Requires throw ArgumentException("Invalid argument value") in every
+         * dynamic program. */
+        p->gin = m->gin;
         arr->v[i] = ref_of(p);
     }
     *out = ref_of(arr);
@@ -6691,6 +6780,103 @@ static int i_method_attributes(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_
     out->i = (int64_t)md.flags;
     return 1;
 }
+/* MethodInfo.get_ReturnType: the FIRST type of the method's signature, which is where the CLI
+ * puts it (II.23.2.1: the return type precedes the parameters). The DLR asks this of
+ * `typeof(T).GetMethod("Invoke")` to build its update delegates, so a refusal here stops every
+ * dynamic program one step past parameter substitution. */
+/* MethodInfo.MakeGenericMethod(Type[]): the same MethodDef, now carrying arguments. The resulting
+ * handle is what `Enumerable.Select<T>()`-style code calls, and the arguments are exactly what the
+ * signature's `!!N` will be substituted with. */
+static int i_method_makegeneric(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    if (n < 2) { fail(vm, "MakeGenericMethod with no argument array"); return 0; }
+    wobj *m = NULL;
+    if (!method_row_of_token(a[0], &m) || !m->type_row) {
+        fail(vm, "MakeGenericMethod on a receiver that is not a method this runtime produced");
+        return 0;
+    }
+    wobj *arr = obj_of(&a[1]);
+    if (!arr || arr->kind != WOBJ_ARR) { fail(vm, "MakeGenericMethod without a Type[]"); return 0; }
+    int k = (int)arr->n;
+    if (k <= 0 || k > 4) {
+        fail(vm, "MakeGenericMethod with a generic arity this runtime does not bind (1..4)");
+        return 0;
+    }
+    uint32_t ot[4];
+    int8_t oi[4];
+    for (int j = 0; j < k; j++) {
+        wobj *th = obj_of(&arr->v[j]);
+        if (!th || th->ek != 0xFF) { fail(vm, "MakeGenericMethod was given a value that is not a Type"); return 0; }
+        if (th->pri && th->n >= 2) {
+            fail(vm, "MakeGenericMethod with a nested generic argument: not modelled");
+            return 0;
+        }
+        ot[j] = th->type_row ? (0x02000000u | th->type_row) : 0xFF000000u;
+        oi[j] = (int8_t)th->img;
+    }
+    wobj *nm = mk_row_token(vm, rt, m->type_row, (int)m->img, 0xFD);
+    if (!nm) { fail(vm, "out of memory"); return 0; }
+    nm->gin = (int16_t)objgen_record_class(m->type_row, (int8_t)m->img, ot, oi, k);
+    *out = ref_of(nm);
+    return 1;
+}
+
+static int i_method_returntype(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)n;
+    wobj *m = NULL;
+    if (!method_row_of_token(a[0], &m) || !m->type_row) {
+        fail(vm, "get_ReturnType on a receiver that is not a method this runtime produced");
+        return 0;
+    }
+    int save = vm->cur, sw = ((int)m->img != save);
+    if (sw && !img_switch(vm, (int)m->img)) { fail(vm, "get_ReturnType: cannot switch image"); return 0; }
+    const uint8_t *b = NULL;
+    size_t bl = 0;
+    wobj *tt = NULL;
+    if (wet_netmeta_method_sig_blob(vm->buf, vm->len, 0x06000000u | m->type_row, &b, &bl) && bl > 1) {
+        size_t so = 1;
+        uint32_t g = 0, np = 0;
+        if (b[0] & 0x10) rd_cu(b, bl, &so, &g);
+        if (rd_cu(b, bl, &so, &np)) {
+            size_t ret_at = so;
+            tt = type_obj_of_sig(vm, rt, b, bl, &so, (int)m->img, 0);
+            /* A return type that is a GENERIC PARAMETER (`Func<int,string,bool>.Invoke` returns
+             * `!2`): the answer is the handle's own instantiation argument, which type_obj_of_sig
+             * cannot see because no frame is running. Measured: this is the step right after
+             * parameter substitution in CallSite<T>.IsSimpleSignature. */
+            if (!tt && ret_at < bl && (b[ret_at] == 0x13 || b[ret_at] == 0x1E) && m->gin > 0) {
+                uint32_t ot[4];
+                int8_t oi[4];
+                uint32_t num = (ret_at + 1 < bl) ? b[ret_at + 1] : 0;
+                int on = objgen_of(m, ot, oi);
+                if (on > 0 && (int)num < on && ot[num]) {
+                    uint32_t tr4 = 0;
+                    int ti4 = (int)oi[num];
+                    int cur4 = (int)vm->cur;
+                    int sw4 = 0;
+                    if (ti4 >= 0 && ti4 != cur4 && img_switch(vm, ti4)) sw4 = 1;
+                    int ok4;
+                    if ((ot[num] >> 24) == 0xFFu) {
+                        const char *pf4 = prim_full_name_e((uint8_t)(ot[num] & 0xFFu));
+                        ti4 = (int)oi[num];
+                        ok4 = pf4 && type_row_by_fullname(vm, pf4, &tr4, &ti4);
+                    } else {
+                        ok4 = open_type_of_token(vm, ot[num], &tr4, &ti4);
+                    }
+                    if (sw4) { vm->img[ti4].rt = vm->rt; img_switch(vm, cur4); }
+                    if (ok4 && tr4) tt = mk_type_token(vm, rt, tr4, ti4);
+                }
+            }
+        }
+    }
+    if (sw) img_switch(vm, save);
+    if (!tt) {
+        fail(vm, "get_ReturnType: the method's return type is not a type this runtime can name");
+        return 0;
+    }
+    *out = ref_of(tt);
+    return 1;
+}
+
 static int i_method_name(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     (void)n;
     wobj *m = NULL;
@@ -19035,6 +19221,12 @@ static const wet_intrin g_intrin[] = {
     /* The two-argument form names the declaring type explicitly; expression trees use THIS one. */
     {"System.Reflection.MethodBase", "GetMethodFromHandle", 2, 0, i_getmethodfromhandle, 1},
     {"System.Reflection.MethodInfo", "GetGenericArguments", 0, 1, i_member_getgenericargs, 1},
+    {"System.Reflection.MethodInfo", "get_ReturnType", 0, 1, i_method_returntype, 1},
+    {"System.Reflection.MethodInfo", "MakeGenericMethod", 1, 1, i_method_makegeneric, 1},
+    {"System.Reflection.MethodBase", "MakeGenericMethod", 1, 1, i_method_makegeneric, 1},
+    {"System.Reflection.RuntimeMethodInfo", "MakeGenericMethod", 1, 1, i_method_makegeneric, 1},
+    {"System.Reflection.MethodBase", "get_ReturnType", 0, 1, i_method_returntype, 1},
+    {"System.Reflection.RuntimeMethodInfo", "get_ReturnType", 0, 1, i_method_returntype, 1},
     {"System.Reflection.RuntimeAssembly", "get_FullName", 0, 1, i_asm_fullname, 1},
     {"System.RuntimeType", "CreateInstanceDefaultCtor", 4, 1, i_rtype_newdefault, 1},
     {"System.Reflection.RuntimeAssembly", "GetType", 3, 0, i_asm_gettype3, 1},
