@@ -18698,7 +18698,87 @@ static int i_task_startnew(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv 
     return 1;
 }
 
-/* `Task.Run(...)`: mscorlib's own Task.Run creates a real Task and hands it to the CLR thread pool,
+/* `Task.ContinueWith(delegate[, options])`: mscorlib has two overloads of two parameters (and more
+ * of three) that differ only by the DELEGATE type, so the MemberRef road cannot choose between them
+ * and refuses ("has 2 overloads of 2 parameter(s)"). The call site knows the argument, and this
+ * runtime's tasks are already completed, so the continuation runs now with the antecedent as its
+ * only argument -- which is exactly what ExecuteSynchronously asks for and what `t.Wait()` observes
+ * afterwards. The new task carries the continuation's own outcome: faulted if it throws, completed
+ * otherwise. */
+static wobj *bcl_obj_make(wet_ilvm *vm, wet_rt *rt, const char *full, const char *const *names,
+                          const wet_ilv *vals, int nv);
+static void set_exc_name_from_obj(wet_ilvm *vm, const wobj *o);
+
+/* `Task.Exception`: for a FAULTED task the reference answers an AggregateException carrying the
+ * fault -- null for every other state. Markers keep the exception in slot 2, and the framework's own
+ * getter reads fields the marker does not have, so the AggregateException is built with the inner
+ * exception in the field the type actually declares (`m_innerException`), which is also what its
+ * `InnerException` reads back. A continuation inspects exactly this (test-async-32 returns 22 when
+ * it is null). */
+static int i_task_getexception(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    if (n < 1) { fail(vm, "get_Exception without a receiver"); return 0; }
+    wobj *t = task_through_refs(vm, &a[0]);
+    if (!t) { fail(vm, "get_Exception on a reference that is not a Task"); return 0; }
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_REF;
+    if (t->v[0].i != 2 || !obj_of(&t->v[2])) return 1;      /* null */
+    const char *names[1] = { "m_innerException" };
+    wet_ilv vals[1];
+    vals[0] = t->v[2];
+    wobj *agg = bcl_obj_make(vm, rt, "System.AggregateException", names, vals, 1);
+    if (!agg) { fail(vm, "get_Exception: System.AggregateException is not in any loaded image"); return 0; }
+    *out = ref_of(agg);
+    return 1;
+}
+
+/* `Task.IsCanceled`: a task this runtime builds carries its state in slot 0/* `Task.IsCanceled`: a task this runtime builds carries its state in slot 0 -- 1 completed,
+ * 2 faulted, 3 canceled -- and the answer is state == 3. It used to be a constant false, which made
+ * every canceled task look completed (test-async-32). */
+static int i_task_iscanceled(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)rt;
+    if (n < 1) { fail(vm, "get_IsCanceled without a receiver"); return 0; }
+    wobj *t = task_through_refs(vm, &a[0]);
+    if (!t) { fail(vm, "get_IsCanceled on a reference that is not a Task"); return 0; }
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_I4;
+    out->i = (t->v[0].i == 3) ? 1 : 0;
+    return 1;
+}
+
+static void set_exc_name_from_obj(wet_ilvm *vm, const wobj *o);
+static wobj *bcl_obj_make(wet_ilvm *vm, wet_rt *rt, const char *full, const char *const *names,
+                          const wet_ilv *vals, int nv);
+
+static int i_task_continuewith(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    if (n < 2) { fail(vm, "ContinueWith without a continuation delegate"); return 0; }
+    wobj *ant = task_through_refs(vm, &a[0]);
+    if (!ant) { fail(vm, "ContinueWith on a reference that is not a Task"); return 0; }
+    wobj *d = obj_of(&a[1]);
+    if (!d || d->kind != WOBJ_DELEGATE) {
+        fail(vm, "ContinueWith(null): the reference throws ArgumentNullException before scheduling");
+        return 0;
+    }
+    wobj *t = task_new(vm, rt);
+    if (!t) { fail(vm, "out of memory"); return 0; }
+    wet_ilv av[1];
+    av[0] = ref_of(ant);
+    wet_ilv rv;
+    memset(&rv, 0, sizeof rv);
+    int rc = dl_run_now(vm, rt, d, av, 1, &rv);
+    if (rc == 2 || (rc == 0 && vm->exc_value.kind)) {
+        task_set_state(vm, t, 2);
+        exc_take(vm, &t->v[2]);
+    } else if (!rc) {
+        return 0;
+    } else {
+        task_set_state(vm, t, 1);
+        t->v[1] = rv;
+    }
+    *out = ref_of(t);
+    return 1;
+}
+
+/* `Task.Run(...)`: mscorlib's own Task.Run creates a real Task/* `Task.Run(...)`: mscorlib's own Task.Run creates a real Task and hands it to the CLR thread pool,
  * which this runtime does not have -- reaching it ended in "Result of a task built by mscorlib that
  * has not completed" (test-async-80). The work is therefore run the way StartNew runs it: NOW, on
  * this stream, and the caller gets a FINISHED task object. `Func<Task>` is unwrapped the way the
@@ -19029,6 +19109,23 @@ static int i_bld_setresult(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv 
 static int i_bld_setexception(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     wobj *t = bld_task(vm, rt, a);
     if (!t) return 0;
+    /* AN `OperationCanceledException` MAKES THE TASK CANCELED, NOT FAULTED, and the difference is
+     * observable: `IsCanceled` is true, `Exception` stays null, and a continuation's `IsCanceled`
+     * sees it (test-async-32 asserts exactly that). mscorlib's own builder makes the same
+     * distinction; this used to answer faulted for every exception. */
+    if (n >= 2) {
+        wobj *ex = obj_of(&a[1]);
+        if (ex && ex->type_row) {
+            set_exc_name_from_obj(vm, ex);
+            if (vm->exc_name[0] && !strcmp(vm->exc_name, "System.OperationCanceledException")) {
+                t->v[0].kind = ILV_I4;
+                t->v[0].i = 3;                       /* canceled */
+                memset(out, 0, sizeof *out);
+                out->kind = ILV_VOID;
+                return 1;
+            }
+        }
+    }
     t->v[0].kind = ILV_I4;
     t->v[0].i = 2;
     if (n >= 2) t->v[2] = a[1];
@@ -20706,11 +20803,18 @@ static int i_runtimehelpers_ensurestack(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, in
 static const wet_intrin g_intrin[] = {
     {"System.Diagnostics.Debugger", "get_IsAttached", 0, 1, i_dbg_isattached, 0},
     {"System.Runtime.CompilerServices.RuntimeHelpers", "GetHashCode", 1, 0, i_rt_hash, 1},
+    {"System.Threading.Tasks.Task", "ContinueWith", 2, 1, i_task_continuewith, 1},
+    {"System.Threading.Tasks.Task", "ContinueWith", 3, 1, i_task_continuewith, 1},
+    {"System.Threading.Tasks.Task`1", "ContinueWith", 2, 1, i_task_continuewith, 1},
+    {"System.Threading.Tasks.Task`1", "ContinueWith", 3, 1, i_task_continuewith, 1},
     {"System.Threading.Tasks.Task", "Run", 1, 0, i_task_run, 1},
     {"System.Threading.Tasks.Task", "Run", 2, 0, i_task_run, 1},
     {"System.Threading.Tasks.Task", "get_IsCompleted", 0, 1, i_task_iscompleted, 1},
     {"System.Threading.Tasks.Task", "get_IsFaulted", 0, 1, i_task_isfaulted, 1},
-    {"System.Threading.Tasks.Task", "get_IsCanceled", 0, 1, i_false_, 1},
+    {"System.Threading.Tasks.Task", "get_Exception", 0, 1, i_task_getexception, 1},
+    {"System.Threading.Tasks.Task`1", "get_Exception", 0, 1, i_task_getexception, 1},
+    {"System.Threading.Tasks.Task", "get_IsCanceled", 0, 1, i_task_iscanceled, 1},
+    {"System.Threading.Tasks.Task`1", "get_IsCanceled", 0, 1, i_task_iscanceled, 1},
     {"System.Threading.Tasks.Task", "GetAwaiter", 0, 1, i_task_getawaiter, 1},
     {"System.Threading.Tasks.Task", "WaitAll", 1, 0, i_task_waitall, 1},
     {"System.Threading.Tasks.Task", "WaitAll", 2, 0, i_task_waitall, 1},
@@ -26233,7 +26337,7 @@ static int eh_in_try(const wet_cil_eh *c, uint32_t off) {
 }
 
 static int bcl_catch_matches(wet_ilvm *vm, uint32_t class_token);
-static void set_exc_name_from_obj(wet_ilvm *vm, const wobj *o);
+
 static int full_name_of(wet_ilvm *vm, const wobj *o, char *out, size_t cap);
 
 static int eh_pick(frame *f) {

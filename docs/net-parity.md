@@ -7315,3 +7315,25 @@ value being exchanged when the slot is empty, which is exactly the field's decla
 Corpus totals unchanged (476/15/54): test-async-55 runs further and stops at a different wall
 (`ldind` on a null reference in `TaskCompletionSource.SetResult`), but both are contract fixes measured
 to matter, and both are recorded in `docs/net-parity.md` rather than reverted.
+
+### A canceled task is not a faulted task, and ContinueWith is answered at the call site
+
+`test-async-32` asks three questions of a task object and this runtime answered two of them wrongly:
+
+- **`AsyncTaskMethodBuilder.SetException` marked EVERY exception FAULTED.** The reference separates
+  `OperationCanceledException`: the task becomes CANCELED, `IsCanceled` answers true, `Exception`
+  stays null, and a continuation sees that. The name is read off the exception object itself and
+  compared to `System.OperationCanceledException`; state 3 is canceled.
+- **`get_IsCanceled` was a constant `false`** (it shared `i_false_` with other getters). It now reads
+  the state slot: 1 completed, 2 faulted, 3 canceled.
+- **`get_Exception` was not modelled at all**, so a faulted task's `Exception` read a field the marker
+  does not have and came back null (`return 22`). It now builds the `AggregateException` the
+  reference returns, with the fault in `m_innerException` — the field that type declares, so its own
+  `InnerException` reads it back.
+- **`ContinueWith` could not be resolved by name and arity**: mscorlib declares two overloads of two
+  parameters that differ only by the delegate type (`Action<Task<T>>` vs `Func<Task<T>,TResult>`), and
+  the MemberRef names neither. The call site knows the argument, so it is answered there: the
+  continuation runs now with the antecedent as its only argument — which is what
+  `ExecuteSynchronously` asks for — and the returned task carries the continuation's outcome.
+
+`test-async-32` prints `ok`. Corpus **477 same / 15 differ / 53 refused**, suite 92/92.
