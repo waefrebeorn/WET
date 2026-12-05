@@ -8042,3 +8042,25 @@ a program win.  The same fixture then refuses one step earlier and more honestly
 `Func<Nullable<!0>, bool>` it is asked about was built with an UNBOUND `!0` (0xF0) -- the TypeSpec
 containing `!0` was decoded where no instantiation was in flight.  That is the remaining gap, not
 the encoding.
+
+### A generic base's TypeSpec holds a CODED token, not an element type
+
+`gtest-282` is SAME and the corpus reads **503 same / 5 differ / 35 refused / 3 excluded**;
+both sides print `C`1[Foo+Bar]`.
+
+`class Foo : C<Foo.Bar>` gives Foo an Extends column pointing at a TypeSpec whose blob is
+`15 12 08 01 12 10` -- GENERICINST, CLASS, coded token 8, arg count 1, CLASS, coded token 4.
+`get_BaseType` skipped the first two bytes to reach "the class" and handed that offset to
+`decode_type_arg`, which reads an ELEMENT_TYPE there: it saw `0x08`, ELEMENT_TYPE_I4, and answered
+`0xFF000008`. The base therefore became a type token for **row 8**, a row no image has, so nothing
+could name it and `Console.WriteLine` returned 0 with no reason (which is how the program surfaced:
+`the body of row 4 stopped at il_0010 without a reason`, with the stack one slot short).
+
+After `15 <form>` comes the TypeDefOrRef **coded** token, whose low two bits are the kind --
+0 TypeDef, 1 TypeRef (resolved through the image), 2 TypeSpec (a nested instantiation, not a base's
+open type). Reading it that way makes the base `C`1` with argument `Foo+Bar`, which is the token the
+name builder already knows how to print.
+
+Two diagnostics were added and kept, because the failure was silent both times:
+`Console.WriteLine` on a type token whose name cannot be built now says so with the token's numbers,
+and `Type.get_BaseType`/`GetGenericArguments` print the raw encoding under `WET_TRACE`.

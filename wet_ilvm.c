@@ -5485,13 +5485,29 @@ static int i_type_basetype(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv 
         int8_t gaimg[8];
         int ngargs = 0;
         if (gots && tls >= 3 && tbs[0] == 0x15) {
-            size_t offs = 2;                     /* 0x15, CLASS|VALUETYPE */
+            /* `15 12 <coded> <argc> <arg>*`: after the GENERICINST byte and the CLASS|VALUETYPE
+             * form sits the TypeDefOrRef CODED token, not an element type. Handing that position to
+             * `decode_type_arg` read its first byte as an ELEMENT_TYPE -- measured, the blob
+             * `15 12 08 01 12 10` (class C`1, one argument) decoded to `0xFF000008`, "I4", so the
+             * base came out as a type token for row 8, a row no image has, and printing it refused
+             * (gtest-282). The coded token's low two bits are the kind: 0 TypeDef, 1 TypeRef
+             * (resolved below), 2 TypeSpec (a nested instantiation, not a base's open type). */
+            size_t offs = 2;
+            uint32_t codedb = 0;
             int8_t dimg = (int8_t)img_here;
-            ptok = decode_type_arg(vm, tbs, tls, &offs, &dimg);
+            if (rd_cu(tbs, tls, &offs, &codedb)) {
+                uint32_t kdb = codedb & 3u, rdb = codedb >> 2;
+                if (kdb == 0) ptok = 0x02000000u | rdb;
+                else if (kdb == 1) ptok = 0x01000000u | rdb;
+            }
             pimg2 = dimg;
             genericinst_args(vm, tbs, tls, gargs, gaimg, 8, &ngargs);
         }
         if (img_here != save5) { vm->img[img_here].rt = vm->rt; img_switch(vm, save5); }
+        if (wet_tr())
+            fprintf(stderr, "[basetype-spec] r3=%u blob=%02X %02X %02X %02X %02X ptok=0x%08X got=%d\n",
+                    (unsigned)r3, tls > 0 ? tbs[0] : 0, tls > 1 ? tbs[1] : 0, tls > 2 ? tbs[2] : 0,
+                    tls > 3 ? tbs[3] : 0, tls > 4 ? tbs[4] : 0, (unsigned)ptok, gots);
         if (!ptok) {
             fail(vm, "Type.get_BaseType: the base TypeSpec is not a generic instantiation");
             return 0;
@@ -5522,6 +5538,10 @@ static int i_type_basetype(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv 
         }
         wobj *mki = mk_type_token_inst(vm, rt_get(vm), brow2, bimg, gargs, gaimg, ngargs);
         if (!mki) { fail(vm, "out of memory"); return 0; }
+        if (wet_tr())
+            fprintf(stderr, "[basetype] open row=%u img=%d ngargs=%d arg0=0x%08X arg0img=%d\n",
+                    (unsigned)brow2, (int)bimg, ngargs, ngargs ? (unsigned)gargs[0] : 0u,
+                    ngargs ? (int)gaimg[0] : -1);
         *out = ref_of(mki);
         return 1;
     } else {
@@ -23806,7 +23826,15 @@ static int write_object_tostring(wet_ilvm *vm, wet_rt *rt, wet_ilv v) {
     if (o->kind == WOBJ_BOX && o->ek == 0xFF) {
         wet_ilv s;
         memset(&s, 0, sizeof s);
-        if (!type_token_tostring(vm, rt, o, &s)) return 0;
+        if (!type_token_tostring(vm, rt, o, &s)) {
+            char w9[220];
+            snprintf(w9, sizeof w9, "printing a Type: its name cannot be built "
+                     "[type_row=%u img=%d n=%d etok=0x%08X pri=%d arg0=0x%08X argimg=%d]", (unsigned)o->type_row,
+                     (int)o->img, (int)o->n, (unsigned)o->etok, (int)o->pri,
+                     (int)o->v[0].i, o->n > 1 ? (int)o->v[1].i : -1);
+            fail(vm, w9);
+            return 0;
+        }
         put_units(obj_of(&s));
         return 1;
     }
