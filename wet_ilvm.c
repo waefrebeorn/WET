@@ -30506,13 +30506,21 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                  * s.Test_1; (string)d.Target != "jaj"` made gtest-exmethod-19 return 10. */
                 int deleg_invoke = !c.name || !strcmp(c.name, "Invoke");
                 if (o->kind == WOBJ_DELEGATE && o->ek == 1 && o->n >= 2 && deleg_invoke) {
-                    /* a delegate over an intrinsic: no IL, no `this`, just the table entry */
-                    wet_ilv iargv[17];
-                    for (int i = 0; i < np; i++) iargv[i] = f.st[f.sp - np + i];
+                    /* A delegate over an intrinsic still carries a TARGET when the method it names
+                     * is an instance method, and the receiver is the intrinsic's FIRST argument --
+                     * exactly as the multicast path below and dl_run_now already do. This branch did
+                     * not prepend it, so `new ToStr(field.ToString)` with `T : IFormattable` invoked
+                     * IFormattable::ToString with the FORMAT STRING as the receiver: gtest-398's
+                     * `str("x", null)` answered "x" where the desktop answers "63" (99 in hex). */
+                    wet_ilv iargv[18];
+                    int in0 = 0;
+                    if (obj_of(&o->v[0])) iargv[in0++] = o->v[0];
+                    for (int i = 0; i < np && in0 + i < 18; i++) iargv[in0 + i] = f.st[f.sp - np + i];
+                    int inargs = in0 + np;
                     f.sp -= np + 1;
                     wet_ilv irv;
                     memset(&irv, 0, sizeof irv);
-                    int ir = g_intrin[o->n - 2].fn(vm, rt, iargv, np, &irv);
+                    int ir = g_intrin[o->n - 2].fn(vm, rt, iargv, inargs, &irv);
                     if (ir != 1) { ok = 0; break; }
                     if (strcmp(c.sig.ret, "void")) f.st[f.sp++] = irv;
                     break;

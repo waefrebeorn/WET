@@ -7614,3 +7614,23 @@ except for a program that reads the clock -- one more reason not to keep those i
 
 Corpus 546 programs (the new check included): **489 same / 12 differ / 43 refused / 2 excluded**;
 suite 92/92.
+
+### A delegate over an intrinsic still has a receiver
+
+`gtest-398` binds `new ToStr(field.ToString)` where `T : IFormattable` and calls `str("x", null)`; the
+desktop answers `63` (99 in hex), this runtime answered `x` -- the format string. Measured with a probe
+that binds the same method group three ways: `s1("x",null)` (a `constrained.` `ldftn` through the
+field) answered `x`, while `s2("x",null)` (a plain instance method of the same class) answered `63` and
+so did a direct `field.ToString("x", null)`. The trace named the difference: s1's delegate is an
+INTRINSIC delegate (`ek=1`, table entry `System.IFormattable::ToString`) -- the intrinsic path dropped
+the target, so `IFormattable::ToString` received the FORMAT STRING as its receiver, and a string's
+ToString ignores the spec. The multicast path and `dl_run_now` both prepend `Target` already; this
+branch did not. An intrinsic delegate over an instance method carries its receiver as argument 0, and
+the arity passed on is the declared parameters plus that receiver.
+
+Also measured on the way: `ValueType.GetHashCode` is `MethodTable pointer XOR the first usable field` --
+the pointer half is a load address, so `test-455`/`gtest-iter-14` print an address and cannot be made
+equal from metadata; they stay DIFFER by construction. `test-437`'s remaining line is the duplicate-enum
+tie order described above.
+
+Corpus 546: **490 same / 11 differ / 43 refused / 2 excluded**; suite 92/92.
