@@ -2373,6 +2373,13 @@ int wet_netmeta_customattrs_of(const uint8_t *buf, size_t len, uint32_t parent_t
  * metadata token: `(table << 24) | (row >> 5)`. tag -> table is the inverse of the 5-bit encoding
  * above (0 MethodDef, 1 Field, 2 TypeRef, 3 TypeDef, 4 Param, 6 MemberRef, 7 Module, 9 Property,
  * 10 Event, 13 TypeSpec, 14 Assembly); an unmapped tag answers 0, not a plausible wrong table. */
+/* How many CustomAttribute rows this image has. A measurement aid: a token past the end must refuse,
+ * and this is what says whether it is past the end of THIS image or of another one. */
+uint32_t wet_netmeta_ca_rows(const uint8_t *buf, size_t len) {
+    const netimg *img = net_load(buf, len, NULL);
+    return img ? img->d.nrows[T_CUSTOMATTRIBUTE] : 0;
+}
+
 int wet_netmeta_cattr_parent(const uint8_t *buf, size_t len, uint32_t row, uint32_t *parent_tok) {
     const netimg *img = net_load(buf, len, NULL);
     if (!img || !row) return 0;

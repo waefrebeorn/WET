@@ -8334,6 +8334,25 @@ static wobj *deref_obj(wet_ilv v) {
     return NULL;
 }
 
+/* The metadata a MetadataImport method must read: NOT necessarily the executing image. `scope` is the
+ * module the token belongs to (stored by `_GetMetadataImport` in the struct's first slot), and an
+ * attribute on the caller's own type has a token that is out of range in mscorlib -- measured as
+ * "row 23960 is not a CustomAttribute" while running mscorlib IL. Falls back to the current image when
+ * the scope names no module this runtime made. */
+static void md_buf(wet_ilvm *vm, wet_ilv self, const uint8_t **b, size_t *l) {
+    *b = vm->buf;
+    *l = vm->len;
+    wobj *mi = deref_obj(self);
+    wobj *mod = (mi && mi->v && mi->n) ? obj_of(&mi->v[0]) : NULL;
+    /* slot 0 is `native int m_metadataImport2`, which this runtime fills with the module's address --
+     * measured as vk=4 (I8), so `obj_of` alone never finds it. */
+    if (!mod && mi && mi->v && mi->n && mi->v[0].kind == ILV_I8 && mi->v[0].i)
+        mod = (wobj *)(intptr_t)mi->v[0].i;
+    if (!mod) return;
+    int img = (int)mod->img;
+    if (img >= 0 && img != (int)vm->cur) { *b = vm->img[img].buf; *l = vm->img[img].len; }
+}
+
 static int set_struct_field(wet_ilvm *vm, wobj *o, uint32_t trow, int timg, const char *name,
                             wet_ilv val) {
     if (!o || !o->v) return 0;
@@ -8381,6 +8400,9 @@ static int i_modhandle_getmdimport(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, 
 }
 
 static int i_mdimport_enumparams(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    const uint8_t *b = NULL;
+    size_t l = 0;
+    md_buf(vm, a[0], &b, &l);
     memset(out, 0, sizeof *out);
     out->kind = ILV_I4;
     out->i = 0;
@@ -8390,7 +8412,7 @@ static int i_mdimport_enumparams(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, we
     if (!res || !res->v) { fail(vm, "MetadataImport.EnumParams: the result struct is not writable"); return 0; }
     uint32_t mrow = tok & 0x00FFFFFFu;
     wet_netmeta_method md;
-    if (!mrow || !wet_netmeta_method_at(vm->buf, vm->len, mrow, &md)) {
+    if (!mrow || !wet_netmeta_method_at(b, l, mrow, &md)) {
         fail(vm, "MetadataImport.EnumParams: the token does not name a method in this image");
         return 0;
     }
@@ -8398,7 +8420,7 @@ static int i_mdimport_enumparams(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, we
     int cnt = 0;
     for (uint32_t r = md.param_first; md.param_first && r <= md.param_last && cnt < 32; r++) {
         uint32_t sq = 0;
-        if (!wet_netmeta_param_at(vm->buf, vm->len, r, NULL, 0, NULL, &sq)) continue;
+        if (!wet_netmeta_param_at(b, l, r, NULL, 0, NULL, &sq)) continue;
         if (sq == 0) continue;                       /* the RETURN parameter */
         rows[cnt++] = r;
     }
@@ -8430,6 +8452,9 @@ static int i_mdimport_enumparams(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, we
  * declared, legal IL) and `type` is the CustomAttribute table. The tag below is HasCustomAttribute's
  * 5-bit encoding of the parent's metadata table (II.22), NOT the table id. */
 static int i_mdimport_enumcattrs(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    const uint8_t *b = NULL;
+    size_t l = 0;
+    md_buf(vm, a[0], &b, &l);
     memset(out, 0, sizeof *out);
     out->kind = ILV_I4;
     out->i = 0;
@@ -8475,7 +8500,7 @@ static int i_mdimport_enumcattrs(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, we
         return 0;
     }
     uint32_t rows[32];
-    int cnt = wet_netmeta_parent_attrs(vm->buf, vm->len, (uint32_t)tag, prow, rows, 32);
+    int cnt = wet_netmeta_parent_attrs(b, l, (uint32_t)tag, prow, rows, 32);
     wobj *arr = obj_new(vm, rt, WOBJ_ARR, 0, (uint8_t)(cnt ? cnt : 1), ILV_I4);
     if (!arr) { fail(vm, "out of memory"); return 0; }
     arr_elem_type(vm, arr, "System", "Int32");
@@ -8506,6 +8531,9 @@ static int i_mdimport_enumcattrs(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, we
  * HasCustomAttribute is a coded index; mscorlib wants a plain metadata token, so the tag is decoded to
  * a table id here (see wet_netmeta_cattr_parent). */
 static int i_mdimport_getparenttoken(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    const uint8_t *b = NULL;
+    size_t l = 0;
+    md_buf(vm, a[0], &b, &l);
     (void)rt;
     memset(out, 0, sizeof *out);
     out->kind = ILV_I4;
@@ -8513,9 +8541,15 @@ static int i_mdimport_getparenttoken(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n
     if (n < 2) { fail(vm, "GetParentToken with too few arguments"); return 0; }
     uint32_t row = (uint32_t)as_i(&a[1]) & 0x00FFFFFFu;
     uint32_t tok = 0;
-    if (!wet_netmeta_cattr_parent(vm->buf, vm->len, row, &tok)) {
-        char wz[120];
-        snprintf(wz, sizeof wz, "GetParentToken: row %u is not a CustomAttribute with a known parent", row);
+    if (!wet_netmeta_cattr_parent(b, l, row, &tok)) {
+        char wz[240];
+        wobj *mi = deref_obj(a[0]);
+        wobj *mod = (mi && mi->v && mi->n) ? obj_of(&mi->v[0]) : NULL;
+        snprintf(wz, sizeof wz,
+                 "GetParentToken: row %u is not a CustomAttribute with a known parent (bcur=%d "
+                 "modimg=%d min=%d vk=%d selfk=%d nca=%u)", row, b == vm->buf, mod ? (int)mod->img : -1,
+                 mi ? (int)mi->n : -1, (mi && mi->v && mi->n) ? (int)mi->v[0].kind : -1,
+                 (int)a[0].kind, wet_netmeta_ca_rows(b, l));
         fail(vm, wz);
         return 0;
     }
@@ -8524,11 +8558,14 @@ static int i_mdimport_getparenttoken(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n
 }
 
 static int i_mdimport_cattrprops(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    const uint8_t *b = NULL;
+    size_t l = 0;
+    md_buf(vm, a[0], &b, &l);
     memset(out, 0, sizeof *out);
     if (n < 4) { fail(vm, "GetCustomAttributeProps with too few arguments"); return 0; }
     uint32_t row = (uint32_t)as_i(&a[1]) & 0x00FFFFFFu;
     uint32_t ctor = 0, bidx = 0;
-    if (!wet_netmeta_cattr_at(vm->buf, vm->len, row, &ctor, &bidx)) {
+    if (!wet_netmeta_cattr_at(b, l, row, &ctor, &bidx)) {
         char wz[120];
         snprintf(wz, sizeof wz, "GetCustomAttributeProps: row %u is not a CustomAttribute", row);
         fail(vm, wz);
@@ -8539,7 +8576,7 @@ static int i_mdimport_cattrprops(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, we
     else { fail(vm, "GetCustomAttributeProps: the ctor out argument is not writable"); return 0; }
     const uint8_t *blob = NULL;
     size_t blen = 0;
-    if (!wet_netmeta_blob(vm->buf, vm->len, bidx, &blob, &blen)) {
+    if (!wet_netmeta_blob(b, l, bidx, &blob, &blen)) {
         fail(vm, "GetCustomAttributeProps: the value blob does not exist");
         return 0;
     }
@@ -8569,6 +8606,9 @@ static int i_mdimport_cattrprops(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, we
 }
 
 static int i_mdimport_getdefaultvalue(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    const uint8_t *b = NULL;
+    size_t l = 0;
+    md_buf(vm, a[0], &b, &l);
     (void)rt;
     memset(out, 0, sizeof *out);
     out->kind = ILV_I4;
@@ -8577,7 +8617,7 @@ static int i_mdimport_getdefaultvalue(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int 
     uint32_t tok = (uint32_t)as_i(&a[1]);
     uint32_t prow = tok & 0x00FFFFFFu;
     uint32_t flags = 0;
-    if ((tok >> 24) == 0x08u && prow && wet_netmeta_param_at(vm->buf, vm->len, prow, NULL, 0, &flags, NULL) &&
+    if ((tok >> 24) == 0x08u && prow && wet_netmeta_param_at(b, l, prow, NULL, 0, &flags, NULL) &&
         (flags & 0x1000u)) {
         /* 0x1000 is ParamAttributes.HasDefault (II.23.1.13): a Constant row exists and the Constant
          * table is not parsed here. Answering `false` would be a WRONG value, so refuse instead. */

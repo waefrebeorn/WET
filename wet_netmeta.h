@@ -339,6 +339,7 @@ typedef struct {
 /* ONE CustomAttribute row by row number: its ctor token and value blob index. */
 /* The parent of a CustomAttribute row, decoded from its coded index into a metadata token. */
 int wet_netmeta_cattr_parent(const uint8_t *buf, size_t len, uint32_t row, uint32_t *parent_tok);
+uint32_t wet_netmeta_ca_rows(const uint8_t *buf, size_t len);
 
 int wet_netmeta_cattr_at(const uint8_t *buf, size_t len, uint32_t row, uint32_t *ctor_tok,
                          uint32_t *value_idx);
