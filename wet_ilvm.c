@@ -32898,6 +32898,9 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
             case 0x73: {                                                       /* newobj */
                 call_t c;
                 if (!resolve_call(vm, rt, in.token, &c)) { ok = 0; break; }
+                if (fld_trace_on())
+                    fprintf(stderr, "[nbj] enter tok=0x%08X owner=%u depth=%d\n", in.token,
+                            c.owner, (int)vm->depth);
                 if (wet_tr() && c.owner && c.owner <= (uint32_t)rt->ntypes) {
                     const char *tn = rt->types[c.owner - 1].name;
                     if (strstr(tn, "Exception")) {

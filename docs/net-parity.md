@@ -8481,3 +8481,17 @@ Next measurement: print inside the `newobj` case a counter/flag around `resolve_
 `obj_new` calls it can reach (33032 intrinsic branch, 33287 ordinary branch) for row 966 -- if both
 fire in one `newobj`, the fix is to make the intrinsic branch RETURN the instance it made instead of
 allocating a second one.
+
+### Not `newobj`, not 4559, not 22240, not 29651: the row-966 allocations have their own caller
+
+With `[nbj] enter` at the top of the `newobj` case and `[objmk]` tags at the three literal-row
+allocation sites, a full `gtest-etree-05` run shows:
+
+- `newobj` is entered for owners 1215, 1219, 61 -- **never 966**, so `Stack`1` is not built by the
+  `newobj` case (`mrow=6122` builds it some other way);
+- 4559 fires twice, both for row **1459**;
+- 22240 and 29651 never fire.
+
+So the two `Stack`1` instances come from one call site that is none of the ones tagged, and its
+return address was identical for both calls. Next step is mechanical, not speculative: tag EVERY
+`obj_new` call site (there are a handful) and read which one produces row 966 twice.
