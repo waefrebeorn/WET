@@ -17220,7 +17220,7 @@ static int own_method_in_image(wet_ilvm *vm, int img, uint32_t type_row, const c
  * mapped through the same function the IL uses. m_stateFlags is the sixth field of Task in
  * referencesource's declaration order, which is why the measured slot is 5 -- measured, then
  * explained, not assumed. */
-static int task_flags_slot_of_type(wet_ilvm *vm, uint32_t trow, int timg) {
+static int type_field_slot_named(wet_ilvm *vm, uint32_t trow, int timg, const char *nm) {
     if (!trow) return -1;
     int save = (int)vm->cur, sw = (timg != save && timg >= 0);
     if (sw && !img_switch(vm, timg)) return -1;
@@ -17231,7 +17231,7 @@ static int task_flags_slot_of_type(wet_ilvm *vm, uint32_t trow, int timg) {
         wet_netmeta_field fs[256];
         int nf = wet_netmeta_fields(vm->buf, vm->len, &r->types[gen - 1], fs, 256);
         for (int i = 0; i < nf; i++) {
-            if (!fs[i].name[0] || strcmp(fs[i].name, "m_stateFlags")) continue;
+            if (!fs[i].name[0] || strcmp(fs[i].name, nm)) continue;
             slot = field_slot(vm, r, fs[i].row);
             if (slot < 0) slot = -1;
             break;
@@ -17241,6 +17241,10 @@ static int task_flags_slot_of_type(wet_ilvm *vm, uint32_t trow, int timg) {
     }
     if (sw) img_switch(vm, save);
     return slot;
+}
+
+static int task_flags_slot_of_type(wet_ilvm *vm, uint32_t trow, int timg) {
+    return type_field_slot_named(vm, trow, timg, "m_stateFlags");
 }
 
 static wobj *task_new(wet_ilvm *vm, wet_rt *rt) {
@@ -17317,11 +17321,44 @@ static void task_set_state(wet_ilvm *vm, wobj *t, int st) {
  * reference to the task -- two indirections before anything task-shaped appears. One dereference
  * was not enough: `IsCompleted: recv kind=5 ... cellkind=5 cellek=0x00 celln=2` (measured on
  * test-async-10/12/14). The walk is bounded because a cycle here must refuse, not hang. */
-static wobj *task_through_refs(const wet_ilv *v) {
+/* True when the receiver is an awaiter struct whose `m_task` was never set. The reference says
+ * exactly what that means: `ConfiguredTaskAwaiter<TResult>.IsCompleted => m_task.IsCompleted`, with
+ * the documented exception "the awaiter was not properly initialized" -- i.e. a
+ * NullReferenceException, not `true` and not a refusal. */
+static int awaiter_task_null(wet_ilvm *vm, wet_ilv *a) {
+    wobj *o = obj_of(&a[0]);
+    wet_ilv *cp = cell_of(&a[0]);
+    if (!o && cp) o = obj_of(cp);
+    if (!o || !o->type_row) return 0;
+    int fs = type_field_slot_named(vm, o->type_row, (int)o->img, "m_task");
+    if (fs < 0 || fs >= (int)o->n) return 0;
+    wobj *t = obj_of(&o->v[fs]);
+    return !(t && t->kind == WOBJ_BOX && t->ek == WET_TASK_EK);
+}
+
+static wobj *task_through_refs(wet_ilvm *vm, const wet_ilv *v) {
     const wet_ilv *c = v;
     for (int i = 0; i < 6 && c; i++) {
         wobj *o = obj_of(c);
+        if (getenv("WET_TASK"))
+            fprintf(stderr, "[task-walk] %d kind=%d o=%p ok=%d n=%d ek=0x%02X tr=%u\n", i,
+                    (int)c->kind, (void *)o, o ? (int)o->kind : -1, o ? (int)o->n : -1,
+                    o ? (unsigned)o->ek : 0u, o ? (unsigned)o->type_row : 0u);
         if (o && o->kind == WOBJ_BOX && o->ek == WET_TASK_EK && o->n >= 3) return o;
+        /* An awaiter STRUCT carries the task in its `m_task` field; asking for that field by NAME
+         * is the only way in, because a struct's slot 0 is m_task only as long as the reference's
+         * field order says so. Measured: the walk reached `ok=5 n=2 tr=3220` (the awaiter) and
+         * stopped, with the task sitting in its slot 0. */
+        if (o && o->type_row && (o->kind == WOBJ_VAL || o->kind == WOBJ_BOX)) {
+            int fs = type_field_slot_named(vm, o->type_row, (int)o->img, "m_task");
+            if (fs >= 0 && fs < (int)o->n) {
+                const wet_ilv *nc = &o->v[fs];
+                wobj *no = obj_of(nc);
+                if (no && no->kind == WOBJ_BOX && no->ek == WET_TASK_EK && no->n >= 3) return no;
+                c = nc;
+                continue;
+            }
+        }
         c = cell_of(c);
     }
     return NULL;
@@ -17412,7 +17449,9 @@ static int i_task_getawaiter(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_il
 static int i_task_result(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out);
 
 static int i_cfg_awaiter_result(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
-    wobj *t = task_through_refs(&a[0]);
+    wobj *t = task_through_refs(vm, &a[0]);
+    if (!t && awaiter_task_null(vm, a))
+        return intrin_raise(vm, rt, "System.NullReferenceException");
     if (!t) {
         fail(vm, "ConfiguredTaskAwaiter.GetResult on something that is not a task");
         return 0;
@@ -17422,7 +17461,9 @@ static int i_cfg_awaiter_result(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet
 
 static int i_task_iscompleted(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     (void)rt; (void)n;
-    wobj *t = task_through_refs(&a[0]);
+    wobj *t = task_through_refs(vm, &a[0]);
+    if (!t && awaiter_task_null(vm, a))
+        return intrin_raise(vm, rt, "System.NullReferenceException");
     if (!t) {
         wobj *q = obj_of(&a[0]);
         wet_ilv *c9 = cell_of(&a[0]);
@@ -17441,9 +17482,14 @@ static int i_task_iscompleted(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_i
                     if (o9) {
                         fprintf(stderr, " ok=%d n=%d tr=%u ek=0x%02X", (int)o9->kind, (int)o9->n,
                                 (unsigned)o9->type_row, (unsigned)o9->ek);
-                        for (int ci9 = 0; ci9 < (int)o9->n && ci9 < 12; ci9++)
-                            fprintf(stderr, " c%d={k%d i=0x%llX}", ci9, (int)o9->v[ci9].kind,
+                        for (int ci9 = 0; ci9 < (int)o9->n && ci9 < 12; ci9++) {
+                            wobj *co = obj_of(&o9->v[ci9]);
+                            fprintf(stderr, " c%d={k%d i=0x%llX", ci9, (int)o9->v[ci9].kind,
                                     (unsigned long long)o9->v[ci9].i);
+                            if (co) fprintf(stderr, " ok=%d n=%d tr=%u ek=0x%02X", (int)co->kind,
+                                            (int)co->n, (unsigned)co->type_row, (unsigned)co->ek);
+                            fprintf(stderr, "}");
+                        }
                     }
                     fprintf(stderr, "\n");
                 }
@@ -17458,8 +17504,7 @@ static int i_task_iscompleted(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_i
 
 static int i_task_isfaulted(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     (void)rt; (void)n;
-    wobj *t = tast_of(&a[0]);
-    if (!t && cell_of(&a[0])) t = tast_of(cell_of(&a[0]));
+    wobj *t = task_through_refs(vm, &a[0]);
     if (!t) { fail(vm, "IsFaulted on a reference that is not a Task"); return 0; }
     memset(out, 0, sizeof *out);
     out->kind = ILV_I4;
@@ -17469,8 +17514,7 @@ static int i_task_isfaulted(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv
 
 static int i_task_result(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     (void)n;
-    wobj *t = tast_of(&a[0]);
-    if (!t && cell_of(&a[0])) t = tast_of(cell_of(&a[0]));
+    wobj *t = task_through_refs(vm, &a[0]);
     if (!t) {
         fail(vm, "GetResult/Result on something that is not the task its awaiter came from");
         return 0;
@@ -17591,8 +17635,7 @@ static int i_task_delay(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *ou
 
 static int i_task_wait(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     (void)n;
-    wobj *t = tast_of(&a[0]);
-    if (!t && cell_of(&a[0])) t = tast_of(cell_of(&a[0]));
+    wobj *t = task_through_refs(vm, &a[0]);
     if (!t) { fail(vm, "Wait on a reference that is not a Task"); return 0; }
     if (t->v[0].i == 0 && !drain_pending(vm, rt, t)) return 0;
     if (t->v[0].i == 2) { vm->exc_value = t->v[2]; return 2; }
