@@ -3938,13 +3938,27 @@ static int i_type_isprimitive(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_i
 /* Which TypeDef row owns a FieldDef row. Every type records the span of FieldDef rows its fields
  * occupy (fields_first/fields_last), so this is a range test rather than a walk. */
 static uint32_t owner_type_of_field(wet_ilvm *vm, wet_rt *rt, uint32_t frow) {
-    (void)vm;
     if (!frow) return 0;
     for (uint32_t t = 1; t <= (uint32_t)rt->ntypes; t++) {
         const wet_netmeta_type *ty = &rt->types[t - 1];
-        if (ty->fields_first && frow >= ty->fields_first &&
-            (!ty->fields_last || frow <= ty->fields_last))
+        /* BOTH ends must be real: <Module> records fields_first=1, fields_last=0 (an INVERTED
+         * span), and treating a zero last row as "unbounded" made every FieldDef row belong to
+         * <Module> -- measured on test-382, where `const decimal MinValue` came back as FieldDef
+         * row 1 with no flags at all. */
+        if (ty->fields_first && ty->fields_last && frow >= ty->fields_first &&
+            frow <= ty->fields_last)
             return t;
+    }
+    /* The span test assumed every type records its FieldDef range; measured on test-382 it does
+     * not for the program's own types (FieldDef row 1 was owned by nobody, so a `const decimal`
+     * field read back as an INSTANCE field with no flags). Enumerate as the fallback -- the same
+     * walk owner_type_of_method does for MethodDef rows -- rather than answer 0 about a field that
+     * plainly exists. */
+    for (uint32_t t = 1; t <= (uint32_t)rt->ntypes; t++) {
+        wet_netmeta_field fsx[256];
+        int nx = wet_netmeta_fields(vm->buf, vm->len, &rt->types[t - 1], fsx, 256);
+        for (int k = 0; k < nx; k++)
+            if (fsx[k].row == frow) return t;
     }
     return 0;
 }
@@ -22204,6 +22218,110 @@ static int i_runtimehelpers_ensurestack(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, in
     return 1;
 }
 
+/* RuntimeFieldHandle::GetValue(IRuntimeFieldInfo field, object instance, RuntimeType declaringType,
+ * RuntimeType refType, ref bool isValueType) -- InternalCall, mscorlib row 4762, reached from
+ * RtFieldInfo.UnsafeGetValue (row 17964), whose IL spells all five arguments out.
+ *
+ * Only a LITERAL field is answered, and only the DECIMAL one this corpus asks for: a decimal
+ * constant has no Constant row at all (ECMA-335 II.22.9 does not allow decimal), so C# stores it in
+ * DecimalConstantAttribute on the FIELD -- HasCustomAttribute tag 1, the same rule the parameter
+ * default uses with tag 4. Anything else refuses BY NAME: a static read needs the type's static
+ * storage and an instance read needs the object's slot, and neither is guessed at here.
+ */
+static int i_rfh_getvalue(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    if (n < 1) { fail(vm, "RuntimeFieldHandle.GetValue with no field handle"); return 0; }
+    wobj *fh = obj_of(&a[0]);
+    if (fh && fh->kind != WOBJ_BOX && fh->n >= 1) fh = obj_of(&fh->v[0]);
+    if (!fh || fh->kind != WOBJ_BOX || fh->ek != 0xFB || !fh->type_row) {
+        fail(vm, "RuntimeFieldHandle.GetValue: the handle does not carry a FieldDef row");
+        return 0;
+    }
+    int fimg = (int)fh->img, save = (int)vm->cur, sw = (fimg != save);
+    if (sw && !img_switch(vm, fimg)) {
+        fail(vm, "RuntimeFieldHandle.GetValue: cannot switch image");
+        return 0;
+    }
+    uint16_t fl = 0;
+    {
+        wet_rt *frt = rt_get(vm);
+        uint32_t owner = frt ? owner_type_of_field(vm, frt, (uint32_t)fh->type_row) : 0;
+        wet_netmeta_field fs2[256];
+        int nf2 = (owner && frt) ? wet_netmeta_fields(vm->buf, vm->len, &frt->types[owner - 1],
+                                                      fs2, 256) : 0;
+        for (int i = 0; i < nf2; i++)
+            if (fs2[i].row == (uint32_t)fh->type_row) { fl = (uint16_t)fs2[i].flags; break; }
+    }
+    int is_literal = (fl & 0x0040u) != 0;
+    uint32_t caidx = 0;
+    uint8_t cbytes[16];
+    int gotca = 0;
+    /* Not gated on the Literal bit: what makes this a decimal constant is the ATTRIBUTE (decimal
+     * has no Constant row at all), and the flag word read from the FieldDef row of a `const
+     * decimal` came back without 0x40 in it. The attribute is decisive evidence; the flag is not. */
+    if (wet_netmeta_parent_attr_blob(vm->buf, vm->len, 1 /* HasCustomAttribute: Field */,
+                                     (uint32_t)fh->type_row,
+                                     "System.Runtime.CompilerServices.DecimalConstantAttribute",
+                                     &caidx)) {
+        const uint8_t *cp = NULL;
+        size_t cl = 0;
+        if (wet_netmeta_blob(vm->buf, vm->len, caidx, &cp, &cl) && cl >= 16 && cp[0] == 1 &&
+            cp[1] == 0) {
+            memcpy(cbytes, cp, 16);
+            gotca = 1;
+        }
+    }
+    if (sw) img_switch(vm, save);
+    if (gotca) {
+        uint32_t hi = (uint32_t)cbytes[4] | ((uint32_t)cbytes[5] << 8) |
+                      ((uint32_t)cbytes[6] << 16) | ((uint32_t)cbytes[7] << 24);
+        uint32_t mid = (uint32_t)cbytes[8] | ((uint32_t)cbytes[9] << 8) |
+                       ((uint32_t)cbytes[10] << 16) | ((uint32_t)cbytes[11] << 24);
+        uint32_t lo = (uint32_t)cbytes[12] | ((uint32_t)cbytes[13] << 8) |
+                      ((uint32_t)cbytes[14] << 16) | ((uint32_t)cbytes[15] << 24);
+        uint32_t drow = 0;
+        int dimg = (int)vm->cur;
+        if (!type_row_by_fullname(vm, "System.Decimal", &drow, &dimg) || !drow) {
+            fail(vm, "RuntimeFieldHandle.GetValue: System.Decimal is not in a loaded image");
+            return 0;
+        }
+        wetdec dd;
+        memset(&dd, 0, sizeof dd);
+        dd.mag = ((unsigned __int128)hi << 64) | ((unsigned __int128)mid << 32) | lo;
+        dd.neg = cbytes[3] ? 1 : 0;
+        dd.scale = (int)cbytes[2];
+        int sv5 = (int)vm->cur, sw5 = (dimg != sv5);
+        if (sw5 && !img_switch(vm, dimg)) {
+            fail(vm, "RuntimeFieldHandle.GetValue: cannot switch image");
+            return 0;
+        }
+        wobj *val = obj_new(vm, rt, WOBJ_VAL, drow, 4, 0x11);
+        wobj *bx = NULL;
+        if (val) {
+            val->img = (uint8_t)dimg;
+            wetdec_store(val, dd);
+            bx = obj_new(vm, rt, WOBJ_BOX, drow, 1, 0x11);
+            if (bx) { bx->img = (uint8_t)dimg; bx->v[0] = ref_of(val); }
+        }
+        if (sw5) img_switch(vm, sv5);
+        if (!bx) { fail(vm, "RuntimeFieldHandle.GetValue: out of memory for the decimal"); return 0; }
+        *out = ref_of(bx);
+        return 1;
+    }
+    {
+        char fm[260];
+        snprintf(fm, sizeof fm,
+                 "RuntimeFieldHandle.GetValue on FieldDef row %u: only a DECIMAL LITERAL is answered "
+                 "here (literal=%d, decimal attribute=%d); a %s field needs %s, which this runtime "
+                 "does not read through reflection yet",
+                 (unsigned)fh->type_row, is_literal, gotca,
+                 is_literal ? "literal" : ((fl & 0x0010u) ? "static" : "instance"),
+                 is_literal ? "the Constant table"
+                            : ((fl & 0x0010u) ? "the type's static storage" : "the object's slot"));
+        fail(vm, fm);
+    }
+    return 0;
+}
+
 static const wet_intrin g_intrin[] = {
     {"System.Diagnostics.Debugger", "get_IsAttached", 0, 1, i_dbg_isattached, 0},
     {"System.Runtime.CompilerServices.RuntimeHelpers", "GetHashCode", 1, 0, i_rt_hash, 1},
@@ -22816,6 +22934,7 @@ static const wet_intrin g_intrin[] = {
      * reference's behaviour on every path this corpus takes; refusing stopped test-382 inside
      * RtFieldInfo.GetValue after CheckConsistency had already agreed the target fits. */
     {"System.Reflection.RtFieldInfo", "PerformVisibilityCheckOnField", 0, 5, i_void_, 1},
+    {"System.RuntimeFieldHandle", "GetValue", 0, 5, i_rfh_getvalue, 1},
     {"System.RuntimeType", "GetNestedTypes", 0, 1, i_type_getnestedtypes, 1},
     {"System.RuntimeType", "GetNestedTypes", 1, 1, i_type_getnestedtypes, 1},
     {"System.RuntimeType", "GetEvents", 0, 1, i_type_getevents, 1},

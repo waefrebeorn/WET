@@ -7920,3 +7920,28 @@ out: `(field, target, declaringType, refType, ref bool)`, with `refType` null on
 the field is not on a typed reference. That is the next piece: read the value from the FieldDef row
 (constant/decimal-constant for a literal, the type's statics for a static, the object's slot for an
 instance).
+
+### A `const decimal` read through reflection is a DecimalConstantAttribute on the FIELD
+
+`test-382` is SAME and the corpus reads **499 same / 5 differ / 39 refused / 3 excluded**.
+The value never came from the field's storage at all: `RuntimeFieldHandle::GetValue` (InternalCall,
+row 4762, FIVE parameters -- `RtFieldInfo.UnsafeGetValue` row 17964 spells them out as
+`(field, target, declaringType, refType, ref bool)`) is asked for a LITERAL, and a decimal constant
+has no Constant row (ECMA-335 II.22.9 does not permit decimal), so C# stores it in
+`DecimalConstantAttribute` on the field -- HasCustomAttribute tag 1, the same rule the parameter
+default already used with tag 4.
+
+Two traps, both measured rather than reasoned:
+
+- The span test that finds a field's owner trusted `fields_first` alone when `fields_last` was zero.
+  `<Module>` records `fields=1..0` (an INVERTED span), so every FieldDef row "belonged" to
+  `<Module>` and `const decimal MinValue` came back as FieldDef row 1 with no flags at all. Both ends
+  of the span must be real, with an enumeration fallback -- the same walk `owner_type_of_method`
+  does.
+- The Literal bit is not the evidence. The flag word of that `const decimal` field came back without
+  0x40 in it, so gating the attribute lookup on "is it literal" skipped the one thing that says what
+  the value is. The attribute is decisive; the flag is not.
+
+A non-decimal literal, a static read and an instance read now refuse BY NAME with what they would
+need (the Constant table, the type's static storage, the object's slot) instead of dying three
+frames down inside mscorlib.
