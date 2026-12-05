@@ -8277,3 +8277,32 @@ collection types that a program constructs. Next measurement: take `Stack`1`'s o
 what `ildump #type` prints for that row against what the in-memory table holds for it -- `ildump`
 reads the same metadata through `wet_netmeta`, so a disagreement localises the bug to
 `type_row_fill`'s name read (string-heap offset) rather than to the table walk.
+
+### MEASURED NON-FIX (reverted): loading the TypeRef's assembly inside `open_type_of_token`
+
+The chain is now fully explained, and the explanation is not "a missing type":
+
+- `System.Collections.Generic.Stack`1` is **in System.dll**, not mscorlib, in this framework. Proven
+  by a working probe: `[resolve] generic TypeRef 4 -> have=1 'System.Collections.Generic.Stack`1'`
+  then `generic System.Collections.Generic.Stack`1 in image 2: '.ctor' row 9378` -- image 2 IS
+  System.dll, loaded on demand by `asm_load_once` from the TypeRef's scope.
+- System.Core's TypeRef 87 reaches the type by name through `open_type_of_token`, which called
+  `type_row_of_name` directly and never asked for the load. That IS the defect, and it is a
+  resolution-layer one.
+
+Adding `asm_load_once(vm, r)` + one retry at that site DOES resolve the type: `gtest-etree-05` went
+from `REFUSED: newobj on a type outside this assembly` to `UNHANDLED: System.NullReferenceException
+raised in row=9394 il_000C` -- row 9394 is `Stack`1::Push`, i.e. it got INTO the BCL generic.
+
+But it was **reverted**: with the retry in place a single fixture took 9.4s instead of 2.5s and the
+546-program corpus stopped finishing inside ten minutes, and the negative-name memo (64 names) did
+not recover it. A resolver that goes to the assembly loader from inside a speculative name probe is
+the wrong place for the load; the corpus is the measurement that matters and it said no.
+
+Next attempt must keep the load out of the name-probe path: do it where a MEMBER is being resolved
+(the `newobj`/`call` parent TypeSpec repair block), so only real member resolutions pay for a load,
+and only for assemblies the asking image's AssemblyRef table actually lists.
+
+State at this point: HEAD `c94ef8d` + this note; suite 92/92 in 25s; corpus needs re-timing (a 546
+run did not finish in 600s on the machine in this session, which the note above does NOT explain --
+measure it first thing, on a quiet machine, before reading anything else into a timing change).
