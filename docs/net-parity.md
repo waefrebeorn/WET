@@ -7091,3 +7091,33 @@ name came back null from the culture lookup. Two separate things to measure befo
 the exception the framework actually throws there (`newobj 0x060009A6` — the reporter's own label
 says `System.IO.IOException`, and a wrong exception NAME is a forbidden failure in its own right),
 and where the current culture's name is supposed to come from.
+
+### What the trace says, measured rather than assumed
+
+After the unsigned-pointer fix, `test-358` prints its first line byte-identically and then stops.
+`WET_TRACE` gives the throw and the ring:
+
+```
+[throw] from method row=5780 il=536 exc=System.IO.IOException
+  callers: … __ConsoleStream::Write/5764 … __Error::WinIOError/5780
+           Win32Native::GetMessage/28 … CultureInfo::get_UserDefaultCulture/11878 …
+[throw-slot] 3 obj=3 "String reference not set to an instance of a String."
+```
+
+Two facts worth separating, because they are two different defects:
+
+- The **message** carried by the thrown object is `ArgumentNull_String`'s
+  ("String reference not set to an instance of a String.") — the text `CultureInfo::.ctor` produces
+  when its `name` argument is null. So `vm.exc_name` (`System.IO.IOException`) and the object's own
+  message disagree: the exception reporter is naming an exception that was raised earlier and caught.
+  A stale name is a forbidden failure by this repo's own rule, and it is fixed before the culture
+  work, not after it.
+- The Win32 path shows `__ConsoleStream::Write` reaching `__Error::WinIOError`. Our `WriteFile`
+  intrinsic records a `[writefile] … failed` line when the OS refuses the write, and **it never
+  printed**, so the OS write did not fail: the error code WinIOError is dressing came from elsewhere
+  in that path.
+
+Next measurements, in order: (1) clear `vm.exc_name` when a caught exception is resumed so the
+reporter never shows a tombstone; (2) find which `MakeHRFromErrorCode` source feeds
+`__ConsoleStream::Write` in this window; (3) then the culture name itself
+(`CultureInfo::get_UserDefaultCulture` / `GetCultureByName(null)`).
