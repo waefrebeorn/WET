@@ -7410,3 +7410,18 @@ current.)
 
 `gtest-optional-01` then walks on to its next gap -- a `decimal` default, which metadata cannot store
 in a Constant row at all (C# emits `DecimalConstantAttribute`), so it now DIFFERS instead of refusing.
+
+### Assembly: `GetModules`, `GetCodeBase`, `GetSimpleName`
+
+- **`GetModules()`** answers one module -- the one the image IS (`module_obj_for_image`), the same
+  object `Module.Assembly` points back at.
+- **`RuntimeAssembly.GetCodeBase`** has THREE arguments and is static: it takes the assembly's file
+  name, not the handle. The only image this runtime was told a path for is the guest one, so the name
+  must match its file name and the answer is `file:///` + that path with `/` separators; anything
+  else refuses rather than borrowing the guest's path.
+- **`RuntimeAssembly.GetSimpleName()`** (2 arguments) answers the Assembly table's Name, read from the
+  image the handle names -- `wet_netmeta_assembly_name`, the same string the loader matches.
+
+`test-607` now walks deeper into `AssemblyName.FullName` (next: `GetPublicKey`) rather than stopping at
+the first bodyless member, and `test-230` reaches its own NRE inside the framework. Neither is SAME
+yet; the counts are unchanged at **482 / 16 / 47**.

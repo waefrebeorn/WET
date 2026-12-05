@@ -3779,6 +3779,132 @@ static int i_type_declaringtype(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet
  * object with one known fact, not a stand-in that pretends to be more. */
 static int type_field_slot_named(wet_ilvm *vm, uint32_t trow, int timg, const char *nm);
 
+static wobj *module_obj_for_image(wet_ilvm *vm, wet_rt *rt, int img);
+static void arr_elem_type(wet_ilvm *vm, wobj *arr, const char *ns, const char *nm);
+
+/* `Assembly.GetModules()`: one module, the one this image IS. The module object is built by
+ * module_obj_for_image -- the same object `Module.Assembly` points back at. */
+static int i_asm_getmodules(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    if (n < 1) { fail(vm, "GetModules without a receiver"); return 0; }
+    wobj *as = obj_of(&a[0]);
+    if (!as || as->kind != WOBJ_OBJ) { fail(vm, "GetModules on a reference that is not an Assembly"); return 0; }
+    int img = (int)as->pri;
+    wobj *mod = module_obj_for_image(vm, rt, img);
+    if (!mod) { fail(vm, "GetModules: System.Reflection.RuntimeModule is not in any loaded image"); return 0; }
+    wobj *arr = obj_new(vm, rt, WOBJ_ARR, 0, 1, ILV_REF);
+    if (!arr) { fail(vm, "out of memory"); return 0; }
+    arr_elem_type(vm, arr, "System.Reflection", "Module");
+    arr->v[0] = ref_of(mod);
+    *out = ref_of(arr);
+    return 1;
+}
+
+/* Which image an Assembly native is talking about: an Assembly handle names it in `pri`, and the
+ * STATIC natives take the assembly's file name instead, which can only be matched against the guest
+ * path this runtime was told. -1 means "no idea", and every caller refuses on that rather than
+ * answering about the wrong assembly. */
+static int asm_img_from_args(wet_ilvm *vm, wet_ilv *a, int n) {
+    for (int i = 0; i < n && i < 4; i++) {
+        wobj *o = obj_of(&a[i]);
+        if (o && o->kind == WOBJ_OBJ) return (int)o->pri;
+    }
+    if (!vm->asm_path[0]) return -1;
+    const char *bn2 = strrchr(vm->asm_path, '\\');
+    bn2 = bn2 ? bn2 + 1 : vm->asm_path;
+    for (int i = 0; i < n && i < 4; i++) {
+        wobj *o = obj_of(&a[i]);
+        if (o && o->kind == WOBJ_STR && o->n < 511) {
+            char nm[512];
+            for (int k = 0; k < (int)o->n; k++) nm[k] = (char)as_i(&o->v[k]);
+            nm[o->n] = 0;
+            const char *bn1 = strrchr(nm, '\\');
+            bn1 = bn1 ? bn1 + 1 : nm;
+            if (!_stricmp(bn1, bn2)) return 0;
+            return -1;
+        }
+    }
+    return -1;
+}
+
+/* `Assembly.GetSimpleName()` answers the module's Assembly-table Name -- the same string the metadata
+ * carries, read from the image the handle names (mscorlib's own AssemblyName code asks it, row
+ * 17451). */
+static int i_asm_getsimplename(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    int img = asm_img_from_args(vm, a, n);
+    if (img < 0 || img >= vm->nimg) {
+        fail(vm, "GetSimpleName: this runtime cannot tell which assembly is meant");
+        return 0;
+    }
+    char nm[128];
+    nm[0] = 0;
+    if (!wet_netmeta_assembly_name(vm->img[img].buf, vm->img[img].len, nm, sizeof nm) || !nm[0]) {
+        fail(vm, "GetSimpleName: the image has no Assembly table row");
+        return 0;
+    }
+    int64_t u[128];
+    int len = u8_units(nm, u, 128);
+    *out = mk_str(vm, rt, u, len);
+    return 1;
+}
+
+/* `Assembly.CodeBase`: "file:///" plus the assembly's path/* `Assembly.CodeBase`: "file:///" plus the assembly's path with '/' separators -- the form the
+ * desktop answers (`file:///C:/Windows/.../mscorlib.dll`). This runtime is told the GUEST assembly's
+ * path (`vm->asm_path`) and nothing else, so an assembly it was handed no path for refuses rather
+ * than inventing one. */
+static int i_asm_getcodebase(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    /* The desktop's `Assembly.CodeBase` property calls the internal `RuntimeAssembly.GetCodeBase(bool
+     * copiedName)`, whose receiver is argument 0; the bool rides after it. Find the assembly among the
+     * arguments rather than assuming an arity, since only the receiver matters. */
+    wobj *as = NULL;
+    for (int i = 0; i < n && i < 3; i++) {
+        wobj *o2 = obj_of(&a[i]);
+        if (o2 && o2->kind == WOBJ_OBJ) { as = o2; break; }
+    }
+    /* The 3-argument form is STATIC and takes the assembly's file NAME, not the handle. The only
+     * assembly this runtime was told a path for is the guest one, so the name must match its file
+     * name (case-insensitively); anything else refuses rather than borrowing that path. */
+    if (!as) {
+        char nm2[512];
+        nm2[0] = 0;
+        for (int i = 0; i < n && i < 3; i++) {
+            wobj *so = obj_of(&a[i]);
+            if (so && so->kind == WOBJ_STR && so->n < 511) {
+                int len2 = (int)so->n;
+                for (int k2 = 0; k2 < len2; k2++) nm2[k2] = (char)as_i(&so->v[k2]);
+                nm2[len2] = 0;
+                break;
+            }
+        }
+        if (!vm->asm_path[0] || !nm2[0]) {
+            fail(vm, "CodeBase: this runtime was told no path for that assembly");
+            return 0;
+        }
+        const char *bn1 = strrchr(nm2, '\\');
+        bn1 = bn1 ? bn1 + 1 : nm2;
+        const char *bn2 = strrchr(vm->asm_path, '\\');
+        bn2 = bn2 ? bn2 + 1 : vm->asm_path;
+        if (_stricmp(bn1, bn2)) {
+            fail(vm, "CodeBase: this runtime was told no path for that assembly");
+            return 0;
+        }
+    }
+    if (as && ((int)as->pri != 0 || !vm->asm_path[0])) {
+        fail(vm, "CodeBase: this runtime was told no path for that assembly");
+        return 0;
+    }
+    char uri[640];
+    size_t k = 0;
+    const char *pre = "file:///";
+    while (*pre && k < sizeof uri - 1) uri[k++] = *pre++;
+    for (const char *q = vm->asm_path; *q && k < sizeof uri - 1; q++)
+        uri[k++] = (*q == '\\') ? '/' : *q;
+    uri[k] = 0;
+    int64_t u[640];
+    int len = u8_units(uri, u, 640);
+    *out = mk_str(vm, rt, u, len);
+    return 1;
+}
+
 /* ONE ASSEMBLY OBJECT PER IMAGE, because identity is observable: `a.GetType().Assembly` is
  * compared with `!=` (plain reference equality) by mscorlib's own CultureInfo.CheckDomainSafetyObject,
  * and a fresh object per call made two handles of the same Assembly unequal -- which raised
@@ -21653,6 +21779,18 @@ static const wet_intrin g_intrin[] = {
     {"System.IAsyncResult", "get_AsyncWaitHandle", 0, 1, i_async_waithandle, 1},
     {"System.Reflection.Assembly", "IsReflectionOnly", 0, 0, i_asm_isreflectiononly, 0},
     {"System.Reflection.RuntimeAssembly", "IsReflectionOnly", 0, 0, i_asm_isreflectiononly, 0},
+    {"System.Reflection.Assembly", "GetModules", 0, 0, i_asm_getmodules, 0},
+    {"System.Reflection.RuntimeAssembly", "GetModules", 0, 0, i_asm_getmodules, 0},
+    {"System.Reflection.Assembly", "get_CodeBase", 0, 0, i_asm_getcodebase, 0},
+    {"System.Reflection.RuntimeAssembly", "GetCodeBase", 1, 0, i_asm_getcodebase, 0},
+    {"System.Reflection.RuntimeAssembly", "GetCodeBase", 2, 0, i_asm_getcodebase, 0},
+    {"System.Reflection.RuntimeAssembly", "GetCodeBase", 3, 0, i_asm_getcodebase, 0},
+    {"System.Reflection.Assembly", "GetSimpleName", 0, 0, i_asm_getsimplename, 0},
+    {"System.Reflection.RuntimeAssembly", "GetSimpleName", 0, 0, i_asm_getsimplename, 0},
+    {"System.Reflection.RuntimeAssembly", "GetSimpleName", 1, 0, i_asm_getsimplename, 0},
+    {"System.Reflection.RuntimeAssembly", "GetSimpleName", 2, 0, i_asm_getsimplename, 0},
+    {"System.Reflection.RuntimeAssembly", "GetSimpleName", 3, 0, i_asm_getsimplename, 0},
+    {"System.Reflection.RuntimeAssembly", "get_CodeBase", 0, 0, i_asm_getcodebase, 0},
     {"System.Type", "get_Assembly", 0, 1, i_type_assembly, 1},
     {"System.Reflection.Assembly", "GetManifestResourceStream", 1, 1, i_asm_getresstream, 0},
     {"System.RuntimeType", "get_Assembly", 0, 1, i_type_assembly, 1},
