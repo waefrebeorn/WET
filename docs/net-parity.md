@@ -8713,3 +8713,30 @@ Wall cleared on both programs -- `EnumCustomAttributes` no longer refuses anywhe
 - `test-397`          -> `InternalCreate` (row 661, called from 662)
 
 Corpus still 504/5/34/3 and suite 92/92: both moved one wall in without a count change yet.
+
+### MEASURED: why the reflection cluster needs CANONICAL RuntimeType identity, not more intrinsics
+
+`gtest-exmethod-01` is the probe: `typeof(SimpleTest).IsDefined(typeof(ExtensionAttribute), false)`.
+The whole MetadataImport chain now answers (scope resolves to the user image, `nca=6`, the CA row is
+found, its ctor MemberRef resolves to TypeRef 0x01000006, `GetParentToken` names it), and
+`ModuleHandle.ResolveType` returns a type object -- yet IsDefined answers FALSE where the desktop says
+true. Two facts, both measured:
+
+1. **No equality intrinsic exists.** The intrinsic table has GetModule, GetToken, GetBaseType,
+   GetAttributes, IsInterface, GetElementType, ... but no `RuntimeTypeHandle.Equals` / `op_Equality`,
+   so mscorlib compares HANDLE VALUES, and a handle here is the marker object's own address.
+2. **`mk_type_token` builds a NEW wobj on every call** (`obj_new(vm, rt, WOBJ_BOX, row, ...)`), so two
+   RuntimeTypes for the same type are never the same object, and identity comparison can never hold.
+
+So the fix is one canonical marker per type, keyed by **(image, row, TABLE)**. The table must be in the
+key: TypeDef and TypeRef rows share row numbers inside one image (mscorlib alone has 1176 TypeDefs and
+hundreds of TypeRefs), so an (image,row) cache would merge `TypeDef 6` with `TypeRef 6` -- the exact
+class of hardcoded shortcut that produces wrong values instead of refusals. `mk_type_token` has **44
+call sites**, several of which pass TypeRef rows (e.g. the typeref path at the `type_obj_of_sig`
+return), which is why this is a mechanical refactor and not a patch.
+
+Plan: `mk_type_token_tbl(vm,rt,row,img,tbl)` with a cached table; `mk_type_token(vm,rt,row,img)` keeps
+today's fresh-object behaviour for call sites whose table is not yet established; the identity-critical
+paths (ldtoken type, ResolveType, Type.GetTypeFromHandle at ~5603) opt in with their table. Verify with
+`typeof(X) i.eq. ResolveType(token)` for a TypeDef, a TypeRef, and a nested type before re-enabling
+ResolveType.
