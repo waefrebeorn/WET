@@ -1039,6 +1039,10 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
  * clause's FilterOffset, so it is entered by a second run_body of that method -- these carry the
  * request in. The answer comes back as that run's return value (`endfilter` supplies it). */
 static uint32_t g_filter_enter;
+/* Assembly loading costs a file open, so it is allowed ONLY where a real MEMBER is being resolved
+ * (a `newobj`/`call` whose parent TypeSpec names a type nothing has loaded yet). Inside the name
+ * probe it would pay for every speculative lookup -- measured as the corpus going 5s -> >600s. */
+static int g_allow_asm_load;
 static wet_ilv  g_filter_exc;
 static int resolve_name_to_row(wet_ilvm *vm, const char *nm, uint32_t *row, int *img);
 static int type_row_any(wet_ilvm *vm, uint32_t token, uint32_t *row, int *img);
@@ -25538,6 +25542,8 @@ static int open_type_of_token(wet_ilvm *vm, uint32_t tok, uint32_t *row, int *im
             }
         }
         int okt = type_row_of_name(vm, ns, nm, row, img, why, sizeof why);
+        if (!okt && g_allow_asm_load && asm_load_once(vm, r))
+            okt = type_row_of_name(vm, ns, nm, row, img, why, sizeof why);
         if (!okt && getenv("WET_TS")) {
             fprintf(stderr, "[ts-ref] fail ns='%s' nm='%s' why='%s' img=%d cur=%d row=%u\n", ns, nm,
                     why, *img, (int)vm->cur, (unsigned)r);
@@ -33209,7 +33215,10 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                                               NULL, 0, NULL)) {
                         uint32_t orow2 = 0;
                         int oimg2 = (int)vm->cur;
-                        if (open_type_of_token(vm, ctok2, &orow2, &oimg2) && orow2) {
+                        g_allow_asm_load = 1;      /* a member is being resolved: a load is justified */
+                        int okt2 = open_type_of_token(vm, ctok2, &orow2, &oimg2);
+                        g_allow_asm_load = 0;
+                        if (okt2 && orow2) {
                             c.owner = orow2;
                             c.img = oimg2;
                         }

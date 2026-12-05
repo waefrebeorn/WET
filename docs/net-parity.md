@@ -8323,3 +8323,30 @@ Corpus after the fix: 5.2s, 503 same / 5 differ / 35 refused / 3 excluded; suite
 Lesson for this repo: a diagnostic inside `type_row_of_name` is inside the hottest loop the
 interpreter has. Never call `getenv`, `strcmp` twice, or format a message there without a cached
 flag and a guard that costs one predictable branch.
+
+### The narrowed assembly load: cheap, and it gets INTO `Stack`1`
+
+`asm_load_once` now runs only where a MEMBER is being resolved: a one-shot `g_allow_asm_load` flag is
+set around the `newobj` parent-TypeSpec repair and nowhere else, and `open_type_of_token` uses it for
+one retry. Measured on a clean build:
+
+- `gtest-etree-05`: **186 ms** (baseline 158 ms, the rejected always-on version was 8,241 ms) and it
+  now reports `UNHANDLED: NullReferenceException raised in row=9394 il_000C` -- row 9394 is
+  `System.Collections.Generic.Stack`1::Push`, so the type resolved and the BCL generic executed.
+- Corpus: 5.1s, **503 same / 5 differ / 35 refused / 3 excluded**; suite 92/92. `gtest-etree-03/05/20`
+  changed from `REFUSED: newobj on a type outside this assembly` to the same unhandled NRE -- refused
+  -> differ, which is the direction this project moves in.
+
+The new wall, measured from the metadata:
+
+```
+Stack`1::.ctor  row=9378 : ldarg.0; call Object::.ctor; ldarg.0; ldsfld 0x0A0007FC; stfld 0x0A0007FD
+                          ldarg.0; ldc.i4.0; stfld 0x0A0007FE
+Stack`1::Push   row=9394 : ldarg.0; ldfld 0x0A0007FE; ldarg.0; ldfld 0x0A0007FD; ldlen   <- NRE
+```
+
+`.ctor` stores the empty array into the field its `stfld 0x0A0007FD` names, `Push` loads
+`ldfld 0x0A0007FD` and finds NULL. Same token, same object, different answer -- so the two MemberRefs
+(for the same field, under a generic parent TypeSpec) are resolving to different FieldDef rows, or
+one of the two stores is being dropped. Next measurement: print the FieldDef row each time a
+field MemberRef of a generic parent is resolved, for both instructions, and compare.
