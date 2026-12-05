@@ -7266,3 +7266,33 @@ diagnostics class registered.
 
 Corpus after these three: **474 same / 14 differ / 57 refused** (`test-async-47` REFUSED → SAME, no
 program regressed). Suite 92/92.
+
+### The async path now runs mscorlib's own `Task.Run`, and the ETW/pool natives it needs
+
+Chasing `test-async-80` through the refused list turned up six natives and one field that the
+framework's own initialisers needed, each measured by the refusal that followed the previous one:
+
+- **`AsyncCausalityTracer` (mscorlib row 15893..)** — its initialiser activates
+  `Windows.Foundation.Diagnostics.AsyncCausalityTracer` through `RoGetActivationFactory`; there is no
+  WinRT resolver here, so the answer is `REGDB_E_CLASSNOTREG` and the framework's own catch runs.
+- **`TplEtwProvider`'s initialiser** then registered its ETW provider and called
+  `EventSetInformation`; both answer ERROR_SUCCESS with a handle no session can enable (the same
+  bargain `EventRegister` already made — a failing status makes mscorlib throw from inside the
+  initialiser).
+- **`RuntimeModule`'s assembly field** is `m_runtimeAssembly` in .NET Framework mscorlib (Field row
+  7616), not `_assembly`; the module object's slot was empty, so `module.Assembly` was null and
+  `ReflectionExtensions.ReflectionOnly(null)` threw NullReferenceException. The slot is now filled
+  from the image the module represents — the field's own meaning.
+- **`Assembly.IsReflectionOnly`** is a native; every assembly this runtime loads is a normal load, so
+  it answers false (and `ReflectionOnlyLoad` is not offered at all).
+- **`ThreadPool.IsThreadPoolHosted` = false**, `InitializeVMTp(ref bool)` writes false and returns,
+  `RequestWorkerThread` answers true: this runtime has no pool and runs work inline, which is who
+  runs it.
+- **`Task.Run` is modelled like `StartNew`** — mscorlib's own `Task.Run` builds a real Task and hands
+  it to the CLR pool, which ended in "Result of a task built by mscorlib that has not completed".
+  `Func<Task>` is unwrapped the way the reference unwraps it: the outer task takes the inner task's
+  state and result.
+
+Corpus: **476 same / 15 differ / 54 refused** (`test-async-80` and `test-async-61` REFUSED → SAME;
+`test-async-56` REFUSED → DIFFER, which is the direction the policy asks for, and no program
+regressed). Suite 92/92.

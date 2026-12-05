@@ -2637,6 +2637,61 @@ static int i_etw_register(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *
     return 1;
 }
 
+/* `ManifestEtw.EventSetInformation(handle, EventInfoClass, blob, length)`. Same story as the
+ * registration: a provider that no session can enable has nothing to publish, and mscorlib treats a
+ * failing status here as "the manifest could not be set" and throws from inside EventSource's type
+ * initialiser. Measured: TplEtwProvider's .cctor reached this native (row 27033 from row 13485) and
+ * refusing it stopped every Task.Run in test-async-80. */
+/* `ThreadPool.IsThreadPoolHosted` (row 15903): did the CLR host install its own thread pool? This
+ * runtime is self-hosted -- it IS the runtime -- so the CLR's own pool is the one to use and the
+ * answer is false. mscorlib reads it once while setting up its work-item queues (row 15893). */
+/* `ThreadPool.InitializeVMTp(ref bool enableWorkerTracking)` (row 15904): the CLR's own pool
+ * initialisation, answering whether worker tracking is on. Nothing here tracks workers, so the
+ * out-parameter is false and the call returns void -- which is what the reference's own caller does
+ * with it (`if (enableWorkerTracking) ...`). */
+/* `ThreadPool.RequestWorkerThread` (row 15890): the CLR asks its pool to make a worker available.
+ * This runtime HAS no pool -- tasks are started and completed by their own intrinsics (StartNew,
+ * Wait, GetAwaiter), so no queued work item is ever waiting for a thread -- and the reference's
+ * caller only uses the answer to decide whether to grow the pool. Answering true says "a worker is
+ * available", which is the truth about who runs work here: the interpreter, inline. */
+static int i_tp_requestworker(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)vm; (void)rt; (void)a; (void)n;
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_I4;
+    out->i = 1;
+    return 1;
+}
+
+static int i_tp_initvmtp(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)rt;
+    if (n >= 1) {
+        wet_ilv *ph = cell_of(&a[0]);
+        if (!ph) { fail(vm, "InitializeVMTp without the address it writes to"); return 0; }
+        memset(ph, 0, sizeof *ph);
+        ph->kind = ILV_I4;
+        ph->i = 0;
+    }
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_VOID;
+    return 1;
+}
+
+static int i_tp_hosted(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)vm; (void)rt; (void)a; (void)n;
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_I4;
+    out->i = 0;
+    return 1;
+}
+
+static int i_etw_setinformation(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)vm; (void)rt; (void)a; (void)n;
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_I4;
+    out->i = 0;                      /* ERROR_SUCCESS */
+    return 1;
+}
+
 static int i_etw_unregister(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     (void)vm; (void)rt; (void)a; (void)n;
     memset(out, 0, sizeof *out);
@@ -3741,6 +3796,9 @@ static wobj *asm_obj_for_image(wet_ilvm *vm, wet_rt *rt, int img) {
  * asm_obj_for_image makes, for the same reason: the row lives in mscorlib, the represented module
  * does not. The `m_runtimeAssembly` slot is filled with that image's assembly object so mscorlib's
  * own Module.Assembly answers from the field the IL reads. */
+static wobj *module_obj_for_image(wet_ilvm *vm, wet_rt *rt, int img);
+static wobj *asm_obj_for_image(wet_ilvm *vm, wet_rt *rt, int img);
+
 static wobj *module_obj_for_image(wet_ilvm *vm, wet_rt *rt, int img) {
     uint32_t row = 0;
     int rimg = -1;
@@ -3759,6 +3817,30 @@ static wobj *module_obj_for_image(wet_ilvm *vm, wet_rt *rt, int img) {
     o->img = (uint8_t)rimg;
     o->pri = img;
     (void)rt;
+    /* THE MODULE'S `_assembly` FIELD IS READ BY MSCORLIB'S OWN ATTRIBUTE READER. RuntimeModule.
+     * GetRuntimeAssembly (row 18411) is `ldarg.0; ldfld _assembly; ret`, so an empty slot answered
+     * null, and ReflectionExtensions.ReflectionOnly(module.Assembly) then threw
+     * NullReferenceException inside TplEtwProvider's type initialiser -- which is every Task.Run in
+     * test-async-80 ("the static constructor of type row 1415 threw"). The field's meaning is
+     * exactly "the assembly this module is in", which is `img`, so it is filled here instead of
+     * being invented at read time. The field is found by NAME because its row is metadata and the
+     * slot rule (base slots + index inside this type) is the one field_slot uses. */
+    {
+        /* The field's NAME differs between mscorlib builds -- .NET Framework calls it
+         * `m_runtimeAssembly` (measured: Field row 7616 of mscorlib 4.0.30319, owner
+         * System.Reflection.RuntimeModule), while later builds use `_assembly`. Both are tried and a
+         * missing one leaves the slot empty rather than writing some other field. */
+        int aslot = type_field_slot_named(vm, row, rimg, "m_runtimeAssembly");
+        if (aslot < 0) aslot = type_field_slot_named(vm, row, rimg, "_assembly");
+        if (aslot < 0) aslot = type_field_slot_named(vm, row, rimg, "m_assembly");
+        if (wet_tr())
+            fprintf(stderr, "[modobj] img=%d row=%u nslots=%d assembly slot=%d\n", img,
+                    (unsigned)row, (int)o->n, aslot);
+        if (aslot >= 0 && aslot < (int)o->n) {
+            wobj *as = asm_obj_for_image(vm, mrt, img);
+            if (as) o->v[aslot] = ref_of(as);
+        }
+    }
     return o;
 }
 
@@ -4249,6 +4331,20 @@ static int i_asm_getresstream(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_i
     if (sw) img_switch(vm, save);
 #undef RESFAIL
     *out = ref_of(ms);
+    return 1;
+}
+
+/* `System.Reflection.Assembly::IsReflectionOnly` (mscorlib row 17414) is a native with no body.
+ * Every assembly this runtime loads is a NORMAL load -- `ReflectionOnlyLoad` is not offered, and
+ * refusing it is the honest answer -- so the value is false for every assembly object. Measured:
+ * mscorlib's own attribute reader asks it through ReflectionExtensions.ReflectionOnly before it
+ * reads a type's custom attributes, so a refusal here stops TplEtwProvider's type initialiser and
+ * with it every Task.Run (test-async-80). */
+static int i_asm_isreflectiononly(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)vm; (void)rt; (void)a; (void)n;
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_I4;
+    out->i = 0;
     return 1;
 }
 
@@ -18602,7 +18698,45 @@ static int i_task_startnew(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv 
     return 1;
 }
 
-/* BeginInvoke/EndInvoke are SYNTHESISED by the CLR: a delegate type HAS them (ECMA-335 II.14 lists
+/* `Task.Run(...)`: mscorlib's own Task.Run creates a real Task and hands it to the CLR thread pool,
+ * which this runtime does not have -- reaching it ended in "Result of a task built by mscorlib that
+ * has not completed" (test-async-80). The work is therefore run the way StartNew runs it: NOW, on
+ * this stream, and the caller gets a FINISHED task object. `Func<Task>` is unwrapped the way the
+ * reference unwraps it: the outer task completes with the inner one's outcome, so the result of the
+ * outer is the inner's, not a task object. */
+static int i_task_run(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    if (n < 1) { fail(vm, "Task.Run without a delegate"); return 0; }
+    wobj *d = obj_of(&a[0]);
+    if (!d || d->kind != WOBJ_DELEGATE) {
+        fail(vm, "Task.Run(null): the reference throws ArgumentNullException before scheduling");
+        return 0;
+    }
+    wobj *t = task_new(vm, rt);
+    if (!t) { fail(vm, "out of memory"); return 0; }
+    wet_ilv rv;
+    memset(&rv, 0, sizeof rv);
+    int rc = dl_run_now(vm, rt, d, NULL, 0, &rv);
+    if (rc == 2 || (rc == 0 && vm->exc_value.kind)) {
+        task_set_state(vm, t, 2);
+        exc_take(vm, &t->v[2]);
+    } else if (!rc) {
+        return 0;
+    } else {
+        wobj *inner = task_through_refs(vm, &rv);
+        if (inner && inner->n >= 3) {   /* Func<Task>: unwrap, as the reference does */
+            t->v[0] = inner->v[0];
+            t->v[1] = inner->v[1];
+            t->v[2] = inner->v[2];
+        } else {
+            task_set_state(vm, t, 1);
+            t->v[1] = rv;
+        }
+    }
+    *out = ref_of(t);
+    return 1;
+}
+
+/* BeginInvoke/EndInvoke are SYNTHESISED by the CLR/* BeginInvoke/EndInvoke are SYNTHESISED by the CLR: a delegate type HAS them (ECMA-335 II.14 lists
  * them among the four methods every delegate carries) and no metadata row holds IL for them, so
  * "no body on the runtime type chain" is a correct finding with a wrong conclusion. This runtime
  * has one stream, so it takes the same bargain StartNew takes: run the work NOW, hand back a
@@ -20562,6 +20696,8 @@ static int i_runtimehelpers_ensurestack(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, in
 static const wet_intrin g_intrin[] = {
     {"System.Diagnostics.Debugger", "get_IsAttached", 0, 1, i_dbg_isattached, 0},
     {"System.Runtime.CompilerServices.RuntimeHelpers", "GetHashCode", 1, 0, i_rt_hash, 1},
+    {"System.Threading.Tasks.Task", "Run", 1, 0, i_task_run, 1},
+    {"System.Threading.Tasks.Task", "Run", 2, 0, i_task_run, 1},
     {"System.Threading.Tasks.Task", "get_IsCompleted", 0, 1, i_task_iscompleted, 1},
     {"System.Threading.Tasks.Task", "get_IsFaulted", 0, 1, i_task_isfaulted, 1},
     {"System.Threading.Tasks.Task", "get_IsCanceled", 0, 1, i_false_, 1},
@@ -20986,6 +21122,10 @@ static const wet_intrin g_intrin[] = {
     {"System.AppDomain", "remove_AssemblyLoad", 1, 1, i_event_add_noop, 1},
     {"System.AppDomain", "remove_ProcessExit", 1, 1, i_event_add_noop, 1},
     {"ManifestEtw", "EventRegister", 4, 0, i_etw_register, 1},
+    {"ManifestEtw", "EventSetInformation", 4, 0, i_etw_setinformation, 1},
+    {"System.Threading.ThreadPool", "IsThreadPoolHosted", 0, 0, i_tp_hosted, 0},
+    {"System.Threading.ThreadPool", "InitializeVMTp", 1, 0, i_tp_initvmtp, 0},
+    {"System.Threading.ThreadPool", "RequestWorkerThread", 0, 0, i_tp_requestworker, 0},
     {"ManifestEtw", "EventUnregister", 1, 0, i_etw_unregister, 1},
     {"Microsoft.Win32.Win32Native", "FormatMessage", 7, 0, i_win32_formatmessage, 1},
     {"System.DateTime", "GetSystemTimeAsFileTime", 1, 0, i_dt_systime, 1},
@@ -21225,6 +21365,8 @@ static const wet_intrin g_intrin[] = {
     {"System.IAsyncResult", "get_IsCompleted", 0, 1, i_async_isdone, 1},
     {"System.IAsyncResult", "get_CompletedSynchronously", 0, 1, i_async_isdone, 1},
     {"System.IAsyncResult", "get_AsyncWaitHandle", 0, 1, i_async_waithandle, 1},
+    {"System.Reflection.Assembly", "IsReflectionOnly", 0, 0, i_asm_isreflectiononly, 0},
+    {"System.Reflection.RuntimeAssembly", "IsReflectionOnly", 0, 0, i_asm_isreflectiononly, 0},
     {"System.Type", "get_Assembly", 0, 1, i_type_assembly, 1},
     {"System.Reflection.Assembly", "GetManifestResourceStream", 1, 1, i_asm_getresstream, 0},
     {"System.RuntimeType", "get_Assembly", 0, 1, i_type_assembly, 1},
