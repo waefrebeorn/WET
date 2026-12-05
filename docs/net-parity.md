@@ -7540,3 +7540,30 @@ And in the interpreter itself:
   the ref argument, so a value in `*out` was dropped and `AssemblyName.Name` came back empty.
 
 Corpus 486 / 16 / 43, suite 92 / 92 -- measured after the change, both directions.
+
+### An array is a value, and only a reference-element array is the params list
+
+`test-anon-63` (SF.net bug) prints `Console.WriteLine("args: {0}", args)` where `args` is `int[]`; the
+desktop prints `System.Int32[]`, this runtime printed `4` -- the FIRST ELEMENT. The `params object[]`
+unwrap took any array argument as the argument list. Covariance is the rule that decides: at the IL
+level a `string[]` really is an `object[]`, so `Console.WriteLine("{0}", stringArray)` must treat it as
+the argument list (the desktop prints `q`), while an `int[]` is a single value. The element identity
+comes from the array's own element token -- a TypeRef (measured: `0x01000004` System.Int32,
+`0x01000006` System.String), since an array has no TypeDef of its own -- resolved and asked whether it
+derives from `System.ValueType` or `System.Enum`. Same change gave an array its own `ToString`: an
+array has no row to name, so `"x" + array` used to REFUSE; it answers `<element>[]` now, from the same
+element token.
+
+Two more of the same shape came out of the same probe:
+
+- **`call_tostring_override` was indexing the runtime type table with a METADATA row.** `rt->types[t-1]`
+  and `rt->ext[t]` are positions in that table, not rows; handed row 348 (System.Version) it searched an
+  unrelated type and ran ITS ToString, which is how `Version.ToString()` answered "System.Version". A row
+  the table does not hold is not this path's business: it returns 0 and the caller names the type.
+- **A struct's `GetHashCode` is `method-table-pointer XOR the first usable field`** -- measured on the
+  desktop: `F1{int x}` hashes 346948956 for x=0 and 346948953 for x=5 (exactly `base ^ 5`), and
+  `F3{string s}` hashes -1101417512 when null and -2129550 for "abc", which is `-1101417512 ^
+  "abc".GetHashCode()`. The pointer half is a load address, stable on this machine but not derivable
+  from metadata, so `test-455` and `gtest-iter-14` (which print `base.GetHashCode()` of a struct) are
+  printing an ADDRESS: they stay DIFFER, and that is the honest answer rather than a fabricated
+  constant. Corpus 487 / 15 / 43, suite 92/92.

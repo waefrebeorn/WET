@@ -1125,6 +1125,7 @@ static int i_timespan_tostring_c(wet_ilvm *vm, wet_rt *rt, wet_ilv recv, const c
 static int i_guid_tostring(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out);
 static int i_num_tostring_fmt(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out);
 static int full_name_of(wet_ilvm *vm, const wobj *o, char *out, size_t cap);
+static int arr_elem_name(wet_ilvm *vm, const wobj *arr, char *out, size_t cap);
 static int type_full_in(wet_ilvm *vm, int img, uint32_t row, char *out, size_t cap);
 static const char *elem_full_name(unsigned e);
 static int enc_type_name(wet_ilvm *vm, uint32_t tk, int im, char *out, size_t cap);
@@ -1470,6 +1471,67 @@ static int i_str_copyto(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *ou
  * the value, not about the specifier: the same "F2" means something different to a double, a
  * decimal and a DateTime. This is the dispatch String.Format and StringBuilder.AppendFormat need,
  * and it is the same set of formatters the values' own ToString(spec) intrinsics use. */
+/* The full name of an ARRAY's element type, from the array's own element token (etok in eimg) or,
+ * when there is no token, from the element row. Two callers need it: an array's ToString is
+ * "<element>[]", and the `params object[]` unwrap has to know whether the array really IS an
+ * object[] -- unwrapping any array turned `WriteLine("{0}", intArray)` into the FIRST ELEMENT. */
+static int type_name_of_token(wet_ilvm *vm, uint32_t tok, char *out, size_t cap);
+
+static int type_derives_from(wet_ilvm *vm, int img, uint32_t row, const char *target);
+static int open_type_of_token(wet_ilvm *vm, uint32_t token, uint32_t *row, int *img);
+
+/* Is this array's ELEMENT a value type? The `params object[]` unwrap needs it: at the IL level a
+ * `string[]` IS an `object[]` (covariance), so `Console.WriteLine("{0}", stringArray)` must treat the
+ * array as the argument LIST ("q"), while `int[]` is not and must be formatted as one value
+ * ("System.Int32[]"). A primitive marker names a value type; anything else is asked of its base
+ * chain, so a user struct counts and a user class does not. */
+static int arr_elem_is_value(wet_ilvm *vm, const wobj *arr) {
+    if (!arr) return 0;
+    if ((arr->etok >> 24) == 0xFFu) return 1;          /* ELEMENT_TYPE_* marker */
+    uint32_t row = arr->type_row;
+    int im = (int)arr->img;
+    if (!row && arr->etok) {
+        /* The element token is what an array made by `newarr` carries: a TypeRef (measured:
+         * 0x01000004 System.Int32 for int[], 0x01000006 System.String for string[]), since the
+         * array itself has no TypeDef. Resolve it, then ask the base chain. */
+        uint32_t r2 = 0;
+        int i2 = im;
+        if (!open_type_of_token(vm, (uint32_t)arr->etok, &r2, &i2)) return 0;
+        row = r2;
+        im = i2;
+    }
+    if (!row) return 0;
+    if (type_derives_from(vm, im, row, "System.ValueType")) return 1;
+    if (type_derives_from(vm, im, row, "System.Enum")) return 1;
+    return 0;
+}
+
+static int arr_elem_name(wet_ilvm *vm, const wobj *arr, char *out, size_t cap) {
+    if (!out || !cap) return 0;
+    out[0] = 0;
+    if (!arr) return 0;
+    int sv = (int)vm->cur, sw = 0;
+    if (arr->etok) {
+        int ti = (int)arr->eimg;
+        if (ti != sv && ti >= 0 && ti < (int)vm->nimg) {
+            vm->img[sv].rt = vm->rt;
+            if (img_switch(vm, ti)) sw = 1;
+        }
+        if (!type_name_of_token(vm, (uint32_t)arr->etok, out, cap)) out[0] = 0;
+        if (sw) { vm->img[ti].rt = vm->rt; img_switch(vm, sv); sw = 0; }
+    }
+    if (!out[0] && arr->type_row) {
+        int ti = (int)arr->img;
+        if (ti != sv && ti >= 0 && ti < (int)vm->nimg) {
+            vm->img[sv].rt = vm->rt;
+            if (img_switch(vm, ti)) sw = 1;
+        }
+        if (!wet_netmeta_type_full_name(vm->buf, vm->len, arr->type_row, out, cap)) out[0] = 0;
+        if (sw) { vm->img[ti].rt = vm->rt; img_switch(vm, sv); sw = 0; }
+    }
+    return out[0] != 0;
+}
+
 static int format_any(wet_ilvm *vm, wet_rt *rt, wet_ilv v, const char *spec, wet_ilv *out) {
     wobj *o = obj_of(&v);
     char fn[256];
@@ -1568,7 +1630,13 @@ static int i_str_format(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *ou
     /* Format(fmt, params object[]) arrives as ONE argument that is an array. */
     if (nargs == 1 && args[0].kind == ILV_REF) {
         wobj *arr = obj_of(&args[0]);
-        if (arr && arr->kind == WOBJ_ARR) { args = arr->v; nargs = arr->n; }
+        /* Only a real `object[]` is the params array. An `int[]` passed as the ONE argument is a
+         * value to be formatted, not a list of them: unwrapping it printed "4" where the CLR prints
+         * "System.Int32[]" (measured: `WriteLine("{0}", new int[]{4})`). */
+        if (arr && arr->kind == WOBJ_ARR && !arr_elem_is_value(vm, arr)) {
+            args = arr->v;
+            nargs = arr->n;
+        }
     }
     size_t cap = (size_t)f->n + 64, len = 0;
     int64_t *u = (int64_t *)malloc(cap * sizeof *u);
@@ -17629,7 +17697,16 @@ static int i_console_write(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv 
  * defect rather than a gap. Walk the type chain the way dispatch_once does. */
 static int call_tostring_override(wet_ilvm *vm, wet_rt *rt, uint32_t type_row, wet_ilv self,
                                   wet_ilv *out) {
-    uint32_t t = type_row;
+    /* `type_row` is a METADATA row; `rt->types[]`/`rt->ext[]` are indexed by the runtime type
+     * table's own positions. Using the row as the index searched an unrelated type and ran ITS
+     * ToString -- which is how Version.ToString() answered "System.Version" instead of "7.0.0.0"
+     * (measured against csc-built probes). A row this table does not hold is not this path's
+     * business: return 0 and let the caller name the type. */
+    uint32_t t = 0;
+    for (uint32_t i = 0; i < (uint32_t)rt->ntypes; i++) {
+        if (rt->types[i].row == type_row) { t = i + 1; break; }
+    }
+    if (!t) return 0;
     for (int guard = 0; t && t <= (uint32_t)rt->ntypes && guard < 64; guard++) {
         wet_netmeta_method ms_small[256];
         wet_netmeta_method *ms = NULL;
@@ -18273,6 +18350,22 @@ static int i_obj_tostring(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *
         int tr = call_tostring_override(vm, rt2 ? rt2 : rt, o->type_row, a[0], out);
         if (tr < 0) return 0;
         if (tr == 1) return 1;
+    }
+    if (o->kind == WOBJ_ARR) {
+        /* An ARRAY's ToString is its type's name: `new int[]{4}` is "System.Int32[]", and
+         * `"x" + array` must answer that instead of refusing for a row an array does not have. */
+        char an[2 * WET_NET_NAME_MAX + 8];
+        if (!arr_elem_name(vm, o, an, sizeof an)) {
+            fail(vm, "ToString of an array whose element type this runtime cannot name");
+            return 0;
+        }
+        char fullA[2 * WET_NET_NAME_MAX + 12];
+        snprintf(fullA, sizeof fullA, "%s[]", an);
+        int64_t uA[2 * WET_NET_NAME_MAX + 12];
+        int nA = (int)strlen(fullA);
+        for (int k = 0; k < nA; k++) uA[k] = (unsigned char)fullA[k];
+        *out = mk_str(vm, rt, uA, nA);
+        return 1;
     }
     char full[WET_NET_NAME_MAX * 6];
     /* The row belongs to the object's OWN image: an exception allocated from mscorlib has a
