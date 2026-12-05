@@ -64,6 +64,8 @@ typedef struct {
     uint32_t uw_from;           /* where the handler search starts */
     wet_ilv cur_exc;            /* the exception a catch handler received (rethrow) */
     int has_cur_exc;
+    uint32_t row;               /* the MethodDef row this frame runs: a FILTER body needs it, because
+                                 * it is entered by a second run_body of the SAME method */
     struct { uint32_t resume, region_off, region_len; } fin[FINMAX];
     int nfin;
 } frame;
@@ -1022,6 +1024,14 @@ static int trace_on(void) {
 }
 
 static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_ilv *result);
+static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_ilv *result);
+/* A FILTER clause is a first-pass construct (ECMA-335 II.19.1.5): when an exception is raised, the
+ * filter body runs BEFORE any unwinding, with the exception object as its only stack item, and its
+ * answer decides whether the handler runs at all. The body lives in the SAME method body at the
+ * clause's FilterOffset, so it is entered by a second run_body of that method -- these carry the
+ * request in. The answer comes back as that run's return value (`endfilter` supplies it). */
+static uint32_t g_filter_enter;
+static wet_ilv  g_filter_exc;
 static int resolve_name_to_row(wet_ilvm *vm, const char *nm, uint32_t *row, int *img);
 static int type_row_any(wet_ilvm *vm, uint32_t token, uint32_t *row, int *img);
 /* The generic-record table (defined far below, next to decode_type_arg): a constructed generic's
@@ -28642,6 +28652,39 @@ static int eh_advance(wet_ilvm *vm, wet_rt *rt, frame *f, uint32_t *pc) {
             *pc = c->handler_off;
             return 1;
         }
+        if (c->kind == 1) {                                 /* filter + handler */
+            if (f->uw_kind != 1) continue;                  /* a leave skips filters too */
+            if (!f->row) {
+                fail(vm, "a filter clause was reached in a frame with no method row");
+                return -1;
+            }
+            /* Run the filter NOW, before the stack unwinds: a filter that says no must let the
+             * exception continue outward with every `finally` still ahead of it. The filter gets
+             * the exception object; a filter that raises replaces the exception (its own run
+             * reports the escape), and a filter that cannot run is a refusal, never a silent
+             * "no". */
+            wet_ilv fret;
+            memset(&fret, 0, sizeof fret);
+            uint32_t save_enter = g_filter_enter;
+            wet_ilv save_exc = g_filter_exc;
+            g_filter_enter = c->filter_off;
+            g_filter_exc = f->uw_exc;
+            int fr = run_body(vm, f->row, NULL, 0, &fret);
+            g_filter_enter = save_enter;
+            g_filter_exc = save_exc;
+            if (fr == 2) return 2;                          /* the filter raised: it wins */
+            if (fr != 1) return -1;
+            if (!as_i(&fret)) continue;                     /* the filter said no */
+            f->sp = 0;
+            f->st[f->sp++] = f->uw_exc;
+            f->cur_exc = f->uw_exc;
+            f->has_cur_exc = 1;
+            f->uw_active = 0;
+            vm->exc_escaped = 0;
+            memset(f->eh_done, 0, sizeof f->eh_done);
+            *pc = c->handler_off;
+            return 1;
+        }
         if (c->kind == 0) {                                 /* catch */
             if (f->uw_kind != 1) continue;                  /* a leave skips catches */
             uint32_t tbl = (c->class_token >> 24) & 0xFF, row = c->class_token & 0x00FFFFFFu;
@@ -30509,7 +30552,18 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
         }
     }
 
+    f.row = row;
     uint32_t pc = 0;
+    if (g_filter_enter) {
+        /* Start at the clause's FilterOffset with the exception object alone on the stack; the
+         * method's own arguments and locals are NOT in play (a filter is a fragment of IL that the
+         * CLI enters with one value). Clearing the flag before the call keeps a filter that raises
+         * from re-entering itself. */
+        pc = g_filter_enter;
+        g_filter_enter = 0;
+        f.sp = 1;
+        f.st[0] = g_filter_exc;
+    }
     /* `constrained. <typeTok>` applies to the NEXT callvirt/call (ECMA-335 III.2.1). The prefix
      * is remembered here and consumed by the call; a prefix that never gets a call is a decode
      * error, not something to carry into the following instruction. */
@@ -36412,6 +36466,17 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                     ok = 0; break;
                 }
                 push_i4(&f, L.size);
+                break;
+            }
+            case 0x11: {                                                      /* endfilter */
+                /* III.3.34: the filter's answer is the int32 it leaves on the stack; non-zero means
+                 * the handler runs. Here the answer leaves as the frame's own return value, which
+                 * is how the `eh_throw` first pass reads it back. `ok = 2` leaves the loop the way
+                 * `leave` does, so the epilogue still runs and the value is a real `ret`. */
+                NEED(1);
+                have_ret = 1;
+                ret = f.st[--f.sp];                 /* the int32 the filter computed */
+                ok = 2;
                 break;
             }
             case 0x1E:                                                        /* readonly. */

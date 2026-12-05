@@ -8180,3 +8180,30 @@ Verification: `gtest-etree-05` is a filter-only fixture and is the first target;
 others, then the whole corpus. Do not implement filters by catching everything and comparing inside
 the handler -- the filter must run BEFORE unwind so that `finally` blocks in the frames below do not
 run for an exception a filter rejects.
+
+### Filter clauses run in a frame of the same method, before the unwind
+
+Implemented (replacing the plan below). `gtest-etree-03`, `gtest-etree-05` and `gtest-etree-20`
+all move off `filter clauses are not implemented`; gate 503/5/35/3 and suite 92/92 unchanged, so
+this is capability, not yet a program.
+
+Three pieces, all measured before writing:
+
+1. **Entering the filter body.** The body is IL inside the SAME method body at the clause's
+   `FilterOffset` (`wet_cil.c` already parses it: `kind = 1`, `filter_off = class_token`, the small
+   clause's last word being ClassToken OR FilterOffset). `run_body` now honours a one-shot
+   `g_filter_enter`: it starts at that offset with the exception object as the ONLY stack item
+   (`f.sp = 1`), clearing the flag first so a filter that raises cannot re-enter itself. The frame
+   gained a `row` field because the entry needs the MethodDef row the frame is running.
+2. **`endfilter` (0xFE 0x11).** The answer is the int32 the filter leaves; it leaves as the frame's
+   own RETURN VALUE, and `ok = 2` exits the loop the way `leave` does, so the epilogue still runs
+   and a real `value` comes back instead of "body ended without ret".
+3. **The first pass in `eh_throw`.** For `kind == 1` covering the throw (and not a `leave`), the
+   filter runs right there; non-zero resumes in `handler_off` exactly as the catch branch does
+   (`f.sp = 0; f.st[f.sp++] = uw_exc; ... memset(eh_done)`), zero continues to the next clause,
+   `fr == 2` (the filter raised) lets the new exception win, and any other result is a refusal --
+   never a silent "no".
+
+The next wall for all three is now the same one: `newobj on a type outside this assembly
+[token=0x0A00120A table=0x0A name='.ctor' np=0 mrow=6122 mimg=2]` inside System.Core's
+LambdaCompiler -- a ctor MemberRef whose parent is not a plain TypeDef/TypeRef of the current image.
