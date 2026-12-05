@@ -32747,6 +32747,45 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                                         fprintf(stderr, "[ts] tok=0x%08X tbl=0x%02X r=%u ok=%d len=%zu b0=0x%02X cur=%d\n",
                                                 (unsigned)in.token, tbl, r, okb4, sl4,
                                                 okb4 && sl4 ? sb4[0] : 0, (int)vm->cur);
+                                    /* A cast to a generic PARAMETER (`e is T` in
+                                     * `Check2<T>(E e)`): the TypeSpec blob is MVAR/VAR and the
+                                     * binding in flight is the only thing that names the type.
+                                     * Leaving `fq2` empty made every such cast "answerless" and it
+                                     * refused -- gtest-117's last check. */
+                                    if (okb4 && sl4 >= 2 && (sb4[0] == 0x13 || sb4[0] == 0x1E) &&
+                                        !fq2[0]) {
+                                        size_t z5 = 1;
+                                        uint32_t idx5 = 0;
+                                        if (rd_cu(sb4, sl4, &z5, &idx5)) {
+                                            uint32_t btok5 = 0;
+                                            int bimg5 = (int)vm->cur;
+                                            if (sb4[0] == 0x1E) {
+                                                for (int fq5 = vm->ngbind - 1; fq5 >= 0; fq5--)
+                                                    if (idx5 < (uint32_t)vm->gbind[fq5].n &&
+                                                        vm->gbind[fq5].t[idx5]) {
+                                                        btok5 = vm->gbind[fq5].t[idx5];
+                                                        bimg5 = vm->gbind[fq5].img[idx5];
+                                                        break;
+                                                    }
+                                            } else {
+                                                for (int fq5 = vm->ntarg - 1; fq5 >= 0; fq5--)
+                                                    if (idx5 < (uint32_t)vm->targ[fq5].n &&
+                                                        vm->targ[fq5].t[idx5]) {
+                                                        btok5 = vm->targ[fq5].t[idx5];
+                                                        bimg5 = vm->targ[fq5].img[idx5];
+                                                        break;
+                                                    }
+                                            }
+                                            if ((btok5 >> 24) == 0xFFu) {
+                                                char pn5[WET_NET_NAME_MAX];
+                                                if (prim_marker_name((uint8_t)(btok5 & 0xFF), pn5,
+                                                                     sizeof pn5))
+                                                    snprintf(fq2, sizeof fq2, "%s", pn5);
+                                            } else if (btok5 && !name_in_image9(vm, btok5, bimg5,
+                                                                                   fq2, sizeof fq2))
+                                                fq2[0] = 0;
+                                        }
+                                    }
                                     if (okb4 && sl4 >= 2 && sb4[0] == 0x15) {
                                         size_t z4 = 1;
                                         uint32_t code4 = 0;
@@ -33572,10 +33611,13 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                         uint32_t tx = decode_type_arg(vm, tbx, tbnx, &ox, &imx);
                         /* A VAR/MVAR blob decodes to an ELEMENT code (`0xFF000013`), not to zero, so
                          * the substitution used to be skipped for exactly the case it exists for. */
+                        /* The blob IS the evidence: 0x13 is VAR, 0x1E is MVAR, and a binding can be
+                         * present for either. This guard used to also require the DECODED token to
+                         * look like `0xFF000013`/`0xFF00001E`, and a decode of `0xF0000001` (what a
+                         * bound MVAR comes back as here) then skipped the substitution it exists
+                         * for -- gtest-117's `box !!T` kept boxing an array. */
                         if ((tbx[0] == 0x13 || tbx[0] == 0x1E) &&
-                            (!tx || ((tx >> 24) == 0xFFu &&
-                                     ((tx & 0xFF) == 0x13 || (tx & 0xFF) == 0x1E))) &&
-                            vm->ntarg > 0) {
+                            (vm->ntarg > 0 || vm->ngbind > 0)) {
                             /* `box !0` inside a generic method: the parameter's binding is the
                              * only thing that says whether a box is needed at all. Without the
                              * substitution `EqualityComparer<int>.Default.Equals(5,5)` boxed the
@@ -33592,10 +33634,24 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                              * object -- every such comparison answered False, and printing the
                              * element printed the type's ToString where the CLR prints nothing. */
                             if (rd_cu(tbx, tbnx, &ov2, &vi)) {
-                                for (int fq = vm->ntarg - 1; fq >= 0; fq--) {
-                                    if (vi < (uint32_t)vm->targ[fq].n && vm->targ[fq].t[vi]) {
-                                        tx = vm->targ[fq].t[vi];
-                                        break;
+                                /* `!0` (VAR) is bound by the instantiation on the stack of targs;
+                                 * `!!0` (MVAR) by the METHOD's own binding. Asking only targ left
+                                 * every `box !!T` unsubstituted, so `o is int[]` inside
+                                 * `TestB<T>(T o)` boxed the ARRAY into a WOBJ_BOX and the cast then
+                                 * compared an array against a box: gtest-117 returned 5. */
+                                if (tbx[0] == 0x1E) {
+                                    for (int fq = vm->ngbind - 1; fq >= 0; fq--) {
+                                        if (vi < (uint32_t)vm->gbind[fq].n && vm->gbind[fq].t[vi]) {
+                                            tx = vm->gbind[fq].t[vi];
+                                            break;
+                                        }
+                                    }
+                                } else {
+                                    for (int fq = vm->ntarg - 1; fq >= 0; fq--) {
+                                        if (vi < (uint32_t)vm->targ[fq].n && vm->targ[fq].t[vi]) {
+                                            tx = vm->targ[fq].t[vi];
+                                            break;
+                                        }
                                     }
                                 }
                             }
@@ -33609,6 +33665,50 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                             uint8_t pe = (uint8_t)(tx & 0xFF);
                             if (pe == 0x0E || pe == 0x1C || pe == 0x14 || pe == 0x1D) {
                                 f.st[f.sp++] = v;                     /* a reference: no box */
+                                break;
+                            }
+                        } else if ((tx >> 24) == 0xF0u) {
+                            /* A binding that decoded to a GENERIC RECORD (`0xF0000000 | index`, see
+                             * decode_type_arg): `TestB<int[]>(a)` instantiates over `1D 08`, an array
+                             * of int32, and a record with klass 0x1D IS an array -- a reference, so
+                             * `box !!T` is identity. Without this the array was boxed and the
+                             * following `isinst int32[]` compared an array against a box, which is
+                             * how gtest-117 answered False and returned 5. A record whose klass is a
+                             * TypeDef/TypeRef is a constructed generic: the same isval question as
+                             * the token case answers it. */
+                            uint32_t gi10 = tx & 0x00FFFFFFu;
+                            int refok = 0;
+                            if (gi10 < (uint32_t)g_ngrec) {
+                                uint32_t kl10 = g_grec[gi10].klass;
+                                if (kl10 == 0x1D000000u || kl10 == 0x14000000u) refok = 1;
+                                else if ((kl10 >> 24) == 0x02u) {
+                                    wet_rt *kr = rt_for(vm, (int)vm->cur);
+                                    uint32_t krw = kl10 & 0xFFFFFFu;
+                                    if (kr && krw && krw <= (uint32_t)kr->ntypes && !kr->isval[krw])
+                                        refok = 1;
+                                } else if ((kl10 >> 24) == 0x01u) {
+                                    uint32_t krw = 0;
+                                    int kri = (int)vm->cur;
+                                    if (type_row_any(vm, kl10, &krw, &kri)) {
+                                        wet_rt *kr = rt_for(vm, kri);
+                                        if (kr && krw && krw <= (uint32_t)kr->ntypes && !kr->isval[krw])
+                                            refok = 1;
+                                    }
+                                }
+                            }
+                            if (refok) {
+                                f.st[f.sp++] = v;
+                                break;
+                            }
+                        } else if ((tx >> 24) == 0x1Bu) {
+                            /* A binding written as a TypeSpec: only an ARRAY spec is answered here
+                             * (SZARRAY 0x1D / ARRAY 0x14 in the first blob byte) -- boxing those
+                             * is identity, which is what `object o = array` means. */
+                            const uint8_t *mzx = NULL;
+                            size_t mnx = 0;
+                            if (wet_netmeta_typespec_blob(vm->buf, vm->len, tx & 0x00FFFFFFu, &mzx, &mnx) &&
+                                mnx > 0 && (mzx[0] == 0x1D || mzx[0] == 0x14)) {
+                                f.st[f.sp++] = v;
                                 break;
                             }
                         } else if ((tx >> 24) == 0x02u || (tx >> 24) == 0x01u) {

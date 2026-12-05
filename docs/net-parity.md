@@ -7650,3 +7650,25 @@ The answer is a boxed `System.Decimal` so its `GetType()` is decimal, and the pr
 answers `ok`.
 
 Corpus 546: **491 same / 10 differ / 43 refused / 2 excluded**; suite 92/92.
+
+### `box !!T` needs the METHOD's binding, and a bound parameter is not a token
+
+`gtest-117` returned 5 -- `TestB(a)` answered false for `int[] a; o is int[]` -- and then refused at its
+last check. Both are the same hole. `box !!T` (TypeSpec 0x1B, blob `1E 00`) substitutes the instantiation
+before deciding whether a box is needed at all, and the substitution had three defects at once:
+
+- **it read `targ[]` only** (`!0`), never `gbind[]` (`!!0`), so `box !!T` inside a generic METHOD was
+  never substituted;
+- **it required the DECODED token to look like `0xFF000013`/`0xFF00001E`**, and a bound MVAR decodes to
+  `0xF0000001` -- decode_type_arg's GENERIC RECORD encoding (`0xF0000000 | index`, klass `0x1D` for an
+  array, a type token for a constructed generic). The guard skipped exactly the case it exists for;
+- **a record whose klass is `0x1D`/`0x14` IS an array**, and an array is a reference, so `box !!T` on it
+  is identity (ECMA-335 III.4.1: boxing a reference type changes nothing). Without that the array was
+  wrapped in a WOBJ_BOX and the following `isinst int32[]` compared an array against a box.
+
+The last check, `Check2<int>(E.Item)` with `e is T`, is `box !!T; isinst !!T`: a cast whose TypeSpec blob
+is MVAR/VAR had no name (`fq2` empty), so the cast was "answerless" and refused. It now substitutes the
+binding in flight -- `gbind` for `1E`, `targ` for `13` -- and names the result (a primitive marker
+becomes its type's name), which is why a boxed `E` against `T = int` answers FALSE, as the desktop does.
+
+Corpus 546: **492 same / 9 differ / 43 refused / 2 excluded**; suite 92/92.
