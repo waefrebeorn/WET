@@ -198,6 +198,11 @@ int wet_netmeta_assembly_culture(const uint8_t *buf, size_t len, char *out, size
 int wet_netmeta_assembly_hashalg(const uint8_t *buf, size_t len, uint32_t *alg);
 /* The Assembly row's Flags column (AssemblyNameFlags). */
 int wet_netmeta_assembly_flags(const uint8_t *buf, size_t len, uint32_t *fl);
+/* (major << 16) | minor from the #~ stream header -- what Module.MDStreamVersion answers (the root's
+ * version is a different number: 1.1 against the stream's 2.0). */
+int wet_netmeta_mdstream_version(const uint8_t *buf, size_t len, uint32_t *ver);
+/* PortableExecutableKinds and ImageFileMachine for an image (Module.GetPEKind). */
+int wet_netmeta_pe_kind(const uint8_t *buf, size_t len, uint32_t *kind, uint32_t *machine);
 
 /* The assembly DISPLAY name (`Assembly.FullName`): "Name, Version=M.m.b.r, Culture=neutral,
  * PublicKeyToken=null", exactly the shape the CLR prints. Returns 0 when the manifest declares a

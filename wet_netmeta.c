@@ -635,6 +635,52 @@ int wet_netmeta_assembly_name(const uint8_t *buf, size_t len, char *out, size_t 
  * index means "neutral", which RuntimeAssembly.GetLocale answers as an EMPTY string -- not null. */
 /* The assembly's HashAlgId (the Assembly row's first column, a u32). RuntimeAssembly.GetHashAlgorithm
  * answers it as an AssemblyHashAlgorithm; the value is the metadata's own, not a default. */
+/* The metadata STREAM version, which is NOT the metadata ROOT's version. ECMA-335 II.24.2.x puts the
+ * table stream's own MajorVersion/MinorVersion at bytes 4 and 5 of the #~ stream (behind the 4-byte
+ * Reserved), and RuntimeHandles.MDStreamVersion packs them as (major << 16) | minor. Measured on the
+ * fixture itself: the root says 1.1 while #~ says 2.0, and the CLR answers 0x00020000 -- reading the
+ * root would answer 0x00010001, a wrong value with a plausible shape. */
+/* PortableExecutableKinds + ImageFileMachine, the way the CLR's PE reader answers them (CoreCLR's
+ * PEReaderExtensions.GetPEKind is the same algorithm): ILOnly (1) when the CLI header's
+ * COMIMAGE_FLAGS_ILONLY is set, Required32Bit (2) when 32BITREQUIRED is, PE32Plus (4) when the
+ * optional header magic is 0x20B, Preferred32Bit (0x10) when 32BITPREFERRED is and the image is not
+ * PE32+; the machine is the COFF FileHeader's own Machine field. Values are the enum's, not guesses:
+ * NotAPortableExecutableImage 0, ILOnly 1, Required32Bit 2, PE32Plus 4, Unmanaged32Bit 8,
+ * Preferred32Bit 16. */
+int wet_netmeta_pe_kind(const uint8_t *buf, size_t len, uint32_t *kind, uint32_t *machine) {
+    uint32_t pe = 0, magic = 0, cli_rva = 0, cor = 0;
+    uint32_t mach = 0;
+    size_t cli = 0;
+    if (!rd_u32(buf, len, 0x3C, &pe)) return 0;
+    if (!rd_u16(buf, len, pe + 4, &mach)) return 0;
+    if (!rd_u16(buf, len, pe + 24, &magic)) return 0;
+    size_t dirbase = (size_t)pe + 24 + (magic == 0x20b ? 112u : 96u);
+    if (!rd_u32(buf, len, dirbase + 14 * 8, &cli_rva)) return 0;
+    if (cli_rva && wet_netmeta_rva_to_off(buf, len, cli_rva, &cli) &&
+        rd_u32(buf, len, cli + 16, &cor)) {
+        uint32_t k = 0;
+        if (cor & 0x00000001u) k |= 0x1u;                 /* ILOnly */
+        if (cor & 0x00000002u) k |= 0x2u;                 /* Required32Bit */
+        if (magic == 0x20b) k |= 0x4u;                    /* PE32Plus */
+        else if (cor & 0x00020000u) k |= 0x10u;           /* Preferred32Bit */
+        if (kind) *kind = k;
+        if (machine) *machine = mach;
+        return 1;
+    }
+    /* No CLI header: the CLR answers NotAPortableExecutableImage and the COFF machine. */
+    if (kind) *kind = 0;
+    if (machine) *machine = mach;
+    return 1;
+}
+
+int wet_netmeta_mdstream_version(const uint8_t *buf, size_t len, uint32_t *ver) {
+    const netimg *img = NULL;
+    const char *why = "ok";
+    if (!(img = net_load(buf, len, &why)) || !img->tbl || img->tblsz < 6) return 0;
+    if (ver) *ver = ((uint32_t)img->tbl[4] << 16) | (uint32_t)img->tbl[5];
+    return 1;
+}
+
 /* The assembly's Flags column (u32 behind the four version numbers): AssemblyNameFlags. */
 int wet_netmeta_assembly_flags(const uint8_t *buf, size_t len, uint32_t *fl) {
     const netimg *img = NULL;
@@ -643,7 +689,9 @@ int wet_netmeta_assembly_flags(const uint8_t *buf, size_t len, uint32_t *fl) {
     const deftables *d = &img->d;
     if (!d->nrows[T_ASSEMBLY] || !d->rowsize[T_ASSEMBLY]) return 0;
     uint32_t v = 0;
-    if (!rd_u32(buf, len, d->off[T_ASSEMBLY] + 12, &v)) return 0;
+    /* Flags is the column behind HashAlgId(4) and the four u16 version numbers: +12, read from the
+     * TABLE STREAM the offsets are relative to. */
+    if (!rd_u32(img->tbl, img->tblsz, d->off[T_ASSEMBLY] + 12, &v)) return 0;
     if (fl) *fl = v;
     return 1;
 }
@@ -655,7 +703,7 @@ int wet_netmeta_assembly_hashalg(const uint8_t *buf, size_t len, uint32_t *alg) 
     const deftables *d = &img->d;
     if (!d->nrows[T_ASSEMBLY] || !d->rowsize[T_ASSEMBLY]) return 0;
     uint32_t v = 0;
-    if (!rd_u32(buf, len, d->off[T_ASSEMBLY], &v)) return 0;
+    if (!rd_u32(img->tbl, img->tblsz, d->off[T_ASSEMBLY], &v)) return 0;
     if (alg) *alg = v;
     return 1;
 }
@@ -690,10 +738,13 @@ int wet_netmeta_assembly_versions(const uint8_t *buf, size_t len, uint16_t *maj,
     if (!d->nrows[T_ASSEMBLY] || !d->rowsize[T_ASSEMBLY]) return 0;
     size_t o = d->off[T_ASSEMBLY] + 4;
     uint32_t v = 0;
-    if (!rd_u32(buf, len, o, &v)) return 0;               /* Major | Minor << 16 */
+    /* `d->off[]` is relative to the TABLE STREAM (img->tbl), not to the file: reading it off `buf`
+     * gave the bytes of whatever sat 860 bytes earlier and a version of 0.0.0.0 for an assembly that
+     * says "7.0" -- measured against the row at file offset 1208 (`03 80 00 00 07 00 00 00`). */
+    if (!rd_u32(img->tbl, img->tblsz, o, &v)) return 0;  /* Major | Minor << 16 */
     if (maj) *maj = (uint16_t)(v & 0xFFFFu);
     if (min) *min = (uint16_t)(v >> 16);
-    if (!rd_u32(buf, len, o + 4, &v)) return 0;           /* Build | Revision << 16 */
+    if (!rd_u32(img->tbl, img->tblsz, o + 4, &v)) return 0; /* Build | Revision << 16 */
     if (bld) *bld = (uint16_t)(v & 0xFFFFu);
     if (rev) *rev = (uint16_t)(v >> 16);
     return 1;

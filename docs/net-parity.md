@@ -7502,3 +7502,41 @@ answered from the Assembly row of the image the handle names, and from nothing e
 
 Next wall: `GetMDStreamVersion` (row 4814). Corpus 485 / 16 / 44, suite 92/92 -- the chain is deeper
 but crosses no program yet, which is the honest state of it.
+
+### Object.ToString is the fallback, not the answer -- and a table offset is stream-relative
+
+`test-607` went REFUSED -> SAME, and the three defects on the way are all of the same kind: a
+plausible value wearing the right shape.
+
+- **A table-stream offset is not a file offset.** `d->off[T_ASSEMBLY]` counts from `img->tbl`, the #~
+  stream's first byte; reading it off `buf` landed 860 bytes early and answered version **0.0.0.0**
+  and flags 0x2008 for an assembly whose own row (file offset 1208, `03 80 00 00 07 00 00 00`) says
+  7.0.0.0 and 0x4100. The name had always been right because `wet_netmeta_assembly_name` reads
+  through `img->tbl` -- the reader was correct, the new callers were not.
+- **`ModuleHandle.MDStreamVersion` is the STREAM's version, not the root's.** The metadata root says
+  1.1 while the #~ header says 2.0; the CLR answers 0x00020000, so reading the root would answer
+  0x00010001 -- measured by walking the fixture's own PE/metadata headers byte by byte.
+- **`GetPEKind`** is the PE reader's algorithm: ILOnly (1) from COMIMAGE_FLAGS_ILONLY, Required32Bit
+  (2) from 32BITREQUIRED, PE32Plus (4) when the optional-header magic is 0x20B, else Preferred32Bit
+  (0x10) from 32BITPREFERRED; the machine is the COFF FileHeader's own field.
+
+And in the interpreter itself:
+
+- **`Object::ToString` is the fallback for types that declare none.** Switching the intrinsic off
+  (`c.intrin = 0`) left the resolved row at 0, so the run executed OBJECT's body and
+  `Version.ToString()` answered "System.Version" -- 14 characters of wrong value against the
+  desktop's "7.0.0.0". The override has to be RESOLVED (own TypeDef, own image, by name and arity)
+  and RUN. `dispatch_in_image` takes a TypeDef row; `dispatch_method` takes an index into the
+  image's runtime type table -- handed a row it searched an unrelated type and answered
+  `Object::ToString` again. A depth guard keeps Object's own body (`GetType().ToString()`) from
+  re-entering the search, and the host-service value types (TimeSpan, DateTime, DateTimeOffset,
+  Guid, Decimal) are answered before the search, or `"" + guid` loses its override.
+- **`StringBuilder.Insert(int, char)` is a different overload from `Insert(int, string)`.** Only the
+  string one was handled, so a character value had `m = 0` and the builder came back UNCHANGED
+  (`sb.Insert(0,'7')` left `Length == 0`). `Version.ToString()` is built on exactly that call
+  (`AppendPositiveNumber` does `Insert(start, (char)('0' + digit))`), which is why the version
+  printed "..." -- three separators and four empty fields.
+- **`RuntimeAssembly.GetSimpleName` is a VOID native with two arguments**; its answer leaves through
+  the ref argument, so a value in `*out` was dropped and `AssemblyName.Name` came back empty.
+
+Corpus 486 / 16 / 43, suite 92 / 92 -- measured after the change, both directions.

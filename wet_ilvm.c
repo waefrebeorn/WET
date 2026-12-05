@@ -3843,6 +3843,68 @@ static int i_asm_getversion(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv
     return 1;
 }
 
+/* The IMAGE an argument names through a module, a ModuleHandle, or a struct holding one of those:
+ * `ModuleHandle.MDStreamVersion` is an instance method on a value type, so the receiver may arrive as
+ * the module object itself or as a one-slot struct that points at it. Anything else keeps the -1 that
+ * makes the caller refuse instead of answering about the wrong image. */
+static int img_from_module_arg(wet_ilvm *vm, wet_ilv *a, int n) {
+    for (int i = 0; i < n && i < 4; i++) {
+        wobj *o = obj_of(&a[i]);
+        for (int depth = 0; o && depth < 3; depth++) {
+            if (o->kind == WOBJ_OBJ && (int)o->pri >= 0 && (int)o->pri < (int)vm->nimg)
+                return (int)o->pri;
+            if ((o->kind == WOBJ_VAL || o->kind == WOBJ_BOX) && o->n >= 1) {
+                o = obj_of(&o->v[0]);
+                continue;
+            }
+            break;
+        }
+    }
+    return -1;
+}
+
+/* ModuleHandle.GetPEKind: MEASURED as three arguments (row 4812, `nargs=3`) -- the module and two
+ * `ref` slots for PortableExecutableKinds and ImageFileMachine. */
+static int i_mh_getpekind(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)rt;
+    memset(out, 0, sizeof *out);
+    if (n < 3) { fail(vm, "GetPEKind: expected three arguments"); return 0; }
+    int img = img_from_module_arg(vm, a, n);
+    if (img < 0) { fail(vm, "GetPEKind: no module argument names an image"); return 0; }
+    int save = (int)vm->cur;
+    int sw = (img != save);
+    if (sw && !img_switch(vm, img)) { fail(vm, "GetPEKind: cannot switch image"); return 0; }
+    uint32_t kind = 0, mach = 0;
+    int got = wet_netmeta_pe_kind(vm->buf, vm->len, &kind, &mach);
+    if (sw) { vm->img[img].rt = vm->rt; img_switch(vm, save); }
+    if (!got) { fail(vm, "GetPEKind: the image has no COFF header"); return 0; }
+    wet_ilv *k1 = arg_byref_slot(&a[1]);
+    wet_ilv *k2 = arg_byref_slot(&a[2]);
+    if (!k1 || !k2) { fail(vm, "GetPEKind: a ref argument has no slot to be written through"); return 0; }
+    k1->kind = ILV_I4; k1->i = (int64_t)(int32_t)kind; k1->d = 0;
+    k2->kind = ILV_I4; k2->i = (int64_t)(int32_t)mach; k2->d = 0;
+    return 1;
+}
+
+/* ModuleHandle.GetMDStreamVersion: MEASURED as one argument (row 4814, `nargs=1`) answering the packed
+ * (major << 16) | minor of the module's #~ stream header. */
+static int i_mh_mdstreamversion(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)rt;
+    int img = img_from_module_arg(vm, a, n);
+    if (img < 0) { fail(vm, "GetMDStreamVersion: no module argument names an image"); return 0; }
+    int save = (int)vm->cur;
+    int sw = (img != save);
+    if (sw && !img_switch(vm, img)) { fail(vm, "GetMDStreamVersion: cannot switch image"); return 0; }
+    uint32_t ver = 0;
+    int got = wet_netmeta_mdstream_version(vm->buf, vm->len, &ver);
+    if (sw) { vm->img[img].rt = vm->rt; img_switch(vm, save); }
+    if (!got) { fail(vm, "GetMDStreamVersion: the image has no #~ stream header"); return 0; }
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_I4;
+    out->i = (int64_t)(int32_t)ver;
+    return 1;
+}
+
 /* RuntimeAssembly.GetManifestModule: the one module of a single-module assembly is the image
  * itself, which is exactly what `module_obj_for_image` builds -- the same object `Module.Assembly`
  * points back at, so the two handles agree. */
@@ -4003,7 +4065,15 @@ static int i_asm_getsimplename(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_
     }
     int64_t u[128];
     int len = u8_units(nm, u, 128);
-    *out = mk_str(vm, rt, u, len);
+    wet_ilv sv = mk_str(vm, rt, u, len);
+    /* MEASURED: this mscorlib's `RuntimeAssembly.GetSimpleName` is a VOID native with two arguments
+     * (`[intrin] ... ret='void' np=2`), so its answer leaves through the ref argument -- a value in
+     * `*out` was dropped on the floor and AssemblyName.Name came back empty. */
+    for (int i = 1; i < n; i++) {
+        wet_ilv *sl = arg_byref_slot(&a[i]);
+        if (sl) { *sl = sv; memset(out, 0, sizeof *out); return 1; }
+    }
+    *out = sv;
     return 1;
 }
 
@@ -16963,14 +17033,28 @@ static int i_sb_insert(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out
     int32_t at = (int32_t)as_i(&a[1]);
     if (at < 0 || at > len) { fail(vm, "StringBuilder.Insert at an index outside the builder"); return 0; }
     wobj *s = obj_of(&a[2]);
-    int32_t m = (s && s->kind == WOBJ_STR) ? s->n : 0;
-    if (!m) { *out = a[0]; return 1; }
+    /* Insert(int, char) is a DIFFERENT overload from Insert(int, string), and only the string one was
+     * handled: a character value has no STRING object behind it, so `m` was 0 and the builder came
+     * back UNCHANGED -- measured, `sb.Insert(0,'7'); sb.Length` was 0 here against 1 on the desktop.
+     * Version.ToString() is built on exactly this call (AppendPositiveNumber does
+     * `Insert(start, (char)('0' + digit))`), which is why the version printed "..." -- three
+     * separators and four empty fields -- instead of "7.0.0.0". */
+    int char_val = (!s && (a[2].kind == ILV_I4 || a[2].kind == ILV_I8));
+    int32_t m = (s && s->kind == WOBJ_STR) ? s->n : (char_val ? 1 : 0);
+    if (!m) {
+        char why2[192];
+        snprintf(why2, sizeof why2,
+                 "StringBuilder.Insert of a value that is neither a string nor a character "
+                 "[kind=%d objkind=%d np=%d]", (int)a[2].kind, s ? (int)s->kind : -1, n);
+        fail(vm, why2);
+        return 0;
+    }
     if (!sb_reserve(vm, rt, sb, len + m)) return 0;
     if (!sb_state(vm, rt, sb, &arr, &len)) return 0;
     for (int32_t i = len - 1; i >= at; i--) arr->v[i + m] = arr->v[i];
     for (int32_t i = 0; i < m; i++) {
         arr->v[at + i].kind = ILV_I4;
-        arr->v[at + i].i = s->v[i].i & 0xFFFF;
+        arr->v[at + i].i = char_val ? (a[2].i & 0xFFFF) : (s->v[i].i & 0xFFFF);
         arr->v[at + i].d = 0;
     }
     sb->v[1] = (wet_ilv){ILV_I4, len + m, 0};
@@ -18051,6 +18135,13 @@ static int type_token_tostring(wet_ilvm *vm, wet_rt *rt, wobj *tt, wet_ilv *out)
     return 1;
 }
 
+static int own_method_in_image(wet_ilvm *vm, int img, uint32_t type_row, const char *name,
+                               int nparams, uint32_t *out_row);
+
+/* Depth of Object.ToString's own body: the CLR reaches an override once, and the base's body
+ * (GetType().ToString()) must not be sent back into the override search. */
+static int g_tostr_depth = 0;
+
 static int i_obj_tostring(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     (void)n;
     wobj *o = obj_of(&a[0]);
@@ -18123,6 +18214,34 @@ static int i_obj_tostring(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *
             }
         }
     }
+
+    /* THE RECEIVER'S OWN OVERRIDE, after the host-service value types above: `Object::ToString` is
+     * the fallback for types that declare none, not the answer for types that do. `Object::ToString` is the fallback for types that
+     * declare none, not the answer for types that do: `Version.ToString()` is row 5542 of mscorlib
+     * and returns "7.0.0.0", while this intrinsic answered "System.Version" (14 characters of wrong
+     * value where the desktop prints 7 -- measured against csc-built probes). The search is by
+     * name and arity on the receiver's OWN TypeDef, in the receiver's OWN image, and it refuses to
+     * recurse: Object's own body calls GetType().ToString(), which lands back here and must then
+     * take the type-name branch, or the two would loop. */
+    if (o->kind != WOBJ_STR && o->type_row && !(o->kind == WOBJ_BOX && o->ek == 0xFF) &&
+        g_tostr_depth == 0) {
+        uint32_t orow = 0;
+        if (own_method_in_image(vm, (int)o->img, o->type_row, "ToString", 0, &orow) && orow) {
+            wet_ilv targv[1];
+            wet_ilv trv;
+            memset(&trv, 0, sizeof trv);
+            targv[0] = ref_of(o);
+            g_tostr_depth++;
+            int rr = run_in_image(vm, (int)o->img, orow, targv, 1, &trv);
+            g_tostr_depth--;
+            if (wet_tr())
+                fprintf(stderr, "[objtostr] tr=%u img=%d own=%u rr=%d\n", (unsigned)o->type_row,
+                        (int)o->img, (unsigned)orow, rr);
+            if (rr == 2) return 2;                  /* the override threw: let it propagate */
+            if (rr == 1 && trv.kind == ILV_REF) { *out = trv; return 1; }
+        }
+    }
+
     if (o->kind == WOBJ_BOX && o->pri) return fmt_prim(vm, rt, o->pri, o->v[0], out);
     /* A boxed PRIMITIVE that did not record a `pri`: `box int8` fills one slot of kind I4 and sets
      * the element code, but a box built on a path that never went through the boxing intrinsic
@@ -22080,6 +22199,9 @@ static const wet_intrin g_intrin[] = {
     {"System.Reflection.RuntimeAssembly", "GetFlags", 2, 0, i_asm_getflags, 0},
     {"System.Reflection.RuntimeAssembly", "GetManifestModule", 1, 0, i_asm_getmanifestmodule, 0},
     {"System.Reflection.RuntimeAssembly", "GetManifestModule", 2, 0, i_asm_getmanifestmodule, 0},
+    {"System.ModuleHandle", "GetMDStreamVersion", 1, 0, i_mh_mdstreamversion, 0},
+    {"System.ModuleHandle", "GetPEKind", 3, 0, i_mh_getpekind, 0},
+    {"System.Reflection.Module", "GetMDStreamVersion", 0, 0, i_mh_mdstreamversion, 0},
     {"System.Reflection.RuntimeAssembly", "GetCodeBase", 1, 0, i_asm_getcodebase, 0},
     {"System.Reflection.RuntimeAssembly", "GetCodeBase", 2, 0, i_asm_getcodebase, 0},
     {"System.Reflection.RuntimeAssembly", "GetCodeBase", 3, 0, i_asm_getcodebase, 0},
@@ -30472,11 +30594,30 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                 uint32_t ownrow = 0;
                 if (c.intrin >= 2 && !strcmp(g_intrin[c.intrin - 2].type, "System.Object") &&
                     o && o->type_row &&
-                    own_method_in_image(vm, o->img, o->type_row, c.name, (int)c.sig.nparams,
+                    own_method_in_image(vm, (int)o->img, o->type_row, c.name, (int)c.sig.nparams,
                                         &ownrow)) {
-                    if (wet_tr())
-                        fprintf(stderr, "[callvirt] %s is virtual: dispatch to the runtime type\n",
-                                c.name);
+                    /* RESOLVE THE OVERRIDE, do not merely switch the intrinsic off: with the
+                     * resolved row left at 0 (this call was bound to the intrinsic alone) the run
+                     * then executed OBJECT's body, and `Version.ToString()` answered
+                     * "System.Version" -- 14 characters of wrong value where the desktop prints
+                     * "7.0.0.0" (measured). dispatch_method is the same search a callvirt makes on
+                     * the receiver's own type, so the row it returns is the override's. */
+                    uint32_t drow = 0;
+                    int dimg = (int)o->img;
+                    /* dispatch_in_image takes a TYPE ROW and the image it means something in --
+                     * dispatch_method takes an index into that image's runtime type table, and
+                     * handed a row it searched an unrelated type and answered Object::ToString. */
+                    if (!dispatch_in_image(vm, &c, o->type_row, (int)o->img, &drow, &dimg)) {
+                        if (vm->error) vm->error = NULL;
+                        drow = 0;
+                    }
+                    if (drow) {
+                        if (wet_tr())
+                            fprintf(stderr, "[callvirt] %s -> own row %u in img %d (was row %u)\n",
+                                    c.name, (unsigned)drow, dimg, (unsigned)c.row);
+                        c.row = drow;
+                        c.img = dimg;
+                    }
                     c.intrin = 0;
                 }
                 /* A `callvirt` names the receiver's RUNTIME type (ECMA-335 III.4.2). When the
