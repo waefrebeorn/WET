@@ -1023,6 +1023,7 @@ static int trace_on(void) {
 
 static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_ilv *result);
 static int resolve_name_to_row(wet_ilvm *vm, const char *nm, uint32_t *row, int *img);
+static int type_row_any(wet_ilvm *vm, uint32_t token, uint32_t *row, int *img);
 static int find_method_in_image_by_name(wet_ilvm *vm, int img, uint32_t tyrow, const char *mname,
                                         int nparams, uint32_t *row_out, int *img_out,
                                         char *why, size_t whycap);
@@ -9282,8 +9283,42 @@ static int i_type_getgenericargs(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, we
                         (unsigned)at, (int)ai, fn2 ? fn2 : "(open parameter)",
                         arg ? (unsigned)arg->type_row : 0u);
         }
+        else if ((at >> 24) == 0xF0u) {
+            /* A CONSTRUCTED GENERIC argument is a generic RECORD (`0xF0000000 | index`, see
+             * decode_type_arg): `Func<T?,bool>` instantiated with S<int> has argument 0 =
+             * `Nullable<int>`, which is a record, not a token -- and this used to refuse although
+             * the record was fully bound (measured: record #0 klass=TypeDef 355 arg0=0xFF000008,
+             * record #1 klass=TypeDef 70 args=[#0, bool]). A record whose klass is a type token IS
+             * an instantiation of it; one whose klass is 0x1D000000 is an SZARRAY of its single
+             * argument, which is the same `pri = 2` shape an array Type carries. */
+            uint32_t gi3 = at & 0x00FFFFFFu;
+            if (gi3 < (uint32_t)g_ngrec) {
+                uint32_t kl3 = g_grec[gi3].klass;
+                int kimg3 = (int)g_grec[gi3].kimg;
+                uint32_t krow3 = 0;
+                if ((kl3 >> 24) == 0x02u) { krow3 = kl3 & 0x00FFFFFFu; }
+                else if ((kl3 >> 24) == 0x01u) {
+                    if (!type_row_any(vm, kl3, &krow3, &kimg3)) krow3 = 0;
+                }
+                if (krow3)
+                    arg = mk_type_token_inst(vm, rt, krow3, kimg3, g_grec[gi3].a, g_grec[gi3].aimg,
+                                             g_grec[gi3].n);
+                else if (kl3 == 0x1D000000u && g_grec[gi3].n == 1) {
+                    uint32_t e3 = g_grec[gi3].a[0];
+                    int eimg3 = (int)g_grec[gi3].aimg[0];
+                    uint32_t erow3 = 0;
+                    const char *fn3 = (e3 >> 24) == 0xFFu ? prim_full_of_elem(e3 & 0xFFu) : NULL;
+                    if (fn3) erow3 = prim_typedef_row(vm, fn3, &eimg3);
+                    else if ((e3 >> 24) == 0x02u) erow3 = e3 & 0x00FFFFFFu;
+                    if (erow3) {
+                        arg = mk_type_token(vm, rt, erow3, eimg3);
+                        if (arg) arg->pri = 2;
+                    }
+                }
+            }
+        }
         if (!arg) {
-            char am[200];
+            char am[240];
             snprintf(am, sizeof am, "Type.GetGenericArguments: an argument this runtime cannot name "
                      "[i=%d at=0x%08X ai=%d of %d]", i, (unsigned)at, (int)ai, na);
             fail(vm, am);
@@ -24342,6 +24377,11 @@ static uint32_t decode_type_arg(wet_ilvm *vm, const uint8_t *tb, size_t tn, size
             g_grec[gi].n = (int)argc2;
             for (uint32_t i = 0; i < argc2; i++) { g_grec[gi].a[i] = ra[i]; g_grec[gi].aimg[i] = ri[i]; }
         }
+        if (wet_tr())
+            fprintf(stderr, "[grec] new #%d klass=0x%08X n=%u arg0=0x%08X mrow=%u mimg=%d ntarg=%d "
+                    "ngbind=%d\n", gi, (unsigned)klass, (unsigned)argc2,
+                    argc2 ? (unsigned)ra[0] : 0u, (unsigned)vm->mrow, (int)vm->mimg, vm->ntarg,
+                    vm->ngbind);
         return 0xF0000000u | (uint32_t)gi;
     }
     case 0x1D: {                                               /* SZARRAY as a TYPE ARGUMENT */

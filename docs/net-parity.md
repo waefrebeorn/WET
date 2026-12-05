@@ -8064,3 +8064,28 @@ name builder already knows how to print.
 Two diagnostics were added and kept, because the failure was silent both times:
 `Console.WriteLine` on a type token whose name cannot be built now says so with the token's numbers,
 and `Type.get_BaseType`/`GetGenericArguments` print the raw encoding under `WET_TRACE`.
+
+### A constructed generic type ARGUMENT is a generic record, and it can be named
+
+`Type.GetGenericArguments` handled two encodings -- `0xFFxxxxEE` (a primitive) and `0x02xxxxxx` (a
+TypeDef) -- and refused the third, `0xF0000000 | index`: a **generic record** holding a constructed
+generic. That is not an exotic shape, it is every `Func<T?,bool>`-like argument. Measured on
+`gtest-etree-03` (`struct S<T>` with `Expression<Func<T?,bool>>`):
+
+```
+[grec] new #0 klass=0x02000163 n=1 arg0=0xFF000008 mrow=1 ntarg=1   -> Nullable<int32>
+[grec] new #1 klass=0x02000046 n=2 arg0=0xF0000000 mrow=1 ntarg=1   -> Func<Nullable<int32>,bool>
+```
+
+Record #1's argument 0 is record #0: fully BOUND, nothing missing but the naming. A record whose
+klass is a type token is an instantiation of it (`mk_type_token_inst` over the record's own argument
+list); a record whose klass is `0x1D000000` is an `SZARRAY` of its single argument, which takes the
+same `pri = 2` marker an array Type carries.
+
+Measured: corpus stays 503/5/35/3 and suite 92/92 -- but `gtest-etree-03` and `gtest-etree-20` both
+move from this refusal to the same deeper one, together, which is the evidence that the two shared
+one cause. The next wall is real: the fixture calls `e.Compile()`, and what it reaches is an
+`ArgumentException` raised inside `System.Linq.Expressions` while the tree is BUILT (row 4515 of
+System.Core, `call` 0x06001625 then `throw`). The exception's own message came through empty --
+`UNHANDLED: System.ArgumentException` with no `message:` line -- so the next measurement is why
+`vm->exc_msg` is not filled for an exception the BCL constructs with a string.
