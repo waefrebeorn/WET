@@ -8530,30 +8530,40 @@ static int i_mdimport_enumcattrs(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, we
 /* MetadataImport.GetParentToken(int customAttributeToken) -> the token of the attribute's parent.
  * HasCustomAttribute is a coded index; mscorlib wants a plain metadata token, so the tag is decoded to
  * a table id here (see wet_netmeta_cattr_parent). */
-static int i_mdimport_getparenttoken(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
-    const uint8_t *b = NULL;
-    size_t l = 0;
-    md_buf(vm, a[0], &b, &l);
+/* MetadataImport.IsValidToken(int token) -> bool: the row exists in THIS image's tables. */
+static int i_mdimport_isvalidtoken(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     (void)rt;
     memset(out, 0, sizeof *out);
     out->kind = ILV_I4;
     out->i = 0;
+    const uint8_t *b = NULL;
+    size_t l = 0;
+    md_buf(vm, a[0], &b, &l);
+    if (n < 2) { fail(vm, "IsValidToken with too few arguments"); return 0; }
+    out->i = wet_netmeta_token_valid(b, l, (uint32_t)as_i(&a[1])) ? 1 : 0;
+    return 1;
+}
+
+static int i_mdimport_getparenttoken(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)rt;
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_I4;
+    out->i = 0;
+    const uint8_t *b = NULL;
+    size_t l = 0;
+    md_buf(vm, a[0], &b, &l);
     if (n < 2) { fail(vm, "GetParentToken with too few arguments"); return 0; }
-    uint32_t row = (uint32_t)as_i(&a[1]) & 0x00FFFFFFu;
-    uint32_t tok = 0;
-    if (!wet_netmeta_cattr_parent(b, l, row, &tok)) {
-        char wz[240];
-        wobj *mi = deref_obj(a[0]);
-        wobj *mod = (mi && mi->v && mi->n) ? obj_of(&mi->v[0]) : NULL;
-        snprintf(wz, sizeof wz,
-                 "GetParentToken: row %u is not a CustomAttribute with a known parent (bcur=%d "
-                 "modimg=%d min=%d vk=%d selfk=%d nca=%u)", row, b == vm->buf, mod ? (int)mod->img : -1,
-                 mi ? (int)mi->n : -1, (mi && mi->v && mi->n) ? (int)mi->v[0].kind : -1,
-                 (int)a[0].kind, wet_netmeta_ca_rows(b, l));
+    /* The argument is a MEMBER token (a ctor's MethodDef/MemberRef, or a MethodSpec), and the answer
+     * is its declaring type -- NOT a CustomAttribute row. See wet_netmeta_parent_of_token. */
+    uint32_t tok = (uint32_t)as_i(&a[1]);
+    uint32_t pt = 0;
+    if (!wet_netmeta_parent_of_token(b, l, tok, &pt)) {
+        char wz[200];
+        snprintf(wz, sizeof wz, "GetParentToken: token 0x%08X has no parent this runtime can name", tok);
         fail(vm, wz);
         return 0;
     }
-    out->i = (int64_t)tok;
+    out->i = (int64_t)pt;
     return 1;
 }
 
@@ -23968,6 +23978,7 @@ static const wet_intrin g_intrin[] = {
      {"System.Reflection.MetadataImport", "EnumCustomAttributes", 2, 0, i_mdimport_enumcattrs, 1},
      {"System.Reflection.MetadataImport", "GetCustomAttributeProps", 3, 0, i_mdimport_cattrprops, 1},
      {"System.Reflection.MetadataImport", "GetParentToken", 1, 0, i_mdimport_getparenttoken, 1},
+     {"System.Reflection.MetadataImport", "IsValidToken", 1, 0, i_mdimport_isvalidtoken, 1},
      {"System.RuntimeMethodHandle", "GetMethodDef", 1, 0, i_rtmh_getmethoddef, 0},
      {"System.Signature", "GetSignature", 5, 0, i_signature_getsignature, 1},
      /* The CONSTRUCTOR and the Runtime* flavours declare GetParameters themselves: without these

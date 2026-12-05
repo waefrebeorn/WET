@@ -2380,6 +2380,71 @@ uint32_t wet_netmeta_ca_rows(const uint8_t *buf, size_t len) {
     return img ? img->d.nrows[T_CUSTOMATTRIBUTE] : 0;
 }
 
+/* The PARENT of a member token -- what `MetadataImport.GetParentToken` actually means. Measured
+ * from the caller, not assumed: `RuntimeCustomAttributeData..ctor` passes `caCtorToken` and asks for
+ * the declaring type, and `RuntimeModule.ResolveMethod` passes a method token and asks for its type.
+ * So this is NOT a CustomAttribute-row lookup (row 23960 is a MethodDef row in mscorlib, which has
+ * 20891 CustomAttribute rows -- the out-of-range refusal that proved it).
+ *   MethodDef 0x06 -> declaring TypeDef 0x02 (the TypeDef whose MethodList covers the row)
+ *   MemberRef 0x0A -> its Class, decoded from MemberRefParent (0 TypeDef, 1 TypeRef, 2 ModuleRef,
+ *                     3 MethodDef, 4 TypeSpec)
+ *   MethodSpec 0x2B -> the method it instantiates (MethodDefOrRef)
+ */
+/* Is this a token of a row that EXISTS in this image? `MetadataImport.IsValidToken` is asked exactly
+ * that, and the table id in the high byte is the metadata table number (II.22), which is the same
+ * numbering the T_* enum uses, so no mapping is needed -- only a bounds check. */
+int wet_netmeta_token_valid(const uint8_t *buf, size_t len, uint32_t tok) {
+    const netimg *img = net_load(buf, len, NULL);
+    if (!img || !tok) return 0;
+    uint32_t table = tok >> 24, row = tok & 0x00FFFFFFu;
+    if (table > 0x2Cu || !row) return 0;
+    return row <= img->d.nrows[table];
+}
+
+int wet_netmeta_parent_of_token(const uint8_t *buf, size_t len, uint32_t tok, uint32_t *parent_tok) {
+    if (!parent_tok || !tok) return 0;
+    uint32_t table = tok >> 24, row = tok & 0x00FFFFFFu;
+    if (!row) return 0;
+    if (table == 0x06u) {
+        wet_netmeta_type *types = (wet_netmeta_type *)calloc(4096, sizeof *types);
+        if (!types) return 0;
+        int nt = wet_netmeta_types(buf, len, types, 4096);
+        int ok = 0;
+        for (int i = 0; i < nt; i++) {
+            if (row < types[i].methods_first || row > types[i].methods_last) continue;
+            *parent_tok = 0x02000000u | (uint32_t)(i + 1);
+            ok = 1;
+            break;
+        }
+        free(types);
+        return ok;
+    }
+    if (table == 0x0Au) {
+        uint32_t cls = 0;
+        if (!wet_netmeta_memberref(buf, len, row, &cls, NULL, 0, NULL)) return 0;
+        uint32_t tag = cls & 0x7u, cr = cls >> 3;
+        uint32_t t2;
+        if (!cr) return 0;
+        switch (tag) {
+        case 0: t2 = 0x02; break;      /* TypeDef      */
+        case 1: t2 = 0x01; break;      /* TypeRef      */
+        case 2: t2 = 0x1A; break;      /* ModuleRef    */
+        case 3: t2 = 0x06; break;      /* MethodDef    */
+        case 4: t2 = 0x1B; break;      /* TypeSpec     */
+        default: return 0;
+        }
+        *parent_tok = (t2 << 24) | cr;
+        return 1;
+    }
+    if (table == 0x2Bu) {
+        uint32_t mt = 0;
+        if (!wet_netmeta_methodspec(buf, len, row, &mt, NULL, NULL)) return 0;
+        *parent_tok = mt;
+        return 1;
+    }
+    return 0;
+}
+
 int wet_netmeta_cattr_parent(const uint8_t *buf, size_t len, uint32_t row, uint32_t *parent_tok) {
     const netimg *img = net_load(buf, len, NULL);
     if (!img || !row) return 0;

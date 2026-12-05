@@ -340,6 +340,8 @@ typedef struct {
 /* The parent of a CustomAttribute row, decoded from its coded index into a metadata token. */
 int wet_netmeta_cattr_parent(const uint8_t *buf, size_t len, uint32_t row, uint32_t *parent_tok);
 uint32_t wet_netmeta_ca_rows(const uint8_t *buf, size_t len);
+int wet_netmeta_parent_of_token(const uint8_t *buf, size_t len, uint32_t tok, uint32_t *parent_tok);
+int wet_netmeta_token_valid(const uint8_t *buf, size_t len, uint32_t tok);
 
 int wet_netmeta_cattr_at(const uint8_t *buf, size_t len, uint32_t row, uint32_t *ctor_tok,
                          uint32_t *value_idx);
