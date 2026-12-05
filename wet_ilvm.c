@@ -28534,6 +28534,10 @@ static int parse_geninst(wet_ilvm *vm, const uint8_t *b, size_t n, uint32_t *out
  * a token". */
 static int resolve_call(wet_ilvm *vm, wet_rt *rt, uint32_t token, call_t *out) {
     if (!resolve_call_raw(vm, rt, token, out)) return 0;
+    if (getenv("WET_MDDBG") && ((token >> 24) & 0xFF) == 0x0Au)
+        fprintf(stderr, "[rc] tok=0x%08X name='%s' row=%u img=%d owner=%u nparams=%d cur=%d\n",
+                (unsigned)token, out->name, out->row, (int)out->img, out->owner,
+                (int)out->sig.nparams, (int)vm->cur);
     sig_expand_sig(vm, vm->cur, &out->sig);
     /* A delegate's BeginInvoke/EndInvoke have no metadata body to find, so resolution lands on a
      * row that dispatch would refuse. The name plus "the owner is a delegate" is enough to know
