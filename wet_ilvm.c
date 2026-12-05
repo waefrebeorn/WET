@@ -13646,6 +13646,43 @@ static int i_win32_getstdhandle(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet
 
 /* GetConsoleOutputCP: the console's output code page, which is what mscorlib's console writer asks
  * before it decides how to encode a string. The OS answers it. */
+/* GetFileType: what KIND of thing a handle names. mscorlib asks before it decides how to talk to
+ * the console -- a character device gets a console stream, a disk file or pipe gets a file stream
+ * -- so a refusal here stops every program that writes to stdout. The answer is the OS's, read
+ * through the real call on the handle the SafeFileHandle wraps. */
+/* System.Mda.IsStreamWriterBufferedDataLostEnabled: whether the streamWriterBufferedDataLost
+ * managed debugging assistant is on. It is an MDA, and an MDA only runs when a debugger session
+ * enables it (Microsoft Learn, "streamWriterBufferedDataLost MDA"), so an ordinary run answers
+ * FALSE -- the assistant's whole job is to complain in a debugger when a StreamWriter is abandoned
+ * with buffered bytes. Answering it does not change what a correct program writes; it only decides
+ * whether StreamWriter keeps a flush-position field for the finalizer check. */
+static int i_mda_swbufferedlost(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)vm; (void)rt; (void)a; (void)n;
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_I4;
+    out->i = 0;
+    return 1;
+}
+
+static int i_win32_getfiletype(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)rt;
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_I4;
+    if (n < 1) { fail(vm, "GetFileType without a handle"); return 0; }
+#ifdef _WIN32
+    int64_t hv = wait_handle_value(vm, &a[0]);
+    DWORD t = GetFileType((HANDLE)(intptr_t)hv);
+    out->i = (int64_t)(uint32_t)t;
+    if (getenv("WET_FTYPE"))
+        fprintf(stderr, "[ftype] handle=%lld -> %lu (err=%lu)\n", (long long)hv,
+                (unsigned long)t, (unsigned long)GetLastError());
+    return 1;
+#else
+    fail(vm, "GetFileType: this host has no Win32 handles");
+    return 0;
+#endif
+}
+
 static int i_win32_getconsoleoutputcp(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     (void)vm; (void)rt; (void)a; (void)n;
     memset(out, 0, sizeof *out);
@@ -20006,11 +20043,12 @@ static int i_native_createopenfilemapping(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, 
     wname[k] = 0;
     DWORD sz = (DWORD)(a[1].kind == ILV_I8 ? (uint64_t)a[1].i : (uint32_t)a[1].i);
     HANDLE h = CreateFileMappingW(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, sz, wname);
-    /* The answer is a WIN32 BOOL, not an HRESULT: the caller is
-     *     if (nativeCreateOpenFileMapping(name, size, out ptr) == 0) throw new OutOfMemoryException();
-     * which the IL states outright -- `ldc.i4.0; conv.u; bne.un.s success` falls THROUGH to the
-     * throw when the call returned 0 (measured: answering 0 made GetSharedMemory throw with a
-     * perfectly good view). Nonzero means the section is mapped. */
+    /* The answer is the MAPPED ADDRESS, and null means failure. Its own metadata signature says
+     * so: row 12121 is `static extern unsafe int* nativeCreateOpenFileMapping(string, int,
+     * out IntPtr)` -- sig 00 03 0F 05 0E 08 10 18, return `0F 05` = int32* -- and GetSharedMemory's
+     * sig is `20 01 0F 05 08`, int32* too, returning the local the call filled. Reading that
+     * `ldloc.2; ret` as "return the HRESULT" inverted the contract and made the caller's
+     * `ldloc.2 != 0` test a code instead of a pointer. */
     if (!h) {
         out->i = 0;
         if (getenv("WET_MEMMAP"))
@@ -20025,7 +20063,11 @@ static int i_native_createopenfilemapping(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, 
         out->i = 0;
         return 1;
     }
-    out->i = 1;
+    /* The mapped address IS the answer: null on failure, the view pointer on success. The kind
+     * must be I8 because the signature is a POINTER: an I4 cell holding a 64-bit address truncated
+     * it at the caller's first `add`, and the deref then read through 0x89E20200 (measured). */
+    out->kind = ILV_I8;
+    out->i = (int64_t)(uintptr_t)v;
     memset(dst, 0, sizeof *dst);
     dst->kind = ILV_I8;
     dst->i = (int64_t)(uintptr_t)v;
@@ -20496,6 +20538,8 @@ static const wet_intrin g_intrin[] = {
     {"Microsoft.Win32.Win32Native", "CreateEvent", 4, 0, i_win32_createevent, 1},
     {"Microsoft.Win32.Win32Native", "WriteFile", 5, 0, i_win32_writefile, 1},
     {"Microsoft.Win32.Win32Native", "GetConsoleOutputCP", 0, 1, i_win32_getconsoleoutputcp, 1},
+    {"System.Mda", "IsStreamWriterBufferedDataLostEnabled", 0, 0, i_mda_swbufferedlost, 1},
+    {"Microsoft.Win32.Win32Native", "GetFileType", 0, 1, i_win32_getfiletype, 1},
     {"System.Globalization.EncodingTable", "nativeCreateOpenFileMapping", 0, 3,
      i_native_createopenfilemapping, 1},
     {"Microsoft.Win32.UnsafeNativeMethods", "WriteFile", 5, 0, i_win32_writefile, 1},
@@ -30422,7 +30466,12 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
             case 0xDF: {
                 NEED(2);
                 wet_ilv v = f.st[--f.sp];
-                if (f.st[f.sp - 1].kind == ILV_RAW) {
+                /* ECMA-335 III.4.9's counterpart for stores: `stind.*` writes through a managed
+                 * pointer OR a native int, which is what `*(int*)p = value` emits. Without the
+                 * native-int form, filling the shared code page section refused (measured on
+                 * test-358 writing the section's initialization marker). */
+                if (f.st[f.sp - 1].kind == ILV_RAW ||
+                    (f.st[f.sp - 1].kind == ILV_I8 && !obj_of(&f.st[f.sp - 1]))) {
                     unsigned char *q = (unsigned char *)(intptr_t)f.st[--f.sp].i;
                     int64_t x = as_i(&v);
                     switch (op) {
