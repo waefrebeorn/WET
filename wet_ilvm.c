@@ -14213,14 +14213,18 @@ static int i_console_writefile_native(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int 
     DWORD wr = 0;
     BOOL ok = WriteFile(h, tmp, (DWORD)cnt, &wr, NULL);
     free(tmp);
+    /* THE CONTRACT IS "ZERO OR A WIN32 ERROR CODE", NOT A BYTE COUNT. mscorlib's own
+     * `__ConsoleStream::Write` reads this result as `int errorCode` and calls
+     * `__Error.WinIOError(errorCode)` when it is nonzero -- so answering the 23 bytes written made
+     * every successful write throw IOException, which is what stopped test-358 after its first line
+     * once the encoder was fixed. A real failure is handed back as the error code for the same
+     * reason: the framework turns it into a catchable IOException itself. */
     if (!ok) {
-        char w[160];
-        snprintf(w, sizeof w, "Console output failed writing %lld byte(s) to the standard output "
-                              "(GetLastError %lu)", (long long)cnt, (unsigned long)GetLastError());
-        fail(vm, w);
-        return 0;
+        out->i = (int64_t)(uint32_t)GetLastError();
+        return 1;
     }
-    out->i = (int64_t)wr;
+    (void)wr;
+    out->i = 0;                       /* 0 = success */
     return 1;
 #else
     fail(vm, "__ConsoleStream.WriteFileNative: no console handles on this host");
@@ -14445,18 +14449,51 @@ static int lcid_to_name(uint32_t lc, char *out, size_t cap) {
 /* CultureInfo::InternalGetSystemDefaultUILanguage() -- an LCID, answered by the same kernel32 call
  * the desktop runtime ends at (GetSystemDefaultUILanguage). 0 is "the OS could not say", which the
  * reference reports as an exception; here it is a refusal rather than a made-up locale. */
+/* `CultureInfo.InternalGetUserDefaultUILanguage(IntPtr handle)` is a QCall: it WRITES THE CULTURE
+ * NAME through the string handle the caller built with JitHelpers.GetStringHandleOnStack, and it
+ * answers BOOL. This answered the LANGID instead -- the framework's own
+ * `GetUserDefaultUILanguage()` (row 11937) read that nonzero int as "true", returned its still-null
+ * local, and `CultureInfo::.ctor` then threw ArgumentNullException for the CURRENT culture, on
+ * `Console.WriteLine` of anything that formats. Measured on test-358, test-partial-31 and
+ * test-xml-027, which all stopped there.
+ *
+ * The name is the OS's own answer: the UI language LANGID turned back into a locale name with
+ * LCIDToLocaleName -- the same table GetLocaleInfoEx reads. A host that answers nothing returns
+ * false so the framework takes its own documented fallback. */
 static int i_get_system_ui_lang(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
-    (void)rt; (void)a; (void)n;
     memset(out, 0, sizeof *out);
     out->kind = ILV_I4;
+    if (n < 1) {
+        fail(vm, "InternalGetUserDefaultUILanguage without the string handle it writes the name into");
+        return 0;
+    }
+    wet_ilv *cell = cell_of(&a[0]);
+    if (!cell) {
+        wobj *h = obj_of(&a[0]);
+        if (h && h->n > 0 && h->v[0].kind == ILV_ADDR) cell = cell_of(&h->v[0]);
+    }
+    if (!cell) {
+        fail(vm, "InternalGetUserDefaultUILanguage: the string handle carries no address");
+        return 0;
+    }
 #ifdef _WIN32
-    LANGID lid = GetSystemDefaultUILanguage();
-    if (!lid) { fail(vm, "InternalGetSystemDefaultUILanguage: the OS reported no system UI language"); return 0; }
-    out->i = (int64_t)(uint32_t)lid;
+    char nm[128];
+    nm[0] = 0;
+    LANGID lid = GetUserDefaultUILanguage();
+    wchar_t w[LOCALE_NAME_MAX_LENGTH];
+    int ok = lid != 0 &&
+             LCIDToLocaleName(MAKELCID(lid, SORT_DEFAULT), w, LOCALE_NAME_MAX_LENGTH, 0) > 0;
+    if (ok && WideCharToMultiByte(CP_UTF8, 0, w, -1, nm, (int)sizeof nm, NULL, NULL) <= 0) ok = 0;
+    if (!ok || !nm[0]) {
+        out->i = 0;                       /* false: the framework falls back on its own */
+        return 1;
+    }
+    *cell = mk_str_c(vm, rt, nm);
+    out->i = 1;
     return 1;
 #else
-    fail(vm, "InternalGetSystemDefaultUILanguage: no OS language id on this host");
-    return 0;
+    out->i = 0;
+    return 1;
 #endif
 }
 

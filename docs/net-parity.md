@@ -7187,3 +7187,25 @@ What that took, in the order the measurements named it:
   the Event row.
 
 Corpus: **469 same / 14 differ / 62 refused**. Suite unchanged at 92/92.
+
+### Two natives answered the wrong CONTRACT, and three programs became SAME
+
+`test-358`, `test-partial-31` and `test-xml-027` were all stopped by the same pair of mistakes, both
+of which looked like working code because both returned a plausible number:
+
+- **`CultureInfo.InternalGetUserDefaultUILanguage(IntPtr)`** is a QCall that *writes the culture name
+  through the string handle* the caller built with `JitHelpers.GetStringHandleOnStack`, and answers
+  **bool**. The intrinsic answered the **LANGID**. The framework's own `GetUserDefaultUILanguage`
+  (row 11937) read that nonzero int as `true`, returned its still-null local, and
+  `CultureInfo::.ctor` threw `ArgumentNullException` for the current culture — which is a
+  `Console.WriteLine` of anything that formats. It now writes the OS's own name
+  (`GetUserDefaultUILanguage` → `LCIDToLocaleName`) and answers true, or false so the framework
+  takes its documented fallback.
+- **`__ConsoleStream::WriteFileNative`** answers **0 or a Win32 error code**, not the number of bytes
+  written: `__ConsoleStream::Write` reads the result as `int errorCode` and calls
+  `__Error.WinIOError(errorCode)` when it is nonzero. Answering "23 bytes written" made every
+  successful write throw `IOException`. A genuine `WriteFile` failure now hands back
+  `GetLastError()` so the framework raises its own catchable `IOException`.
+
+Corpus: **472 same / 14 differ / 59 refused** (three REFUSED → SAME, no other program changed).
+Suite 92/92. `test-358` now prints `1.97626258336499E-323` twice, byte-identical to the reference.
