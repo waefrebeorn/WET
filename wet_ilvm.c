@@ -4389,9 +4389,18 @@ static int str_ascii_of(wet_ilv v, char *buf, size_t cap) {
 }
 static int method_row_of_token(wet_ilv v, wobj **out) {
     wobj *o = obj_of(&v);
-    if (!o || o->kind != WOBJ_BOX || o->ek != 0xFD) return 0;
-    *out = o;
-    return 1;
+    if (!o) return 0;
+    if (o->kind == WOBJ_BOX && o->ek == 0xFD) { *out = o; return 1; }
+    /* A RuntimeMethodHandle is a STRUCT with one field (`m_value`), and `ldtoken method` fills it
+     * with the runtime's handle object -- so from a struct receiver the handle is one
+     * indirection away. Measured on gtest-349, whose `RuntimeMethodHandle.GetDeclaringType`
+     * receiver arrived as kind=5 (a value) type_row=306 (the struct itself). */
+    if ((o->kind == WOBJ_VAL || o->kind == WOBJ_BOX) && o->n >= 1 && !o->xb) {
+        wet_ilv cv = o->v[0];
+        wobj *h = obj_of(&cv);
+        if (h && h->kind == WOBJ_BOX && h->ek == 0xFD) { *out = h; return 1; }
+    }
+    return 0;
 }
 /* wet_sig_parse_method prints a primitive parameter by its IL name ("int32"), and a Type[] gives
  * the framework name ("System.Int32"). Both name the same type; the table is the identity between
@@ -5134,6 +5143,40 @@ static int i_gparam_constraints(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet
  * so the comparison is by name, which is the same identity the types themselves have. Used by
  * `castclass` against `T[]`: the token is SZARRAY !0 and names no row at all, so the only thing the
  * cast can ask is what the array holds. */
+/* Is the type a token names a VALUE type? +1 yes, 0 no, -1 not answerable. The metadata flag
+ * (`isval`, per TypeDef row) is the reference's own test -- the same column ClassLayout and the
+ * extended-type flags feed. The image is switched because a token may name a type in another
+ * assembly, and the flag table is per image. */
+static int tok_is_value_type(wet_ilvm *vm, uint32_t tok, int img) {
+    if (!tok) return -1;
+    uint32_t row = 0;
+    int im = -1;
+    if (!type_identity9(vm, tok, img, &row, &im) || !row) return -1;
+    int save = (int)vm->cur, sw = (im != save);
+    if (sw && !img_switch(vm, im)) return -1;
+    wet_rt *rt2 = rt_get(vm);
+    int v = -1;
+    if (rt2 && row <= (uint32_t)rt2->ntypes) v = rt2->isval[row - 1] ? 1 : 0;
+    if (sw) img_switch(vm, save);
+    return v;
+}
+
+/* ECMA-335 I.8.7.1: array ASSIGNMENT compatibility is covariant in REFERENCE element types --
+ * `object[]` may be cast to `T[]` for any reference type T, and the check that keeps it honest
+ * happens at the store. A value-type element makes the two arrays incompatible, because their
+ * storage differs. This is the case the corpus asked for by name (gtest-167, test-partial-07:
+ * `object[] as SomeType[]`, refused with ek=0x1C and etok=0). */
+static int arr_covariant_to(wet_ilvm *vm, wobj *arr, uint32_t etok, int eimg) {
+    if (!arr || arr->kind != WOBJ_ARR) return 0;
+    int aref = (arr->ek == 0x0E || arr->ek == 0x1C || arr->ek == 0x12 || arr->ek == 0x11);
+    if (!aref) return 0;
+    /* the array records no element token: its element is the reference kind itself */
+    if (!etok) return 1;
+    int tv = tok_is_value_type(vm, etok, eimg);
+    if (tv == 1) return 0;
+    if (tv == 0) return 1;
+    return 0;
+}
 static int elem_same(wet_ilvm *vm, uint32_t ta, int ia, uint32_t tb, int ib) {
     char na[2 * WET_NET_NAME_MAX + 2], nb[2 * WET_NET_NAME_MAX + 2];
     int save = vm->cur;
@@ -19470,6 +19513,131 @@ static int i_param_isoptional(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_i
     return 1;
 }
 
+/* ---- modules from the refusal census ------------------------------------------------
+ * Each function here answers a question a program in the Mono corpus actually asked and got
+ * refused for. The contract is the reference's, and where this runtime cannot honour it the
+ * function says so by name instead of answering. */
+
+/* Interlocked.Exchange<T>(ref T, T) and CompareExchange<T>(ref T, T, T). ECMA-335 does not
+ * define Interlocked -- its contract is atomicity, and this runtime has one thread and one
+ * stream, so a read and a write cannot be interleaved. The answer is the value that WAS there,
+ * which is what the reference returns. Measured: TaskCompletionSource`1::TrySetResult calls
+ * Exchange<T> (test-async-55). */
+static int i_interlocked_exchange(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)rt;
+    if (n < 2) { fail(vm, "Interlocked.Exchange without a location and a value"); return 0; }
+    wet_ilv *cell = cell_of(&a[0]);
+    if (!cell) { fail(vm, "Interlocked.Exchange on something that is not a managed pointer"); return 0; }
+    *out = *cell;
+    *cell = a[1];
+    return 1;
+}
+
+static int i_interlocked_compareexchange(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)rt;
+    if (n < 3) { fail(vm, "Interlocked.CompareExchange without a location, a value and a comparand"); return 0; }
+    wet_ilv *cell = cell_of(&a[0]);
+    if (!cell) { fail(vm, "Interlocked.CompareExchange on something that is not a managed pointer"); return 0; }
+    *out = *cell;
+    if (cell->kind == a[2].kind && cell->i == a[2].i) *cell = a[1];
+    return 1;
+}
+
+/* RuntimeMethodHandle.IsDynamicMethod: a handle this runtime can produce always came from
+ * metadata, so the reference's answer for it is false. The compile-time check is
+ * RuntimeMethodInfo -- a DynamicMethod (LCG) is the only thing that answers true, and there is
+ * no LCG here (measured: DynamicInvokeImpl asks, gtest-349). */
+static int i_rmh_isdynamic(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)rt; (void)a; (void)n;
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_I4;
+    out->i = 0;
+    return 1;
+}
+
+/* RuntimeMethodHandle.GetCallerType(int skip): the declaring type of the frame that asked. The
+ * frames are the depth-indexed stack (the ring is a log, not a stack), so the caller is one
+ * below this one. A caller whose row is not a MethodDef of its own image is refused by name --
+ * "no answer" is better than the entry type. */
+static int i_rmh_getcallertype(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)a; (void)n;
+    if (vm->depth < 2) { fail(vm, "GetCallerType below the entry point: there is no caller"); return 0; }
+    int ci = (int)vm->depth - 2;
+    uint32_t crow = (uint32_t)vm->stkrow[ci];
+    int cimg = (int)vm->stkimg[ci];
+    int save = (int)vm->cur;
+    int sw = (cimg != save);
+    if (sw && !img_switch(vm, cimg)) { fail(vm, "GetCallerType: cannot switch image"); return 0; }
+    uint32_t trow = 0;
+    int okc = type_of_method(vm->buf, vm->len, crow, &trow);
+    if (sw) img_switch(vm, save);
+    if (!okc || !trow) {
+        fail(vm, "GetCallerType: the caller's row does not name a TypeDef in its own image");
+        return 0;
+    }
+    wobj *th = mk_type_token(vm, rt, trow, (uint8_t)cimg);
+    if (!th) { fail(vm, "out of memory"); return 0; }
+    *out = ref_of(th);
+    return 1;
+}
+
+/* RuntimeMethodHandle.GetDeclaringType: the TypeDef the handle's method row belongs to. The
+ * handle carries the method row in `type_row` and its image in `img` (that is what ldftn's
+ * delegate slots read), so the answer needs no lookup beyond the row's own TypeDef link
+ * (ECMA-335 II.22, the MethodDef's TypeDef column). */
+static int i_rmh_getdeclaringtype(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    /* The receiver is a RuntimeMethodHandle STRUCT, not a reference: `method_row_of_token`
+     * unwraps it the same way GetImplAttributes does (measured here: kind=5 ek=0x00
+     * type_row=306 img=1, i.e. the struct itself). */
+    wobj *h = NULL;
+    if (n < 1 || !method_row_of_token(a[0], &h) || !h->type_row) {
+        char wz[200];
+        snprintf(wz, sizeof wz, "GetDeclaringType on something that is not a method handle this "
+                 "runtime made (kind=%d ek=0x%02X type_row=%u img=%d)",
+                 h ? (int)h->kind : -1, h ? (unsigned)h->ek : 0, h ? (unsigned)h->type_row : 0,
+                 h ? (int)h->img : -1);
+        fail(vm, wz);
+        return 0;
+    }
+    int save = (int)vm->cur, sw = ((int)h->img != save);
+    if (sw && !img_switch(vm, (int)h->img)) { fail(vm, "GetDeclaringType: cannot switch image"); return 0; }
+    uint32_t trow = 0;
+    int okd = type_of_method(vm->buf, vm->len, h->type_row, &trow);
+    if (sw) img_switch(vm, save);
+    if (!okd || !trow) {
+        fail(vm, "GetDeclaringType: the method row does not name a TypeDef in its own image");
+        return 0;
+    }
+    wobj *th = mk_type_token(vm, rt, trow, h->img);
+    if (!th) { fail(vm, "out of memory"); return 0; }
+    *out = ref_of(th);
+    return 1;
+}
+
+/* CodeAccessSecurityEngine.Check: a stack walk for a demand. No assembly this runtime loads
+ * carries declarative security and every program runs with full trust here -- the same position
+ * the desktop takes when it runs an unsigned local exe with no CAS policy -- so the demand is
+ * satisfied and the reference's answer in that situation is void. Refusing instead named a
+ * security engine in a runtime that has none (test-anon-172). */
+static int i_cas_check(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)vm; (void)rt; (void)a; (void)n;
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_VOID;
+    return 1;
+}
+
+/* RuntimeHelpers.EnsureSufficientExecutionStack: the reference probes for room to run "an
+ * average .NET function" and throws InsufficientExecutionStackException when there is none.
+ * This interpreter's frames are heap objects rather than native stack, and it already refuses
+ * at a depth bound of its own (see MAXDEPTH), so the probe has nothing to add and answering
+ * void is the reference's answer when there IS room (gtest-etree-05). */
+static int i_runtimehelpers_ensurestack(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)vm; (void)rt; (void)a; (void)n;
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_VOID;
+    return 1;
+}
+
 static const wet_intrin g_intrin[] = {
     {"System.Diagnostics.Debugger", "get_IsAttached", 0, 1, i_dbg_isattached, 0},
     {"System.Runtime.CompilerServices.RuntimeHelpers", "GetHashCode", 1, 0, i_rt_hash, 1},
@@ -19790,6 +19958,14 @@ static const wet_intrin g_intrin[] = {
     {"System.Threading.Monitor", "TryEnter", 2, 0, i_mon_enter2, 1},
     {"System.Threading.Monitor", "TryEnter", 3, 0, i_mon_try1, 1},
     {"System.Threading.Monitor", "TryEnter", 4, 0, i_mon_enter4, 1},
+    {"System.Threading.Interlocked", "Exchange", 0, 0, i_interlocked_exchange, 0},
+    {"System.Threading.Interlocked", "CompareExchange", 0, 0, i_interlocked_compareexchange, 0},
+    {"System.RuntimeMethodHandle", "IsDynamicMethod", 0, 0, i_rmh_isdynamic, 0},
+    {"System.RuntimeMethodHandle", "GetCallerType", 0, 0, i_rmh_getcallertype, 0},
+    {"System.RuntimeMethodHandle", "GetDeclaringType", 0, 0, i_rmh_getdeclaringtype, 0},
+    {"System.Security.CodeAccessSecurityEngine", "Check", 0, 0, i_cas_check, 0},
+    {"System.Runtime.CompilerServices.RuntimeHelpers", "EnsureSufficientExecutionStack", 0, 0,
+     i_runtimehelpers_ensurestack, 0},
     {"System.Delegate", "CreateDelegate", 2, 0, i_delegate_createdelegate, 0},
     {"System.Delegate", "CreateDelegate", 3, 0, i_delegate_createdelegate, 0},
     {"System.Delegate", "CreateDelegate", 4, 0, i_delegate_createdelegate, 0},
@@ -30592,6 +30768,8 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                                 }
                                 if (!handled4) {
                                     if ((int)bo->ek == want4) aok = 1;
+                                    else if (bo->etok == 0 && et4 &&
+                                             arr_covariant_to(vm, bo, et4, ei4)) aok = 1;
                                     else ano4 = 1;  /* a comparison was made, and it fails */
                                 }
                             }
@@ -30609,6 +30787,14 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                                     (unsigned)bo->img, (int)bo->ek,
                                     (unsigned)(sb4 && sl4 ? sb4[0] : 0), (unsigned)sl4, (int)ano4,
                                     (int)aok);
+                        /* COVARIANCE when the target names its element by TOKEN rather than by
+                         * a blob kind: `want4` is -1 in that case, so no comparison was made and
+                         * the refusal below would claim the array records too little. It does
+                         * not -- I.8.7.1 makes reference-element arrays covariant, so `object[]`
+                         * fits `SomeType[]` and the metadata flag on the target element is the
+                         * deciding fact (gtest-167, test-partial-07). */
+                        if (!aok && !ano4 && bo->etok == 0 && et4 &&
+                            arr_covariant_to(vm, bo, et4, (int)vm->cur)) aok = 1;
                         if (!aok && ano4) {
                             /* A definite NO is an ANSWER: `isinst` pushes null, `castclass` raises
                              * InvalidCastException. Discarding it made `int[] is Iterator`1<int>` --
