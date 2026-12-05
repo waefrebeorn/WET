@@ -22761,6 +22761,12 @@ static const wet_intrin g_intrin[] = {
     {"System.Reflection.RuntimeAssembly", "IsReflectionOnly", 0, 0, i_asm_isreflectiononly, 0},
     {"System.Reflection.Assembly", "GetModules", 0, 0, i_asm_getmodules, 0},
     {"System.Reflection.RuntimeAssembly", "GetModules", 0, 0, i_asm_getmodules, 0},
+    /* MEASURED on the desktop: `RuntimeAssembly.IsAllSecurityTransparent()` answers False for a
+     * plain csc-built assembly AND for mscorlib (probe-sec2.exe invoked the internal method by
+     * reflection). This runtime has no security system, which is the same "nothing is marked
+     * transparent" state; refusing the row stopped test-397 inside CustomAttribute retrieval,
+     * before a single attribute had been read. */
+    {"System.Reflection.RuntimeAssembly", "IsAllSecurityTransparent", 0, 1, i_false_, 1},
     {"System.Reflection.Assembly", "get_CodeBase", 0, 0, i_asm_getcodebase, 0},
     /* MEASURED arity: this mscorlib's `RuntimeAssembly.GetPublicKey` takes TWO arguments
      * (`[nobody] row=17459 ... nargs=2`), the second a `ref byte[]` the answer is written through --
