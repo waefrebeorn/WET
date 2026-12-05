@@ -1119,6 +1119,7 @@ static int type_full_in(wet_ilvm *vm, int img, uint32_t row, char *out, size_t c
 static const char *elem_full_name(unsigned e);
 static int enc_type_name(wet_ilvm *vm, uint32_t tk, int im, char *out, size_t cap);
 static int type_token_tostring(wet_ilvm *vm, wet_rt *rt, wobj *tt, wet_ilv *out);
+static int type_arity_declared(wet_ilvm *vm, uint32_t trow, int timg);
 static int dto_tostring_impl(wet_ilvm *vm, wet_rt *rt, wet_ilv recv, const char *spec,
                              wet_ilv *out);
 /* The reference's culture-sensitive string order, asked of the source it asks: the OS collation
@@ -5357,20 +5358,48 @@ static int i_type_getmethodimpl(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet
     /* A closed Type handle keeps its arguments as (token, image) PAIRS in its slots (that is what
      * Type.GetGenericArguments reads), so the handle has to be stamped with them explicitly --
      * `tt->gin` is 0 for a Type, since a Type object is not an instance of the type it names. */
-    if (getenv("WET_GIN") && tt->pri && tt->n >= 2) {
+    if (tt->pri && tt->n >= 2) {
+        /* The handle's arity is the DECLARED one (the backtick number in the type's name), and only
+         * that many pairs are arguments. Reading every filled pair instead recorded `CallSite` --
+         * which takes no type parameters at all -- with three arguments, two of them zeros, and the
+         * DLR then asked its `!2` for the third and got a zero token (measured: test-async-21, whose
+         * get_ReturnType refused with gin=49 and ot=CallSite,0,0). */
+        int ar = type_arity_declared(vm, tt->type_row, (int)tt->img);
         uint32_t gt[4];
         int8_t gi[4];
         int gn = (int)tt->n / 2;
+        if (gn > ar) gn = ar;
         if (gn > 4) gn = 4;
+        int all = gn > 0;
         for (int j = 0; j < gn; j++) {
             gt[j] = (uint32_t)tt->v[2 * j].i;
             gi[j] = (int8_t)tt->v[2 * j + 1].i;
+            if (!gt[j]) all = 0;
         }
-        m->gin = (int16_t)objgen_record_class(tt->type_row, (int8_t)tt->img, gt, gi, gn);
+        if (all) m->gin = (int16_t)objgen_record_class(tt->type_row, (int8_t)tt->img, gt, gi, gn);
     }
     *out = ref_of(m);
     return 1;
 }
+/* The number of type parameters a TypeDef DECLARES: the digits after the last backtick in its name
+ * (`CallSite`1` is 1, `CallSite` is 0). ECMA-335 II.10.3.1 makes the name the arity's home for a
+ * generic type, and this reader has no other column for it. */
+static int type_arity_declared(wet_ilvm *vm, uint32_t trow, int timg) {
+    if (!trow) return 0;
+    int save = (int)vm->cur, sw = (timg != save);
+    if (sw && !img_switch(vm, timg)) return 0;
+    wet_netmeta_type t;
+    memset(&t, 0, sizeof t);
+    int ok = wet_netmeta_type_row(vm->buf, vm->len, trow, &t);
+    int ar = 0;
+    if (ok) {
+        const char *bt = strrchr(t.name, '`');
+        if (bt) ar = atoi(bt + 1);
+    }
+    if (sw) img_switch(vm, save);
+    return ar;
+}
+
 /* Type.GetMethods is the plural of GetMethodImpl: the same walk over the receiver's OWN method
  * table, every match collected into one object array. Each element is the SAME box GetMethodImpl
  * returns (kind BOX, ek 0xFD, the MethodDef row in type_row, the declaring image in img), so
@@ -6844,6 +6873,17 @@ static int i_method_returntype(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_
         if (rd_cu(b, bl, &so, &np)) {
             size_t ret_at = so;
             tt = type_obj_of_sig(vm, rt, b, bl, &so, (int)m->img, 0);
+            /* `void` is a real Type in the reflection model -- `MethodInfo.ReturnType` of any void
+             * method is `typeof(void)`, and the expression-tree binder compares against it. Our
+             * signature reader answers "no type" for VOID (there is no object to pass), so the
+             * Reflection answer is filled in here by name. Measured: mscorlib row 569 (`Action`'s
+             * own Invoke, sig `20 01 01 13`) refused here and stalled three etree programs. */
+            if (!tt && ret_at < bl && b[ret_at] == 0x01) {
+                uint32_t vr = 0;
+                int vi = (int)vm->cur;
+                if (type_row_by_fullname(vm, "System.Void", &vr, &vi) && vr)
+                    tt = mk_type_token(vm, rt, vr, vi);
+            }
             /* A return type that is a GENERIC PARAMETER (`Func<int,string,bool>.Invoke` returns
              * `!2`): the answer is the handle's own instantiation argument, which type_obj_of_sig
              * cannot see because no frame is running. Measured: this is the step right after
@@ -6875,7 +6915,25 @@ static int i_method_returntype(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_
     }
     if (sw) img_switch(vm, save);
     if (!tt) {
-        fail(vm, "get_ReturnType: the method's return type is not a type this runtime can name");
+        char why[320];
+        snprintf(why, sizeof why,
+                 "get_ReturnType: the method's return type is not a type this runtime can name "
+                 "[method row=%u img=%d gin=%d siglen=%zu head=%02X %02X %02X %02X]",
+                 (unsigned)m->type_row, (int)m->img, (int)m->gin, bl,
+                 bl > 0 && b ? b[0] : 0, bl > 1 && b ? b[1] : 0, bl > 2 && b ? b[2] : 0,
+                 bl > 3 && b ? b[3] : 0);
+        {
+            uint32_t ot9[4];
+            int8_t oi9[4];
+            int on9 = objgen_of(m, ot9, oi9);
+            char more[200];
+            snprintf(more, sizeof more, " [on=%d ot=0x%08X,0x%08X,0x%08X oi=%d,%d,%d]", on9,
+                     on9 > 0 ? (unsigned)ot9[0] : 0u, on9 > 1 ? (unsigned)ot9[1] : 0u,
+                     on9 > 2 ? (unsigned)ot9[2] : 0u, on9 > 0 ? (int)oi9[0] : -1,
+                     on9 > 1 ? (int)oi9[1] : -1, on9 > 2 ? (int)oi9[2] : -1);
+            strncat(why, more, sizeof why - strlen(why) - 1);
+        }
+        fail(vm, why);
         return 0;
     }
     *out = ref_of(tt);
@@ -7036,6 +7094,17 @@ static int i_type_gettypecode(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_i
     if (n < 1) { fail(vm, "Type.GetTypeCode with no receiver"); return 0; }
     wobj *tt = obj_of(&a[0]);
     char nm[WET_NET_NAME_MAX * 2];
+    /* A constructed type, an array, or a generic parameter is TypeCode.Object -- `typeof(List<int>)`,
+     * `typeof(int[])` and `typeof(T)` all answer Object on the desktop. A generic RECORD (0xF0) and
+     * a GenericParam token have no TypeDef row, so the name lookup below cannot see them at all and
+     * refused before the map ran. Measured on test-async-21 right after `unbox.any !0` was named. */
+    if (tt && tt->ek == 0xFF &&
+        (is_gparam_token(tt) || (tt->type_row >> 28) == 0xFu || tt->pri == 2)) {
+        memset(out, 0, sizeof *out);
+        out->kind = ILV_I4;
+        out->i = 1;
+        return 1;
+    }
     if (!token_full_name(vm, tt, nm, sizeof nm)) {
         fail(vm, "Type.GetTypeCode on something that is not a type handle this runtime can name");
         return 0;
@@ -7644,8 +7713,12 @@ static int i_type_op_eq(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *ou
         }
         eq = (x->type_row == y->type_row && x->img == y->img);
         if (!eq && wet_tr())
-            fprintf(stderr, "[typeeq] x row=%u img=%d  y row=%u img=%d\n",
-                    x->type_row, (int)x->img, y->type_row, (int)y->img);
+            fprintf(stderr,
+                    "[typeeq] x row=%u img=%d n=%d pri=%d etok=%d  y row=%u img=%d n=%d pri=%d "
+                    "etok=%d  from row=%u img=%d\n",
+                    x->type_row, (int)x->img, (int)x->n, (int)x->pri, (int)x->etok, y->type_row,
+                    (int)y->img, (int)y->n, (int)y->pri, (int)y->etok, (unsigned)vm->mrow,
+                    (int)vm->mimg);
     }
     out->kind = ILV_I4;
     out->i = eq;
@@ -16733,6 +16806,30 @@ static void type_token_name(wet_rt *rt, uint32_t tok, char *out, size_t cap) {
             else snprintf(out, cap, "%s", td->name);
         }
     }
+}
+
+/* The name a GENERIC RECORD stands for. `decode_type_arg` encodes a constructed type it has no
+ * TypeSpec row for as 0xF0|index into g_grec; naming one needs the record's own klass token and
+ * that token's image, which is why this cannot be answered by the caller's type table. Measured:
+ * `unbox.any !0` at CallSite`1::MakeUpdateDelegate substitutes to such a record (an array of the
+ * call site's argument) and refused because nothing could name it. */
+static int grec_display_name(wet_ilvm *vm, int gi, char *out, size_t cap) {
+    out[0] = 0;
+    if (gi < 0 || gi >= g_ngrec) return 0;
+    uint32_t klass = g_grec[gi].klass;
+    uint8_t tag = (uint8_t)(klass >> 24);
+    if (tag == 0x1Du || tag == 0x14u) { snprintf(out, cap, "array"); return 1; }
+    uint32_t r = 0;
+    int im = g_grec[gi].kimg;
+    if (!open_type_of_token(vm, klass, &r, &im) || !r) return 0;
+    int save = (int)vm->cur, sw = (im != save);
+    if (sw && !img_switch(vm, im)) return 0;
+    wet_netmeta_type t;
+    memset(&t, 0, sizeof t);
+    int ok = wet_netmeta_type_row(vm->buf, vm->len, r, &t) && t.name[0];
+    if (ok) snprintf(out, cap, "%s%s%s", t.ns, t.ns[0] ? "." : "", t.name);
+    if (sw) img_switch(vm, save);
+    return ok;
 }
 
 /* Comparer<T>.Default: a CACHED SINGLETON per type argument, and only a primitive's order is
@@ -30529,6 +30626,8 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                         if (tk9 && (tk9 >> 24) == 0xFFu) {
                             const char *pf9 = prim_full_name_e((uint8_t)(tk9 & 0xFFu));
                             if (pf9) { snprintf(tn, sizeof tn, "%s", pf9); named = 1; }
+                        } else if (tk9 && (tk9 >> 28) == 0xFu) {
+                            named = grec_display_name(vm, (int)(tk9 & 0x0FFFFFFFu), tn, sizeof tn);
                         } else if (tk9) {
                             uint32_t r9b = 0;
                             int i9b = (int)im9;
