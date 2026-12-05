@@ -8779,3 +8779,23 @@ off the wrong object:
 * **`RuntimeMethodInfo.m_reflectedType` is not materialised on a handle marker**, so mscorlib's
   `ldfld m_reflectedType; callvirt GetRuntimeModule` threw NRE. Answering the public method is exact:
   a handle's `img` IS the image holding its MethodDef.
+
+### MEASURED (wrong method, not a missing feature): the DLR cluster calls the wrong body
+
+`dtest-005` / `dtest-011` / `dtest-collectioninit-01` refuse inside `System.DateTime::ToString`
+(mscorlib row 1608), whose very first instruction is `ldarg.0; ldobj DateTime`. The `this` that
+arrives is an ordinary `WOBJ_OBJ` of type `System.Runtime.CompilerServices.CallSite`1 -- System.Core
+row 315, `isval=0`, i.e. a CLASS. Two independent facts pin the defect:
+
+* `mimg=1` (mscorlib) while `type_row=315 img=2` (System.Core): the receiver and the resolved method
+  belong to DIFFERENT assemblies. `CallSite`1 has no `ToString` of its own, so the correct answer is
+  `System.Object::ToString`; the runtime instead chose `DateTime::ToString`, which for a CLASS
+  receiver is a wrong name -- the forbidden failure class, not a refusal.
+* mscorlib row 315 IS a type (the row exists), so a lookup that reads the System.Core row number 315
+  against mscorlib's TypeDef table finds a plausible, entirely unrelated type. This is the per-image
+  row collision the `constrained.` path was already fixed for; the plain `callvirt` path still has it.
+
+Next measurement: in the `callvirt` that enters `DateTime::ToString`, print `recv->type_row`,
+`recv->img`, and the `rtype/img` pair handed to `dispatch_method`. If the pair differs from the
+receiver's own, the fix is to refuse a row that is not valid in the receiver's image rather than
+scan the running image's tables.
