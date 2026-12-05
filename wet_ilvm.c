@@ -12030,6 +12030,146 @@ static int i_math_pow(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out)
     return 1;
 }
 
+/* RuntimeMethodHandle.GetImplAttributes: the MethodImplAttributes half of a MethodDef's flags.
+ * They live in their own column of the row (II.22.26), which this metadata reader already keeps
+ * as `impl_flags` -- so the answer is a read, not a guess. */
+static int i_method_implattrs(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)n;
+    wobj *m = NULL;
+    if (!method_row_of_token(a[0], &m) || !m->type_row) {
+        fail(vm, "GetImplAttributes on a receiver that is not a method this runtime produced");
+        return 0;
+    }
+    int save = vm->cur, sw = ((int)m->img != save);
+    if (sw && !img_switch(vm, (int)m->img)) { fail(vm, "GetImplAttributes: cannot switch image"); return 0; }
+    wet_netmeta_method md;
+    memset(&md, 0, sizeof md);
+    int okm = wet_netmeta_method_at(vm->buf, vm->len, m->type_row, &md);
+    if (sw) img_switch(vm, save);
+    if (!okm) { fail(vm, "GetImplAttributes: the method row is not in its own image"); return 0; }
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_I4;
+    out->i = (int64_t)md.impl_flags;
+    (void)rt;
+    return 1;
+}
+
+/* Delegate.GetInvokeMethod: `Invoke` of the delegate's own type. The delegate type is the handle
+ * we already model (`WOBJ_DELEGATE::type_row`), and method lookup by name is the same one
+ * Type.GetMethod uses, so this is that call with the name filled in. */
+static int i_delegate_getinvoke(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    uint32_t trow = 0;
+    int timg = (int)vm->cur;
+    wobj *dt = type_token(a[0], 0xFF);
+    if (dt && dt->type_row) { trow = dt->type_row; timg = (int)dt->img; }
+    else {
+        wobj *d = obj_of(&a[0]);
+        if (d && d->kind == WOBJ_DELEGATE && d->type_row) { trow = d->type_row; timg = (int)d->img; }
+        else if (d && d->ek == 0xFFu && d->type_row) { trow = d->type_row; timg = (int)d->img; }
+    }
+    if (!trow) { fail(vm, "GetInvokeMethod on something that is not a delegate type"); return 0; }
+    wet_ilv synth[3];
+    memset(synth, 0, sizeof synth);
+    wobj *th = mk_type_token(vm, rt, trow, timg);
+    if (!th) { fail(vm, "out of memory"); return 0; }
+    synth[0] = ref_of(th);
+    if (!mk_str_u8(vm, rt, "Invoke", &synth[1])) return 0;
+    (void)n;
+    return i_type_getmethodimpl(vm, rt, synth, 2, out);
+}
+
+/* Thread.GetProcessDefaultStackSize: the stack RESERVE the executable's own PE optional header
+ * asks for. That is literally where the CLR reads it, so parsing the program image's header is the
+ * same answer rather than an approximation. */
+static int i_thread_default_stack(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)rt; (void)a; (void)n;
+    const uint8_t *b = vm->img[0].buf;
+    size_t len = vm->img[0].len;
+    if (!b || len < 0x40) { fail(vm, "GetProcessDefaultStackSize: the program image is not readable"); return 0; }
+    uint32_t lfanew = (uint32_t)b[0x3C] | ((uint32_t)b[0x3D] << 8) | ((uint32_t)b[0x3E] << 16) |
+                      ((uint32_t)b[0x3F] << 24);
+    if ((size_t)lfanew + 24 + 72 + 8 > len) {
+        fail(vm, "GetProcessDefaultStackSize: the program image has no PE optional header here");
+        return 0;
+    }
+    const uint8_t *opt = b + lfanew + 24;
+    uint16_t magic = (uint16_t)(opt[0] | (opt[1] << 8));
+    uint64_t reserve;
+    if (magic == 0x10B)
+        reserve = (uint64_t)opt[72] | ((uint64_t)opt[73] << 8) | ((uint64_t)opt[74] << 16) |
+                  ((uint64_t)opt[75] << 24);
+    else {
+        reserve = 0;
+        for (int i = 7; i >= 0; i--) reserve = (reserve << 8) | opt[72 + i];
+    }
+    if (!reserve) {
+        fail(vm, "GetProcessDefaultStackSize: the program image declares no stack reserve");
+        return 0;
+    }
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_I4;
+    out->i = (int64_t)reserve;
+    return 1;
+}
+
+/* The transcendental functions mscorlib declares InternalCall. Doing them here is not a model of
+ * the CLR's answer, it IS the CLR's answer: `Math.Acos` is `acos` from the C runtime, and on this
+ * platform both sides call the same UCRT routine, so the double that comes back is bit-identical.
+ * A refusal here was costing a program that printed one `Math.Acos` value (test-733). */
+static int i_math_1(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out,
+                    double (*f)(double)) {
+    (void)rt;
+    if (n < 1) { fail(vm, "a Math function without its argument"); return 0; }
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_R8;
+    out->d = f(as_d(&a[0]));
+    return 1;
+}
+#define WET_MATH1(wrapper, fn)                                                                     \
+    static int wrapper(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {                \
+        return i_math_1(vm, rt, a, n, out, fn);                                                    \
+    }
+WET_MATH1(i_math_acos, acos)
+WET_MATH1(i_math_asin, asin)
+WET_MATH1(i_math_atan, atan)
+WET_MATH1(i_math_sin, sin)
+WET_MATH1(i_math_cos, cos)
+WET_MATH1(i_math_tan, tan)
+WET_MATH1(i_math_log, log)
+WET_MATH1(i_math_log10, log10)
+WET_MATH1(i_math_exp, exp)
+WET_MATH1(i_math_sinh, sinh)
+WET_MATH1(i_math_cosh, cosh)
+WET_MATH1(i_math_tanh, tanh)
+WET_MATH1(i_math_asin_h, asinh)
+WET_MATH1(i_math_acos_h, acosh)
+WET_MATH1(i_math_atan_h, atanh)
+static int i_math_atan2(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)rt;
+    if (n < 2) { fail(vm, "Math.Atan2 without two arguments"); return 0; }
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_R8;
+    out->d = atan2(as_d(&a[0]), as_d(&a[1]));
+    return 1;
+}
+/* Thread.BeginCriticalRegion/EndCriticalRegion: no-ops in this runtime, as they are in the CLR's
+ * sense of "the host may be told" -- they change no managed-visible state. */
+static int i_thread_critical(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)vm; (void)rt; (void)a; (void)n;
+    memset(out, 0, sizeof *out);
+    return 1;
+}
+/* MethodBase._GetCurrentMethod: the frame that is running. This runtime knows exactly which
+ * MethodDef it is executing (mrow/mimg), which is more than a stack walk would give. */
+static int i_method_current(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)a; (void)n;
+    if (!vm->mrow) { fail(vm, "_GetCurrentMethod with no frame this runtime can name"); return 0; }
+    wobj *m = mk_row_token(vm, rt, vm->mrow, (int)vm->mimg, 0xFD);
+    if (!m) { fail(vm, "out of memory"); return 0; }
+    *out = ref_of(m);
+    return 1;
+}
+
 /* Round(x) and Round(x, digits): half to EVEN, which is what rint() does in the default rounding
  * mode -- printf's %.0f would give half away from zero and disagree with the CLR on 2.5. */
 static int i_math_round(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
@@ -18687,6 +18827,27 @@ static const wet_intrin g_intrin[] = {
     {"System.Math", "Min", 2, 0, i_math_min, 1},
     {"System.Math", "Max", 2, 0, i_math_max, 1},
     {"System.Math", "Sqrt", 1, 0, i_math_sqrt, 1},
+    {"System.Math", "Acos", 1, 0, i_math_acos, 1},
+    {"System.Math", "Asin", 1, 0, i_math_asin, 1},
+    {"System.Math", "Atan", 1, 0, i_math_atan, 1},
+    {"System.Math", "Atan2", 2, 0, i_math_atan2, 1},
+    {"System.Math", "Sin", 1, 0, i_math_sin, 1},
+    {"System.Math", "Cos", 1, 0, i_math_cos, 1},
+    {"System.Math", "Tan", 1, 0, i_math_tan, 1},
+    {"System.Math", "Sinh", 1, 0, i_math_sinh, 1},
+    {"System.Math", "Cosh", 1, 0, i_math_cosh, 1},
+    {"System.Math", "Tanh", 1, 0, i_math_tanh, 1},
+    {"System.Math", "Log", 1, 0, i_math_log, 1},
+    {"System.Math", "Log10", 1, 0, i_math_log10, 1},
+    {"System.Math", "Exp", 1, 0, i_math_exp, 1},
+    {"System.RuntimeMethodHandle", "GetImplAttributes", 0, 1, i_method_implattrs, 1},
+    {"System.Reflection.MethodBase", "GetMethodImplementationFlags", 0, 1, i_method_implattrs, 1},
+    {"System.Delegate", "GetInvokeMethod", 0, 0, i_delegate_getinvoke, 1},
+    {"System.Threading.Thread", "GetProcessDefaultStackSize", 0, 0, i_thread_default_stack, 1},
+    {"System.Threading.Thread", "BeginCriticalRegion", 0, 0, i_thread_critical, 1},
+    {"System.Threading.Thread", "EndCriticalRegion", 0, 0, i_thread_critical, 1},
+    {"System.Reflection.MethodBase", "_GetCurrentMethod", 0, 0, i_method_current, 1},
+    {"System.RuntimeMethodHandle", "_GetCurrentMethod", 0, 0, i_method_current, 1},
     {"System.Math", "Pow", 2, 0, i_math_pow, 1},
     {"System.Math", "Floor", 1, 0, i_math_floor, 1},
     {"System.Math", "Ceiling", 1, 0, i_math_ceiling, 1},
@@ -22422,6 +22583,12 @@ static int resolve_call_raw(wet_ilvm *vm, wet_rt *rt, uint32_t token, call_t *ou
                                 out->taimg[ai] = aimg;
                             }
                             out->nta = (int)(argc < 4 ? argc : 4);
+                            if (trace)
+                                fprintf(stderr,
+                                        "[resolve]   spec args: nm='%s' nta=%d ta0=0x%08X "
+                                        "caller_targ=%d caller_gbind=%d\n",
+                                        nm, (int)out->nta, (unsigned)out->ta[0], (int)vm->ntarg,
+                                        (int)vm->ngbind);
                         }
                     }
                     if (kind == 0) {                      /* TypeDef: a generic declared here */
@@ -30200,8 +30367,15 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                         snprintf(wu, sizeof wu,
                                  "unbox.any: the target type's name is not in any loaded image's "
                                  "metadata, so neither the value-type nor the cast reading can be "
-                                 "chosen [token=0x%08X cur=%d mrow=%u]", (unsigned)in.token,
-                                 (int)vm->cur, (unsigned)vm->mrow);
+                                 "chosen [token=0x%08X cur=%d mrow=%u ntarg=%d ngbind=%d "
+                                 "targ0=0x%08X]", (unsigned)in.token,
+                                 (int)vm->cur, (unsigned)vm->mrow, (int)vm->ntarg,
+                                 (int)vm->ngbind,
+                                 (unsigned)(vm->ntarg > 0 ? vm->targ[vm->ntarg - 1].t[0] : 0u));
+                        fprintf(stderr, "[ubx] last n=%d owner=%u ntarg=%d\n",
+                                (int)(vm->ntarg > 0 ? vm->targ[vm->ntarg - 1].n : 0),
+                                (unsigned)(vm->ntarg > 0 ? vm->targ[vm->ntarg - 1].owner : 0u),
+                                (int)vm->ntarg);
                         fail(vm, wu);
                     }
                     ok = 0;
