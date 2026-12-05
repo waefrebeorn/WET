@@ -31435,6 +31435,18 @@ static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_i
                 ob && ob->n > 1 ? (int)ob->v[1].kind : -9,
                 ob && ob->n > 1 ? (unsigned long long)(uint64_t)ob->v[1].i : 0);
     }
+    if (row == 1608u && (int)vm->cur == 1 && getenv("WET_MDDBG")) {
+        fprintf(stderr, "[dt] DateTime::ToString nargs=%d:", nargs);
+        for (int k = 0; k < nargs && k < 6; k++) {
+            wobj *ao = obj_of(&args[k]);
+            wet_ilv *ac = (args[k].kind == ILV_ADDR) ? cell_of(&args[k]) : NULL;
+            if (ac && !ao) ao = obj_of(ac);
+            fprintf(stderr, " [%d]k=%d row=%u img=%d kind=%d n=%d", k, (int)args[k].kind,
+                    ao ? ao->type_row : 0, ao ? (int)ao->img : -1, ao ? (int)ao->kind : -1,
+                    ao ? (int)ao->n : -1);
+        }
+        fprintf(stderr, "\n");
+    }
     int r = run_body(vm, row, args, nargs, result);
     vm->mrow = save_row;
     vm->mimg = save_img;
