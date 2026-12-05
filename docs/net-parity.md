@@ -8439,3 +8439,24 @@ and `newobj`'s own accounting is honest.
 Next measurement: instrument `obj_new` itself (kind, owner, returned pointer) and correlate the two
 pointers `2112833449056` / `2112833448352` with the site that created each. That names the copy
 directly instead of inferring it.
+
+### MEASURED: the Stack`1 is ALLOCATED TWICE, both by `obj_new(WOBJ_OBJ, row=966, n=4)`
+
+```
+[fslot] ... mrow=9378 under=2005954260064      (.ctor's receiver)
+[fslot] ... mrow=9394 top  =2005954259360      (Push's receiver)
+[objnew] ptr=2005954259360 kind=1 row=966 n=4 ek=0
+[objnew] ptr=2005954260064 kind=1 row=966 n=4 ek=0
+```
+
+Both pointers are distinct `obj_new` allocations of the SAME type row (966) with the same slot count,
+one immediately after the other -- so the runtime builds the Stack twice: one instance is passed to
+`.ctor` and a second, freshly zeroed one is what `Push` receives. That is why slot 0 reads NULL
+without any store being lost.
+
+Prime suspect for the second allocation: `wet_ilvm.c:29651`
+`wobj *inst = obj_new(vm, rt, WOBJ_OBJ, decl, need > 0 ? need : 1, 0);` -- an instantiate helper that
+is not the `newobj` case (that one logs its own `[newobj]` line and never fired for row 966).
+
+Next measurement: log the caller at that site (and at 4559 / 22240, the other two literal-row
+allocations) -- whichever double-allocates row 966 is the copy, and the fix belongs there.

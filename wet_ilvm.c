@@ -704,6 +704,7 @@ static int push_receiver_bindings(wet_ilvm *vm, wet_rt *rt, int body_img, uint32
 }
 
 
+static int fld_trace_on(void);
 static wobj *obj_new(wet_ilvm *vm, wet_rt *rt, int kind, uint32_t type_row, int32_t n,
                      uint8_t ek) {
     /* The object's LAST member is a flexible array, so the allocation needs at least one slot --
@@ -730,6 +731,9 @@ static wobj *obj_new(wet_ilvm *vm, wet_rt *rt, int kind, uint32_t type_row, int3
         rt->capheap = cap;
     }
     rt->heap[rt->nheap++] = o;
+    if (fld_trace_on())
+        fprintf(stderr, "[objnew] ptr=%lld kind=%d row=%u n=%d ek=%u\n", (long long)o, kind,
+                (unsigned)type_row, (int)n, (unsigned)ek);
     return o;
 }
 
