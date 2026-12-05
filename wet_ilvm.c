@@ -18692,6 +18692,178 @@ static int i_delegate_createdelegate(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n
     return 1;
 }
 
+/* ParameterInfo.DefaultValue / IsOptional.
+ *
+ * `[Optional][DefaultParameterValue(1)] int u` keeps BOTH facts in metadata: the flag in the Param
+ * row and the value in the Constant table (HasConstant tag 1). mscorlib's own GetDefaultValue reads
+ * them through RuntimeParameterInfo's private fields -- and those fields do not exist on the proxy
+ * objects this runtime hands out for a parameter, which is what made ten programs refuse with
+ * "ldfld of field slot 5 on an object of kind 0xE6 with 3 slot(s)". Answering from the tables is
+ * both the shorter road and the correct one. */
+static int i_param_defaultvalue(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)n;
+    wobj *p = obj_of(&a[0]);
+    if (!p || !p->type_row) {
+        fail(vm, "GetDefaultValue on a receiver that is not a parameter this runtime made");
+        return 0;
+    }
+    int save = vm->cur, sw = ((int)p->img != save);
+    if (sw && !img_switch(vm, (int)p->img)) { fail(vm, "GetDefaultValue: cannot switch image"); return 0; }
+    uint8_t et = 0;
+    const uint8_t *bp = NULL;
+    size_t bn = 0;
+    int okc = wet_netmeta_param_constant(vm->buf, vm->len, p->type_row, &et, &bp, &bn);
+    uint8_t buf[16];
+    memset(buf, 0, sizeof buf);
+    if (wet_tr())
+        fprintf(stderr, "[pdef] row=%u okc=%d et=0x%02X bn=%zu bytes=%02X %02X %02X %02X %02X %02X %02X %02X\n",
+                (unsigned)p->type_row, okc, (unsigned)et, bn,
+                bp && bn > 0 ? bp[0] : 0, bp && bn > 1 ? bp[1] : 0, bp && bn > 2 ? bp[2] : 0,
+                bp && bn > 3 ? bp[3] : 0, bp && bn > 4 ? bp[4] : 0, bp && bn > 5 ? bp[5] : 0,
+                bp && bn > 6 ? bp[6] : 0, bp && bn > 7 ? bp[7] : 0);
+    if (okc && bp && bn <= sizeof buf) memcpy(buf, bp, bn);
+    size_t have = okc ? bn : 0;
+    if (sw) img_switch(vm, save);
+    if (!okc) {
+        /* No Constant row: the desktop's ParameterInfo.GetDefaultValue answers DBNull.Value, which
+         * is a different object from `null` and is what `HasDefaultValue` is derived from. */
+        fail(vm, "GetDefaultValue of a parameter with no Constant row (the desktop answers "
+                 "DBNull.Value, which this runtime has not modelled)");
+        return 0;
+    }
+    (void)have;
+    const char *tn = NULL;
+    int64_t iv = 0;
+    double dv = 0;
+    switch (et) {
+    case 0x02: tn = "System.Boolean"; iv = buf[0] ? 1 : 0; break;
+    case 0x03: tn = "System.Char"; iv = (int64_t)(uint16_t)(buf[0] | (buf[1] << 8)); break;
+    case 0x04: tn = "System.SByte"; iv = (int8_t)buf[0]; break;
+    case 0x05: tn = "System.Byte"; iv = buf[0]; break;
+    case 0x06: tn = "System.Int16"; iv = (int16_t)(buf[0] | (buf[1] << 8)); break;
+    case 0x07: tn = "System.UInt16"; iv = (uint16_t)(buf[0] | (buf[1] << 8)); break;
+    case 0x08: tn = "System.Int32";
+        iv = (int32_t)((uint32_t)buf[0] | ((uint32_t)buf[1] << 8) | ((uint32_t)buf[2] << 16) |
+                       ((uint32_t)buf[3] << 24));
+        break;
+    case 0x09: tn = "System.UInt32";
+        iv = (uint32_t)((uint32_t)buf[0] | ((uint32_t)buf[1] << 8) | ((uint32_t)buf[2] << 16) |
+                        ((uint32_t)buf[3] << 24));
+        break;
+    case 0x0A: case 0x0B: {
+        tn = (et == 0x0A) ? "System.Int64" : "System.UInt64";
+        uint64_t u = 0;
+        for (int i = 7; i >= 0; i--) u = (u << 8) | buf[i];
+        iv = (int64_t)u;
+        break;
+    }
+    case 0x0C: {
+        tn = "System.Single";
+        uint32_t u = (uint32_t)buf[0] | ((uint32_t)buf[1] << 8) | ((uint32_t)buf[2] << 16) |
+                     ((uint32_t)buf[3] << 24);
+        float f;
+        memcpy(&f, &u, 4);
+        dv = (double)f;
+        break;
+    }
+    case 0x0D: {
+        tn = "System.Double";
+        uint64_t u = 0;
+        for (int i = 7; i >= 0; i--) u = (u << 8) | buf[i];
+        memcpy(&dv, &u, 8);
+        break;
+    }
+    case 0x0E: {
+        /* A string constant: the blob is UTF-16LE code units. */
+        int units = (int)(bn / 2);
+        wobj *so = obj_new(vm, rt, WOBJ_STR, 0, units, 0);
+        if (!so) { fail(vm, "out of memory"); return 0; }
+        for (int i = 0; i < units; i++) {
+            so->v[i].kind = ILV_I4;
+            so->v[i].i = (int64_t)(uint16_t)(bp[2 * i] | (bp[2 * i + 1] << 8));
+            so->v[i].d = 0;
+        }
+        *out = ref_of(so);
+        return 1;
+    }
+    case 0x12: {
+        /* A decimal constant: CLASS tag, and the blob is lo, mid, hi, flags. */
+        uint32_t lo = (uint32_t)buf[0] | ((uint32_t)buf[1] << 8) | ((uint32_t)buf[2] << 16) |
+                      ((uint32_t)buf[3] << 24);
+        uint32_t mid = (uint32_t)buf[4] | ((uint32_t)buf[5] << 8) | ((uint32_t)buf[6] << 16) |
+                       ((uint32_t)buf[7] << 24);
+        uint32_t hi = (uint32_t)buf[8] | ((uint32_t)buf[9] << 8) | ((uint32_t)buf[10] << 16) |
+                      ((uint32_t)buf[11] << 24);
+        uint32_t fl = (uint32_t)buf[12] | ((uint32_t)buf[13] << 8) | ((uint32_t)buf[14] << 16) |
+                      ((uint32_t)buf[15] << 24);
+        uint32_t drow = 0;
+        int dimg = (int)vm->cur;
+        if (!type_row_by_fullname(vm, "System.Decimal", &drow, &dimg) || !drow) {
+            fail(vm, "GetDefaultValue: System.Decimal is not in a loaded image");
+            return 0;
+        }
+        wetdec d;
+        memset(&d, 0, sizeof d);
+        d.mag = ((unsigned __int128)hi << 64) | ((unsigned __int128)mid << 32) | lo;
+        d.neg = (fl & 0x80000000u) ? 1 : 0;
+        d.scale = (int)((fl >> 16) & 0xFF);
+        wobj *val = obj_new(vm, rt, WOBJ_VAL, drow, 4, 0x11);
+        if (!val) { fail(vm, "out of memory"); return 0; }
+        val->img = (uint8_t)dimg;
+        wetdec_store(val, d);
+        wobj *bx = obj_new(vm, rt, WOBJ_BOX, drow, 1, 0x11);
+        if (!bx) { fail(vm, "out of memory"); return 0; }
+        bx->v[0] = ref_of(val);
+        *out = ref_of(bx);
+        return 1;
+    }
+    default: {
+        char why[200];
+        snprintf(why, sizeof why,
+                 "GetDefaultValue: a constant of element type 0x%02X is not decoded by this "
+                 "runtime (row %u)", (unsigned)et, (unsigned)p->type_row);
+        fail(vm, why);
+        return 0;
+    }
+    }
+    /* No type row on the box, exactly as the `box` opcode builds one: a box with a type row makes
+     * ToString resolve that type's own mscorlib IL, which then reads the value through a `this`
+     * pointer this layout does not have -- that printed a pointer instead of the constant. With
+     * only the element code the value is formatted by the element kind, as every other boxed
+     * primitive in this runtime is. */
+    (void)tn;
+    wobj *bx = obj_new(vm, rt, WOBJ_BOX, 0, 1, (uint8_t)et);
+    if (!bx) { fail(vm, "out of memory"); return 0; }
+    memset(&bx->v[0], 0, sizeof bx->v[0]);
+    if (et == 0x0C || et == 0x0D) {
+        bx->v[0].kind = ILV_R8;
+        bx->v[0].d = dv;
+    } else {
+        bx->v[0].kind = (et == 0x0A || et == 0x0B) ? ILV_I8 : ILV_I4;
+        bx->v[0].i = iv;
+    }
+    *out = ref_of(bx);
+    return 1;
+}
+
+/* ParameterInfo.IsOptional: Param.Flags bit 0x0010 (II.22.13). */
+static int i_param_isoptional(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)n;
+    wobj *p = obj_of(&a[0]);
+    if (!p || !p->type_row) { fail(vm, "IsOptional on a receiver that is not a parameter"); return 0; }
+    int save = vm->cur, sw = ((int)p->img != save);
+    if (sw && !img_switch(vm, (int)p->img)) { fail(vm, "IsOptional: cannot switch image"); return 0; }
+    uint32_t fl = 0;
+    int okp = wet_netmeta_param_at(vm->buf, vm->len, p->type_row, NULL, 0, &fl, NULL);
+    if (sw) img_switch(vm, save);
+    if (!okp) { fail(vm, "IsOptional: the parameter row is not in its own image"); return 0; }
+    (void)rt;
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_I4;
+    out->i = (fl & 0x0010u) ? 1 : 0;
+    return 1;
+}
+
 static const wet_intrin g_intrin[] = {
     {"System.Diagnostics.Debugger", "get_IsAttached", 0, 1, i_dbg_isattached, 0},
     {"System.Runtime.CompilerServices.RuntimeHelpers", "GetHashCode", 1, 0, i_rt_hash, 1},
@@ -18840,6 +19012,12 @@ static const wet_intrin g_intrin[] = {
     {"System.Math", "Log", 1, 0, i_math_log, 1},
     {"System.Math", "Log10", 1, 0, i_math_log10, 1},
     {"System.Math", "Exp", 1, 0, i_math_exp, 1},
+    {"System.Reflection.ParameterInfo", "GetDefaultValue", 0, 1, i_param_defaultvalue, 1},
+    {"System.Reflection.ParameterInfo", "get_DefaultValue", 0, 1, i_param_defaultvalue, 1},
+    {"System.Reflection.ParameterInfo", "get_IsOptional", 0, 1, i_param_isoptional, 1},
+    {"System.Reflection.RuntimeParameterInfo", "GetDefaultValue", 0, 1, i_param_defaultvalue, 1},
+    {"System.Reflection.RuntimeParameterInfo", "get_DefaultValue", 0, 1, i_param_defaultvalue, 0},
+    {"System.Reflection.RuntimeParameterInfo", "get_IsOptional", 0, 1, i_param_isoptional, 1},
     {"System.RuntimeMethodHandle", "GetImplAttributes", 0, 1, i_method_implattrs, 1},
     {"System.Reflection.MethodBase", "GetMethodImplementationFlags", 0, 1, i_method_implattrs, 1},
     {"System.Delegate", "GetInvokeMethod", 0, 0, i_delegate_getinvoke, 1},

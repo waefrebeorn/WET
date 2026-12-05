@@ -270,6 +270,10 @@ int wet_netmeta_type_row(const uint8_t *buf, size_t len, uint32_t row, wet_netme
  * only place a name and a value live in the same place. */
 int wet_netmeta_field_constant(const uint8_t *buf, size_t len, uint32_t field_row, uint8_t *etype,
                                int64_t *value);
+/* A PARAMETER's constant from table 0x0B (HasConstant tag 1). Returns 1 and the element type plus
+ * the raw blob; `[DefaultParameterValue(1)]` lives here and nowhere else. */
+int wet_netmeta_param_constant(const uint8_t *buf, size_t len, uint32_t param_row, uint8_t *etype,
+                               const uint8_t **bp_out, size_t *bn_out);
 
 /* Does the TypeDef carry a CustomAttribute of this full type name (e.g. "System.FlagsAttribute")? */
 int wet_netmeta_type_has_attr(const uint8_t *buf, size_t len, uint32_t typedef_row,
