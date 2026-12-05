@@ -9851,6 +9851,45 @@ static int i_enc_get_unicode(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_il
  * tables -- IL this interpreter had just finished filling (LoadManagedCodePage). Delegating to
  * that declaration is the honest answer; the alternatives are refusing a call the framework can
  * run, or inventing bytes for a page whose tables nobody read. */
+/* Does an argument of kind k satisfy a parameter whose signature names it `p`? "Same name, same
+ * arity" is NOT "same method": `Encoding.GetBytes` has a five-parameter pointer overload and a
+ * five-parameter array overload, and delegating one's arguments into the other's body is a wrong
+ * value, not a slow answer. The names are the parser's own (`wet_sig.c`): "int32", "char",
+ * "string", "int32*", "char*", "class <table>#<row>". */
+static int arg_fits_param(int k, const char *p) {
+    size_t l = strlen(p);
+    if (l && p[l - 1] == '*') return k == ILV_ADDR || k == ILV_I8;
+    if (l && p[l - 1] == '&') return k == ILV_ADDR || k == ILV_REF || k == ILV_RAW || k == ILV_I8;
+    if (!strcmp(p, "int32") || !strcmp(p, "uint32") || !strcmp(p, "int8") || !strcmp(p, "uint8") ||
+        !strcmp(p, "int16") || !strcmp(p, "uint16") || !strcmp(p, "bool") || !strcmp(p, "char"))
+        return k == ILV_I4 || k == ILV_I8;
+    if (!strcmp(p, "int64") || !strcmp(p, "uint64") || !strcmp(p, "native int"))
+        return k == ILV_I8 || k == ILV_I4;
+    if (!strcmp(p, "float32") || !strcmp(p, "float64")) return k == ILV_R8 || k == ILV_I4;
+    return k == ILV_REF;                                  /* string, array, class */
+}
+
+/* The parsed signature of one MethodDef row, read through its declaring type's method list. */
+static int method_sig_by_row(wet_ilvm *vm, uint32_t tyrow, uint32_t mrow, wet_sig_method *sg) {
+    wet_netmeta_type trt;
+    memset(&trt, 0, sizeof trt);
+    if (!wet_netmeta_type_row(vm->buf, vm->len, tyrow, &trt)) return 0;
+    wet_netmeta_method ms_small[256];
+    wet_netmeta_method *ms = NULL;
+    int nm = methods_of(vm, &trt, ms_small, &ms);
+    int got = 0;
+    for (int k = 0; k < nm && !got; k++) {
+        if (ms[k].row != mrow) continue;
+        const uint8_t *b = NULL;
+        size_t bl = 0;
+        if (wet_netmeta_blob(vm->buf, vm->len, ms[k].sig_idx, &b, &bl) &&
+            wet_sig_parse_method(b, bl, sg))
+            got = 1;
+    }
+    if (ms && ms != ms_small) free(ms);
+    return got;
+}
+
 static int enc_delegate_to_framework(wet_ilvm *vm, wet_ilv *a, int n, wet_ilv *out, const char *name) {
     static int depth = 0;
     wobj *o = obj_of(&a[0]);
@@ -9860,6 +9899,34 @@ static int enc_delegate_to_framework(wet_ilvm *vm, wet_ilv *a, int n, wet_ilv *o
     if (!find_method_in_image_by_name(vm, (int)o->img, o->type_row, name, n - 1, &row, NULL, why,
                                       sizeof why))
         return 0;
+    /* The body must take exactly these arguments, KIND FOR KIND. A parameter list that does not
+     * accept them refuses here, by name, rather than running a body with its arguments shifted. */
+    {
+        int save = (int)vm->cur;
+        int sw = ((int)o->img != save);
+        if (sw && !img_switch(vm, (int)o->img)) return 0;
+        wet_sig_method tsg;
+        memset(&tsg, 0, sizeof tsg);
+        int have = method_sig_by_row(vm, o->type_row, row, &tsg);
+        int bad = -1;
+        if (have && (int)tsg.nparams != n - 1)
+            bad = 0;
+        else if (have)
+            for (int i = 0; i < n - 1 && i < 8; i++)
+                if (!arg_fits_param((int)a[i + 1].kind, tsg.params[i])) { bad = i; break; }
+        if (have && bad >= 0) {
+            char w[280];
+            snprintf(w, sizeof w,
+                     "%s delegated to row %u whose parameter %d is '%s' but the argument is kind %d "
+                     "(a same-arity overload is not the same method)", name, (unsigned)row, bad + 1,
+                     (bad < 8 && tsg.params[bad][0]) ? tsg.params[bad] : "?", (int)a[bad + 1].kind);
+            if (sw) img_switch(vm, save);
+            fail(vm, w);
+            return 0;
+        }
+        if (sw) img_switch(vm, save);
+        if (!have) return 0;
+    }
     if (depth >= 2) {
         fail(vm, "encoding delegation recursed: the same call answered by the same body twice");
         return 0;
@@ -27728,6 +27795,15 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                     case 0x31: take2 = (ua <= ub2); break;
                     case 0x32: take2 = (ua < ub2); break;
                     case 0x33: take2 = (ua != ub2); break;
+                    /* The UNSIGNED forms exist for pointers too, and they are not a formality:
+                     * `blt.un` is how every `for (; p < end; p++)` loop over a framework buffer is
+                     * written (measured in SBCSCodePageEncoding::GetBytes, whose whole encode loop
+                     * was skipped while this fell to `default: 0`). ECMA-335 III.4.2 folds the
+                     * long forms onto these same k values, so one table answers both. */
+                    case 0x34: take2 = !(ua < ub2); break;          /* bge.un */
+                    case 0x35: take2 = !(ua <= ub2); break;         /* bgt.un */
+                    case 0x36: take2 = !(ua > ub2); break;          /* ble.un */
+                    case 0x37: take2 = !(ua >= ub2); break;         /* blt.un */
                     default: take2 = 0; break;
                     }
                     pc = take2 ? in.target : next;
@@ -30272,6 +30348,12 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                         fprintf(stderr, "[ldfldf] frow=%u slot=%d final_kind=%d\n", frow, (int)slot,
                                 (int)dv.kind);
                     f.st[f.sp - 1] = dv;
+                    if (getenv("WET_LDV")) {
+                        wobj *vo2 = obj_of(&dv);
+                        fprintf(stderr, "[ldv] row=%u obj=%u kind=%d i=%lld arrlen=%d\n",
+                                (unsigned)frow, o ? (unsigned)o->type_row : 0u, (int)dv.kind,
+                                (long long)dv.i, vo2 ? (int)vo2->n : -1);
+                    }
                 }
                 } while (0);
                 if (ldsw) { img_switch(vm, ldsave); rt = ldrtsave; }

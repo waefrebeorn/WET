@@ -7044,3 +7044,50 @@ MemberRef (`c.row == 0`, `cc=0x20`, 5 parameters) whose arguments read
 `(ref, addr, i4, addr, i4, ref)`, while the delegated body took a 5-parameter signature whose
 parameter list has not yet been read from the blob: **dump the MemberRef's signature** before
 touching the delegation again — with a name+arity key, "same name, same arity" is not "same method".
+
+## Pointer comparisons have unsigned forms, and the encoder loop is written with them
+
+`blt.un` is how every buffer loop in the framework is spelled — `for (; chars < charsEnd; chars++)`
+in `SBCSCodePageEncoding::GetBytes` is `ldarg.1; ldloc.2; blt.un`. The branch table folded the long
+forms onto the short ones (`0x3B..0x44` → `0x2E..0x37`) and then implemented only `0x2E..0x33` when
+either side was a pointer or a raw address, with `default: 0`. So every unsigned comparison of two
+addresses answered **false**: the encode loop never ran, `GetBytes` returned 0 for a non-empty
+string, the writer flushed an empty buffer, and the program printed nothing where the reference
+printed `1.97626258336499E-323` twice.
+
+With `0x34..0x37` implemented (`bge.un` = `!(a < b)` … `blt.un` = `!(a >= b)`, ECMA-335 III.4.2),
+**the first line is now byte-identical to the reference**.
+
+## "Same name, same arity" is not "same method"
+
+`Encoding.GetBytes` has a five-parameter pointer overload (`GetBytes(char*, int, byte*, int,
+EncoderNLS)`, sig `20 05 08 0F 03 08 0F 05 08 12 A9 A4`) and a five-parameter array overload, and
+delegating one's arguments into the other's body is a **wrong value**, not a slow answer. The
+delegation now parses the target's own signature (`wet_sig_method.params`, the parser's names:
+`int32`, `char`, `char*`, `string`, `class <table>#<row>`) and requires every argument to fit its
+parameter kind, refusing by name and position when one does not:
+
+> `GetBytes delegated to row 26836 whose parameter 2 is 'char*' but the argument is kind 4`
+
+Measured: corpus **467 same / 14 differ / 64 refused**, suite **92/92** — the three programs that
+had reached DIFFER are back to REFUSED for a reason that is *further along*, and the census note
+that goes with it: the gate counts an unhandled exception as REFUSED, so "refused" here means
+"printed the right first line and then raised", not "refused to start".
+
+## Named next wall: culture data
+
+All three now stop at the same place, and it is not the encoder:
+
+```
+UNHANDLED: System.IO.IOException
+  raised in row=11857 il_0025            (System.Globalization.CultureInfo::.ctor)
+  stack: … 15741 Thread::get_CurrentCulture → 15743 GetCurrentCultureNoAppX
+         → 11883 CultureInfo::get_DefaultThreadCurrentCulture → 11941 .cctor
+         → 11851 Init → 11853 InitUserDefaultUICulture → 11872 GetCultureByName
+```
+
+`CultureInfo::.ctor` at il_000E tests its `name` argument and throws at il_0025 when it is null; the
+name came back null from the culture lookup. Two separate things to measure before touching it:
+the exception the framework actually throws there (`newobj 0x060009A6` — the reporter's own label
+says `System.IO.IOException`, and a wrong exception NAME is a forbidden failure in its own right),
+and where the current culture's name is supposed to come from.
