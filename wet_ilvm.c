@@ -732,9 +732,9 @@ static wobj *obj_new(wet_ilvm *vm, wet_rt *rt, int kind, uint32_t type_row, int3
     }
     rt->heap[rt->nheap++] = o;
     if (fld_trace_on())
-        fprintf(stderr, "[objnew] ptr=%lld kind=%d row=%u n=%d ek=%u mrow=%u depth=%d\n",
+        fprintf(stderr, "[objnew] ptr=%lld kind=%d row=%u n=%d ek=%u mrow=%u depth=%d ra=%p self=%p\n",
                 (long long)o, kind, (unsigned)type_row, (int)n, (unsigned)ek, (unsigned)vm->mrow,
-                (int)vm->depth);
+                (int)vm->depth, __builtin_return_address(0), (void *)&obj_new);
     return o;
 }
 
