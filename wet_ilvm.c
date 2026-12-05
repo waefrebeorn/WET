@@ -8348,11 +8348,29 @@ static int md_buf(wet_ilvm *vm, wet_ilv self, const uint8_t **b, size_t *l) {
      * measured as vk=4 (I8), so `obj_of` alone never finds it. */
     if (!mod && mi && mi->v && mi->n && mi->v[0].kind == ILV_I8 && mi->v[0].i)
         mod = (wobj *)(intptr_t)mi->v[0].i;
-    if (getenv("WET_MDDBG"))
+    if (getenv("WET_MDDBG")) {
         fprintf(stderr, "[mdbuf] cur=%d mi=%s mod=%s img=%d\n", (int)vm->cur, mi ? "y" : "n",
                 mod ? "y" : "n", mod ? (int)mod->img : -1);
+        static int once = 0;
+        if (!once) {
+            once = 1;
+            for (int i = 0; i < 8; i++) {
+                const uint8_t *ib = (i == (int)vm->cur) ? vm->buf : vm->img[i].buf;
+                size_t il = (i == (int)vm->cur) ? vm->len : vm->img[i].len;
+                if (!ib) continue;
+                char an[128] = "";
+                wet_netmeta_assembly_name(ib, il, an, sizeof an);
+                fprintf(stderr, "[mdbuf] img[%d] asm=%s len=%zu modptr=%p\n", i, an, il,
+                        (void *)(intptr_t)((i == (int)vm->cur) ? 0 : 0));
+            }
+            fprintf(stderr, "[mdbuf] modobj=%p\n", (void *)mod);
+        }
+    }
     if (!mod) return 0;                       /* unknown scope: the caller must REFUSE, not guess */
-    int img = (int)mod->img;
+    /* A RuntimeModule OBJECT carries `img` = the image its TYPE (RuntimeModule) lives in -- i.e.
+     * mscorlib -- and `pri` = the image the module IS (module_obj_for_image sets both). Reading
+     * `img` here made every scope resolve to mscorlib. */
+    int img = (int)mod->pri;
     if (img >= 0 && img != (int)vm->cur) { *b = vm->img[img].buf; *l = vm->img[img].len; }
     return 1;
 }
@@ -8589,7 +8607,7 @@ static int i_modhandle_resolvetype(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, 
         wet_ilv mv;
         if (mh && struct_field_of(vm, mh, mrow, mimg, "m_ptr", &mv)) {
             wobj *mod = obj_of(&mv);
-            if (mod) img = (int)mod->img;
+            if (mod) img = (int)mod->pri;        /* pri = the image the module IS (see md_buf) */
         }
     }
     uint32_t tok = (uint32_t)as_i(&a[1]);
@@ -24067,11 +24085,11 @@ static const wet_intrin g_intrin[] = {
      {"System.Reflection.MetadataImport", "GetCustomAttributeProps", 3, 0, i_mdimport_cattrprops, 1},
      {"System.Reflection.MetadataImport", "GetParentToken", 1, 0, i_mdimport_getparenttoken, 1},
      {"System.Reflection.MetadataImport", "IsValidToken", 1, 0, i_mdimport_isvalidtoken, 1},
-     /* DISABLED on purpose: with ResolveType answered, `gtest-exmethod-01` stops refusing and returns
-      * a WRONG value (exit 1, no output), because the MetadataImport scope resolves to mscorlib's
-      * module while the token belongs to the caller's assembly -- measured `[mdbuf] cur=1 mod=y
-      * img=1` with `parent=0x02000002` matching one of mscorlib's 20891 CustomAttribute rows. A
-      * refusal is worth more than that; re-enable when the module -> image map is trustworthy.
+     /* DISABLED until RuntimeType IDENTITY is canonical: with these live, `gtest-exmethod-01` returns
+      * exit 1 (IsDefined false) where the desktop prints "1foo" -- because `mk_type_token` builds a
+      * NEW wobj on every call, so mscorlib's handle equality between two RuntimeTypes for the same
+      * TypeRef never holds. A wrong value is worse than this refusal; the fix is one canonical type
+      * object per (image, type), not another table of special cases.
       * {"System.ModuleHandle", "ResolveType", 3, 0, i_modhandle_resolvetype, 1},
       * {"System.Reflection.RuntimeModule", "ResolveType", 3, 0, i_modhandle_resolvetype, 1}, */
      {"System.RuntimeMethodHandle", "GetMethodDef", 1, 0, i_rtmh_getmethoddef, 0},

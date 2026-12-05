@@ -2420,20 +2420,19 @@ int wet_netmeta_parent_of_token(const uint8_t *buf, size_t len, uint32_t tok, ui
         return ok;
     }
     if (table == 0x0Au) {
-        uint32_t cls = 0;
-        if (!wet_netmeta_memberref(buf, len, row, &cls, NULL, 0, NULL)) return 0;
-        uint32_t tag = cls & 0x7u, cr = cls >> 3;
-        uint32_t t2;
-        if (!cr) return 0;
-        switch (tag) {
-        case 0: t2 = 0x02; break;      /* TypeDef      */
-        case 1: t2 = 0x01; break;      /* TypeRef      */
-        case 2: t2 = 0x1A; break;      /* ModuleRef    */
-        case 3: t2 = 0x06; break;      /* MethodDef    */
-        case 4: t2 = 0x1B; break;      /* TypeSpec     */
-        default: return 0;
-        }
-        *parent_tok = (t2 << 24) | cr;
+        uint32_t cls = 0, mrsig = 0;
+        char mrname[256];
+        /* name/cap/sig are REQUIRED by this reader: passing NULL/0 made every MemberRef look absent,
+         * and `token 0x0A000004 has no parent` was the honest refusal that showed it. */
+        int mok = wet_netmeta_memberref(buf, len, row, &cls, mrname, sizeof mrname, &mrsig);
+        if (getenv("WET_MDDBG"))
+            fprintf(stderr, "[mr] row=%u ok=%d cls=0x%08X name=%s nca=%u\n", row, mok, cls,
+                    mok ? mrname : "?", wet_netmeta_ca_rows(buf, len));
+        if (!mok) return 0;
+        /* `class_tok` is ALREADY decoded as (table << 24) | row -- the API promises that -- so it is
+         * the answer as it stands. Decoding it a second time as a coded index read tag 6 off
+         * 0x01000006 and refused a MemberRef that had resolved perfectly (name=".ctor"). */
+        *parent_tok = cls;
         return 1;
     }
     if (table == 0x2Bu) {
