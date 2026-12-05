@@ -5357,7 +5357,7 @@ static int i_type_getmethodimpl(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet
     /* A closed Type handle keeps its arguments as (token, image) PAIRS in its slots (that is what
      * Type.GetGenericArguments reads), so the handle has to be stamped with them explicitly --
      * `tt->gin` is 0 for a Type, since a Type object is not an instance of the type it names. */
-    if (tt->pri && tt->n >= 2) {
+    if (getenv("WET_GIN") && tt->pri && tt->n >= 2) {
         uint32_t gt[4];
         int8_t gi[4];
         int gn = (int)tt->n / 2;
@@ -19964,6 +19964,20 @@ static uint32_t decode_type_arg(wet_ilvm *vm, const uint8_t *tb, size_t tn, size
             *img = vm->gbind[vm->ngbind - 1].img[idx2];
             return vm->gbind[vm->ngbind - 1].t[idx2];
         }
+        /* The OTHER stack, when the preferred one is empty for this frame. A frame can be entered
+         * with only one of the two recorded (the comment above says so), and measured on
+         * `CallSite`1<T>::MakeUpdateDelegate` -- a static method of a generic TYPE, where `!0` was
+         * asked with ntarg=0 -- the missing stack is what turned a SAME program into an unbox.any
+         * refusal. A non-empty preferred stack still WINS: the two are not interchangeable when
+         * both are recorded, so this only fills silence, never overrides. */
+        if (vm->ntarg == 0 && vm->ngbind > 0 && (int)idx2 < vm->gbind[vm->ngbind - 1].n) {
+            *img = vm->gbind[vm->ngbind - 1].img[idx2];
+            return vm->gbind[vm->ngbind - 1].t[idx2];
+        }
+        if (vm->ngbind == 0 && vm->ntarg > 0 && (int)idx2 < vm->targ[vm->ntarg - 1].n) {
+            *img = vm->targ[vm->ntarg - 1].img[idx2];
+            return vm->targ[vm->ntarg - 1].t[idx2];
+        }
         return 0;
     }
     default:
@@ -30107,6 +30121,66 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                 char tn[2 * WET_NET_NAME_MAX + 2];
                 tn[0] = 0;
                 int named = type_name_of_token(vm, in.token, tn, sizeof tn) && tn[0];
+                if (!named) {
+                    /* A TypeSpec target -- `unbox.any Func`3<...>`, or a generic instance the token
+                     * name does not spell -- still NAMES a type: resolve it to the TypeDef it is a
+                     * construction of and use that name. Without this the whole unbox.any refused
+                     * with "the target type's name is not in any loaded image's metadata"
+                     * (measured: test-async-21, which was SAME before generic-argument stamping
+                     * made this path reachable). */
+                    uint32_t r9 = 0;
+                    int i9 = (int)vm->cur;
+                    if (open_type_of_token(vm, in.token, &r9, &i9) && r9) {
+                        int save9 = (int)vm->cur;
+                        int sw9 = (i9 != save9);
+                        if (!sw9 || img_switch(vm, i9)) {
+                            wet_netmeta_type t9;
+                            memset(&t9, 0, sizeof t9);
+                            if (wet_netmeta_type_row(vm->buf, vm->len, r9, &t9) && t9.name[0]) {
+                                snprintf(tn, sizeof tn, "%s%s%s", t9.ns, t9.ns[0] ? "." : "",
+                                         t9.name);
+                                named = 1;
+                            }
+                            if (sw9) img_switch(vm, save9);
+                        }
+                    }
+                }
+                if (!named && (in.token >> 24) == 0x1Bu) {
+                    /* The TypeSpec is a bare GENERIC PARAMETER -- `13 00` is `!0`, measured as
+                     * TypeSpec 183 of System.Core at CallSite`1::MakeUpdateDelegate. The answer is
+                     * the instantiation argument in flight, which decode_type_arg already
+                     * substitutes; naming the result is what decides the value-type reading. */
+                    const uint8_t *tb9 = NULL;
+                    size_t tn9 = 0;
+                    if (wet_netmeta_typespec_blob(vm->buf, vm->len, in.token & 0x00FFFFFFu, &tb9,
+                                                  &tn9) && tn9) {
+                        size_t o9 = 0;
+                        int8_t im9 = (int8_t)vm->cur;
+                        uint32_t tk9 = decode_type_arg(vm, tb9, tn9, &o9, &im9);
+                        if (tk9 && (tk9 >> 24) == 0xFFu) {
+                            const char *pf9 = prim_full_name_e((uint8_t)(tk9 & 0xFFu));
+                            if (pf9) { snprintf(tn, sizeof tn, "%s", pf9); named = 1; }
+                        } else if (tk9) {
+                            uint32_t r9b = 0;
+                            int i9b = (int)im9;
+                            if (open_type_of_token(vm, tk9, &r9b, &i9b) && r9b) {
+                                int save9b = (int)vm->cur;
+                                int sw9b = (i9b != save9b);
+                                if (!sw9b || img_switch(vm, i9b)) {
+                                    wet_netmeta_type t9b;
+                                    memset(&t9b, 0, sizeof t9b);
+                                    if (wet_netmeta_type_row(vm->buf, vm->len, r9b, &t9b) &&
+                                        t9b.name[0]) {
+                                        snprintf(tn, sizeof tn, "%s%s%s", t9b.ns,
+                                                 t9b.ns[0] ? "." : "", t9b.name);
+                                        named = 1;
+                                    }
+                                    if (sw9b) img_switch(vm, save9b);
+                                }
+                            }
+                        }
+                    }
+                }
                 if (named) {
                     char *lt = strchr(tn, '<');
                     if (lt) *lt = 0;
@@ -30121,8 +30195,15 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                     }
                 }
                 if (!named) {
-                    fail(vm, "unbox.any: the target type's name is not in any loaded image's "
-                             "metadata, so neither the value-type nor the cast reading can be chosen");
+                    {
+                        char wu[220];
+                        snprintf(wu, sizeof wu,
+                                 "unbox.any: the target type's name is not in any loaded image's "
+                                 "metadata, so neither the value-type nor the cast reading can be "
+                                 "chosen [token=0x%08X cur=%d mrow=%u]", (unsigned)in.token,
+                                 (int)vm->cur, (unsigned)vm->mrow);
+                        fail(vm, wu);
+                    }
                     ok = 0;
                     break;
                 }
