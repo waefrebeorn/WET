@@ -2366,6 +2366,77 @@ int wet_netmeta_customattrs_of(const uint8_t *buf, size_t len, uint32_t parent_t
     return k;
 }
 
+/* ONE CustomAttribute row by ROW NUMBER: the ctor token and the value blob index. The public
+ * `MetadataImport.GetCustomAttributeProps(token, out ctorToken, out ConstArray)` asks about a row it
+ * already holds a token for, so this is the by-row inverse of customattrs_of. */
+/* The PARENT of one CustomAttribute row, decoded from the HasCustomAttribute coded index into a
+ * metadata token: `(table << 24) | (row >> 5)`. tag -> table is the inverse of the 5-bit encoding
+ * above (0 MethodDef, 1 Field, 2 TypeRef, 3 TypeDef, 4 Param, 6 MemberRef, 7 Module, 9 Property,
+ * 10 Event, 13 TypeSpec, 14 Assembly); an unmapped tag answers 0, not a plausible wrong table. */
+int wet_netmeta_cattr_parent(const uint8_t *buf, size_t len, uint32_t row, uint32_t *parent_tok) {
+    const netimg *img = net_load(buf, len, NULL);
+    if (!img || !row) return 0;
+    const deftables *d = &img->d;
+    if (row > d->nrows[T_CUSTOMATTRIBUTE] || !d->rowsize[T_CUSTOMATTRIBUTE]) return 0;
+    size_t rs = d->rowsize[T_CUSTOMATTRIBUTE];
+    size_t pw = hca_wid(d);
+    size_t o = d->off[T_CUSTOMATTRIBUTE] + (size_t)(row - 1) * rs;
+    int ok = 1;
+    uint32_t parent = rd_idx(img->tbl, img->tblsz, o, pw == 4, &ok);
+    if (!ok) return 0;
+    uint32_t tag = parent & 0x1Fu, pr = parent >> 5;
+    uint32_t table;
+    switch (tag) {
+    case 0: table = 0x06; break;
+    case 1: table = 0x04; break;
+    case 2: table = 0x01; break;
+    case 3: table = 0x02; break;
+    case 4: table = 0x08; break;
+    case 5: table = 0x09; break;      /* InterfaceImpl */
+    case 6: table = 0x0A; break;
+    case 7: table = 0x00; break;
+    case 8: table = 0x0E; break;      /* DeclSecurity  */
+    case 9: table = 0x17; break;
+    case 10: table = 0x14; break;
+    case 11: table = 0x11; break;     /* StandAloneSig (0x11, not 0x0B: 0x0B is Constant) */
+    case 12: table = 0x1A; break;     /* ModuleRef     */
+    case 13: table = 0x1B; break;
+    case 14: table = 0x20; break;
+    case 15: table = 0x23; break;     /* AssemblyRef   */
+    case 16: table = 0x26; break;     /* File          */
+    case 17: table = 0x27; break;     /* ExportedType  */
+    case 18: table = 0x28; break;     /* ManifestResource */
+    case 19: table = 0x2A; break;     /* GenericParam  */
+    case 20: table = 0x2C; break;     /* GenericParamConstraint */
+    case 21: table = 0x2B; break;     /* MethodSpec    */
+    default: return 0;
+    }
+    if (parent_tok) *parent_tok = (table << 24) | pr;
+    return 1;
+}
+
+int wet_netmeta_cattr_at(const uint8_t *buf, size_t len, uint32_t row, uint32_t *ctor_tok,
+                         uint32_t *value_idx) {
+    const netimg *img = net_load(buf, len, NULL);
+    if (!img || !row) return 0;
+    const deftables *d = &img->d;
+    if (row > d->nrows[T_CUSTOMATTRIBUTE] || !d->rowsize[T_CUSTOMATTRIBUTE]) return 0;
+    size_t rs = d->rowsize[T_CUSTOMATTRIBUTE];
+    size_t pw = hca_wid(d);
+    size_t tw = codedsz(d, &CODED_CUSTOMATTRIBUTETYPE);
+    int bw = d->wide_blob ? 4 : 2;
+    size_t o = d->off[T_CUSTOMATTRIBUTE] + (size_t)(row - 1) * rs;
+    int ok = 1;
+    uint32_t ctor = rd_idx(img->tbl, img->tblsz, o + pw, tw == 4, &ok);
+    uint32_t bidx = rd_idx(img->tbl, img->tblsz, o + pw + tw, bw == 4, &ok);
+    if (!ok) return 0;
+    uint32_t tag = ctor & 0x7u, cr = ctor >> 3;
+    if (!cr || (tag != 2u && tag != 3u)) return 0;
+    if (ctor_tok) *ctor_tok = (tag == 2u ? 0x06000000u : 0x0A000000u) | cr;
+    if (value_idx) *value_idx = bidx;
+    return 1;
+}
+
 int wet_netmeta_customattrs(const uint8_t *buf, size_t len, uint32_t typedef_row,
                             wet_netmeta_ca *out, int max) {
     return wet_netmeta_customattrs_of(buf, len, 3u, typedef_row, out, max);

@@ -8498,6 +8498,76 @@ static int i_mdimport_enumcattrs(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, we
     return 1;
 }
 
+/* MetadataImport.GetCustomAttributeProps(int token, out int ctorToken, out ConstArray signature).
+ * The pair IS the attribute instance: the ctor to invoke and the blob its arguments are decoded from.
+ * ConstArray is { int32 m_length, native int m_constArray } -- the blob's compressed length and a
+ * pointer to its bytes, which is exactly what wet_netmeta_blob hands back (II.24.2.4). */
+/* MetadataImport.GetParentToken(int customAttributeToken) -> the token of the attribute's parent.
+ * HasCustomAttribute is a coded index; mscorlib wants a plain metadata token, so the tag is decoded to
+ * a table id here (see wet_netmeta_cattr_parent). */
+static int i_mdimport_getparenttoken(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)rt;
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_I4;
+    out->i = 0;
+    if (n < 2) { fail(vm, "GetParentToken with too few arguments"); return 0; }
+    uint32_t row = (uint32_t)as_i(&a[1]) & 0x00FFFFFFu;
+    uint32_t tok = 0;
+    if (!wet_netmeta_cattr_parent(vm->buf, vm->len, row, &tok)) {
+        char wz[120];
+        snprintf(wz, sizeof wz, "GetParentToken: row %u is not a CustomAttribute with a known parent", row);
+        fail(vm, wz);
+        return 0;
+    }
+    out->i = (int64_t)tok;
+    return 1;
+}
+
+static int i_mdimport_cattrprops(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    memset(out, 0, sizeof *out);
+    if (n < 4) { fail(vm, "GetCustomAttributeProps with too few arguments"); return 0; }
+    uint32_t row = (uint32_t)as_i(&a[1]) & 0x00FFFFFFu;
+    uint32_t ctor = 0, bidx = 0;
+    if (!wet_netmeta_cattr_at(vm->buf, vm->len, row, &ctor, &bidx)) {
+        char wz[120];
+        snprintf(wz, sizeof wz, "GetCustomAttributeProps: row %u is not a CustomAttribute", row);
+        fail(vm, wz);
+        return 0;
+    }
+    wet_ilv *c1 = cell_of(&a[2]);
+    if (c1) { memset(c1, 0, sizeof *c1); c1->kind = ILV_I4; c1->i = (int64_t)ctor; }
+    else { fail(vm, "GetCustomAttributeProps: the ctor out argument is not writable"); return 0; }
+    const uint8_t *blob = NULL;
+    size_t blen = 0;
+    if (!wet_netmeta_blob(vm->buf, vm->len, bidx, &blob, &blen)) {
+        fail(vm, "GetCustomAttributeProps: the value blob does not exist");
+        return 0;
+    }
+    uint32_t trow = 0;
+    int timg = 0;
+    if (!type_row_by_fullname(vm, "System.Reflection.ConstArray", &trow, &timg)) {
+        fail(vm, "GetCustomAttributeProps: ConstArray is not in mscorlib");
+        return 0;
+    }
+    wet_rt *r2 = ((int)vm->cur == timg) ? rt : rt_for(vm, timg);
+    wobj *ca = NULL;
+    wet_ilv *direct = NULL;
+    if (!resolve_obj(vm, r2 ? r2 : rt, &a[3], trow, &ca, &direct) || !ca || !ca->v) {
+        fail(vm, "GetCustomAttributeProps: the ConstArray out argument is not writable");
+        return 0;
+    }
+    if (!ca->img) ca->img = (uint8_t)timg;
+    wet_ilv lv, pv;
+    memset(&lv, 0, sizeof lv); lv.kind = ILV_I4; lv.i = (int64_t)blen;
+    memset(&pv, 0, sizeof pv); pv.kind = ILV_I8; pv.i = (int64_t)(intptr_t)blob;
+    if (!set_struct_field(vm, ca, trow, timg, "m_length", lv) ||
+        !set_struct_field(vm, ca, trow, timg, "m_constArray", pv)) {
+        fail(vm, "GetCustomAttributeProps: ConstArray has no m_length/m_constArray field");
+        return 0;
+    }
+    return 1;
+}
+
 static int i_mdimport_getdefaultvalue(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     (void)rt;
     memset(out, 0, sizeof *out);
@@ -23856,6 +23926,8 @@ static const wet_intrin g_intrin[] = {
      {"System.Reflection.MetadataImport", "EnumParams", 2, 0, i_mdimport_enumparams, 1},
      {"System.Reflection.MetadataImport", "GetDefaultValue", 2, 0, i_mdimport_getdefaultvalue, 1},
      {"System.Reflection.MetadataImport", "EnumCustomAttributes", 2, 0, i_mdimport_enumcattrs, 1},
+     {"System.Reflection.MetadataImport", "GetCustomAttributeProps", 3, 0, i_mdimport_cattrprops, 1},
+     {"System.Reflection.MetadataImport", "GetParentToken", 1, 0, i_mdimport_getparenttoken, 1},
      {"System.RuntimeMethodHandle", "GetMethodDef", 1, 0, i_rtmh_getmethoddef, 0},
      {"System.Signature", "GetSignature", 5, 0, i_signature_getsignature, 1},
      /* The CONSTRUCTOR and the Runtime* flavours declare GetParameters themselves: without these
