@@ -8740,3 +8740,42 @@ today's fresh-object behaviour for call sites whose table is not yet established
 paths (ldtoken type, ResolveType, Type.GetTypeFromHandle at ~5603) opt in with their table. Verify with
 `typeof(X) i.eq. ResolveType(token)` for a TypeDef, a TypeRef, and a nested type before re-enabling
 ResolveType.
+
+## NEW SAME: gtest-exmethod-01 (REFUSED -> SAME)
+
+`typeof(SimpleTest).IsDefined(typeof(ExtensionAttribute), false)` now prints `1foo` like the desktop.
+The fixture walked this chain, each wall measured before it was answered:
+
+`RuntimeModule::get_MetadataImport` (18392) -> `ModuleHandle._GetMetadataImport` (4816) ->
+`RuntimeParameterInfo::GetParameters` (18479/18481) -> `MetadataImport.EnumParams` (18081) ->
+`EnumCustomAttributes` (18080) -> `_Enum` (18077) -> `GetCustomAttributeProps` (17809) ->
+`AptcaCheck` (17487) -> `_GetMemberRefProps` (18112) -> `ConstArray.get_Item` (18044) ->
+`IntPtr.ToPointer` (4002) -> `RuntimeTypeHandle.GetDefaultConstructor` (4617) ->
+`IsCAVisibleFromDecoratedType` -> `RuntimeAssembly.GetToken` (17488) -> `RuntimeMethodInfo.GetRuntimeModule`.
+
+Corpus: **505 same / 5 differ / 33 refused / 3 excluded** (546). Suite unchanged: 92/92.
+
+Corrections to earlier reasoning that this slice forced, all of them the same class -- a value read
+off the wrong object:
+
+* **`ModuleHandle._GetMetadataImport` returns `intptr`, not a struct.** Measured:
+  `[intrin] System.ModuleHandle._GetMetadataImport ret='intptr' np=1 rvkind=4`. Returning a REF put a
+  struct where a native int belongs and `md_buf` then read that struct's UNINITIALISED `pri` as an
+  image index. It agreed with the truth by accident.
+* **The intrinsic serves two receiver shapes.** `RuntimeModule.ResolveType` passes a RuntimeModule
+  OBJECT (`mhrow=1550 mhek=0x00 mhpri=0`), whose `pri` IS its image; `ModuleHandle.ResolveType` passes
+  a STRUCT whose `m_ptr` holds the module. Reading the object as a handle looked like "the scope is
+  mscorlib" for two windows.
+* **`[ecattrs] img=-1` was my own print's fallback**, not an image index: `-1` means "not the
+  executing buffer". The user assembly was selected correctly all along.
+* **`AptcaCheck` returns a bool.** `call AptcaCheck; brtrue.s` at il_00B5/il_00BA left `brtrue` with an
+  empty stack when it answered void.
+* **`IntPtr.ToPointer` must answer the pointer VALUE.** mscorlib reaches it as
+  `ldflda m_constArray; call ToPointer`, and the address-of-a-field-of-a-native-int path answered 0,
+  so the following `add`/`ldind.u1` read int 0 instead of the blob.
+* **Parameter count comes from the MethodDefSig, not from Param rows.** A zero-parameter `.ctor`'s
+  Param rows are bracketed by its neighbours', so counting rows made `GetDefaultConstructor` answer
+  null and mscorlib threw `MissingMethodException(".ctor")`.
+* **`RuntimeMethodInfo.m_reflectedType` is not materialised on a handle marker**, so mscorlib's
+  `ldfld m_reflectedType; callvirt GetRuntimeModule` threw NRE. Answering the public method is exact:
+  a handle's `img` IS the image holding its MethodDef.

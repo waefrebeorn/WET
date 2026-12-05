@@ -8649,6 +8649,32 @@ static int struct_field_of(wet_ilvm *vm, wobj *o, uint32_t trow, int timg, const
 /* RuntimeAssembly.GetToken(RuntimeAssembly): the assembly's metadata token. ECMA-335 II.22 gives the
  * Assembly table one row per assembly and a module's manifest declares exactly one, so the token is
  * 0x20000000 | 1 -- the same value in every image, which is why no image lookup is needed. */
+/* RuntimeMethodInfo.GetRuntimeModule(): the module the method is DECLARED in. mscorlib's own IL
+ * reaches it through `ldfld m_reflectedType; callvirt`, and a method-handle marker carries no
+ * materialised `m_reflectedType` field (measured: the ldfld answered null and the callvirt threw
+ * NullReferenceException at RuntimeMethodInfo.GetRuntimeModule il_0006). The fact is already known
+ * exactly -- the handle's `img` IS the image holding its MethodDef -- so answer the public method
+ * instead of inventing a field layout. */
+static int i_method_getruntimemodule(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    memset(out, 0, sizeof *out);
+    int img = (int)vm->cur;
+    if (n >= 1) {
+        wet_ilv v = a[0];
+        if (v.kind == ILV_ADDR) { wet_ilv *c = cell_of(&v); if (c) v = *c; }
+        wobj *o = obj_of(&v);
+        if (!o && v.kind == ILV_I8) o = (wobj *)(intptr_t)v.i;
+        if (o && o->ek) img = (int)o->img;
+        else if (o && o->v && o->n >= 1) {
+            wobj *h = obj_of(&o->v[0]);
+            if (h) img = (int)h->img;
+        }
+    }
+    wobj *mod = module_obj_for_image(vm, rt, img);
+    if (!mod) { fail(vm, "GetRuntimeModule: the method's image has no module object"); return 0; }
+    *out = ref_of(mod);
+    return 1;
+}
+
 static int i_asm_gettoken(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     (void)vm; (void)rt; (void)a; (void)n;
     memset(out, 0, sizeof *out);
@@ -24373,6 +24399,8 @@ static const wet_intrin g_intrin[] = {
      {"System.RuntimeTypeHandle", "GetDefaultConstructor", 0, 0, i_rth_getdefaultctor, 1},
      {"System.RuntimeMethodHandle", "IsCAVisibleFromDecoratedType", 4, 0, i_rmh_cavisible, 1},
      {"System.Reflection.RuntimeAssembly", "GetToken", 1, 0, i_asm_gettoken, 1},
+     {"System.Reflection.RuntimeMethodInfo", "GetRuntimeModule", 0, 0, i_method_getruntimemodule, 1},
+     {"System.Reflection.RuntimeConstructorInfo", "GetRuntimeModule", 0, 0, i_method_getruntimemodule, 1},
      {"System.Reflection.MetadataImport", "GetMemberRefProps", 2, 0, i_mdimport_memberrefprops, 1},
      /* mscorlib calls the native DIRECTLY from 18107 (measured), so the underscore name is the one
       * that has to be answered: scope, token, out ConstArray. */
