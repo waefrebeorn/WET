@@ -8116,3 +8116,30 @@ So the `Func<T?,bool>` delegate type is being built with `!0` UNBOUND somewhere 
 even though `ntarg` was 1 when the records were built (`[grec] new #1 ... ntarg=1`). A Type object
 whose argument decoded to a generic-parameter token is a different type from one whose argument is
 Int32, and `Expression.ValidateLambdaArgs` compares them -- the desktop never sees two.
+
+### A method of a CLOSED generic type has a CLOSED parameter type
+
+`MethodInfo.GetParameters()[i].ParameterType` on a method of `Func<Nullable<int32>,bool>` answered
+`T` -- the OPEN parameter -- because the substitution step found the declaring type instantiated
+(`[ptype-sub] num=0 on=2 ot0=0xF0000000 gin=4`) but its argument was a **generic record**, and
+`open_type_of_token` answers nothing for a record. The code then fell through to the
+generic-parameter fallback, silently. `Expression.ValidateLambdaArgs` compares exactly those two
+types, so it rejected a tree the desktop builds without noticing:
+
+```
+ParameterExpression of type 'System.Nullable`1[System.Int32]' cannot be used for
+delegate parameter of type 'T'
+```
+
+A record whose klass is a type token is an instantiation of it, so the substitution now answers
+`mk_type_token_inst` over the record's own argument list. That one line moved three programs deeper
+with no regression (503/5/35/3, 92/92):
+
+- `gtest-etree-03` and `gtest-etree-20` no longer raise inside the BCL at all; they now reach
+  `e.Compile()` and refuse at `filter clauses are not implemented` -- the expression COMPILER
+  (System.Core's LambdaCompiler) uses an exception filter.
+- `dtest-046` moved from `nativeGetCalendarData` to `MakeGenericType`.
+
+**Next target is now named by three programs at once**: exception FILTER clauses (ECMA-335 II.25.4.6,
+`FILTER` handlers, flags word 0x0001 in the small exception-handling table). `gtest-etree-05` was
+already refused for the same reason, so implementing filters is worth four programs.

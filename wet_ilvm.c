@@ -1024,6 +1024,13 @@ static int trace_on(void) {
 static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_ilv *result);
 static int resolve_name_to_row(wet_ilvm *vm, const char *nm, uint32_t *row, int *img);
 static int type_row_any(wet_ilvm *vm, uint32_t token, uint32_t *row, int *img);
+/* The generic-record table (defined far below, next to decode_type_arg): a constructed generic's
+ * argument list for a type that has no metadata row. Declared here because the parameter-type
+ * substitution for a method of a CLOSED generic type has to read a record's own arguments. */
+#define GRECMAX 512
+typedef struct { uint32_t klass; int8_t kimg; uint32_t a[4]; int8_t aimg[4]; int n; } grec_ent;
+static grec_ent g_grec[GRECMAX];
+static int g_ngrec;
 static int find_method_in_image_by_name(wet_ilvm *vm, int img, uint32_t tyrow, const char *mname,
                                         int nparams, uint32_t *row_out, int *img_out,
                                         char *why, size_t whycap);
@@ -5784,6 +5791,9 @@ static int i_getmethodfromhandle(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, we
  * MethodInfo of `Foo<U>`, whose answer is the parameter U itself, followed by
  * `GetGenericParameterConstraints()`. */
 static wobj *mk_gparam_token(wet_ilvm *vm, wet_rt *rt, uint32_t gpr, int img) {
+    if (wet_tr())
+        fprintf(stderr, "[gptok] gparam row=%u img=%d at mrow=%u mimg=%d ntarg=%d ngbind=%d\n",
+                (unsigned)gpr, img, (unsigned)vm->mrow, (int)vm->mimg, vm->ntarg, vm->ngbind);
     wobj *tt = obj_new(vm, rt, WOBJ_BOX, 0, 0, 0xFF);
     if (!tt) return NULL;
     tt->img = (uint8_t)img;
@@ -6326,6 +6336,35 @@ static int i_param_ptype(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *o
                     tr3 = 0;
                     ti3 = (int)oi[num];
                     ok3 = pf && type_row_by_fullname(vm, pf, &tr3, &ti3);
+                } else if ((ot[num] >> 24) == 0xF0u) {
+                    /* The instantiation's argument is a GENERIC RECORD (`0xF0000000 | index`), not a
+                     * token: `Func<T?,bool>` closed over `S<int>` has argument 0 =
+                     * `Nullable<int32>`, and `open_type_of_token` answers nothing for a record, so
+                     * the substitution silently fell back to the OPEN parameter and
+                     * `MethodInfo.GetParameters()[0].ParameterType` answered `T` for a method of a
+                     * CLOSED type -- which is what `Expression.ValidateLambdaArgs` compares against
+                     * and rejects (measured: "ParameterExpression of type
+                     * 'System.Nullable`1[System.Int32]' cannot be used for delegate parameter of type
+                     * 'T'"). A record whose klass is a type token is an instantiation of it. */
+                    uint32_t gi4 = ot[num] & 0x00FFFFFFu;
+                    ok3 = 0;
+                    if (gi4 < (uint32_t)g_ngrec) {
+                        uint32_t kl4 = g_grec[gi4].klass;
+                        int kimg4 = (int)g_grec[gi4].kimg;
+                        uint32_t krow4 = 0;
+                        if ((kl4 >> 24) == 0x02u) krow4 = kl4 & 0x00FFFFFFu;
+                        else if ((kl4 >> 24) == 0x01u)
+                            open_type_of_token(vm, kl4, &krow4, &kimg4);
+                        if (krow4) {
+                            wobj *ti4 = mk_type_token_inst(vm, rt, krow4, kimg4, g_grec[gi4].a,
+                                                           g_grec[gi4].aimg, g_grec[gi4].n);
+                            if (ti4) {
+                                if (sw) { vm->img[(int)pp->img].rt = vm->rt; img_switch(vm, save); }
+                                *out = ref_of(ti4);
+                                return 1;
+                            }
+                        }
+                    }
                 } else {
                     ok3 = open_type_of_token(vm, ot[num], &tr3, &ti3);
                 }
@@ -9118,10 +9157,6 @@ static int i_type_isgeneric(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv
  * whenever a new image arrives, because a record names rows of the images that were loaded when it
  * was built. An append-only table of 32 was enough for one program and refused the THIRTY-THIRD
  * distinct constructed type in a process that runs a whole corpus. */
-#define GRECMAX 512
-static struct { uint32_t klass; int8_t kimg; uint32_t a[4]; int8_t aimg[4]; int n; } g_grec[GRECMAX];
-static int g_ngrec;
-
 /* Does this type still contain generic VARIABLES? True for an open definition, for an array of one,
  * and for an instantiation whose arguments still name parameters (`List<!0>`). Read off the same
  * handle: `np` counts the TypeDef's parameters, an argument token is a variable when its top byte
@@ -24444,6 +24479,10 @@ static uint32_t decode_type_arg(wet_ilvm *vm, const uint8_t *tb, size_t tn, size
             *img = vm->targ[vm->ntarg - 1].img[idx2];
             return vm->targ[vm->ntarg - 1].t[idx2];
         }
+        if (wet_tr())
+            fprintf(stderr, "[unbound] %s%d at mrow=%u mimg=%d ntarg=%d ngbind=%d\n",
+                    e == 0x13 ? "!" : "!!", (int)idx2, (unsigned)vm->mrow, (int)vm->mimg,
+                    vm->ntarg, vm->ngbind);
         return 0;
     }
     default:
