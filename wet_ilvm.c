@@ -28752,6 +28752,77 @@ static void set_exc_name(wet_ilvm *vm, const char *name) {
 
 /* The name a plain `throw` carries. A local exception names its own type; one raised by the
  * runtime already set exc_name and keeps it. */
+/* THE TEXT OF AN EXCEPTION OBJECT. `System.Exception` keeps its message in a field named
+ * `_message` (the .NET Framework spelling in referencesource) or `m_message` (CoreCLR); either way
+ * it is one string field on the base class, so it is read by NAME over the object's whole base
+ * chain rather than by slot number. Unhandled-exception reports printed only the type, and an
+ * `ArgumentException`'s text is the only thing that says WHICH argument was rejected --
+ * gtest-etree-03 died with "UNHANDLED: System.ArgumentException" and no reason. */
+static int exc_text_of(wet_ilvm *vm, wet_rt *rt, wobj *xo, char *out, size_t cap) {
+    static const char *wanted[] = { "_message", "m_message" };
+    out[0] = 0;
+    if (!xo || !xo->n) return 0;
+    int save = (int)vm->cur;
+    /* `_message` is declared on System.Exception itself (referencesource: `private string
+     * _message;`), so the row is found by NAME -- walking the object's own Extends chain was tried
+     * and broke on the first TypeRef base, which is why the text never came back. The object's own
+     * type is tried FIRST in case a subclass redeclares the field. */
+    uint32_t rows[4];
+    int imgs[4];
+    int nr = 0;
+    if (xo->type_row) { rows[nr] = (uint32_t)xo->type_row; imgs[nr] = (int)xo->img; nr++; }
+    {
+        uint32_t er = 0;
+        int ei = (int)vm->cur;
+        if (type_row_by_fullname(vm, "System.Exception", &er, &ei) && er) {
+            rows[nr] = er;
+            imgs[nr] = ei;
+            nr++;
+        }
+    }
+    int found = 0;
+    for (int pass = 0; pass < nr && !found; pass++) {
+        int img = imgs[pass];
+        if (img < 0 || img >= vm->nimg) continue;
+        if (img != (int)vm->cur) {
+            vm->img[(int)vm->cur].rt = vm->rt;
+            if (!img_switch(vm, (uint8_t)img)) continue;
+        }
+        wet_netmeta_type t;
+        wet_netmeta_field fs[128];
+        int nf = wet_netmeta_type_row(vm->buf, vm->len, rows[pass], &t)
+                     ? wet_netmeta_fields(vm->buf, vm->len, &t, fs, 128)
+                     : 0;
+        for (int i = 0; i < nf && !found; i++) {
+            int hit = 0;
+            for (int w = 0; w < 2; w++)
+                if (!strcmp(fs[i].name, wanted[w])) hit = 1;
+            if (!hit) continue;
+            int slot = field_slot(vm, rt_for(vm, (int)vm->cur), fs[i].row);
+            if (slot < 0 || slot >= (int)xo->n) continue;
+            wobj *sv = obj_of(&xo->v[slot]);
+            if (!sv || sv->kind != WOBJ_STR) continue;
+            size_t o2 = 0;
+            for (int q = 0; q < sv->n && o2 + 5 < cap; q++) {
+                unsigned c = (unsigned)(uint16_t)sv->v[q].i;
+                if (c < 0x80) out[o2++] = (char)c;
+                else if (c < 0x800) {
+                    out[o2++] = (char)(0xC0 | (c >> 6));
+                    out[o2++] = (char)(0x80 | (c & 0x3F));
+                } else {
+                    out[o2++] = (char)(0xE0 | (c >> 12));
+                    out[o2++] = (char)(0x80 | ((c >> 6) & 0x3F));
+                    out[o2++] = (char)(0x80 | (c & 0x3F));
+                }
+            }
+            out[o2] = 0;
+            found = (o2 > 0);
+        }
+    }
+    if ((int)vm->cur != save) { vm->img[(int)vm->cur].rt = vm->rt; img_switch(vm, (uint8_t)save); }
+    return found;
+}
+
 static void set_exc_name_from_obj(wet_ilvm *vm, const wobj *o) {
     char full[WET_NET_NAME_MAX * 2];
     /* The row belongs to the object's own image: an exception allocated from mscorlib has a row
@@ -30524,6 +30595,12 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                 wet_ilv exc = f.st[--f.sp];
                 if (!obj_of(&exc)) { fail(vm, "throw of a value that is not an exception object"); ok = 0; break; }
                 set_exc_name_from_obj(vm, obj_of(&exc));
+                /* The TEXT, kept for the unhandled report whether or not tracing: see exc_text_of. */
+                {
+                    char xm[400];
+                    if (exc_text_of(vm, rt, obj_of(&exc), xm, sizeof xm) && xm[0])
+                        snprintf(vm->exc_msg, sizeof vm->exc_msg, "%s", xm);
+                }
                 stamp_stack(vm, exc);
                 if (wet_tr()) {
                     fprintf(stderr, "[throw] %s from method row=%u il=%u img=%d exc=%s; callers:",

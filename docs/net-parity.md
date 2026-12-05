@@ -8089,3 +8089,30 @@ one cause. The next wall is real: the fixture calls `e.Compile()`, and what it r
 System.Core, `call` 0x06001625 then `throw`). The exception's own message came through empty --
 `UNHANDLED: System.ArgumentException` with no `message:` line -- so the next measurement is why
 `vm->exc_msg` is not filled for an exception the BCL constructs with a string.
+
+### An exception's text lives in the field named `_message` on `System.Exception`
+
+The `throw` opcode recorded only the TYPE: `UNHANDLED: System.ArgumentException` with no message,
+although `runmain` had printed `message:` for raises the interpreter itself made. For a BCL-built
+exception the text is the whole diagnosis -- and here it turned out to be the answer:
+
+```
+ParameterExpression of type 'System.Nullable`1[System.Int32]' cannot be used for
+delegate parameter of type 'T'
+```
+
+`System.Exception` declares `private string _message;` (referencesource spelling; CoreCLR uses
+`m_message`), so the field is read BY NAME, not by slot. Walking the object's own Extends chain was
+tried first and broke on the first TypeRef base -- measured `row=8388640` out of a coded-token
+decode -- so the row is resolved by full name (`System.Exception`) instead, trying the object's own
+type first in case a subclass redeclares the field, with the UTF-16 units converted to UTF-8 the way
+the console writer does. Verified against a probe (`throw new ArgumentException("the rejected
+argument is xyz")` prints `message: the rejected argument is xyz`); gate neutral: 503/5/35/3 and
+92/92.
+
+**What that message says about the DLR cluster** is the real finding: the parameter expression is a
+correctly-bound `System.Nullable`1[System.Int32]` while the DELEGATE type's parameter is still `T`.
+So the `Func<T?,bool>` delegate type is being built with `!0` UNBOUND somewhere in `S<int>.Test`,
+even though `ntarg` was 1 when the records were built (`[grec] new #1 ... ntarg=1`). A Type object
+whose argument decoded to a generic-parameter token is a different type from one whose argument is
+Int32, and `Expression.ValidateLambdaArgs` compares them -- the desktop never sees two.
