@@ -22263,8 +22263,12 @@ static int write_object_tostring(wet_ilvm *vm, wet_rt *rt, wet_ilv v) {
             put_units(o);
             return 1;
         }
-        if (o->kind == WOBJ_ARR) {
+        if (o->kind == WOBJ_ARR && (uint32_t)o->etok != 0xFF000003u) {
             /* An array prints as its TYPE: `Console.WriteLine(new int[3])` is "System.Int32[]".
+             * EXCEPT a char[]: `Console.WriteLine(char[])` has its own overload that writes the
+             * CHARACTERS, and naming the element here would answer "System.Char[]" where the CLR
+             * prints "A" (test-273 prints an attribute's char[] Separator). The element token says
+             * which case this is, so the characters win before any name is built.
              * The element's row is all that is needed, and it is the row the array carries. */
             char an[2 * WET_NET_NAME_MAX + 2];
             an[0] = 0;
@@ -23208,9 +23212,29 @@ static int tparam_name(wet_ilvm *vm, uint32_t idx, char *out, size_t cap) {
     return ok;
 }
 
+/* A PRIMITIVE MARKER (`0xFF000008`) IS A TOKEN TOO, and it is what a generic binding stores for
+ * an argument that is a primitive. ECMA-335 II.23.1.16 gives the low byte its ELEMENT_TYPE meaning,
+ * so the marker names System.Int32 exactly as a TypeDef row would. Without this, `new T[5]` inside
+ * `Stack<int>` kept a correct element kind but no element NAME: printing the array answered "an
+ * object with no type row" and `GetType` had nothing to name (gtest-029). */
+static int prim_marker_name(uint8_t e, char *out, size_t cap) {
+    static const struct { uint8_t e; const char *full; } m[] = {
+        {0x02, "System.Boolean"}, {0x03, "System.Char"},   {0x04, "System.SByte"},
+        {0x05, "System.Byte"},    {0x06, "System.Int16"},  {0x07, "System.UInt16"},
+        {0x08, "System.Int32"},   {0x09, "System.UInt32"}, {0x0A, "System.Int64"},
+        {0x0B, "System.UInt64"},  {0x0C, "System.Single"}, {0x0D, "System.Double"},
+        {0x0E, "System.String"},  {0x18, "System.IntPtr"}, {0x19, "System.UIntPtr"},
+        {0x1C, "System.Object"},
+    };
+    for (size_t i = 0; i < sizeof m / sizeof m[0]; i++)
+        if (m[i].e == e) { snprintf(out, cap, "%s", m[i].full); return 1; }
+    return 0;
+}
+
 static int type_name_of_token(wet_ilvm *vm, uint32_t tok, char *out, size_t cap) {
     out[0] = 0;
     uint32_t tbl = (tok >> 24) & 0xFF, r = tok & 0x00FFFFFFu;
+    if (tbl == 0xFF) return prim_marker_name((uint8_t)(r & 0xFF), out, cap);
     if (tbl == 0x02) {
         /* The type's FULL name, not the metadata's own view: a nested type is "Foo`1+Bar`1" to
          * every program that prints it, and wet_netmeta_token_name answers only the leaf. */
@@ -30152,6 +30176,17 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                     uint32_t vrow = (o->ek == 2)
                                   ? dro
                                   : delegate_virtual_row(vm, o->img, dro, recv_o, &vimg);
+                    if (getenv("WET_DLG")) {
+                        wobj *t0 = obj_of(&o->v[0]);
+                        fprintf(stderr,
+                                "[dlg] row=%u img=%d ek=%d nargs=%d sig='%s' np=%d name='%s' tgt(k=%d tr=%u ti=%d) rcv(k=%d tr=%u ti=%d)\n",
+                                vrow, vimg, (int)o->ek, np, c.sig.ret, (int)c.sig.nparams,
+                                c.name ? c.name : "(none)", t0 ? (int)t0->kind : -1,
+                                t0 ? (unsigned)t0->type_row : 0u, t0 ? (int)t0->img : -1,
+                                recv_o ? (int)recv_o->kind : -1,
+                                recv_o ? (unsigned)recv_o->type_row : 0u,
+                                recv_o ? (int)recv_o->img : -1);
+                    }
                     if (recv) {
                         for (int i = 0; i < np; i++) dargv[i] = f.st[f.sp - np + i];
                         dn = np;
@@ -31941,6 +31976,28 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                         }
                         ok = 0;
                         break;
+                    }
+                    /* AN UNWRITTEN CELL HOLDS THE DEFAULT OF ITS TYPE, AND "NO VALUE" IS NOT A
+                     * THING THE CLI STACK CAN HOLD. `ldflda` hands out the address of a field no
+                     * constructor has written yet, and `ldobj T` asks for the value there: for a
+                     * reference field that value is NULL. Copying the VOID cell handed the caller a
+                     * value that could not exist -- measured on test-567, where
+                     * `Volatile.Read<T>(ref T)` (`ldarg.0; ldobj !0; stloc.0; ...; ldloc.0; ret`)
+                     * answered VOID for an unwritten `CerHashtable.m_table` and the caller's
+                     * `stloc.0` then underflowed with an empty stack. */
+                    if (cell->kind == ILV_VOID) {
+                        char zn[2 * WET_NET_NAME_MAX + 2];
+                        uint32_t zr = 0;
+                        int zi = -1;
+                        zn[0] = 0;
+                        if (type_name_of_token(vm, in.token, zn, sizeof zn) && zn[0] &&
+                            type_row_by_fullname(vm, zn, &zr, &zi)) {
+                            wet_rt *rz = rt_for(vm, zi);
+                            if (rz && zr && zr <= (uint32_t)rz->ntypes && !rz->isval[zr]) {
+                                f.st[f.sp - 1] = (wet_ilv){ILV_REF, 0, 0};
+                                break;
+                            }
+                        }
                     }
                     f.st[f.sp - 1] = *cell;
                     break;

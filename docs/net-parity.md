@@ -7460,3 +7460,23 @@ reason (np=1)`), because a silent zero is a bug in the native, not in the progra
 
 `gtest-282` moves past the BaseType refusal; its next wall is `Console.WriteLine` of a type handle,
 which answers 0 without a reason.
+
+### An unwritten cell holds the default of its type, and a primitive marker is a token
+
+`ldflda` hands out the address of a field no constructor has written yet; `ldobj T` then asks for the
+value there. Copying the VOID cell through handed the caller a value the CLI stack cannot hold --
+measured on test-567, where `Volatile.Read<T>(ref T)` (`ldarg.0; ldobj !0; stloc.0; ...; ldloc.0;
+ret`) answered VOID for an unwritten `CerHashtable.m_table` and the caller's `stloc.0` underflowed.
+`ldobj` now answers the default of the type the token names when the cell is unwritten (null for
+everything that is not a value type).
+
+A generic binding stores a primitive argument as a **marker** (`0xFF000008`), and ECMA-335 II.23.1.16
+gives its low byte the ELEMENT_TYPE meaning, so the marker names `System.Int32` exactly as a TypeDef
+row would. Naming it is what makes `Console.WriteLine(stack.Test())` answer `System.Int32[]` for a
+`new T[5]` inside `Stack<int>` (gtest-029).
+
+**And the char[] overload comes first**: `Console.WriteLine(char[])` writes the CHARACTERS, so the
+array-name branch must not fire for an element token of `0xFF000003` -- naming it printed
+"System.Char[]" where the CLR prints "A" (test-273, which was SAME and is SAME again).
+
+Corpus **485 / 16 / 44**, suite 92/92.
