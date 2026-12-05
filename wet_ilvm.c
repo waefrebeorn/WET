@@ -27904,6 +27904,28 @@ static int resolve_call_raw(wet_ilvm *vm, wet_rt *rt, uint32_t token, call_t *ou
         int bodyless_inst = 0;            /* the bodyless match was an interface member */
         why[0] = 0;
         if (((class_tok >> 24) & 0xFF) == 0x02) out->owner = class_tok & 0x00FFFFFFu;
+        /* A MemberRef whose parent is a TYPESPEC: ECMA-335 II.22.25 lets MemberRefParent be a
+         * TypeSpec, and III.1.1.4 says the member is then the one on the type the SIGNATURE names
+         * (`Func`2<CallSite,object>::Invoke`). Neither branch below can see it -- the parent's
+         * table is 0x1B -- so `Invoke` resolved to row 0 with no owner, and the call fell through
+         * to name+arity searching that entered an unrelated mscorlib body (measured on dtest-005:
+         * `DateTime::get_Year` and `DateTime::ToString` both ran with the call site's arguments).
+         * `open_type_of_token` is the one place that turns a TypeSpec token into (row, image). */
+        if (((class_tok >> 24) & 0xFF) == 0x1Bu) {
+            uint32_t kt = 0;
+            int kimg = (int)vm->cur;
+            int okts = open_type_of_token(vm, class_tok, &kt, &kimg);
+            if (getenv("WET_MDDBG"))
+                fprintf(stderr, "[ts] tok=0x%08X ok=%d row=%u img=%d err=%s\n", (unsigned)class_tok,
+                        okts, kt, kimg, vm->error ? vm->error : "-");
+            if (okts && kt && kimg >= 0 && kimg < vm->nimg) {
+                out->owner = kt;
+                out->img = (int8_t)kimg;
+                if (trace)
+                    fprintf(stderr, "[resolve]   parent TypeSpec 0x%08X -> row %u img %d\n",
+                            (unsigned)class_tok, kt, kimg);
+            }
+        }
         const uint8_t *blob = NULL;
         size_t blen = 0;
         if (!wet_netmeta_blob(vm->buf, vm->len, sig_idx, &blob, &blen) ||
