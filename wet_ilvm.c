@@ -23941,6 +23941,8 @@ static int dispatch_method(wet_ilvm *vm, wet_rt *rt, const call_t *c, uint32_t r
      * same-arity overloads still refuse, which is where an overload choice belongs. */
     {
         uint32_t only = 0, nfound = 0, t2 = rtype, last2 = 0;
+        uint32_t lonerow = 0;
+        int loimg = -1, nloose = 0;
         int oimg = *img, guard2 = 0;
         const char *sret = c->sig.ret;
         uint32_t np_site = c->sig.nparams < 8 ? c->sig.nparams : 8;
@@ -23958,25 +23960,47 @@ static int dispatch_method(wet_ilvm *vm, wet_rt *rt, const call_t *c, uint32_t r
                 wet_netmeta_method ms2[256];
                 int nm2 = wet_netmeta_methods(vm->buf, vm->len, &r2->types[t2 - 1], ms2, 256);
                 for (int i2 = 0; i2 < nm2 && nfound < 2; i2++) {
-                    if (strcmp(ms2[i2].name, c->name) || !ms2[i2].rva) continue;
+                    if (strcmp(ms2[i2].name, c->name)) continue;
+                    if (wet_tr() && !ms2[i2].rva)
+                        fprintf(stderr, "[disp-cand] img=%d type=%u row=%u '%s' NO BODY\n", k, t2,
+                                (unsigned)ms2[i2].row, ms2[i2].name);
+                    if (!ms2[i2].rva) continue;
                     const uint8_t *bl2 = NULL;
                     size_t bln2 = 0;
                     wet_sig_method sg2;
                     if (!wet_netmeta_blob(vm->buf, vm->len, ms2[i2].sig_idx, &bl2, &bln2) ||
                         !wet_sig_parse_method(bl2, bln2, &sg2)) continue;
                     if (sg2.nparams != c->sig.nparams) continue;
+                    /* A NAME+ARITY match whose type strings differ is still evidence: `!n` is an
+                     * index into the DECLARING type's parameters, so an interface's
+                     * `Select<TResult2>(Func<TResult,TResult2>)` (`class#35<!0,!!0>`) and the
+                     * iterator's implementation of it (`class#35<!1,!!0>`) name the SAME
+                     * `TResult` through different indices. Counted here, used only when the
+                     * strict pass finds nothing and this candidate is the only one. */
+                    nloose++;
+                    lonerow = ms2[i2].row;
+                    loimg = k;
                     /* Compare by NAME, because a row number is a row of one image's tables: the
                      * site says `valuetype ref#4` and mscorlib's own method says
                      * `valuetype type#212` about the same type. */
                     char cret[WET_NET_NAME_MAX * 2];
                     sig_type_name(vm, k, sg2.ret, cret, sizeof cret);
+                    if (wet_tr())
+                        fprintf(stderr, "[disp-cand] img=%d type=%u row=%u '%s' ret='%s' vs '%s'\n",
+                                k, t2, (unsigned)ms2[i2].row, ms2[i2].name, cret, sret);
                     if (strcmp(cret, sret)) continue;
                     int allok = 1;
                     uint32_t np2 = sg2.nparams < 8 ? sg2.nparams : 8;
                     for (uint32_t q = 0; q < np2; q++) {
                         char cp[WET_NET_NAME_MAX * 2];
                         sig_type_name(vm, k, sg2.params[q], cp, sizeof cp);
-                        if (strcmp(cp, sprm[q])) { allok = 0; break; }
+                        if (strcmp(cp, sprm[q])) {
+                            if (wet_tr())
+                                fprintf(stderr, "[disp-p] row=%u q=%u cand='%s' site='%s'\n",
+                                        (unsigned)ms2[i2].row, (unsigned)q, cp, sprm[q]);
+                            allok = 0;
+                            break;
+                        }
                     }
                     if (!allok) continue;
                     only = ms2[i2].row;
@@ -23994,6 +24018,16 @@ static int dispatch_method(wet_ilvm *vm, wet_rt *rt, const call_t *c, uint32_t r
         if (nfound == 1) {
             *row = only;
             *img = oimg;
+            return 1;
+        }
+        if (!nfound && nloose == 1 && lonerow) {
+            /* Exactly one method of that name and arity on the chain: the overload is not the
+             * question any more, so the type-name mismatch is the `!n` index difference above. */
+            if (wet_tr())
+                fprintf(stderr, "[dispatch] unique by name+arity: row=%u img=%d\n",
+                        (unsigned)lonerow, loimg);
+            *row = lonerow;
+            *img = loimg;
             return 1;
         }
     }
