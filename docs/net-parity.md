@@ -7774,3 +7774,38 @@ named DIFFERs (`test-async-02`, `test-async-17`), which is the direction the rul
   `ExceptionDispatchInfo.Throw`; here `GetResult` is a native, so the appended frames are the ones
   that really exist -- `<T7>d__2.MoveNext()` among them, which is what the test asks for.
 - The same text is what `Exception.ToString()` now shows, since it reads `StackTrace`.
+
+### A struct's default hash is a type term XOR its fields
+
+`test-455` is SAME and the corpus reaches **496 same / 5 differ / 42 refused / 3 excluded** (suite
+92/92). The old answer was an FNV mix of the type's NAME and every slot -- a wrong value, not a
+refusal, and it could never agree with the desktop.
+
+The desktop's `ValueType.GetHashCode` is `typeTerm ^ fieldContribution`, and all three parts were
+MEASURED (probe-vhash2..5):
+
+- **The type term is a linear function of the TypeDef ROW**, not of the name and not of the module:
+  eight consecutive rows answered 0x14AE055C, 0x6983DC9A, 0xBE59B3D8, 0x132F8B16, 0x68056254,
+  0xBCDB3992 -- an exact arithmetic sequence with step 0x54D5D73E -- and two separately compiled
+  assemblies that put their first struct at row 2 both answered 0x14AE055C (`A1` and `Empty`
+  agree at the same row, so the name is not an input).
+- **No reference fields and no padding**: XOR every 4-byte word of the value's storage.
+  `{int a; int b}` answered T^a^b; `{long l}` answered T^l_lo^l_hi (`l = 0x200000003` gave T^3^2).
+- **A reference field**: the same XOR, but a STRING field contributes `String.GetHashCode`, so two
+  different instances of "abc" agree (`{string t; int a}` with t="abc", a=5 answered
+  T^Hash("abc")^5; with t=null it answered T^5).
+- **Padding and no references**: the type term ALONE. `{byte b; int i}` answered T for b,i =
+  (0,0), (1,0), (0,2), (1,2), and `{short s; byte b}` answered T for every s and b. A struct that
+  `CanCompareBits` cannot take the fast path and no reference field exists to fall back on.
+- **A value reached through a managed pointer arrives WRAPPED**: `ldloca.s; call
+  base.GetHashCode()` produced a one-slot value of the same type whose only slot is a reference to
+  the value itself, so the term was XORed with a second copy of itself and every Foo answered 0
+  (`foo0=0, foo5=5` -- the field XOR with no type term at all). The wrapper is unwrapped first;
+  after that foo0 = 346948956, foo5 = 346948953, {int,int} = 1770249369, matching the desktop value
+  for value.
+
+`gtest-iter-14` remains DIFFER and is a different animal: its `base.GetHashCode()` sits in the
+compiler's iterator CLASS, so the reference's number is an `Object.GetHashCode` identity hash. Those
+are stable across runs on the desktop (measured: two objects in one process answered 46104728 and
+12289376, identical on every run) but they come from the runtime's own counter, not from metadata,
+so this runtime answers the structural value hash (t(row)) instead. Named, not hidden.

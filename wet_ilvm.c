@@ -2324,43 +2324,142 @@ static int i_str_get_hash(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *
  * the reference does for a reference field. */
 static uint32_t wet_val_mix(uint32_t h, uint32_t v) { return (h ^ v) * 16777619u; }
 
-static uint32_t wet_val_hash(wet_ilvm *vm, wet_rt *rt, const wobj *o, int depth) {
-    uint32_t h = 2166136261u;
-    if (!o) return h;
-    if (depth < 8) {
-        char nm[2 * WET_NET_NAME_MAX + 2];
-        nm[0] = 0;
-        if (!type_full_in(vm, (int)o->img, o->type_row, nm, sizeof nm))
-            snprintf(nm, sizeof nm, "#%u/%d", (unsigned)o->type_row, (int)o->img);
-        for (const char *q = nm; *q; q++) h = wet_val_mix(h, (uint8_t)*q);
+/* The TYPE TERM of a default value-type hash. The desktop's ValueType.GetHashCode is
+ * `typeTerm ^ fieldContribution`, and the type term is a LINEAR function of the TypeDef ROW:
+ * eight consecutive rows measured 0x14AE055C, 0x6983DC9A, 0xBE59B3D8, 0x132F8B16, 0x68056254,
+ * 0xBCDB3992, ... -- an exact arithmetic sequence with step 0x54D5D73E -- and two separately
+ * compiled assemblies that put their first struct at row 2 both answered 0x14AE055C, so the term
+ * depends on the ROW, not on the type's name (A1 and Empty at row 2 agree) and not on the module. */
+static uint32_t type_row_hash_term(uint32_t row) {
+    return (uint32_t)(0x54D5D73Eu * row + 0x6B0256E0u);
+}
+
+/* A field's storage size from its signature blob (FIELD 0x06 then the type), and whether it is a
+ * reference. Padding detection needs the DECLARED size: a byte and a short are stored in this
+ * runtime as ILV_I4 slots, but the struct's layout (and therefore its hash) follows the metadata. */
+static int field_size_sig(wet_ilvm *vm, const wet_netmeta_field *f, int *isref) {
+    const uint8_t *b = NULL;
+    size_t n = 0;
+    if (isref) *isref = 0;
+    if (!wet_netmeta_blob(vm->buf, vm->len, f->sig_idx, &b, &n) || n < 2) return 4;
+    uint8_t e = b[1];
+    if (e == 0x1Fu) return 4;                        /* `int32` in a generic parameter slot */
+    switch (e) {
+    case 0x02: case 0x04: case 0x05: return 1;       /* bool, sbyte/int8, byte/uint8 */
+    case 0x03: case 0x06: case 0x07: return 2;       /* char, int16, uint16 */
+    case 0x08: case 0x09: case 0x0C: return 4;       /* int32, uint32, float32 */
+    case 0x0A: case 0x0B: case 0x0D: return 8;       /* int64, uint64, float64 */
+    case 0x18: case 0x19: return (int)sizeof(void *); /* native int/uint */
+    case 0x0E: case 0x12: case 0x1D:                 /* string, class, array */
+        if (isref) *isref = 1;
+        return (int)sizeof(void *);
+    default: return 4;
     }
-    /* Every slot the value carries is hashed. Do NOT "clamp to the declared field count" here:
-     * this runtime's slot count for a program struct is not `base_slots + ninst`, and a clamp
-     * measured on `{int a; string b}` dropped the second slot and made a = 7 and a = 8 hash equal
-     * (`valhash.cs` p_ne_r answered False where the reference answers True). */
-    for (int32_t i = 0; i < o->n; i++) {
-        const wet_ilv *s = &o->v[i];
-        if (s->kind == ILV_REF || s->kind == ILV_ADDR) {
-            wobj *r = obj_of(s);
-            if (!r) { h = wet_val_mix(h, 0x9E3779B9u); continue; }
-            if (r->kind == WOBJ_STR) {
-                wet_ilv sv = *s, sh;
-                memset(&sh, 0, sizeof sh);
-                if (i_str_get_hash(vm, rt, &sv, 1, &sh)) h = wet_val_mix(h, (uint32_t)sh.i);
-            } else if (r->kind == WOBJ_VAL || r->kind == WOBJ_BOX) {
-                h = wet_val_mix(h, wet_val_hash(vm, rt, r, depth + 1));
-            } else {
-                h = wet_val_mix(h, (uint32_t)(((intptr_t)r >> 4) & 0x7FFFFFFFu));
-            }
-        } else if (s->kind == ILV_R8) {
-            uint64_t bits;
-            memcpy(&bits, &s->d, sizeof bits);
-            h = wet_val_mix(h, (uint32_t)bits);
-            h = wet_val_mix(h, (uint32_t)(bits >> 32));
-        } else {
-            h = wet_val_mix(h, (uint32_t)s->i);
-            h = wet_val_mix(h, (uint32_t)((uint64_t)s->i >> 32));
+}
+
+/* ValueType.GetHashCode for a struct, reconstructed from measurement (docs/net-parity.md,
+ * "A struct's default hash is a type term XOR its fields"). THREE branches, each measured:
+ *   1. no reference fields and no padding  -> typeTerm ^ XOR of every 4-byte word of the storage
+ *      ({int a; int b} answered T^a^b; {long l} answered T^l_lo^l_hi; {int a; long b} packed the
+ *      way the layout does);
+ *   2. a reference field                   -> the same word XOR, with a STRING field contributing
+ *      String.GetHashCode (so two different "abc" instances agree -- {string t; int a} with
+ *      t="abc", a=5 answered T^Hash("abc")^5, and with t=null answered T^5);
+ *   3. padding and no references           -> the type term ALONE: {byte b; int i} answered T for
+ *      every b and i, and {short s; byte b} answered T for every s and b.
+ * A nested struct field contributes its own value hash (this runtime has no raw bytes for it). */
+static uint32_t wet_val_hash(wet_ilvm *vm, wet_rt *rt, const wobj *o, int depth) {
+    if (!o || !o->type_row) return 2166136261u;
+    /* A struct value reached through a MANAGED POINTER arrives wrapped: the receiver is a one-slot
+     * value of the SAME type whose only slot is a reference to the value itself (`ldloca.s; call
+     * base.GetHashCode()` measured exactly that: depth 0 = {row 2, n=1, slot0 REF}, depth 1 =
+     * {row 2, n=1, slot0 I4}). Hashing the wrapper XORed the type term with a whole second copy of
+     * it and answered 0 for every Foo -- `foo0=0, foo5=5`, the field XOR with no type term at all.
+     * The hash is of the VALUE, so the wrapper is unwrapped first. */
+    for (int ui = 0; ui < 4; ui++) {
+        if ((o->kind != WOBJ_VAL && o->kind != WOBJ_BOX) || o->n != 1) break;
+        if (o->v[0].kind != ILV_REF && o->v[0].kind != ILV_ADDR) break;
+        wobj *in = obj_of(&o->v[0]);
+        if (!in) {
+            wet_ilv *cc = cell_of(&o->v[0]);
+            in = cc ? obj_of(cc) : NULL;
         }
+        if (!in || in->kind != WOBJ_VAL || in->type_row != o->type_row) break;
+        if (in->n == 1 && (in->v[0].kind == ILV_REF || in->v[0].kind == ILV_ADDR)) break;
+        o = in;
+    }
+    uint32_t h = type_row_hash_term(o->type_row);
+    int hasref = 0;
+    for (int32_t i = 0; i < o->n; i++)
+        if (o->v[i].kind == ILV_REF || o->v[i].kind == ILV_ADDR) { hasref = 1; break; }
+    /* Padding: lay the declared fields out with natural alignment and see whether any field starts
+     * after the running end (interior hole) or the struct's size exceeds the last field's end. */
+    int pad = 0;
+    int sizes[64];
+    int nf = 0;
+    {
+        int save = (int)vm->cur;
+        int sw = ((int)o->img != save);
+        if (sw) {
+            vm->img[save].rt = vm->rt;
+            if (!img_switch(vm, (int)o->img)) { vm->img[save].rt = vm->rt; return h ^ 0u; }
+        }
+        wet_netmeta_type t;
+        wet_netmeta_field fs[64];
+        int n = 0;
+        if (wet_netmeta_type_row(vm->buf, vm->len, o->type_row, &t))
+            n = wet_netmeta_fields(vm->buf, vm->len, &t, fs, 64);
+        int off = 0, align = 1;
+        for (int i = 0; i < n && i < 64; i++) {
+            if (fs[i].flags & 0x0010) continue;                   /* static */
+            if (fs[i].flags & 0x0040) continue;                   /* literal */
+            int isref = 0;
+            int sz = field_size_sig(vm, &fs[i], &isref);
+            if (sz < 1) sz = 4;
+            if (sz > align) align = sz;
+            if (off % sz) {                                       /* align to the field */
+                int na = (off + sz - 1) / sz * sz;
+                if (na != off) pad = 1;
+                off = na;
+            }
+            if (i < 64) sizes[nf++] = sz;
+            off += sz;
+        }
+        if (off % align) pad = 1;                                  /* trailing padding */
+        if (sw) {
+            vm->img[(int)vm->cur].rt = vm->rt;
+            img_switch(vm, save);
+        }
+    }
+    if (nf > (int)o->n) nf = (int)o->n;
+    if (!hasref && pad) return h;                                  /* branch 3 */
+    /* Branches 1 and 2: XOR the words. A field's own words come from its declared size; the slot's
+     * low bytes carry the value. */
+    for (int32_t i = 0; i < o->n; i++) {
+        const wet_ilv *sl = &o->v[i];
+        int sz = (i < nf) ? sizes[i] : 4;
+        if (sl->kind == ILV_REF || sl->kind == ILV_ADDR) {
+            wobj *r = obj_of(sl);
+            if (!r) continue;                                      /* null: contributes 0 */
+            if (r->kind == WOBJ_STR) {
+                wet_ilv sv = *sl, sh;
+                memset(&sh, 0, sizeof sh);
+                if (i_str_get_hash(vm, rt, &sv, 1, &sh)) h ^= (uint32_t)sh.i;
+            } else if (r->kind == WOBJ_VAL || r->kind == WOBJ_BOX) {
+                h ^= wet_val_hash(vm, rt, r, depth + 1);
+            }
+            continue;
+        }
+        if (sl->kind == ILV_R8) {
+            uint64_t bits;
+            memcpy(&bits, &sl->d, sizeof bits);
+            if (sz >= 8) h ^= (uint32_t)bits ^ (uint32_t)(bits >> 32);
+            else h ^= (uint32_t)bits;
+            continue;
+        }
+        uint64_t v = (uint64_t)sl->i;
+        if (sz >= 8) h ^= (uint32_t)v ^ (uint32_t)(v >> 32);
+        else h ^= (uint32_t)v;
     }
     return h;
 }
