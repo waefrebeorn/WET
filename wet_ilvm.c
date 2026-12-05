@@ -8818,6 +8818,9 @@ static int i_mdimport_memberrefprops(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n
         fail(vm, "GetMemberRefProps: ConstArray has no m_length/m_constArray field");
         return 0;
     }
+    if (getenv("WET_MDDBG"))
+        fprintf(stderr, "[mref] trow=%u timg=%d ca=%p n=%d ak=%d blen=%zu\n",
+                trow, timg, (void *)ca, (int)ca->n, (int)a[2].kind, blen);
     return 1;
 }
 
