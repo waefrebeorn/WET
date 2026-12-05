@@ -3887,6 +3887,20 @@ static int i_type_isprimitive(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_i
  * MEMBER handle carries a MethodDef row where a type handle carries a TypeDef row, and reading it as
  * a TypeDef row answers a true sentence about the wrong type (measured: `Substring`'s declaring type
  * came back as `ArraySortHelper`1`). */
+/* Which TypeDef row owns a FieldDef row. Every type records the span of FieldDef rows its fields
+ * occupy (fields_first/fields_last), so this is a range test rather than a walk. */
+static uint32_t owner_type_of_field(wet_ilvm *vm, wet_rt *rt, uint32_t frow) {
+    (void)vm;
+    if (!frow) return 0;
+    for (uint32_t t = 1; t <= (uint32_t)rt->ntypes; t++) {
+        const wet_netmeta_type *ty = &rt->types[t - 1];
+        if (ty->fields_first && frow >= ty->fields_first &&
+            (!ty->fields_last || frow <= ty->fields_last))
+            return t;
+    }
+    return 0;
+}
+
 static uint32_t owner_type_of_method(wet_ilvm *vm, wet_rt *rt, uint32_t mrow) {
     for (uint32_t t = 1; t <= (uint32_t)rt->ntypes; t++) {
         wet_netmeta_method msx[512];
@@ -3923,12 +3937,43 @@ static int i_type_declaringtype(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet
                 return 1;
             }
         }
+        /* A FIELD handle asks the same question about a FieldDef row: mscorlib's
+         * `MemberInfo::get_DeclaringType` is abstract, so every field reads it, and this intrinsic
+         * used to answer only for TYPE handles (test-382: "Type.get_DeclaringType on something
+         * that is not a type handle [kind=4 ek=0xFB ...]"). A member handle carries a row of ITS
+         * table, so the answer is the type whose field span holds that row. */
+        if (mo && mo->kind == WOBJ_BOX && mo->ek == 0xFB && mo->type_row) {
+            int fhere = (int)mo->img;
+            int fsave = vm->cur;
+            wet_rt *frt = rt_for(vm, fhere);
+            if (frt) {
+                if (fsave != fhere) img_switch(vm, fhere);
+                uint32_t orow = owner_type_of_field(vm, frt, (uint32_t)mo->type_row);
+                if (fsave != fhere) img_switch(vm, fsave);
+                if (!orow) {
+                    fail(vm, "get_DeclaringType: the field row belongs to no type in its image");
+                    return 0;
+                }
+                wobj *mk = mk_type_token(vm, rt, orow, fhere);
+                if (!mk) { fail(vm, "out of memory"); return 0; }
+                *out = ref_of(mk);
+                return 1;
+            }
+        }
     }
     uint32_t row = 0;
     wet_rt *r2 = NULL;
     int save = 0, sw = 0;
     if (!type_marker_row(vm, a, &row, &r2, &save, &sw)) {
-        fail(vm, "Type.get_DeclaringType on something that is not a type handle");
+        {
+            wobj *ro = (n > 0) ? obj_of(&a[0]) : NULL;
+            char dm[240];
+            snprintf(dm, sizeof dm, "Type.get_DeclaringType on something that is not a type handle "
+                     "[kind=%d ek=0x%02X type_row=%u img=%d n=%d]", ro ? (int)ro->kind : -1,
+                     ro ? (unsigned)ro->ek : 0u, ro ? (unsigned)ro->type_row : 0u,
+                     ro ? (int)ro->img : -1, ro ? (int)ro->n : -1);
+            fail(vm, dm);
+        }
         return 0;
     }
     int here = vm->cur;
@@ -7394,7 +7439,11 @@ static int gmem_fields(wet_ilvm *vm, wet_rt *rt, wobj *arr, int img, uint32_t tr
         if (only_inst && is_static) continue;
         if (want && want[0] && strcmp(fs[i].name, want)) continue;
         if (arr && at) {
-            wobj *b = obj_new(vm, rt, WOBJ_BOX, fs[i].row, 1, 0xFB);   /* a FieldInfo handle */
+            /* As wide as the mscorlib class that reads it: RtFieldInfo's own IL reads
+             * `m_handle` and friends out of `this`, and a one-slot handle refused at slot 8
+             * (test-382). 0 stays 0 -- nothing is invented about a class that is not loaded. */
+            wobj *b = obj_new(vm, rt, WOBJ_BOX, fs[i].row,
+                              handle_slots_for(vm, (int)vm->cur, 0xFB), 0xFB);
             if (!b) { if (sw) img_switch(vm, save); return -1; }
             b->img = (uint8_t)img;
             arr->v[(*at)++] = ref_of(b);
@@ -7726,7 +7775,8 @@ static int i_type_getfields(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv
     int at = 0;
     for (int i2 = 0; i2 < nf; i2++) {
         if (have_name && strcmp(fs[i2].name, want)) continue;
-        wobj *b = obj_new(vm, rt, WOBJ_BOX, fs[i2].row, 1, 0xFB);   /* 0xFB: a FieldInfo handle */
+        wobj *b = obj_new(vm, rt, WOBJ_BOX, fs[i2].row,
+                          handle_slots_for(vm, (int)vm->cur, 0xFB), 0xFB);   /* a FieldInfo handle */
         if (!b) { if (sw) img_switch(vm, save_cur); fail(vm, "out of memory"); return 0; }
         b->img = (uint8_t)timg;
         arr->v[at++] = ref_of(b);
@@ -22775,6 +22825,14 @@ static const wet_intrin g_intrin[] = {
      * transparent" state; refusing the row stopped test-397 inside CustomAttribute retrieval,
      * before a single attribute had been read. */
     {"System.Reflection.RuntimeAssembly", "IsAllSecurityTransparent", 0, 1, i_false_, 1},
+    /* MEASURED (probe-secfield2.exe): `FieldInfo.IsSecurityCritical` is True for a const field, an
+     * instance field AND a [SecurityCritical] field alike, and IsSecuritySafeCritical False for all
+     * three. An assembly with no SecurityRulesAttribute is level-1 transparent, where an UNMARKED
+     * field is critical. `FieldInfo.get_IsSecurityCritical` (mscorlib row 17927) asks
+     * `RuntimeFieldHandle::IsSecurityCritical` (row 4768), which is InternalCall -- so the question
+     * arrives here, and answering it with the reference's own value is not a guess. */
+    {"System.RuntimeFieldHandle", "IsSecurityCritical", 0, 0, i_true_, 1},
+    {"System.RuntimeFieldHandle", "IsSecuritySafeCritical", 0, 0, i_false_, 1},
     {"System.Reflection.Assembly", "get_CodeBase", 0, 0, i_asm_getcodebase, 0},
     /* MEASURED arity: this mscorlib's `RuntimeAssembly.GetPublicKey` takes TWO arguments
      * (`[nobody] row=17459 ... nargs=2`), the second a `ref byte[]` the answer is written through --
@@ -27010,6 +27068,17 @@ static void recv_runtime_type(wet_ilvm *vm, const wobj *o, uint32_t *row, int *i
                 mtn = "RuntimeConstructorInfo";
         }
         if (type_row_of_name(vm, "System.Reflection", mtn, &r, &i2, NULL, 0)) { *row = r; *img = i2; }
+    } else if (o->ek == 0xFB) {
+        /* A FIELD handle's `type_row` is a FieldDef row. Read as a TypeDef row it landed on <Module>
+         * -- row 1 -- so `fi.GetValue(fi)` refused with "type '<Module>' declares 0 method(s) of
+         * that name and arity" (test-382). The class is the concrete one .NET Framework uses:
+         * RtFieldInfo, with RuntimeFieldInfo as the name to fall back to when a runtime spells it
+         * that way.
+         */
+        if (!type_row_of_name(vm, "System.Reflection", "RtFieldInfo", &r, &i2, NULL, 0))
+            type_row_of_name(vm, "System.Reflection", "RuntimeFieldInfo", &r, &i2, NULL, 0);
+        *row = r;
+        *img = i2;
     } else if (o->ek == 0xFE) {
         /* A PROPERTY handle's `type_row` is a Property row (0x17): as a TypeDef row it named nothing
          * and `p.Name` dispatched to Type's own get_Name, which refused. */

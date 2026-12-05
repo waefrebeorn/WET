@@ -7864,3 +7864,32 @@ it, and the mangled-name rule (private + dotted name = the implementation of tha
 only ran over the receiver's OWN image type chain. `find_in_image_mangled` runs the same
 type/signature walk against the base image with the mangled name admitted, and the dispatch's
 cross-image step now falls back to it. The output is the desktop's, line for line.
+
+### A FieldInfo handle is a RuntimeFieldInfo, and it is as wide as that class
+
+`test-382` (`(Decimal) typeof(Dec).GetField("MinValue").GetValue(fi)`) walked four obstacles, each
+one hiding the next, and is NOT yet SAME -- recorded because the chain is the map:
+
+1. `dispatch: 'GetValue' with 1 argument(s) has no body ... type '<Module>' declares 0 method(s)`.
+   A field handle is a `WOBJ_BOX` with `ek=0xFB` whose `type_row` is a **FieldDef row**; every
+   other member marker (0xFF type, 0xFD method, 0xFE property, 0xF0 event, 0xFC parameter) already
+   translated its row to the `Runtime*Info` class, and 0xFB was simply missing from that table, so
+   row 1 was read as a TypeDef -- `<Module>`. Added, with `RuntimeFieldInfo` as the name to fall
+   back to.
+2. `ldfld of field slot 8 on an object of kind 0xFB with 1 slot(s)`. `RtFieldInfo`'s own IL reads
+   its instance fields, so the handle has to be as wide as that class: both creation sites now ask
+   `handle_slots_for(..., 0xFB)` instead of hard-coding one slot.
+3. `Type.get_DeclaringType on something that is not a type handle [kind=4 ek=0xFB ...]`.
+   `MemberInfo::get_DeclaringType` is abstract and this runtime's intrinsic answered only type
+   handles; a field handle asks it too. The answer is the TypeDef whose FieldDef span
+   (`fields_first`/`fields_last`) holds the row.
+4. `method row 4768 (IsSecurityCritical) has no body`. `FieldInfo.get_IsSecurityCritical` calls
+   `RuntimeFieldHandle::IsSecurityCritical`, InternalCall. MEASURED (probe-secfield2.exe): True for
+   a const field, an instance field and a `[SecurityCritical]` field alike, SafeCritical False for
+   all three -- an assembly with no `SecurityRulesAttribute` is level-1 transparent, where an
+   unmarked FIELD is critical. Registered with those values.
+
+What is left is named: `NullReferenceException in row=17959 il_0014` -- mscorlib's own
+`RtFieldInfo.GetValue` dereferences slots of the handle (`m_declaringType` and friends) that this
+runtime never fills, so the handle has the right WIDTH but not the right CONTENTS. Filling them --
+or answering `GetValue` at the handle -- is the next step, not a guess at what the IL wanted.
