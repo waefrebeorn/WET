@@ -8374,6 +8374,18 @@ static wobj *deref_obj(wet_ilv v) {
 static int md_buf(wet_ilvm *vm, wet_ilv self, const uint8_t **b, size_t *l) {
     *b = vm->buf;
     *l = vm->len;
+    /* TWO FORMS reach these methods. The public wrappers pass `this` = a MetadataImport STRUCT whose
+     * first slot is the native scope; the `_Xxx` natives take the scope DIRECTLY as their first
+     * argument, which is the module's address (measured: `_GetMemberRefProps(native int scope, ...)`).
+     * A native-int self is therefore the module itself, not a struct to unwrap. */
+    if (self.kind == ILV_I8 && self.i) {
+        wobj *m0 = (wobj *)(intptr_t)self.i;
+        if (getenv("WET_MDDBG"))
+            fprintf(stderr, "[mdbuf] direct scope -> pri=%d\n", (int)m0->pri);
+        int i0 = (int)m0->pri;
+        if (i0 >= 0 && i0 != (int)vm->cur) { *b = vm->img[i0].buf; *l = vm->img[i0].len; }
+        return 1;
+    }
     wobj *mi = deref_obj(self);
     /* slot 0 is `native int m_metadataImport2`: the module's address, exactly as
      * `_GetMetadataImport` answers it. `obj_of` cannot find it (it is an I8, measured vk=4). */
@@ -8618,6 +8630,22 @@ static int struct_field_of(wet_ilvm *vm, wobj *o, uint32_t trow, int timg, const
  * image, not necessarily the executing one. TypeDef and TypeRef tokens answer directly through
  * mk_type_token. A TypeSpec token names a constructed type and needs the generic context -- refused
  * rather than answered as the open type, which would be a wrong value. */
+/* RuntimeAssembly.AptcaCheck(RuntimeAssembly target, RuntimeAssembly source) is a SECURITY check:
+ * it throws only when a partially-trusted caller is not allowed to use the attribute's assembly. This
+ * runtime is full trust -- the same posture as the desktop tests, which run un-hosted -- so the check
+ * passes and answers nothing. That is the CLR's own behaviour under full trust, not a bypass. */
+static int i_asm_aptcacheck(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)rt;
+    (void)a;
+    (void)n;
+    /* It RETURNS A BOOL: the caller is `call AptcaCheck; brtrue.s` (measured at FilterCustomAttribute
+     * Record il_00B5/il_00BA), which a void answer left with an empty stack. */
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_I4;
+    out->i = 1;
+    return 1;
+}
+
 static int i_modhandle_resolvetype(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     memset(out, 0, sizeof *out);
     out->kind = ILV_REF;
@@ -8625,6 +8653,22 @@ static int i_modhandle_resolvetype(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, 
     int img = (int)vm->cur;
     uint32_t mrow = 0;
     int mimg = 0;
+    /* The intrinsic is registered for BOTH `ModuleHandle.ResolveType` and
+     * `RuntimeModule.ResolveType`, and the receiver differs: a ModuleHandle STRUCT carries the module
+     * in `m_ptr`, while a RuntimeModule OBJECT is the module itself, with the image it belongs to in
+     * `pri` (module_obj_for_image sets img = the image its TYPE lives in, pri = the image it IS).
+     * Measured: mhrow=1550 mhek=0x00 mhpri=0 -- row 1550 is RuntimeModule, pri 0 is the caller's own
+     * assembly, so the receiver was a module object that was being read as a handle. */
+    uint32_t rmodrow = 0;
+    int rmodimg = 0;
+    if (type_row_by_fullname(vm, "System.Reflection.RuntimeModule", &rmodrow, &rmodimg)) {
+        wobj *rcv = NULL;
+        wet_ilv *rd = NULL;
+        wet_rt *rrt = ((int)vm->cur == rmodimg) ? rt : rt_for(vm, rmodimg);
+        if (resolve_obj(vm, rrt ? rrt : rt, &a[0], rmodrow, &rcv, &rd) && rcv && rcv->ek == 0 &&
+            rcv->type_row == rmodrow)
+            img = (int)rcv->pri;
+    }
     if (type_row_by_fullname(vm, "System.ModuleHandle", &mrow, &mimg)) {
         /* A struct local only becomes a wobj with its slots on first touch: `deref_obj` alone gave a
          * value whose field slots did not exist, so the `m_ptr` read answered nothing and `img` fell
@@ -8635,11 +8679,14 @@ static int i_modhandle_resolvetype(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, 
         wet_rt *mrt2 = ((int)vm->cur == mimg) ? rt : rt_for(vm, mimg);
         if (!resolve_obj(vm, mrt2 ? mrt2 : rt, &a[0], mrow, &mh, &direct)) mh = deref_obj(a[0]);
         wet_ilv mv;
-        int got = mh ? struct_field_of(vm, mh, mrow, mimg, "m_ptr", &mv) : -1;
+        int got = (mh && mh->type_row == mrow) ? struct_field_of(vm, mh, mrow, mimg, "m_ptr", &mv) : -1;
         if (getenv("WET_MDDBG")) {
-            fprintf(stderr, "[rt] mrow=%u mimg=%d mh=%s n=%d ak=%d got=%d mvk=%d mvi=%lld\n",
+            fprintf(stderr,
+                    "[rt] mrow=%u mimg=%d mh=%s n=%d ak=%d got=%d mvk=%d mvi=%lld "
+                    "mhrow=%u mhek=0x%02X mhimg=%d mhpri=%d\n",
                     mrow, mimg, mh ? "y" : "n", mh ? (int)mh->n : -1, (int)a[0].kind, got,
-                    (int)mv.kind, (long long)mv.i);
+                    (int)mv.kind, (long long)mv.i, mh ? mh->type_row : 0, mh ? mh->ek : 0,
+                    mh ? (int)mh->img : -1, mh ? (int)mh->pri : -1);
             for (int k = 0; k < 4 && k < vm->nimg; k++) {
                 const uint8_t *ib = (k == (int)vm->cur) ? vm->buf : vm->img[k].buf;
                 size_t il = (k == (int)vm->cur) ? vm->len : vm->img[k].len;
@@ -8723,6 +8770,54 @@ static int i_mdimport_isvalidtoken(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, 
     if (!md_buf(vm, a[0], &b, &l)) { fail(vm, "the MetadataImport names no module this runtime loaded"); return 0; }
     if (n < 2) { fail(vm, "IsValidToken with too few arguments"); return 0; }
     out->i = wet_netmeta_token_valid(b, l, (uint32_t)as_i(&a[1])) ? 1 : 0;
+    return 1;
+}
+
+/* MetadataImport.GetMemberRefProps(int memberRefToken, out ConstArray signature): the MemberRef's
+ * Signature blob. Same ConstArray shape as GetCustomAttributeProps (m_length, m_constArray). */
+static int i_mdimport_memberrefprops(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    memset(out, 0, sizeof *out);
+    if (n < 3) { fail(vm, "GetMemberRefProps with too few arguments"); return 0; }
+    const uint8_t *b = NULL;
+    size_t l = 0;
+    if (!md_buf(vm, a[0], &b, &l)) { fail(vm, "the MetadataImport names no module this runtime loaded"); return 0; }
+    uint32_t row = (uint32_t)as_i(&a[1]) & 0x00FFFFFFu;
+    uint32_t cls = 0, sigidx = 0;
+    char nm[256];
+    char wz[200];
+    if (!row || !wet_netmeta_memberref(b, l, row, &cls, nm, sizeof nm, &sigidx)) {
+        snprintf(wz, sizeof wz, "GetMemberRefProps: row %u is not a MemberRef", row);
+        fail(vm, wz);
+        return 0;
+    }
+    const uint8_t *blob = NULL;
+    size_t blen = 0;
+    if (!wet_netmeta_blob(b, l, sigidx, &blob, &blen)) {
+        fail(vm, "GetMemberRefProps: the signature blob does not exist");
+        return 0;
+    }
+    uint32_t trow = 0;
+    int timg = 0;
+    if (!type_row_by_fullname(vm, "System.Reflection.ConstArray", &trow, &timg)) {
+        fail(vm, "GetMemberRefProps: ConstArray is not in mscorlib");
+        return 0;
+    }
+    wet_rt *r2 = ((int)vm->cur == timg) ? rt : rt_for(vm, timg);
+    wobj *ca = NULL;
+    wet_ilv *direct = NULL;
+    if (!resolve_obj(vm, r2 ? r2 : rt, &a[2], trow, &ca, &direct) || !ca || !ca->v) {
+        fail(vm, "GetMemberRefProps: the ConstArray out argument is not writable");
+        return 0;
+    }
+    if (!ca->img) ca->img = (uint8_t)timg;
+    wet_ilv lv, pv;
+    memset(&lv, 0, sizeof lv); lv.kind = ILV_I4; lv.i = (int64_t)blen;
+    memset(&pv, 0, sizeof pv); pv.kind = ILV_I8; pv.i = (int64_t)(intptr_t)blob;
+    if (!set_struct_field(vm, ca, trow, timg, "m_length", lv) ||
+        !set_struct_field(vm, ca, trow, timg, "m_constArray", pv)) {
+        fail(vm, "GetMemberRefProps: ConstArray has no m_length/m_constArray field");
+        return 0;
+    }
     return 1;
 }
 
@@ -24165,6 +24260,11 @@ static const wet_intrin g_intrin[] = {
      {"System.Reflection.MetadataImport", "IsValidToken", 1, 0, i_mdimport_isvalidtoken, 1},
      {"System.ModuleHandle", "ResolveType", 3, 0, i_modhandle_resolvetype, 1},
      {"System.Reflection.RuntimeModule", "ResolveType", 3, 0, i_modhandle_resolvetype, 1},
+     {"System.Reflection.RuntimeAssembly", "AptcaCheck", 2, 0, i_asm_aptcacheck, 0},
+     {"System.Reflection.MetadataImport", "GetMemberRefProps", 2, 0, i_mdimport_memberrefprops, 1},
+     /* mscorlib calls the native DIRECTLY from 18107 (measured), so the underscore name is the one
+      * that has to be answered: scope, token, out ConstArray. */
+     {"System.Reflection.MetadataImport", "_GetMemberRefProps", 3, 0, i_mdimport_memberrefprops, 1},
      {"System.RuntimeMethodHandle", "GetMethodDef", 1, 0, i_rtmh_getmethoddef, 0},
      {"System.Signature", "GetSignature", 5, 0, i_signature_getsignature, 1},
      /* The CONSTRUCTOR and the Runtime* flavours declare GetParameters themselves: without these
@@ -34695,6 +34795,8 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                              (int)f.st[f.sp - 1].kind, ov ? ov->ek : 0, ov ? ov->type_row : 0,
                              ov ? (int)ov->img : -1, ov ? 1 : 0, ov ? (int)ov->kind : -1, (int)op,
                              (unsigned long long)(uint64_t)f.st[f.sp - 1].i);
+                    snprintf(w + strlen(w), sizeof w - strlen(w), " mrow=%u d=%d",
+                             (unsigned)vm->stkrow[vm->depth], (int)vm->depth);
                     fail(vm, w);
                     ok = 0;
                     break;
