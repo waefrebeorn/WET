@@ -8630,3 +8630,11 @@ answers null exactly as the desktop does. The next wall on both it and `test-397
 `ModuleHandle._GetMetadataImport` (row 4816): that InternalCall hands mscorlib a `MetadataImport`
 struct whose every consumer is itself an InternalCall (GetParamDefProps, GetTypeDefProps, ...), so it is
 a subsystem rather than one function. Recorded, not attempted blind.
+
+### FIXED (LATENT, NO MEASURED CHANGE): `intrin_find(...) >= 0` was true for "no entry"
+
+`intrin_find` answers 0 for "no entry" and index+2 for a hit, so the inheritance-conflict check read
+"the intrinsic table owns this name" for every type name it was given. It now compares `> 0`. Corpus
+stayed 504/5/34/3 and suite 92/92 -- this closed a latent wrong branch, not a refusal: the path it
+guards (a method found up the inheritance chain whose name an intrinsic also carries) is rare in this
+corpus. Recorded as a no-change fix rather than claimed as progress.

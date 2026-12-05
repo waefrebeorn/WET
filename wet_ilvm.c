@@ -28223,7 +28223,11 @@ static int dispatch_up_chain(wet_ilvm *vm, const call_t *c, uint32_t rtype, int 
             wet_netmeta_token_name(vm->buf, vm->len, 0x02000000u | t, tnm3, sizeof tnm3);
             vm->img[vm->cur].rt = vm->rt;
         }
-        if (tnm3[0] && intrin_find(tnm3, c->name, (int)c->sig.nparams) >= 0) intrin_wins = 1;
+        /* `intrin_find` answers 0 for "no entry" and index+2 for a hit, so `>= 0` was TRUE for every
+         * non-empty type name: inheritance resolution then deferred to a table that had nothing to
+         * say, `dispatch_method` returned 0, and a method that DOES have a body refused with
+         * "dispatch found the method but it has no IL body" (measured on test-567). */
+        if (tnm3[0] && intrin_find(tnm3, c->name, (int)c->sig.nparams) > 0) intrin_wins = 1;
     }
     if (save != vm->cur) img_switch(vm, save);
     if (nf == 1 && !intrin_wins) {
