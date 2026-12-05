@@ -8698,3 +8698,18 @@ this interpreter terminates somewhere `cell_of` does not follow, and the next me
 cell holds (its kind and `i`) rather than another guess.
 
 Gate: corpus 504/5/34/3 and suite 92/92 unchanged -- both programs still refuse, one wall further in.
+
+### FIXED: an `out` struct argument is an ADDRESS to a NULL cell
+
+Measured, not assumed: `c0k=1 c0i=0` -- the byref's cell holds a NULL REF, because in this runtime a
+struct local only becomes a wobj on first touch. `resolve_obj` (the helper `ldfld`/`stfld` already use
+for exactly this: "a zeroed local is a zeroed struct") materialises it, keyed by the struct's type row,
+so `MetadataEnumResult` is created on demand and written back into the cell. Both enum intrinsics now
+go through `mdresult_of` instead of a hand-rolled dereference chain.
+
+Wall cleared on both programs -- `EnumCustomAttributes` no longer refuses anywhere:
+
+- `gtest-exmethod-01` -> `MetadataImport._GetCustomAttributeProps` (row 18114)
+- `test-397`          -> `InternalCreate` (row 661, called from 662)
+
+Corpus still 504/5/34/3 and suite 92/92: both moved one wall in without a count change yet.

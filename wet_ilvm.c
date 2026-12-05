@@ -8307,6 +8307,22 @@ static int i_method_getparameters(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, w
 /* An `out` struct argument arrives as a chain of ADDRESSES (a byref to a local that itself holds a
  * byref), and `obj_of` only answers for a REF: measured as ak=5 with a live cell whose value was
  * still not a REF. Dereference the chain before asking for the object. */
+/* A MetadataEnumResult `out` argument: measured as an ADDRESS to a NULL cell, because in this runtime
+ * a struct local only becomes a wobj on first touch. `resolve_obj` is what ldfld/stfld already use for
+ * exactly this ("a zeroed local is a zeroed struct"), so the enum result is materialised the same way
+ * rather than by a second rule. */
+static wobj *mdresult_of(wet_ilvm *vm, wet_rt *rt, wet_ilv v) {
+    uint32_t row = 0;
+    int img = 0;
+    if (!type_row_by_fullname(vm, "System.Reflection.MetadataEnumResult", &row, &img)) return NULL;
+    wet_rt *r2 = ((int)vm->cur == img) ? rt : rt_for(vm, img);
+    wobj *o = NULL;
+    wet_ilv *direct = NULL;
+    if (!resolve_obj(vm, r2 ? r2 : rt, &v, row, &o, &direct)) return NULL;
+    if (o && !o->img) o->img = (uint8_t)img;
+    return o;
+}
+
 static wobj *deref_obj(wet_ilv v) {
     for (int i = 0; i < 4; i++) {
         wobj *o = obj_of(&v);
@@ -8370,7 +8386,7 @@ static int i_mdimport_enumparams(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, we
     out->i = 0;
     if (n < 3) { fail(vm, "MetadataImport.EnumParams with too few arguments"); return 0; }
     uint32_t tok = (uint32_t)as_i(&a[2]);
-    wobj *res = deref_obj(a[1]);
+    wobj *res = mdresult_of(vm, rt, a[1]);
     if (!res || !res->v) { fail(vm, "MetadataImport.EnumParams: the result struct is not writable"); return 0; }
     uint32_t mrow = tok & 0x00FFFFFFu;
     wet_netmeta_method md;
@@ -8420,12 +8436,21 @@ static int i_mdimport_enumcattrs(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, we
     if (n < 3) { fail(vm, "MetadataImport.EnumCustomAttributes with too few arguments"); return 0; }
     uint32_t tok = (uint32_t)as_i(&a[1]);
     wet_ilv *cp = cell_of(&a[2]);
-    wobj *res = deref_obj(a[2]);
+    wobj *res = mdresult_of(vm, rt, a[2]);
     if (!res || !res->v) {
-        char wz[200];
+        char wz[300];
+        wet_ilv d0 = a[2];
+        wet_ilv *c0 = cell_of(&d0);
+        int k0 = c0 ? (int)c0->kind : -9;
+        long long i0 = c0 ? (long long)c0->i : 0;
+        wet_ilv *c1 = c0 ? cell_of(c0) : NULL;
+        int k1 = c1 ? (int)c1->kind : -9;
+        long long i1 = c1 ? (long long)c1->i : 0;
         snprintf(wz, sizeof wz,
-                 "EnumCustomAttributes: the result struct is not writable (ak=%d cp=%d rk=%d rn=%d)",
-                 (int)a[2].kind, cp ? 1 : 0, res ? (int)res->kind : -1, res ? (int)res->n : -1);
+                 "EnumCustomAttributes: the result struct is not writable (ak=%d cp=%d rk=%d rn=%d "
+                 "c0k=%d c0i=%lld c1k=%d c1i=%lld)",
+                 (int)a[2].kind, cp ? 1 : 0, res ? (int)res->kind : -1, res ? (int)res->n : -1,
+                 k0, i0, k1, i1);
         fail(vm, wz);
         return 0;
     }
