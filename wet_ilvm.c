@@ -27781,14 +27781,43 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                 /* `Func<int,int> f = Twice;` is ldnull/ldftn + newobj Func`2::.ctor(object,
                  * native int). The ctor is InternalCall in mscorlib, so the object it would
                  * build is exactly the pair on the stack. */
+                /* `!c.owner` used to be enough, and it is not: an unresolvable (TypeSpec) declaring
+                 * type has owner row 0, so `new ArgumentException(message, paramName)` inside
+                 * Delegate::CreateDelegate was taken for a DELEGATE ctor -- its two strings became
+                 * (target, method token), and the "token" was a pointer, which is why the refusal
+                 * named table 0x0E, 0x16, 0x24, 0x41 ... with a different value on every run.
+                 * Measured: top.kind=3 (a STRING object), oek=0x00, orow=0. A delegate ctor has to
+                 * PROVE it is one. */
                 if (!strcmp(c.name, ".ctor") && c.sig.nparams == 2 &&
-                    (!c.owner || type_is_delegate(vm, c.owner, c.img))) {
+                    (!c.owner || type_is_delegate(vm, c.owner, c.img)) &&
+                    /* ... and the SECOND argument has to look like a method handle: a packed
+                     * `ldftn` token (I4/I8) or a method/type-handle object (ek 0xFD/0xE6/0xFF).
+                     * `!c.owner` alone is not evidence -- an unresolvable TypeSpec declaring type
+                     * has owner row 0, so `new ArgumentException(message, paramName)` inside
+                     * Delegate::CreateDelegate was taken for a delegate ctor and its two STRINGS
+                     * became (target, token); the "token" was then a pointer, which is why the
+                     * refusal named table 0x0E, 0x16, 0x24, 0x41 ... with a different value on
+                     * every run (measured: top.kind=3, oek=0x00 -- a string object). */
+                    (f.st[f.sp - 1].kind == ILV_I4 || f.st[f.sp - 1].kind == ILV_I8 ||
+                     (f.st[f.sp - 1].kind == ILV_REF && obj_of(&f.st[f.sp - 1]) &&
+                      (obj_of(&f.st[f.sp - 1])->ek == 0xFDu ||
+                       obj_of(&f.st[f.sp - 1])->ek == 0xE6u ||
+                       obj_of(&f.st[f.sp - 1])->ek == 0xFFu)))) {
                     uint32_t ftok = (uint32_t)f.st[f.sp - 1].i;
                     int nonvirt = (ftok & 0x80000000u) != 0;   /* ldftn: the token names a slot */
                     ftok &= 0x7FFFFFFFu;
                     uint32_t frow = 0;
                     int fimg = vm->cur;
-                    if ((ftok >> 24) == 0x06u) frow = ftok & 0x00FFFFFFu;
+                    wobj *mref = (f.st[f.sp - 1].kind == ILV_REF) ? obj_of(&f.st[f.sp - 1]) : NULL;
+                    if (mref && mref->type_row && (mref->ek == 0xFDu || mref->ek == 0xE6u)) {
+                        /* `Delegate::CreateDelegate` hands this ctor a METHOD HANDLE OBJECT, not
+                         * the packed `ldftn` token this branch was written around: the top cell is
+                         * a REF (measured: top.kind=4, top.i=0x1D90E311A70 -- a pointer), so the
+                         * token was computed from a pointer and the refusal named table 0x0E, 0x16,
+                         * 0x24 ... with a different value on every run. */
+                        frow = mref->type_row;
+                        fimg = (int)mref->img;
+                    } else if ((ftok >> 24) == 0x06u) frow = ftok & 0x00FFFFFFu;
                     else if ((ftok >> 24) == 0x0Au) {
                         /* A method group over a framework method (`names.Sort(a.CompareTo)`,
                          * `list.ForEach(Console.WriteLine)`) is a MemberRef into another image;
@@ -27853,11 +27882,23 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                         }
                     } else {
                         {   /* name the token: a refusal must not hide what it read */
-                            char dw2[160];
+                            char dw2[420];
+                            wet_ilv t0 = f.st[f.sp - 1], t1 = f.st[f.sp - 2 < 0 ? 0 : f.sp - 2];
                             snprintf(dw2, sizeof dw2,
                                      "newobj delegate: token 0x%08X (table 0x%02X) is not a MethodDef, "
-                                     "MemberRef or MethodSpec; method row %u, owner '%s'",
-                                     ftok, (unsigned)((ftok >> 24) & 0xFF), vm->mrow, c.owner);
+                                     "MemberRef or MethodSpec; method row %u, owner row=%u "
+                                     "[sp=%d np=%d top.kind=%d top.i=0x%llX below.kind=%d "
+                                     "below.i=0x%llX of=%d ok=%d oek=0x%02X orow=%u oimg=%d pc=%u code_off=%u]",
+                                     ftok, (unsigned)((ftok >> 24) & 0xFF), vm->mrow,
+                                     (unsigned)c.owner, (int)f.sp, (int)c.sig.nparams,
+                                     (int)t0.kind, (unsigned long long)t0.i, (int)t1.kind,
+                                     (unsigned long long)t1.i,
+                                     (t0.kind == ILV_REF && obj_of(&t0)) ? 1 : 0,
+                                     obj_of(&t0) ? (int)obj_of(&t0)->kind : -1,
+                                     obj_of(&t0) ? (unsigned)obj_of(&t0)->ek : 0u,
+                                     obj_of(&t0) ? (unsigned)obj_of(&t0)->type_row : 0u,
+                                     obj_of(&t0) ? (int)obj_of(&t0)->img : -1, (unsigned)pc,
+                                     (unsigned)body.code_off);
                             fail(vm, dw2);
                         }
                         ok = 0;
