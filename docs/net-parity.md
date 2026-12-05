@@ -7809,3 +7809,23 @@ compiler's iterator CLASS, so the reference's number is an `Object.GetHashCode` 
 are stable across runs on the desktop (measured: two objects in one process answered 46104728 and
 12289376, identical on every run) but they come from the runtime's own counter, not from metadata,
 so this runtime answers the structural value hash (t(row)) instead. Named, not hidden.
+
+### When two enum literals share a value, the NAME the reference prints is its own sort's doing
+
+`test-437` prints `E.a` where the enum declares `a = -3` AND `c = T2.E2.B = Test.E.a = -3`. The value
+is right (`-3`); the NAME differs (`a` on the desktop, `c` here), and the reason is not the value
+lookup but the reference's own ordering, measured on `probe-enum4/5`:
+
+- `Enum.GetNames` comes back sorted by the UNSIGNED 64-bit value, so negatives sort after positives
+  (`f,h,g,a,c,d,b,e` for `{a=-3,b=d,c=-3,d=-2,e=-1,f=2,g=12,h=4}`), and `GetEnumName` is a PLAIN
+  `BinarySearch` over that array: `-3` lands on index 3 (`a`), `-2` on index 5 (`d`).
+- The order WITHIN a duplicate group is whatever the reference's input array had, and that array
+  comes from its reflection cache, not from metadata order: `{a1=-3,b1=7,c1=-3,d1=7,e1=-3}` comes
+  back `d1,b1,c1,a1,e1` -- the 7's reversed, the -3's rotated. `{x=5,y=1,z=5,w=1,v=5,u=5}` comes
+  back `w,y,z,v,x,u`. No rule over declaration order reproduces those; they are the CLR's hash-table
+  enumeration feeding an unstable sort.
+- This runtime's sort is by the SIGNED value and stable, which is why `-2` answers `d` (matching the
+  desktop by landing on the same index) while `-3` answers `c`.
+
+Switching to the unsigned order would fix `-3` and break `-2`: both arrays agree on which index the
+search hits, they disagree on WHICH NAME sits there. Named as a known DIFFER; the value is correct.
