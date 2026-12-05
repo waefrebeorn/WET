@@ -18497,6 +18497,61 @@ static int i_get_timezone_information(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int 
     return 1;
 }
 
+/* Delegate.CreateDelegate(Type, [object,] MethodInfo [, bool]): the delegate the DLR builds for every
+ * CallSite update. Its IL path ends in a native binding that this runtime does not have, so
+ * CreateDelegate answered null and `CallSite`1.MakeUpdateDelegate` threw
+ * ArgumentException("MethodInfo must be a runtime MethodInfo object.") in every dynamic program
+ * (measured on dtest-005 at mscorlib row 1776 il=112, reached from CreateDelegateHelper/2618).
+ *
+ * The binding itself is a modelled thing here: a delegate is (delegate type, method row, target),
+ * which is exactly what the `newobj delegate` path builds. The overload is identified by the SHAPE
+ * of the arguments rather than by the parameter count of the MemberRef, because two different
+ * 3-argument overloads exist. */
+static int i_delegate_createdelegate(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    if (n < 2 || n > 4) {
+        fail(vm, "Delegate.CreateDelegate with an argument count this runtime does not bind");
+        return 0;
+    }
+    wobj *dt = obj_of(&a[0]);
+    if (!dt || !dt->type_row) dt = type_token(a[0], 0xFF);
+    if (!dt || !dt->type_row) {
+        fail(vm, "Delegate.CreateDelegate where the first argument is not a delegate Type");
+        return 0;
+    }
+    int mi = -1;
+    for (int i = 1; i < n; i++) {
+        wobj *o = obj_of(&a[i]);
+        if (o && (o->ek == 0xFDu || o->ek == 0xE6u)) { mi = i; break; }
+    }
+    if (mi < 0) {
+        fail(vm, "Delegate.CreateDelegate without a MethodInfo: this runtime binds the delegate to "
+                 "the method a handle names, and a delegate built from a string name has no body");
+        return 0;
+    }
+    wobj *mh = obj_of(&a[mi]);
+    wet_ilv target;
+    memset(&target, 0, sizeof target);
+    if (mi >= 2) target = a[1];             /* the (Type, object, MethodInfo) shape */
+    int is_static = 0;
+    {
+        int save = vm->cur, sw = ((int)mh->img != save);
+        if (sw && img_switch(vm, (int)mh->img)) {
+            wet_netmeta_method md;
+            memset(&md, 0, sizeof md);
+            if (wet_netmeta_method_at(vm->buf, vm->len, mh->type_row, &md))
+                is_static = (md.flags & 0x0010u) != 0;
+            img_switch(vm, save);
+        }
+    }
+    wobj *d = obj_new(vm, rt, WOBJ_DELEGATE, 0, (int32_t)mh->type_row, (uint8_t)(is_static ? 2 : 0));
+    if (!d) { fail(vm, "out of memory"); return 0; }
+    d->type_row = dt->type_row;             /* the delegate TYPE, not the method */
+    d->v[0] = target;
+    d->img = (uint8_t)mh->img;
+    *out = ref_of(d);
+    return 1;
+}
+
 static const wet_intrin g_intrin[] = {
     {"System.Diagnostics.Debugger", "get_IsAttached", 0, 1, i_dbg_isattached, 0},
     {"System.Runtime.CompilerServices.RuntimeHelpers", "GetHashCode", 1, 0, i_rt_hash, 1},
@@ -18781,6 +18836,9 @@ static const wet_intrin g_intrin[] = {
     {"System.Threading.Monitor", "TryEnter", 2, 0, i_mon_enter2, 1},
     {"System.Threading.Monitor", "TryEnter", 3, 0, i_mon_try1, 1},
     {"System.Threading.Monitor", "TryEnter", 4, 0, i_mon_enter4, 1},
+    {"System.Delegate", "CreateDelegate", 2, 0, i_delegate_createdelegate, 0},
+    {"System.Delegate", "CreateDelegate", 3, 0, i_delegate_createdelegate, 0},
+    {"System.Delegate", "CreateDelegate", 4, 0, i_delegate_createdelegate, 0},
     {"System.Delegate", "Combine", 2, 0, i_del_combine, 1},
     {"System.Delegate", "Remove", 2, 0, i_del_remove, 1},
     {"System.Delegate", "op_Equality", 2, 0, i_del_equals, 1},
