@@ -28734,6 +28734,31 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                                 if (rzc == 0) { ok = 3; break; }
                                 continue;
                             }
+                            /* An ARRAY target (`is int[]`, TypeSpec `1D 08`): open_type_of_token
+                             * has no row to hand back for it, so fq2 stayed empty and every array
+                             * type test on a non-array object refused -- gtest-117's `default(T)
+                             * is int?` with T = int boxes an I4 and tests it against `1D 08`. A
+                             * non-array object is simply not an array, which is a definite answer. */
+                            if (!fq2[0] && (in.token >> 24) == 0x1Bu) {
+                                const uint8_t *cb2 = NULL;
+                                size_t cl2 = 0;
+                                if (wet_netmeta_typespec_blob(vm->buf, vm->len, in.token & 0x00FFFFFFu,
+                                                              &cb2, &cl2) &&
+                                    cl2 >= 1 && (cb2[0] == 0x1D || cb2[0] == 0x14)) {
+                                    if (op == 0x75) {
+                                        wet_ilv nv;
+                                        memset(&nv, 0, sizeof nv);
+                                        nv.kind = ILV_REF;
+                                        f.st[f.sp - 1] = nv;
+                                        break;
+                                    }
+                                    int rzc = raise_bcl(vm, rt, &f, "System.InvalidCastException", "",
+                                                        &pc, &esc);
+                                    if (rzc < 0) { ok = 0; break; }
+                                    if (rzc == 0) { ok = 3; break; }
+                                    continue;
+                                }
+                            }
                             char dw3[400];
                             char own3[128] = "?";
                             if (bo->type_row && bo->img == (uint8_t)vm->cur)
@@ -29159,6 +29184,32 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                             f.st[f.sp - 1] = nv6;
                             break;
                         } else {
+                            /* An ARRAY type test on a non-array: `default(T) is int[]` arrives as a
+                             * TypeSpec `1D 08`, which names no TypeDef, so nw6 stayed empty and the
+                             * question refused although the answer is definite -- a box is not an
+                             * array (gtest-117). `1D` SZARRAY, `14` multidim ARRAY. */
+                            const uint8_t *cb6 = NULL;
+                            size_t cl6 = 0;
+                            int arr_t6 = 0;
+                            if (!nw6[0] && (in.token >> 24) == 0x1Bu &&
+                                wet_netmeta_typespec_blob(vm->buf, vm->len, in.token & 0x00FFFFFFu,
+                                                          &cb6, &cl6) &&
+                                cl6 >= 1 && (cb6[0] == 0x1D || cb6[0] == 0x14))
+                                arr_t6 = 1;
+                            if (arr_t6) {
+                                if (op == 0x75) {
+                                    wet_ilv nv7;
+                                    memset(&nv7, 0, sizeof nv7);
+                                    nv7.kind = ILV_REF;
+                                    f.st[f.sp - 1] = nv7;
+                                    break;
+                                }
+                                int rz7 = raise_bcl(vm, rt, &f, "System.InvalidCastException", "",
+                                                    &pc, &esc);
+                                if (rz7 < 0) { ok = 0; break; }
+                                if (rz7 == 0) { ok = 3; break; }
+                                continue;
+                            }
                             char dw5[400];
                             snprintf(dw5, sizeof dw5,
                                      "castclass/isinst: kind=%d ek=0x%02X rank=%u n=%d row=%u "
