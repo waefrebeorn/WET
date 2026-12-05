@@ -8416,3 +8416,26 @@ called from generic or expression-tree context.
 Next measurement: in `newobj`, print the pointer the allocation returns, the pointer pushed on the
 stack, and the receiver the `.ctor` frame actually receives (`f.st[0]` as the `this` of the ctor).
 Three numbers, one run; whichever two differ names the copy.
+
+### The `Stack`1` instance is NOT made by the `newobj` case we traced
+
+Instrumented `newobj` (owner, isval, nslots, allocated pointer, pushed pointer) under `WET_FVK`.
+Across the whole `gtest-etree-05` run the only constructions are:
+
+```
+[newobj] owner=1215 img=1 isval=0 nslots=10 ninst=10   -> made=2386184738864 pushedptr=2386184738864
+[newobj] owner=1215 img=1 isval=0 nslots=10 ninst=10   -> made=2386184739184 pushedptr=2386184739184
+[newobj] made=2386203241952 pushedptr=2386203241952
+[newobj] owner=61   img=1 isval=0 nslots=0  ninst=0    -> made=2386196731184 pushedptr=2386196731184
+```
+
+No `owner=<Stack`1>` line at all, and every allocation that IS reported pushes the same pointer it
+made (`isval=0`, `ref_of(o)`), so this path is not the one producing the two-object divergence.
+
+Therefore the `Stack`1` that `.ctor` fills and the one `Push` receives come from some OTHER
+construction path -- an intrinsic constructor branch, `objgen_of`, or the delegate/TypeSpec path --
+and `newobj`'s own accounting is honest.
+
+Next measurement: instrument `obj_new` itself (kind, owner, returned pointer) and correlate the two
+pointers `2112833449056` / `2112833448352` with the site that created each. That names the copy
+directly instead of inferring it.

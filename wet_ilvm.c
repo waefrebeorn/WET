@@ -33284,6 +33284,9 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                 /* A struct's constructor writes through `this`, which in CIL is the address of
                  * the destination (newobj on a value type is ldloca + call). A wobj of kind
                  * WOBJ_VAL is that destination here: its slots are the struct's fields. */
+                if (fld_trace_on())
+                    fprintf(stderr, "[newobj] owner=%u img=%d isval=%d nslots=%d ninst=%d\n", c.owner,
+                            dimg, isval, nslots, (int)trt->ninst[c.owner]);
                 wobj *o = obj_new(vm, trt, isval ? WOBJ_VAL : WOBJ_OBJ, c.owner, nslots, 0);
                 if (!o) { fail(vm, "out of memory"); ok = 0; break; }
                 o->img = (uint8_t)dimg;
@@ -33337,7 +33340,12 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                     continue;
                 }
                 if (!rr) { ok = 0; break; }
+                if (fld_trace_on())
+                    fprintf(stderr, "[newobj] made=%lld pushed=%d isval=%d\n", (long long)o,
+                            isval, isval);
                 f.st[f.sp++] = isval ? copy_val(vm, rt, ref_of(o)) : ref_of(o);
+                if (fld_trace_on())
+                    fprintf(stderr, "[newobj] pushedptr=%lld\n", (long long)f.st[f.sp - 1].i);
                 break;
             }
             case 0x72: {                                                       /* ldstr */
