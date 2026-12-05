@@ -8667,3 +8667,18 @@ and answer them from the metadata this runtime already parses.
 4. `GetDefaultValue(int token, out ConstArray)` -> `false` (no default) unless the Constant table says
    otherwise; returning `false` where a default EXISTS would be a wrong value, so the Constant row must
    be checked before answering rather than assumed absent.
+
+### IMPLEMENTED: `_GetMetadataImport`, `MetadataImport.EnumParams`, `GetDefaultValue` (no count change)
+
+The public-method door works: `ModuleHandle._GetMetadataImport` (row 4816) now answers a MetadataImport
+struct carrying the module, `EnumParams` fills `MetadataEnumResult.largeResult` with `0x08000000 | ParRow`
+for the method's parameters (sequence 0 skipped) and sets `length`, and `get_Length`/`get_Item` read
+that through their own managed IL -- the small fixed buffer is never touched once `largeResult` is
+non-null. `GetDefaultValue` answers `false` only after checking ParamAttributes.HasDefault (0x1000):
+with a Constant row present it REFUSES rather than report "no default", because the Constant table is
+not parsed here and a false "no default" is a wrong value.
+
+Corpus stayed 504/5/34/3: both consumers now walk one step further, to
+`MetadataImport.EnumCustomAttributes` -> `_Enum` (rows 18080 / 18077), the raw metadata enumerator. That
+is the next wall and it is a different subsystem (attribute enumeration), so it is recorded rather than
+guessed at.

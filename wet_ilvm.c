@@ -8294,6 +8294,131 @@ static int i_method_getparameters(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, w
     *out = ref_of(arr);
     return 1;
 }
+/* ---- MetadataImport: answered at the PUBLIC methods, not at the twenty `_Xxx` natives -----------
+ * `ModuleHandle._GetMetadataImport` hands mscorlib a MetadataImport struct whose every method is a
+ * wrapper around a `_Xxx(scope, ...)` InternalCall. Rather than implement that native surface, the
+ * PUBLIC methods are answered here from metadata this runtime already parses, which is what the two
+ * consumers (`test-397`, `gtest-exmethod-01`) actually call:
+ *     EnumParams(ref MetadataEnumResult, int methodToken)
+ *     GetDefaultValue(int paramToken, out ConstArray)
+ * `MetadataEnumResult.get_Length` / `get_Item` are managed IL over the struct, so filling
+ * `largeResult` (the array field) and `length` is enough -- the small fixed buffer is never read
+ * once `largeResult` is non-null. */
+static int set_struct_field(wet_ilvm *vm, wobj *o, uint32_t trow, int timg, const char *name,
+                            wet_ilv val) {
+    if (!o || !o->v) return 0;
+    int save = (int)vm->cur, sw = 0;
+    if (timg != save) {
+        vm->img[save].rt = vm->rt;
+        if (!img_switch(vm, timg)) return 0;
+        sw = 1;
+    }
+    wet_netmeta_type t;
+    wet_netmeta_field fs[64];
+    int nf = wet_netmeta_type_at(vm->buf, vm->len, trow, &t)
+                 ? wet_netmeta_fields(vm->buf, vm->len, &t, fs, 64) : 0;
+    wet_rt *srt = rt_for(vm, timg);
+    int ok = 0;
+    for (int i = 0; i < nf && srt; i++) {
+        if (strcmp(fs[i].name, name)) continue;
+        int slot = field_slot(vm, srt, fs[i].row);
+        if (slot >= 0 && slot < o->n) { o->v[slot] = val; ok = 1; }
+        break;
+    }
+    if (sw) { vm->img[timg].rt = vm->rt; img_switch(vm, save); }
+    return ok;
+}
+
+static int i_modhandle_getmdimport(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    memset(out, 0, sizeof *out);
+    if (n < 1) { fail(vm, "ModuleHandle._GetMetadataImport with no module"); return 0; }
+    uint32_t trow = 0;
+    int timg = 0;
+    if (!type_row_by_fullname(vm, "System.Reflection.MetadataImport", &trow, &timg)) {
+        fail(vm, "ModuleHandle._GetMetadataImport: MetadataImport is not in mscorlib");
+        return 0;
+    }
+    wobj *o = obj_new(vm, rt, WOBJ_VAL, trow, 2, 0);
+    if (!o) { fail(vm, "out of memory"); return 0; }
+    o->img = (uint8_t)timg;
+    o->n = 2;
+    memset(&o->v[0], 0, sizeof o->v[0]);
+    o->v[0].kind = ILV_I8;                 /* m_metadataImport2: the module, by reference */
+    o->v[0].i = a[0].i;
+    o->v[1] = a[0];                        /* m_keepalive */
+    *out = ref_of(o);
+    return 1;
+}
+
+static int i_mdimport_enumparams(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_I4;
+    out->i = 0;
+    if (n < 3) { fail(vm, "MetadataImport.EnumParams with too few arguments"); return 0; }
+    uint32_t tok = (uint32_t)as_i(&a[2]);
+    wet_ilv *cp = cell_of(&a[1]);
+    wobj *res = obj_of(cp ? cp : &a[1]);
+    if (!res || !res->v) { fail(vm, "MetadataImport.EnumParams: the result struct is not writable"); return 0; }
+    uint32_t mrow = tok & 0x00FFFFFFu;
+    wet_netmeta_method md;
+    if (!mrow || !wet_netmeta_method_at(vm->buf, vm->len, mrow, &md)) {
+        fail(vm, "MetadataImport.EnumParams: the token does not name a method in this image");
+        return 0;
+    }
+    uint32_t rows[32];
+    int cnt = 0;
+    for (uint32_t r = md.param_first; md.param_first && r <= md.param_last && cnt < 32; r++) {
+        uint32_t sq = 0;
+        if (!wet_netmeta_param_at(vm->buf, vm->len, r, NULL, 0, NULL, &sq)) continue;
+        if (sq == 0) continue;                       /* the RETURN parameter */
+        rows[cnt++] = r;
+    }
+    wobj *arr = obj_new(vm, rt, WOBJ_ARR, 0, (uint8_t)(cnt ? cnt : 1), ILV_I4);
+    if (!arr) { fail(vm, "out of memory"); return 0; }
+    arr_elem_type(vm, arr, "System", "Int32");
+    arr->n = (uint32_t)cnt;
+    for (int i = 0; i < cnt; i++) {
+        arr->v[i].kind = ILV_I4;
+        arr->v[i].i = (int64_t)(0x08000000u | rows[i]);   /* a Param token (II.22, table 0x08) */
+        arr->v[i].d = 0;
+    }
+    wet_ilv lv;
+    memset(&lv, 0, sizeof lv);
+    lv.kind = ILV_I4;
+    lv.i = cnt;
+    if (!set_struct_field(vm, res, res->type_row, (int)res->img, "largeResult", ref_of(arr)) ||
+        !set_struct_field(vm, res, res->type_row, (int)res->img, "length", lv)) {
+        fail(vm, "MetadataImport.EnumParams: MetadataEnumResult has no largeResult/length field");
+        return 0;
+    }
+    out->i = 1;
+    return 1;
+}
+
+static int i_mdimport_getdefaultvalue(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)rt;
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_I4;
+    out->i = 0;                                     /* false: no default value */
+    if (n < 3) { fail(vm, "MetadataImport.GetDefaultValue with too few arguments"); return 0; }
+    uint32_t tok = (uint32_t)as_i(&a[1]);
+    uint32_t prow = tok & 0x00FFFFFFu;
+    uint32_t flags = 0;
+    if ((tok >> 24) == 0x08u && prow && wet_netmeta_param_at(vm->buf, vm->len, prow, NULL, 0, &flags, NULL) &&
+        (flags & 0x1000u)) {
+        /* 0x1000 is ParamAttributes.HasDefault (II.23.1.13): a Constant row exists and the Constant
+         * table is not parsed here. Answering `false` would be a WRONG value, so refuse instead. */
+        fail(vm, "MetadataImport.GetDefaultValue: the parameter carries a default value and the "
+                 "Constant table is not modelled");
+        return 0;
+    }
+    wet_ilv *cp = cell_of(&a[2]);
+    wobj *ca = obj_of(cp ? cp : &a[2]);
+    if (ca && ca->v)
+        for (int i = 0; i < ca->n; i++) { memset(&ca->v[i], 0, sizeof ca->v[i]); ca->v[i].kind = ILV_I4; }
+    return 1;
+}
+
 static wobj *handle_token_of(wet_ilv v);
 /* ---- System.RuntimeTypeHandle::GetElementType (InternalCall, mscorlib MethodDef row 4575) ------
  * An array's Type in this runtime IS its element token carrying `pri == 2` (see the `ldtoken int32[]`
@@ -23624,6 +23749,9 @@ static const wet_intrin g_intrin[] = {
       * signature blob; 5 DECLARED arguments (void*, int32, RuntimeMethodHandleInternal,
       * IRuntimeMethodInfo, RuntimeType). */
      {"System.RuntimeTypeHandle", "GetElementType", 1, 0, i_rth_getelementtype, 0},
+     {"System.ModuleHandle", "_GetMetadataImport", 1, 0, i_modhandle_getmdimport, 0},
+     {"System.Reflection.MetadataImport", "EnumParams", 2, 0, i_mdimport_enumparams, 1},
+     {"System.Reflection.MetadataImport", "GetDefaultValue", 2, 0, i_mdimport_getdefaultvalue, 1},
      {"System.RuntimeMethodHandle", "GetMethodDef", 1, 0, i_rtmh_getmethoddef, 0},
      {"System.Signature", "GetSignature", 5, 0, i_signature_getsignature, 1},
      /* The CONSTRUCTOR and the Runtime* flavours declare GetParameters themselves: without these
