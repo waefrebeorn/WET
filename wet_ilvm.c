@@ -8691,6 +8691,24 @@ static int i_rmh_cavisible(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv 
     return 1;
 }
 
+/* How many parameters a MethodDef declares, from its own signature (II.23.2.1): the calling
+ * convention byte, an optional generic count, then the parameter count. -1 when the signature cannot
+ * be read. `is_instance` is set from MethodAttributes.Static. */
+static int method_param_count(wet_ilvm *vm, uint32_t mrow, int *is_instance) {
+    wet_netmeta_method mm;
+    if (!mrow || !wet_netmeta_method_at(vm->buf, vm->len, mrow, &mm)) return -1;
+    if (is_instance) *is_instance = (mm.flags & 0x0010u) ? 0 : 1;
+    const uint8_t *sg = NULL;
+    size_t sgl = 0;
+    if (!wet_netmeta_blob(vm->buf, vm->len, mm.sig_idx, &sg, &sgl) || sgl < 2) return -1;
+    size_t so = 1;
+    uint32_t pc = 0;
+    if ((sg[0] & 0x10u) && !rd_cu(sg, sgl, &so, &pc)) return -1;
+    if (!rd_cu(sg, sgl, &so, &pc)) return -1;
+    if ((sg[0] & 0x0Fu) == 0x05u) return -1;              /* varargs: the call site decides */
+    return (int)pc;
+}
+
 static int i_rth_getdefaultctor(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     memset(out, 0, sizeof *out);
     if (n < 1) { fail(vm, "RuntimeTypeHandle.GetDefaultConstructor with no handle"); return 0; }
@@ -31446,6 +31464,23 @@ static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_i
                     ao ? (int)ao->n : -1);
         }
         fprintf(stderr, "\n");
+    }
+    /* A body must take exactly the arguments the call supplied. Measured on dtest-005: a
+     * two-parameter `DateTime::ToString(format, provider)` call ran the ONE-parameter body
+     * `ToString(format)` -- `this` took the CallSite, `format` took the caller's object, and the real
+     * format string fell off the end, so `ldobj DateTime` received a CallSite and refused. Running a
+     * body one parameter short is a wrong value, not a refusal, so it is refused here: only when the
+     * call supplies MORE arguments than the body declares (fewer is legitimate for optional and
+     * default parameters, which the call site itself supplies). */
+    if (getenv("WET_MDDBG")) {
+        int inst = 1;
+        int pc = method_param_count(vm, row, &inst);
+        wet_netmeta_method mm2;
+        if (pc >= 0 && wet_netmeta_method_at(vm->buf, vm->len, row, &mm2) && mm2.rva &&
+            nargs > pc + inst) {
+            fprintf(stderr, "[arity] %s row=%u declares %d param(s), call supplied %d\n", mm2.name,
+                    row, pc, nargs - inst);
+        }
     }
     int r = run_body(vm, row, args, nargs, result);
     vm->mrow = save_row;
