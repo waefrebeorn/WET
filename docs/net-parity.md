@@ -8375,3 +8375,27 @@ the read's -- the ctor stores NULL, and `Push`'s `ldlen` sees exactly what it re
 Next measurement: print the KIND and nullness of the value at the `stfld`, and the value produced by
 `ldsfld` of that static. If the static is NULL, this is generic-static initialization, not layout --
 and it is the same mechanism every BCL generic collection depends on.
+
+### The store is REAL: `Stack`1::.ctor` writes a non-null array into slot 0
+
+```
+[ftok ] tok=0x0A0007FC row=8239 ok=1 key=9404605129471279389  mrow=9378   (EmptyArray, per-inst static)
+[fsval] tok=0x0A0007FD kind=4 refptr=2349009246112 objref=2349015821408  mrow=9378
+[fsval] tok=0x0A0007FE kind=1 refptr=0            objref=2349015821408  mrow=9378
+```
+
+The hypothesis above is dead: `ldsfld` of `EmptyArray` yields a real reference (`kind=4`, non-zero) and the
+`stfld` into slot 0 targets object `2349015821408`. Nothing is NULL at store time.
+
+And the same BCL code WORKS outside this fixture: a probe that does `new Stack<int>(); s.Push(7);
+s.Count; s.Peek()` in a plain method prints `1` and `7` under this interpreter.
+
+So the difference is the CALLER, not the BCL: `gtest-etree-05` reaches `Stack`1::Push` from inside
+System.Core's expression compiler, i.e. from a generic method with a binding in flight (`ngbind > 0`,
+and indeed the same field answered `key=7994381151415515011` there and `key=0` from the ctor).
+Leading hypothesis now: the receiver reaching `Push` is not object `2349015821408` -- the Stack is
+being copied (boxed/copied as a value) or the receiver slot is re-read after a generic rebind.
+
+Next measurement: print `objref` at the `ldfld` inside `Push` and compare with `2349015821408`.
+Equal -> the store was later zeroed or the slot read is from a different layout; different -> this is
+a receiver/copy bug in generic call dispatch, which is where the real money is.

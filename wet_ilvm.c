@@ -33578,6 +33578,10 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                             slot, (unsigned)vm->mrow);
                 if (slot < 0) { ok = 0; break; }
                 wet_ilv val = f.st[f.sp - 1];          /* value on top, object beneath it */
+                if (fld_trace_on())
+                    fprintf(stderr, "[fsval] tok=0x%08X kind=%d refptr=%lld objref=%lld mrow=%u\n",
+                            in.token, (int)val.kind, (long long)val.i,
+                            (long long)f.st[f.sp - 2].i, (unsigned)vm->mrow);
                 wobj *o = NULL;
                 wet_ilv *direct = NULL;
                 if (!resolve_obj(vm, rt, &f.st[f.sp - 2], rt->fdecl[frow], &o, &direct)) {
