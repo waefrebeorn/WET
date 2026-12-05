@@ -786,6 +786,7 @@ static uint8_t sig_elem_kind(wet_ilvm *vm, const uint8_t *b, size_t n, size_t *o
 
 /* If this TypeSpec names an array, its element kind and rank. Returns 0 otherwise, because a
  * TypeSpec can also name a generic instantiation, a pointer, or a byref. */
+static int sig_skip_type(const uint8_t *b, size_t n, size_t *o);
 static int typespec_array_kind(wet_ilvm *vm, uint32_t row, uint8_t *ek, int *rank, uint8_t *esz) {
     const uint8_t *b = NULL;
     size_t n = 0;
@@ -807,8 +808,14 @@ static int typespec_array_kind(wet_ilvm *vm, uint32_t row, uint8_t *ek, int *ran
         size_t o = 1;
         *ek = sig_elem_kind(vm, b, n, &o);
         if (esz) *esz = sig_elem_bytes(vm, b, n, 1);
+        /* The rank follows the ELEMENT's whole encoding, which for `int[][,]` is the two bytes of
+         * SZARRAY+I4 -- `sig_elem_kind` stops after the 0x1D, so the rank byte it then read was the
+         * element's 0x08 and `new int[3,6][]` demanded 8 sizes (measured on test-32:
+         * "tb0=0x14 eform=0x1D rank=8"). Skipping the type properly is what `sig_skip_type` is for. */
+        size_t o2 = 1;
+        if (!sig_skip_type(b, n, &o2)) return 0;
         uint32_t r = 0;
-        if (!rd_cu(b, n, &o, &r) || r < 1 || r > 8) return 0;
+        if (!rd_cu(b, n, &o2, &r) || r < 1 || r > 8) return 0;
         *rank = (int)r;
         return 1;
     }
