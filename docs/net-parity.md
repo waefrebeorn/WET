@@ -8350,3 +8350,28 @@ Stack`1::Push   row=9394 : ldarg.0; ldfld 0x0A0007FE; ldarg.0; ldfld 0x0A0007FD;
 (for the same field, under a generic parent TypeSpec) are resolving to different FieldDef rows, or
 one of the two stores is being dropped. Next measurement: print the FieldDef row each time a
 field MemberRef of a generic parent is resolved, for both instructions, and compare.
+
+### MEASURED: the field resolves identically; the STORE is what is lost
+
+Instrumented `field_row_of_token` (a `WET_FVK`-gated wrapper, flag cached once) and the two
+`field_slot` sites. For `Stack`1`, both instructions agree on everything except the value:
+
+```
+[ftok]  tok=0x0A0007FD row=8234 ok=1 key=0                   mrow=9378   (.ctor, inst_key passed NULL)
+[ftok]  tok=0x0A0007FD row=8234 ok=1 key=7994381151415515011  mrow=9394   (Push, inst_key requested)
+[fslot] tok=0x0A0007FD row=8234 slot=0  mrow=9378
+[fslot] tok=0x0A0007FD row=8234 slot=0  mrow=9394
+```
+
+So: same FieldDef row, same slot, same object type. The `key` difference is an artifact of one caller
+passing NULL for `inst_key`, not a resolution difference. Yet `Push`'s `ldfld slot 0` yields NULL, so
+the **store did not land** (or landed on something that is not this object's slot 0).
+
+Leading hypothesis, named so the next measurement can kill it: the ctor's value comes from
+`ldsfld 0x0A0007FC` (`Stack`1::EmptyArray`, a per-instantiation STATIC with key=9404605129471279389).
+If that static reads NULL -- because the instantiation's `.cctor` never ran or its key differs from
+the read's -- the ctor stores NULL, and `Push`'s `ldlen` sees exactly what it reports.
+
+Next measurement: print the KIND and nullness of the value at the `stfld`, and the value produced by
+`ldsfld` of that static. If the static is NULL, this is generic-static initialization, not layout --
+and it is the same mechanism every BCL generic collection depends on.

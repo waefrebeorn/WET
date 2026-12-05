@@ -25985,8 +25985,8 @@ static int type_is_generic(wet_rt *rt, uint32_t t) {
  * MemberRef whose parent is the TypeSpec `Box`1<!0>` -- the field is `Box`1::v`, an ordinary
  * FieldDef on the open type, because a generic instantiation introduces no new fields. Returns 0
  * with vm->error set when the token names a field this interpreter cannot find. */
-static uint32_t field_row_of_token(wet_ilvm *vm, wet_rt *rt, uint32_t token, int *ok,
-                                   uint64_t *inst_key) {
+static uint32_t field_row_of_token_0(wet_ilvm *vm, wet_rt *rt, uint32_t token, int *ok,
+                                     uint64_t *inst_key) {
     *ok = 1;
     if (inst_key) *inst_key = 0;
     uint32_t table = (token >> 24) & 0xFF, row = token & 0x00FFFFFFu;
@@ -26134,6 +26134,23 @@ static uint32_t field_row_of_token(wet_ilvm *vm, wet_rt *rt, uint32_t token, int
  * instantiation owns (or now owns) the cell, 0 with vm->error naming the two instantiations
  * when a different one already does -- sharing would be silently wrong, and a second cell is
  * representation this model does not have yet. */
+/* Which FieldDef row a field token names, and for which instantiation. A generic object's fields are
+ * read and written through MemberRefs under a TypeSpec parent, and a store that resolves differently
+ * from the load makes `ldlen` see NULL -- the exact failure inside `Stack`1::Push`. */
+static int fld_trace_on(void) {
+    static int v = -1;
+    if (v < 0) v = getenv("WET_FVK") != NULL;
+    return v;
+}
+static uint32_t field_row_of_token(wet_ilvm *vm, wet_rt *rt, uint32_t token, int *ok,
+                                   uint64_t *inst_key) {
+    uint32_t r = field_row_of_token_0(vm, rt, token, ok, inst_key);
+    if (fld_trace_on())
+        fprintf(stderr, "[ftok] tok=0x%08X row=%u ok=%d key=%llu mrow=%u img=%d\n", token, r, *ok,
+                (unsigned long long)(inst_key ? *inst_key : 0), (unsigned)vm->mrow, (int)vm->cur);
+    return r;
+}
+
 static int claim_static_inst(wet_ilvm *vm, wet_rt *rt, uint32_t frow, uint64_t key) {
     /* Bookkeeping, not a refusal. It used to fail loudly because keyed storage without a keyed
      * .cctor run leaves the second instantiation's initialisers unrun -- `a|` where the CLR reads
@@ -33415,6 +33432,9 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                 }
                 do {
                 int slot = field_slot(vm, rt, frow);
+                if (fld_trace_on())
+                    fprintf(stderr, "[fslot] tok=0x%08X row=%u slot=%d mrow=%u\n", in.token, frow,
+                            slot, (unsigned)vm->mrow);
                 if (slot < 0) { ok = 0; break; }
                 wobj *o = NULL;
                 wet_ilv *direct = NULL;
@@ -33553,6 +33573,9 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                 uint32_t frow = field_row_of_token(vm, rt, in.token, &fok, NULL);
                 if (!fok) { ok = 0; break; }
                 int slot = field_slot(vm, rt, frow);
+                if (fld_trace_on())
+                    fprintf(stderr, "[fslot] tok=0x%08X row=%u slot=%d mrow=%u\n", in.token, frow,
+                            slot, (unsigned)vm->mrow);
                 if (slot < 0) { ok = 0; break; }
                 wet_ilv val = f.st[f.sp - 1];          /* value on top, object beneath it */
                 wobj *o = NULL;
