@@ -25400,6 +25400,54 @@ static int find_in_image(wet_ilvm *vm, int idx, const char *ns, const char *name
     return found;
 }
 
+/* An interface call whose implementation is EXPLICIT: the metadata name is mangled
+ * ("System.Collections.IDictionary.Add"), so an exact-name search in the base image misses it and
+ * the whole dispatch reports "no body on the runtime type chain". Same type/signature walk as
+ * find_in_image, with the name test admitting the mangled form. Measured on test-220: FooList ::
+ * DictionaryBase { void Add(Foo v) { Dictionary.Add(v.Name, v); } } -- the interface call to
+ * IDictionary::Add(object,object) had no body because DictionaryBase's implementation is named
+ * "System.Collections.IDictionary.Add". */
+static int sig_generic_ok(const wet_sig_method *a, const wet_sig_method *b);
+static int find_in_image_mangled(wet_ilvm *vm, int idx, const char *ns, const char *name,
+                                 const char *mname, const wet_sig_method *sig, uint32_t *row) {
+    if (idx == vm->cur || idx < 0 || idx >= vm->nimg) return 0;
+    int save = vm->cur;
+    vm->img[save].rt = vm->rt;
+    if (!img_switch(vm, idx)) return 0;
+    int found = 0;
+    const wet_netmeta_type *ts = wet_netmeta_types_get(vm->buf, vm->len);
+    int nt = ts ? wet_netmeta_types_cached(vm->buf, vm->len, NULL) : 0;
+    size_t cl = strlen(mname);
+    for (int i = 0; i < nt && !found; i++) {
+        if (strcmp(ts[i].name, name) || (ns[0] && strcmp(ts[i].ns, ns))) continue;
+        wet_netmeta_method ms_small[256];
+        wet_netmeta_method *ms = NULL;
+        int nm = methods_of(vm, &ts[i], ms_small, &ms);
+        if (!ms) continue;
+        for (int k = 0; k < nm && !found; k++) {
+            size_t nl = strlen(ms[k].name);
+            if (nl <= cl + 1 || ms[k].name[nl - cl - 1] != '.' ||
+                strcmp(ms[k].name + nl - cl, mname))
+                continue;
+            const uint8_t *blob = NULL;
+            size_t blen = 0;
+            wet_sig_method sg;
+            if (!wet_netmeta_blob(vm->buf, vm->len, ms[k].sig_idx, &blob, &blen) ||
+                !wet_sig_parse_method(blob, blen, &sg))
+                continue;
+            sig_expand_sig(vm, (int)vm->cur, &sg);
+            if (!sig_same(&sg, sig) &&
+                !(sg.nparams == sig->nparams && sig_generic_ok(&sg, sig)))
+                continue;
+            *row = ms[k].row;
+            found = 1;
+        }
+        if (ms != ms_small) free(ms);
+    }
+    img_switch(vm, save);
+    return found;
+}
+
 /* Run a method that lives in image `idx`, leaving the caller's image current afterwards. */
 static int run_in_image(wet_ilvm *vm, int idx, uint32_t row, const wet_ilv *argv, int np,
                         wet_ilv *rv) {
@@ -26748,8 +26796,10 @@ static int dispatch_once(wet_ilvm *vm, wet_rt *rt, const call_t *c, uint32_t rty
             if (trace) fprintf(stderr, "[dispatch]   row=%u same=%d fallback=%d def='%s' call='%s'\n",
                                ms[k].row, same9, fallback, sg.ret, c->sig.ret);
             if (!same9) {
-                if (trace) fprintf(stderr, "[dispatch]   row=%u ret def='%s' call='%s'\n", ms[k].row,
-                                   sg.ret, c->sig.ret);
+                if (trace) fprintf(stderr, "[dispatch]   row=%u ret def='%s' call='%s' "
+                                   "np def=%u call=%u flags=0x%04X\n", ms[k].row,
+                                   sg.ret, c->sig.ret, (unsigned)sg.nparams,
+                                   (unsigned)c->sig.nparams, (unsigned)ms[k].flags);
                 if (trace && sg.nparams == c->sig.nparams && sg.nparams <= 2) {
                     for (uint32_t q = 0; q < sg.nparams; q++)
                         fprintf(stderr, "[dispatch]   row=%u p%u def='%s' call='%s'\n", ms[k].row, q,
@@ -26816,7 +26866,8 @@ static int dispatch_once(wet_ilvm *vm, wet_rt *rt, const call_t *c, uint32_t rty
                     if (k == vm->cur) continue;
                     uint32_t owner = 0, r = 0;
                     if (!find_in_image(vm, k, tns, tnm, c->name, &c->sig, &owner, &r,
-                                       NULL, 0, NULL)) continue;
+                                       NULL, 0, NULL) &&
+                        !find_in_image_mangled(vm, k, tns, tnm, c->name, &c->sig, &r)) continue;
                     if (trace)
                         fprintf(stderr, "[dispatch]   inherited from image %d '%s.%s'\n", k, tns,
                                 tnm);

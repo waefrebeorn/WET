@@ -7848,3 +7848,19 @@ filling in all along -- and copied by `Array.Clone`, because a clone is the same
 A cast to that same row in that same image is an identity; nothing about the element is guessed
 from the row, and a cast naming a DIFFERENT row that denotes the same shape still refuses rather
 than comparing names.
+
+### An explicit interface implementation lives under a mangled name in ANOTHER image too
+
+`test-220` is SAME and the corpus reads **498 same / 5 differ / 40 refused / 3 excluded**.
+`Dictionary.Add(v.Name, v)` inside `class FooList : DictionaryBase` refused with "dispatch: 'Add'
+with 2 argument(s) has no body on the runtime type chain; type 'MonoBUG.FooList' declares 0
+method(s) of that name and arity". The trace showed the candidate FooList::Add being rejected with
+the RIGHT reason (`np def=1 call=2` -- it is the one-argument overload) and then the search walking
+into `System.Collections.DictionaryBase` in mscorlib and finding nothing.
+
+DictionaryBase does not declare `Add`. It implements `IDictionary.Add` EXPLICITLY, so its metadata
+name is `System.Collections.IDictionary.Add`; the exact-name search in the base image could not see
+it, and the mangled-name rule (private + dotted name = the implementation of that interface member)
+only ran over the receiver's OWN image type chain. `find_in_image_mangled` runs the same
+type/signature walk against the base image with the mangled name admitted, and the dispatch's
+cross-image step now falls back to it. The output is the desktop's, line for line.
