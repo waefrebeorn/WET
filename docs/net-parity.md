@@ -8495,3 +8495,28 @@ allocation sites, a full `gtest-etree-05` run shows:
 So the two `Stack`1` instances come from one call site that is none of the ones tagged, and its
 return address was identical for both calls. Next step is mechanical, not speculative: tag EVERY
 `obj_new` call site (there are a handful) and read which one produces row 966 twice.
+
+### ROOT CAUSE FOUND: the first `new Stack()` resolves its owner as 0, so its ctor never runs
+
+The trace interleaving (log lines 1341-1351) settles it:
+
+```
+[nbj] enter tok=0x0A00120A owner=0    depth=6          <- first newobj, parent could NOT be named
+[newobj] owner=966 img=3 isval=0 nslots=4 ninst=4      <- ...yet it allocates a Stack
+[objnew] ptr=1721045019040 ... row=966                 <- object A
+[newobj] pushedptr=1721045019040                       <- A is pushed, unconstructed
+[nbj] enter tok=0x0A00120B owner=966  depth=6          <- a SECOND, different newobj instruction
+[objnew] ptr=1721045019744 ... row=966                 <- object B
+[ftok] tok=0x0A0007FC ... mrow=9378                    <- B's .ctor runs here
+```
+
+There is no double allocation of one instruction. There are **two different `newobj` instructions in
+System.Core's IL** (MemberRef 0x0A00120A and 0x0A00120B). For the FIRST, `resolve_call` answers
+`owner=0` -- the parent TypeSpec could not be named -- and the `newobj` case then still allocates an
+instance of row 966, pushes it, and calls no constructor at all. That unconstructed object is the one
+`Push` later receives, which is exactly the NULL in slot 0.
+
+The correct behaviour, per this repo's own rule (a wrong value is worse than a refusal): when the
+`newobj`'s owner cannot be resolved, REFUSE -- never push an unconstructed instance. And the
+resolution itself must be fixed for 0x0A00120A, which is the same "parent TypeSpec under a generic
+context" path the narrowed `asm_load_once` was added for; it evidently does not cover this token.
