@@ -8229,3 +8229,27 @@ So the miss is a function of WHICH image asks, not of the name. Next measurement
 during this call -- if none is even seen, the type table handed to the loop is a window or a stale
 cache rather than mscorlib's full table, and `wet_netmeta_types_cached`'s contract is the thing to
 read (it takes a buffer AND returns a count, which is where a window would hide).
+
+### FOUND (part 2): mscorlib's type table is missing `Stack`1` but holds its NESTED types
+
+The scan answers the open question above. During the failing `type_row_of_name` call, image 1
+(mscorlib, nt=3356) yields:
+
+```
+[ts-scan] img=1 i=2260 ns='System.Runtime.CompilerServices' name='StackCrawlMarkHandle' row=2261
+[ts-scan] img=1 i=2992 ns='' name='StackEnumerator' row=2993
+[ts-scan] img=1 i=2993 ns='' name='StackDebugView' row=2994
+```
+
+`StackEnumerator` and `StackDebugView` are the NESTED types of `System.Collections.Generic.Stack`1`
+-- they are right there, positions 2992/2993 -- and the generic type that DECLARES them is not in the
+table at all, although the loop printed every entry whose name starts with `Stack`. So this is not a
+name comparison, not an image switch and not a window: `wet_netmeta_types()` is DROPPING some
+TypeDefs, and the dropped ones are generic.
+
+That also explains why the program's own `new Stack<int>()` works: image 0 resolves it through a
+different route (a TypeRef row in the same image), never through the name table.
+
+Next: read `wet_netmeta_types()` and find what makes it skip a TypeDef -- the count for mscorlib
+(3356) against the TypeDef row count is the first number to compare, and a type whose row is followed
+by a GenericParam row is the first shape to suspect.

@@ -3443,6 +3443,9 @@ static int type_row_of_name(wet_ilvm *vm, const char *tns, const char *tnm, uint
             const wet_netmeta_type *ts = wet_netmeta_types_get(vm->buf, vm->len);
             int nt = ts ? wet_netmeta_types_cached(vm->buf, vm->len, NULL) : 0;
             for (int i = 0; i < nt; i++) {
+                if (getenv("WET_TS") && !strncmp(ts[i].name, "Stack", 5))
+                    fprintf(stderr, "[ts-scan] img=%d i=%d ns='%s' name='%s' row=%u\n", k, i,
+                            ts[i].ns, ts[i].name, (unsigned)ts[i].row);
                 if (strcmp(ts[i].name, tnm) || strcmp(ts[i].ns, tns)) continue;
                 hits++;
                 if (wet_tr())
