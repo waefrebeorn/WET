@@ -35116,6 +35116,21 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                                      rtq ? (int)rtq->ntypes : -1,
                                      (rtq && o0 && o0->type_row && o0->type_row <= (uint32_t)rtq->ntypes)
                                          ? (int)rtq->isval[o0->type_row] : -1);
+                            {
+                                char tn[200];
+                                tn[0] = 0;
+                                if (o0) {
+                                    int ii = (int)o0->img;
+                                    const uint8_t *ib = (ii == (int)vm->cur) ? vm->buf : vm->img[ii].buf;
+                                    size_t il = (ii == (int)vm->cur) ? vm->len : vm->img[ii].len;
+                                    char an[96] = "";
+                                    if (ib) wet_netmeta_assembly_name(ib, il, an, sizeof an);
+                                    snprintf(tn, sizeof tn, " type=row %u of '%s'", o0->type_row, an);
+                                }
+                                snprintf(wz + strlen(wz), sizeof wz - strlen(wz),
+                                         " mrow=%u d=%d%s", (unsigned)vm->stkrow[vm->depth],
+                                         (int)vm->depth, tn);
+                            }
                             fail(vm, wz);
                         }
                         ok = 0;
