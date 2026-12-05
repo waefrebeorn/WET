@@ -23639,8 +23639,19 @@ static int is_a(wet_rt *rt, uint32_t type_row, uint32_t want) {
 /* Slot of an instance field inside an object of its declaring type, or -1 with the reason
  * in vm->error. */
 static int field_slot(wet_ilvm *vm, wet_rt *rt, uint32_t frow) {
+    /* A FieldDef row is relative to the image that DECLARES it. Entering another image's body
+     * through run_in_image switches vm->cur but not the caller's `rt`, so a ctor reached from the
+     * program image looked up a mscorlib field row in the program's 4-field table and refused
+     * (measured: frow=679 nfields=4 cur=1 mrow=1452 = Exception::Init). */
+    wet_rt *rcur = rt_for(vm, (int)vm->cur);
+    if (rcur && rcur != rt) rt = rcur;
     if (!frow || frow > rt->nfields || !rt->fdecl[frow]) {
-        fail(vm, "field token does not resolve to a field of this assembly");
+        char wf2[260];
+        snprintf(wf2, sizeof wf2,
+                 "field token does not resolve to a field of this assembly [frow=%u nfields=%u "
+                 "cur=%d mrow=%u mimg=%d]", (unsigned)frow, (unsigned)rt->nfields, (int)vm->cur,
+                 (unsigned)vm->mrow, (int)vm->mimg);
+        fail(vm, wf2);
         return -1;
     }
     if (rt->fstatic[frow]) {
