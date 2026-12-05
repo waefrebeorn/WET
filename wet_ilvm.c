@@ -17210,24 +17210,104 @@ static int own_method_in_image(wet_ilvm *vm, int img, uint32_t type_row, const c
 /* A Task is a marker object: [0] status (0 running, 1 succeeded, 2 faulted), [1] the result,
  * [2] the exception. Nothing else about a Task is observable here -- it never runs on another
  * thread, so CreationOptions and IsCanceled have no state to report beyond this. */
+/* The slot `m_stateFlags` occupies in THIS runtime's layout of a Task.
+ *
+ * mscorlib's own IL reads that field -- `Task::get_IsWaitNotificationEnabledOrNotRanToCompletion`
+ * is `ldfld m_stateFlags` and nothing else -- so a task object that is three slots wide refuses
+ * inside mscorlib with "it was made smaller than the field table of its type says" (measured on
+ * six async programs, slot 5). The index is DERIVED: the layout is the base chain first and then
+ * each type's own fields in metadata order (`field_slot`), so the row is looked up by NAME and
+ * mapped through the same function the IL uses. m_stateFlags is the sixth field of Task in
+ * referencesource's declaration order, which is why the measured slot is 5 -- measured, then
+ * explained, not assumed. */
+static int task_flags_slot_of_type(wet_ilvm *vm, uint32_t trow, int timg) {
+    if (!trow) return -1;
+    int save = (int)vm->cur, sw = (timg != save && timg >= 0);
+    if (sw && !img_switch(vm, timg)) return -1;
+    wet_rt *r = rt_get(vm);
+    int slot = -1;
+    uint32_t gen = trow;
+    for (int g = 0; g < 64 && gen && r && gen <= (uint32_t)r->ntypes; g++) {
+        wet_netmeta_field fs[256];
+        int nf = wet_netmeta_fields(vm->buf, vm->len, &r->types[gen - 1], fs, 256);
+        for (int i = 0; i < nf; i++) {
+            if (!fs[i].name[0] || strcmp(fs[i].name, "m_stateFlags")) continue;
+            slot = field_slot(vm, r, fs[i].row);
+            if (slot < 0) slot = -1;
+            break;
+        }
+        if (slot >= 0) break;
+        gen = (uint32_t)r->ext[gen];
+    }
+    if (sw) img_switch(vm, save);
+    return slot;
+}
+
 static wobj *task_new(wet_ilvm *vm, wet_rt *rt) {
-    wobj *t = obj_new(vm, rt, WOBJ_BOX, 0, 3, WET_TASK_EK);
+    uint32_t trow0 = 0;
+    int timg0 = (int)vm->cur;
+    int have0 = type_row_by_fullname(vm, "System.Threading.Tasks.Task", &trow0, &timg0) && trow0;
+    int fslot = have0 ? task_flags_slot_of_type(vm, trow0, timg0) : -1;
+    /* A marker may be handed to code that expects Task<T>, whose own fields sit AFTER Task's, so the
+     * wide-enough shape is the deeper of the two layouts (measured: Task puts m_stateFlags at slot 5,
+     * Task<T> at slot 7). */
+    {
+        uint32_t r1 = 0;
+        int i1 = (int)vm->cur;
+        if (type_row_by_fullname(vm, "System.Threading.Tasks.Task`1", &r1, &i1) && r1) {
+            int f1 = task_flags_slot_of_type(vm, r1, i1);
+            if (f1 > fslot) fslot = f1;
+        }
+    }
+    /* Our own three cells hold the state this runtime keeps, and they are written only when they do
+     * not collide with a real field the mscorlib IL may read. */
+    /* The object must be as wide as its TYPE's field table, not merely as wide as the field this
+     * runtime happens to write: mscorlib's own IL walks Task's private fields (measured: row 16567
+     * reads m_contingentProperties at slot 7), and a task one slot short refuses inside the BCL. */
+    int nslots = 3;
+    if (have0 && trow0) {
+        /* own_slots reads vm->buf, so the image that owns the row must be the current one; base_slots
+         * switches by itself but own_slots does not. */
+        int save0 = (int)vm->cur;
+        if (timg0 == save0 || img_switch(vm, timg0)) {
+            int32_t w = base_slots(vm, rt, timg0, trow0) + own_slots(vm, trow0);
+            if (timg0 != save0) img_switch(vm, save0);
+            if (w > nslots) nslots = w;
+        }
+    }
+    if (fslot >= 3 && fslot + 1 > nslots) nslots = fslot + 1;
+    if (wet_tr()) fprintf(stderr, "[task] trow0=%u img=%d fslot=%d slots=%d base=%d own=%d\n",
+                          (unsigned)trow0, timg0, fslot, nslots,
+                          (int)base_slots(vm, rt, timg0, trow0), (int)own_slots(vm, trow0));
+    wobj *t = obj_new(vm, rt, WOBJ_BOX, 0, (uint16_t)nslots, WET_TASK_EK);
     if (!t) return NULL;
-    memset(t->v, 0, 3 * sizeof t->v[0]);
+    memset(t->v, 0, (size_t)nslots * sizeof t->v[0]);
     t->v[0].kind = ILV_I4;
     /* The marker is a real Task as far as the PROGRAM can see: `GetType()`, `is Task` and `as Task`
      * all read the type row, and a task with no row made `t.GetType()` refuse and `t as Task<bool>`
      * answer null (measured: astest3). The row comes from the loaded mscorlib, and the marker's own
      * identity stays (WOBJ_BOX + WET_TASK_EK), which is what the task intrinsics key on. */
-    {
-        uint32_t row = 0;
-        int img = vm->cur;
-        if (type_row_by_fullname(vm, "System.Threading.Tasks.Task", &row, &img) && row) {
-            t->type_row = row;
-            t->img = (uint8_t)img;
-        }
+    if (have0 && trow0) {
+        t->type_row = trow0;
+        t->img = (uint8_t)timg0;
     }
     return t;
+}
+
+/* One place writes a task's state: the cell this runtime reads AND the mscorlib field, so the two
+ * can never disagree. The flags are the reference's own constants (referencesource Task.cs):
+ * RAN_TO_COMPLETION 0x1000000, FAULTED 0x200000, CANCELED 0x400000. A task that cancelled and one
+ * that faulted are different objects to mscorlib, so a cancellation exception is not called a
+ * fault here. */
+static void task_set_state(wet_ilvm *vm, wobj *t, int st) {
+    if (!t || t->n < 1) return;
+    t->v[0].kind = ILV_I4;
+    t->v[0].i = st;
+    int fs = t->type_row ? task_flags_slot_of_type(vm, t->type_row, (int)t->img) : -1;
+    if (fs >= 3 && fs < (int)t->n) {
+        t->v[fs].kind = ILV_I4;
+        t->v[fs].i = (st == 1) ? 0x1000000 : (st == 2) ? 0x200000 : 0;
+    }
 }
 
 static wobj *tast_of(const wet_ilv *v) {
@@ -17448,13 +17528,13 @@ static int i_task_startnew(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv 
     memset(&rv, 0, sizeof rv);
     int rc = dl_run_now(vm, rt, d, NULL, 0, &rv);
     if (rc == 2) {                        /* the work threw: the task carries it, as in the CLR */
-        t->v[0].i = 2;
+        task_set_state(vm, t, 2);
         t->v[2] = vm->exc_value;
         memset(&vm->exc_value, 0, sizeof vm->exc_value);
     } else if (!rc) {
         return 0;
     } else {
-        t->v[0].i = 1;
+        task_set_state(vm, t, 1);
         t->v[1] = rv;
     }
     *out = ref_of(t);
@@ -17467,7 +17547,7 @@ static int i_task_delay(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *ou
     (void)a; (void)n;
     wobj *t = task_new(vm, rt);
     if (!t) { fail(vm, "out of memory"); return 0; }
-    t->v[0].i = 1;
+    task_set_state(vm, t, 1);
     *out = ref_of(t);
     return 1;
 }
