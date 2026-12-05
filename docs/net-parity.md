@@ -7750,3 +7750,27 @@ System.Core DLR cluster.
 
 Corpus 546: **494 same / 7 differ / 42 refused / 3 excluded**; suite 92/92. Two refusals became
 named DIFFERs (`test-async-02`, `test-async-17`), which is the direction the rule asks for.
+
+### A stack trace is stamped at the throw and re-appended at the rethrow
+
+`test-async-17` now passes all seven checks (SAME), and the corpus moves to
+**495 same / 6 differ / 42 refused / 3 excluded** with the suite at 92/92.
+
+- **`Exception.StackTrace` was null because nothing filled `_stackTraceString`.** mscorlib's own
+  getter answers that field (`GetStackTrace`: "if (stackTraceString != null) return
+  stackTraceString"), so a program that asked for `e.StackTrace` got null and the next `.Contains`
+  raised a NullReferenceException *inside the catch* -- the harness reported "FAILED with wrong
+  exception" while the original exception was perfectly correct.
+- **The frames are the real stack**, `vm->stkrow`/`vm->stkimg` indexed by depth, rendered the
+  desktop's way: `   at Ns.Type.Method(ParamType, ...)`. A frame this runtime did not execute does
+  not appear -- no synthesized `ExceptionDispatchInfo.Throw` line for a native we run in C.
+- **A frame's type name is the NESTING CHAIN with dots.** `mname_in_image` answers `Type::Method`
+  and a nested TypeDef's own name is only `<T7>d__2`; the desktop prints
+  `P.<T7>d__2.MoveNext()`. The separator between a type and its method is `.`, never `::`, and
+  `Contains(".MoveNext")` is false for `::MoveNext` -- a wrong separator is a wrong name.
+- **A rethrow keeps the original trace and APPENDS the rethrow frames** after
+  `--- End of stack trace from previous location where exception was thrown ---` (measured on
+  `probe-t7.exe`: the separator is exactly that line). The desktop gets there through
+  `ExceptionDispatchInfo.Throw`; here `GetResult` is a native, so the appended frames are the ones
+  that really exist -- `<T7>d__2.MoveNext()` among them, which is what the test asks for.
+- The same text is what `Exception.ToString()` now shows, since it reads `StackTrace`.

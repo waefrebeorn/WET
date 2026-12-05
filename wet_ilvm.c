@@ -5727,6 +5727,169 @@ static const char *prim_full_name_e(uint8_t e) {
     }
 }
 
+/* The desktop fills `Exception._stackTraceString` WHEN THE EXCEPTION IS THROWN, and mscorlib's own
+ * `Exception.StackTrace` getter answers exactly that string (referencesource GetStackTrace: "if
+ * (stackTraceString != null) return stackTraceString"). This runtime threw with the field empty, so
+ * `e.StackTrace` was null, and test-async-17's seventh check -- `e.StackTrace.Contains(".MoveNext")`
+ * -- raised a NullReferenceException INSIDE the catch: the harness then reported "FAILED with wrong
+ * exception" and the original ArgumentException never reached the test's own `is` test.
+ * The frames are the REAL ones (vm->stkrow/stkimg, depth-indexed) rendered the desktop's way,
+ * `   at Ns.Type.Method(ParamType, ...)`; a frame the runtime did not execute does not appear. */
+/* The name a stack frame shows for its declaring type: namespace once, then the NESTING CHAIN with
+ * dots -- the desktop prints `P.<T7>d__2.MoveNext()`, not `<T7>d__2.MoveNext()`, and mscorlib's
+ * nested rows carry only the inner name (NestedClass, ECMA-335 II.22.32, supplies the enclosing row).
+ * The image must already be the one that owns `trow`. */
+static void type_display_name(wet_ilvm *vm, uint32_t trow, char *out, size_t cap) {
+    uint32_t chain[16];
+    int n = 0;
+    char nsbuf[WET_NET_NAME_MAX];
+    nsbuf[0] = 0;
+    uint32_t t = trow;
+    while (t && n < 16) {
+        wet_netmeta_type tt;
+        if (!wet_netmeta_type_row(vm->buf, vm->len, t, &tt)) break;
+        if (n == 0) snprintf(nsbuf, sizeof nsbuf, "%s", tt.ns);
+        chain[n++] = t;
+        t = tt.enclosing;
+    }
+    size_t at = 0;
+    out[0] = 0;
+    if (nsbuf[0]) at += (size_t)snprintf(out + at, cap - at, "%s.", nsbuf);
+    for (int i = n - 1; i >= 0 && at < cap - 2; i--) {
+        wet_netmeta_type tt;
+        if (!wet_netmeta_type_row(vm->buf, vm->len, chain[i], &tt)) break;
+        at += (size_t)snprintf(out + at, cap - at, "%s%s", tt.name, i ? "." : "");
+    }
+}
+
+static size_t frames_text(wet_ilvm *vm, char *txt, size_t cap) {
+    size_t at = 0;
+    int cur = (int)vm->cur;
+    for (int d = vm->depth; d >= 0 && d < WET_CRING && at < cap - 256; d--) {
+        uint32_t mrow = vm->stkrow[d];
+        int mimg = (int)vm->stkimg[d];
+        if (!mrow) continue;
+        char mn[WET_NET_NAME_MAX], tn[WET_NET_NAME_MAX], plist[512];
+        mn[0] = tn[0] = plist[0] = 0;
+        int pa = 0;
+        int sw = (mimg != cur);
+        if (sw) {
+            vm->img[cur].rt = vm->rt;
+            if (!img_switch(vm, mimg)) {
+                if (cur != (int)vm->cur) { vm->img[(int)vm->cur].rt = vm->rt; img_switch(vm, cur); }
+                continue;
+            }
+        }
+        uint32_t trow = 0;
+        if (type_of_method(vm->buf, vm->len, mrow, &trow) && trow)
+            type_display_name(vm, trow, tn, sizeof tn);
+        mname_in_image(vm, mrow, mimg, mn, sizeof mn);
+        /* mname_in_image answers `Type::Method`; the frame shows only the METHOD and takes the type
+         * from type_display_name, which knows the enclosing chain (and the namespace it belongs to). */
+        {
+            char *cc = strstr(mn, "::");
+            if (cc) {
+                if (!tn[0]) {
+                    size_t tl = (size_t)(cc - mn);
+                    if (tl >= sizeof tn) tl = sizeof tn - 1;
+                    memcpy(tn, mn, tl);
+                    tn[tl] = 0;
+                }
+                memmove(mn, cc + 2, strlen(cc + 2) + 1);
+            }
+        }
+        {
+            const uint8_t *sb = NULL;
+            size_t sbl = 0;
+            wet_sig_method sg;
+            uint32_t tok = 0x06000000u | (mrow & 0xFFFFFFu);
+            if (wet_netmeta_method_sig_blob(vm->buf, vm->len, tok, &sb, &sbl) &&
+                wet_sig_parse_method(sb, sbl, &sg)) {
+                for (uint32_t i = 0; i < sg.nparams && i < 16 && pa < (int)sizeof plist - 80; i++) {
+                    char pn[WET_SIG_NAME_MAX * 2];
+                    pn[0] = 0;
+                    sig_type_name(vm, mimg, sg.params[i], pn, sizeof pn);
+                    const char *lead = pn;
+                    if (!strncmp(lead, "class ", 6)) lead += 6;
+                    else if (!strncmp(lead, "valuetype ", 10)) lead += 10;
+                    if (!lead[0]) continue;
+                    pa += snprintf(plist + pa, sizeof plist - (size_t)pa, "%s%s", i ? ", " : "", lead);
+                }
+            }
+        }
+        if (sw) {
+            vm->img[(int)vm->cur].rt = vm->rt;
+            if (!img_switch(vm, cur) && getenv("WET_TRACE"))
+                fprintf(stderr, "[stamp] cannot switch back to image %d\n", cur);
+        }
+        at += (size_t)snprintf(txt + at, cap - at, "   at %s.%s(%s)\n", tn[0] ? tn : "?",
+                               mn[0] ? mn : "?", plist);
+    }
+    return at;
+}
+
+/* Put `text` INTO the exception's _stackTraceString. Returns 1 when the field took it. */
+static int set_trace_string(wet_ilvm *vm, wet_ilv exv, const char *text) {
+    wobj *o = obj_of(&exv);
+    if (!o || o->kind != WOBJ_OBJ || !o->type_row) return 0;
+    int fs = type_field_slot_named(vm, o->type_row, (int)o->img, "_stackTraceString");
+    if (fs < 0 || fs >= (int)o->n) return 0;
+    size_t at = strlen(text);
+    if (!at) return 0;
+    int64_t *u = (int64_t *)malloc(at * sizeof(int64_t));
+    if (!u) return 0;
+    size_t n = 0;
+    for (size_t i = 0; i < at; i++) {
+        if (text[i] == '\r') continue;
+        u[n++] = (unsigned char)text[i];
+    }
+    wet_ilv sv = mk_str(vm, vm->rt, u, (int)n);
+    free(u);
+    if (!sv.kind || !obj_of(&sv)) return 0;
+    o->v[fs] = sv;
+    return 1;
+}
+
+/* Stamp a throw site: the FIRST throw owns the trace (the desktop keeps the original one). */
+static void stamp_stack(wet_ilvm *vm, wet_ilv exv) {
+    static char txt[8192];
+    wobj *o = obj_of(&exv);
+    if (!o || o->kind != WOBJ_OBJ || !o->type_row) return;
+    int fs = type_field_slot_named(vm, o->type_row, (int)o->img, "_stackTraceString");
+    if (fs < 0 || fs >= (int)o->n) return;
+    if (obj_of(&o->v[fs])) return;                      /* already thrown once */
+    if (!frames_text(vm, txt, sizeof txt)) return;
+    set_trace_string(vm, exv, txt);
+}
+
+/* A KEPT trace plus the frames it is rethrown from. The desktop does this with
+ * ExceptionDispatchInfo.Throw: the original frames stay, then
+ * "--- End of stack trace from previous location where exception was thrown ---" and the frames of
+ * the rethrow (measured on probe-trace.exe: the separator is exactly that line, and the frames after
+ * it are ExceptionDispatchInfo.Throw / TaskAwaiter.HandleNonSuccessAndDebuggerNotification /
+ * <Test>d__2.MoveNext). Our GetResult is a native, so those helper frames never run here -- the
+ * frames that follow are the ones this runtime really has, and MoveNext is among them. */
+static void append_stack(wet_ilvm *vm, wet_ilv exv) {
+    static char txt[8192];
+    wobj *o = obj_of(&exv);
+    if (!o || o->kind != WOBJ_OBJ || !o->type_row) return;
+    int fs = type_field_slot_named(vm, o->type_row, (int)o->img, "_stackTraceString");
+    if (fs < 0 || fs >= (int)o->n) return;
+    wobj *so = obj_of(&o->v[fs]);
+    if (!so || so->kind != WOBJ_STR) { stamp_stack(vm, exv); return; }
+    const char sep[] = "--- End of stack trace from previous location where exception was thrown ---\n";
+    size_t at = 0;
+    size_t have = (size_t)so->n;
+    if (have < 6000) {
+        for (size_t i = 0; i < have && at < sizeof txt - 1; i++)
+            txt[at++] = (char)(so->v[i].i & 0xFF);
+        if (at && txt[at - 1] != '\n' && at < sizeof txt - 1) txt[at++] = '\n';
+        at += (size_t)snprintf(txt + at, sizeof txt - at, "%s", sep);
+        at += frames_text(vm, txt + at, sizeof txt - at);
+        set_trace_string(vm, exv, txt);
+    }
+}
+
 static int i_param_ptype(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     if (n < 1) { fail(vm, "get_ParameterType with no receiver"); return 0; }
     wobj *pp = obj_of(&a[0]);
@@ -19475,6 +19638,7 @@ static int i_task_result(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *o
                 if (fs >= 0 && fs < (int)eo->n && obj_of(&eo->v[fs])) ex = eo->v[fs];
             }
         }
+        append_stack(vm, ex);
         vm->exc_value = ex;
         return 2;
     }
@@ -19942,7 +20106,7 @@ static int i_task_wait(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out
     wobj *t = task_through_refs(vm, &a[0]);
     if (!t) { fail(vm, "Wait on a reference that is not a Task"); return 0; }
     if (t->v[0].i == 0 && !drain_pending(vm, rt, t)) return 0;
-    if (t->v[0].i == 2) { vm->exc_value = t->v[2]; return 2; }
+    if (t->v[0].i == 2) { append_stack(vm, t->v[2]); vm->exc_value = t->v[2]; return 2; }
     memset(out, 0, sizeof *out);
     out->kind = ILV_I4;
     out->i = 1;                            /* everything is done by now */
@@ -29388,6 +29552,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                 wet_ilv exc = f.st[--f.sp];
                 if (!obj_of(&exc)) { fail(vm, "throw of a value that is not an exception object"); ok = 0; break; }
                 set_exc_name_from_obj(vm, obj_of(&exc));
+                stamp_stack(vm, exc);
                 if (wet_tr()) {
                     fprintf(stderr, "[throw] %s from method row=%u il=%u img=%d exc=%s; callers:",
                             vm->error ? vm->error : "?", m.row, (unsigned)(pc - 1), (int)vm->cur,
