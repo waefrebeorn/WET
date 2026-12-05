@@ -8306,3 +8306,20 @@ and only for assemblies the asking image's AssemblyRef table actually lists.
 State at this point: HEAD `c94ef8d` + this note; suite 92/92 in 25s; corpus needs re-timing (a 546
 run did not finish in 600s on the machine in this session, which the note above does NOT explain --
 measure it first thing, on a quiet machine, before reading anything else into a timing change).
+
+### The corpus that "hung" was my own trace: `getenv()` inside the TypeDef loop
+
+Retraction of the last entry's open question. The 546-program corpus did not hang and the machine was
+fine. The `[ts-scan]` / `[ts-gen]` / `[ts-near]` diagnostics I added called `getenv("WET_TS")` once
+per TypeDef -- 3,356 rows per image, per name lookup -- and that alone was the cost. A/B on the same
+fixture, same machine, minutes apart:
+
+- `wet_ilvm.c` from `713113f` (before the trace): **146 ms**
+- HEAD with the trace: **8,241 ms** (56x)
+- same code with the flag read ONCE through `ts_trace_on()`: **158 ms**
+
+Corpus after the fix: 5.2s, 503 same / 5 differ / 35 refused / 3 excluded; suite 92/92.
+
+Lesson for this repo: a diagnostic inside `type_row_of_name` is inside the hottest loop the
+interpreter has. Never call `getenv`, `strcmp` twice, or format a message there without a cached
+flag and a guard that costs one predictable branch.

@@ -492,6 +492,14 @@ static wet_rt *rt_get(wet_ilvm *vm) {
 static int32_t base_slots(wet_ilvm *vm, wet_rt *rt, int img, uint32_t t);
 static int img_switch(wet_ilvm *vm, int idx);
 static wet_rt *rt_for(wet_ilvm *vm, int img);
+/* Read the trace flag ONCE. getenv() inside the TypeDef loop -- 3,356 rows per image per name
+ * lookup -- cost 56x: gtest-etree-05 went 146ms -> 8,241ms when the trace was added. */
+static int ts_trace_on(void) {
+    static int v = -1;
+    if (v < 0) v = getenv("WET_TS") != NULL;
+    return v;
+}
+
 static int type_row_of_name(wet_ilvm *vm, const char *tns, const char *tnm, uint32_t *row_out,
                             int *img_out, char *why, size_t whycap);
 static int open_type_of_token(wet_ilvm *vm, uint32_t tok, uint32_t *row, int *img);
@@ -3443,14 +3451,14 @@ static int type_row_of_name(wet_ilvm *vm, const char *tns, const char *tnm, uint
             const wet_netmeta_type *ts = wet_netmeta_types_get(vm->buf, vm->len);
             int nt = ts ? wet_netmeta_types_cached(vm->buf, vm->len, NULL) : 0;
             for (int i = 0; i < nt; i++) {
-                if (getenv("WET_TS") && k == 1 && !strcmp(ts[i].ns, "System.Collections.Generic"))
+                if (ts_trace_on() && k == 1 && !strcmp(ts[i].ns, "System.Collections.Generic"))
                     fprintf(stderr, "[ts-gen] i=%d name='%s' row=%u\n", i, ts[i].name, (unsigned)ts[i].row);
-                if (getenv("WET_TS") && k == 1 && !strncmp(ts[i].ns, "System.Collections.Generic", 26) && !strcmp(ts[i].ns, "System.Collections.Generic") && !ts[i].name[0])
+                if (ts_trace_on() && k == 1 && !strncmp(ts[i].ns, "System.Collections.Generic", 26) && !strcmp(ts[i].ns, "System.Collections.Generic") && !ts[i].name[0])
                     fprintf(stderr, "[ts-noname] i=%d row=%u\n", i, (unsigned)ts[i].row);
-                if (getenv("WET_TS") && k == 1 && i >= 2985 && i <= 2996)
+                if (ts_trace_on() && k == 1 && i >= 2985 && i <= 2996)
                     fprintf(stderr, "[ts-near] i=%d ns='%s' name='%s' row=%u\n", i, ts[i].ns,
                             ts[i].name, (unsigned)ts[i].row);
-                if (getenv("WET_TS") && !strncmp(ts[i].name, "Stack", 5))
+                if (ts_trace_on() && !strncmp(ts[i].name, "Stack", 5))
                     fprintf(stderr, "[ts-scan] img=%d i=%d ns='%s' name='%s' row=%u\n", k, i,
                             ts[i].ns, ts[i].name, (unsigned)ts[i].row);
                 if (strcmp(ts[i].name, tnm) || strcmp(ts[i].ns, tns)) continue;
