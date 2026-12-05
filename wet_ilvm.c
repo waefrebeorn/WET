@@ -29942,7 +29942,14 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                         int ano4 = 0;
                         uint32_t et4 = 0;                 /* the target's element token, for the message */
                         int bimg4 = -1;
-                        if (tbl4 == 0x1B && bo->rank <= 1 &&
+                        if (tbl4 == 0x1B && bo->type_row && bo->type_row == r4 &&
+                            (int)bo->img == (int)vm->cur) {
+                            /* The array was BUILT from this very TypeSpec -- same row, same image
+                             * -- so the cast is an identity, not a shape question. `Array.Clone`
+                             * copies the element identity and the type row for exactly this reason
+                             * (measured on test-684: `(double[,][]) foo.Clone()`). */
+                            aok = 1;
+                        } else if (tbl4 == 0x1B && bo->rank <= 1 &&
                             typespec_blob_img(vm, r4, &sb4, &sl4, &bimg4) &&
                             sl4 >= 3 && sb4[0] == 0x15) {
                             /* GENERICINST: `T[] as ICollection<T>` and its siblings. The class is
