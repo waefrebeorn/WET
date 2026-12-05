@@ -3632,6 +3632,54 @@ static void type_marker_done(wet_ilvm *vm, int save, int switched) {
     img_switch(vm, save);
 }
 
+/* RuntimeType._IsVisible (InternalCall): the type and every ENCLOSING type are public.
+ * ECMA-335 II.23.1.15 TypeAttributes.VisibilityMask = 0x7 (0 NotPublic, 1 Public, 2 NestedPublic,
+ * 3 NestedPrivate, 4 NestedFamily, 5 NestedAssembly, 6 NestedFamANDAssem, 7 NestedFamORAssem), so
+ * the answer is "public or nested-public at every level". It arrives through
+ * RtFieldInfo.CheckConsistency -> Type.IsInstanceOfType -> IsVisible (test-382). */
+static int i_type_isvisible(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)rt;
+    if (n < 1) { fail(vm, "RuntimeType._IsVisible with no receiver"); return 0; }
+    uint32_t row = 0;
+    wet_rt *r2 = NULL;
+    int save = 0, sw = 0;
+    if (!type_marker_row(vm, a, &row, &r2, &save, &sw)) {
+        /* `Type.get_IsVisible` reaches this through the HANDLE: the receiver can be a one-slot
+         * RuntimeTypeHandle struct whose slot holds the type token, not the token itself. Unwrap
+         * before refusing -- the answer is the same question one level down. */
+        wobj *hv = obj_of(&a[0]);
+        wobj *in = (hv && (hv->kind == WOBJ_VAL || hv->kind == WOBJ_BOX) && hv->n >= 1)
+                       ? obj_of(&hv->v[0]) : NULL;
+        if (!in || in->ek != 0xFF) {
+            fail(vm, "RuntimeTypeHandle._IsVisible on a value that is not a type handle");
+            return 0;
+        }
+        wet_ilv inner;
+        memset(&inner, 0, sizeof inner);
+        inner = ref_of(in);
+        if (!type_marker_row(vm, &inner, &row, &r2, &save, &sw)) {
+            fail(vm, "RuntimeTypeHandle._IsVisible on a value that is not a type handle");
+            return 0;
+        }
+    }
+    int vis = 1;
+    uint32_t r = row;
+    for (int guard = 0; r && guard < 64; guard++) {
+        if (!r2 || r > (uint32_t)r2->ntypes) { vis = 0; break; }
+        uint32_t v = r2->types[r - 1].flags & 0x00000007u;
+        if (v != 0x1u && v != 0x2u) { vis = 0; break; }
+        wet_netmeta_type tt;
+        uint32_t enc = 0;
+        if (wet_netmeta_type_row(vm->buf, vm->len, r, &tt)) enc = tt.enclosing;
+        r = enc;
+    }
+    type_marker_done(vm, save, sw);
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_I4;
+    out->i = vis;
+    return 1;
+}
+
 static int prim_of_name(const char *nm);
 static int type_row_by_fullname(wet_ilvm *vm, const char *full, uint32_t *row, int *img);
 
@@ -5444,6 +5492,35 @@ static int32_t handle_slots_for(wet_ilvm *vm, int img, uint8_t ek) {
     }
     (void)img;
     return best;
+}
+
+/* Fill the two slots mscorlib's OWN RtFieldInfo reads before it touches a value:
+ * m_fieldAttributes (the FieldDef flags) and m_declaringType (a RuntimeType for the owning TypeDef).
+ * Both were zero on a handle this runtime made, so `GetValue` died with a NullReferenceException in
+ * RtFieldInfo.CheckConsistency at `m_declaringType.IsInstanceOfType(target)` -- row 17959, il_0014,
+ * where the two `ldfld` tokens are 0x04001CBC (m_declaringType) and 0x04001CBF (m_fieldAttributes),
+ * read out of the binary with ildump '#field' rather than guessed. Slots are found by NAME over the
+ * handle class's whole base chain, so no slot number is assumed. */
+static void field_handle_fill(wet_ilvm *vm, wet_rt *rt, wobj *h, uint32_t trow, int timg,
+                              uint16_t flags) {
+    uint32_t rti = 0;
+    int rimg = -1;
+    if (!type_row_by_fullname(vm, "System.Reflection.RtFieldInfo", &rti, &rimg) || !rti) {
+        rti = 0;
+        rimg = -1;
+        if (!type_row_by_fullname(vm, "System.Reflection.RuntimeFieldInfo", &rti, &rimg) || !rti)
+            return;
+    }
+    int32_t sa = type_field_slot_named(vm, rti, rimg, "m_fieldAttributes");
+    if (sa >= 0 && sa < h->n) {
+        h->v[sa].kind = ILV_I4;
+        h->v[sa].i = (int64_t)(uint32_t)flags;
+    }
+    int32_t sd = type_field_slot_named(vm, rti, rimg, "m_declaringType");
+    if (sd >= 0 && sd < h->n && trow) {
+        wobj *tk = mk_type_token(vm, rt, trow, timg);
+        if (tk) h->v[sd] = ref_of(tk);
+    }
 }
 
 static wobj *mk_row_token(wet_ilvm *vm, wet_rt *rt, uint32_t row, int img, uint8_t ek) {
@@ -7446,6 +7523,7 @@ static int gmem_fields(wet_ilvm *vm, wet_rt *rt, wobj *arr, int img, uint32_t tr
                               handle_slots_for(vm, (int)vm->cur, 0xFB), 0xFB);
             if (!b) { if (sw) img_switch(vm, save); return -1; }
             b->img = (uint8_t)img;
+            field_handle_fill(vm, rt, b, trow, img, (uint16_t)fs[i].flags);
             arr->v[(*at)++] = ref_of(b);
         }
         n++;
@@ -7779,6 +7857,7 @@ static int i_type_getfields(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv
                           handle_slots_for(vm, (int)vm->cur, 0xFB), 0xFB);   /* a FieldInfo handle */
         if (!b) { if (sw) img_switch(vm, save_cur); fail(vm, "out of memory"); return 0; }
         b->img = (uint8_t)timg;
+        field_handle_fill(vm, rt, b, trow, (int)timg, (uint16_t)fs[i2].flags);
         arr->v[at++] = ref_of(b);
     }
     if (sw) img_switch(vm, save_cur);
@@ -22728,6 +22807,15 @@ static const wet_intrin g_intrin[] = {
      * native metadata import (measured: it stopped at _GetMetadataImport); the Property walk was
      * already answered here from the metadata, so these two join it and the framework's own filter
      * loop runs. */
+    {"System.RuntimeType", "_IsVisible", 0, 0, i_type_isvisible, 1},
+    {"System.RuntimeTypeHandle", "_IsVisible", 0, 0, i_type_isvisible, 1},
+    /* RtFieldInfo.PerformVisibilityCheckOnField (InternalCall): the reference walks the stack and
+     * throws FieldAccessException for a field the CALLER may not see. Nothing in this runtime
+     * enforces access, and compiled IL does not attempt illegal access -- the caller got the
+     * FieldInfo from GetField, which already filtered. Answering it as "the check passed" is the
+     * reference's behaviour on every path this corpus takes; refusing stopped test-382 inside
+     * RtFieldInfo.GetValue after CheckConsistency had already agreed the target fits. */
+    {"System.Reflection.RtFieldInfo", "PerformVisibilityCheckOnField", 0, 5, i_void_, 1},
     {"System.RuntimeType", "GetNestedTypes", 0, 1, i_type_getnestedtypes, 1},
     {"System.RuntimeType", "GetNestedTypes", 1, 1, i_type_getnestedtypes, 1},
     {"System.RuntimeType", "GetEvents", 0, 1, i_type_getevents, 1},

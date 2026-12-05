@@ -7893,3 +7893,30 @@ What is left is named: `NullReferenceException in row=17959 il_0014` -- mscorlib
 `RtFieldInfo.GetValue` dereferences slots of the handle (`m_declaringType` and friends) that this
 runtime never fills, so the handle has the right WIDTH but not the right CONTENTS. Filling them --
 or answering `GetValue` at the handle -- is the next step, not a guess at what the IL wanted.
+
+### A handle's slots have to be FILLED, not just sized
+
+The next three obstacles in `test-382`, each read out of the binary rather than assumed:
+
+- After the width fix, `NullReferenceException in row=17959 il_0014` -- `RtFieldInfo.CheckConsistency`.
+  Its two `ldfld` tokens are 0x04001CBC and 0x04001CBF; `ildump '#field'` names them
+  `m_declaringType` (RuntimeFieldInfo row 7356) and `m_fieldAttributes` (RtFieldInfo row 7359), and
+  the failing instruction is `m_declaringType.IsInstanceOfType(target)`. A handle this runtime built
+  had both zero. `field_handle_fill` writes them by SLOT NAME over the handle class's base chain, so
+  no slot number is assumed: the flags, and a RuntimeType token for the owning TypeDef.
+- `RuntimeTypeHandle::_IsVisible` (InternalCall, row 4599) reached from `Type.get_IsVisible`: the
+  type and every ENCLOSING type are public (TypeAttributes.VisibilityMask 0x7: Public 1,
+  NestedPublic 2). The receiver arrives as a one-slot RuntimeTypeHandle struct in one path and as
+  the type token itself in the other, so both are unwrapped.
+- `RtFieldInfo.PerformVisibilityCheckOnField` (InternalCall, FIVE parameters -- the trace says
+  `nparams=5`, which is why a 1- and 2-argument entry never matched): the reference walks the stack
+  and throws FieldAccessException for a field the caller may not see. Nothing here enforces access
+  and compiled IL does not attempt illegal access, so "the check passed" is the reference's answer
+  on every path this corpus takes.
+
+The refusal now names the real remaining gap: `RuntimeFieldHandle::GetValue` (row 4762,
+InternalCall, 5 parameters). `RtFieldInfo.UnsafeGetValue` (row 17964) is the caller that spells them
+out: `(field, target, declaringType, refType, ref bool)`, with `refType` null on the path taken when
+the field is not on a typed reference. That is the next piece: read the value from the FieldDef row
+(constant/decimal-constant for a literal, the type's statics for a static, the object's slot for an
+instance).
