@@ -3102,7 +3102,23 @@ static int full_name_of(wet_ilvm *vm, const wobj *o, char *out, size_t cap) {
  * row printed "Foo`1" where the CLR prints "Foo`1[System.Int32]", which is a wrong value: two
  * different instantiations with one name. The arguments are TOKENS, as `objgen_record` stored them
  * from the call site's TypeSpec, so `enc_type_name` names each one. */
+static const char *prim_full_name_e(uint8_t e);
+
 static int obj_full_name(wet_ilvm *vm, const wobj *o, char *out, size_t cap) {
+    /* AN ARRAY NAMES ITSELF FROM ITS ELEMENT when no array type row was recorded: `new
+     * double[]{-1}` boxed into an `object` argument has no TypeDef (System.Double[] is a
+     * constructed type), and both ToString and Console.Write ask for that name. The element code is
+     * the identity the array carries, so "System.Double[]" is the answer -- an array that reported
+     * no name at all refused (test-39, test-273). */
+    if (o && o->kind == WOBJ_ARR && !o->type_row) {
+        /* An array's `ek` is a SLOT KIND (ILV_I4/I8/R8/REF), not an element code -- the element
+         * identity is the token it recorded, exactly as `newarr` records it. */
+        const char *en = NULL;
+        if (((uint32_t)o->etok >> 24) == 0xFFu) en = prim_full_name_e((uint8_t)(o->etok & 0xFF));
+        if (!en) return 0;
+        snprintf(out, cap, "%s[]", en);
+        return 1;
+    }
     /* type_full_in, not full_name_of: a NESTED type's full name carries its declaring type
      * ("Foo`1+ConcatNode"), and wet_netmeta_token_name answers only the leaf ("ConcatNode"). The
      * nested form is the one the CLR prints and the one the arguments attach to. */
@@ -21917,7 +21933,27 @@ static int write_object_tostring(wet_ilvm *vm, wet_rt *rt, wet_ilv v) {
                 return 1;
             }
         }
-        fail(vm, "Console.Write of an object with no type row and no known formatting");
+        /* `Console.Write(char[])` / `WriteLine(char[])` write the CHARACTERS, not the array's type
+         * name -- the CLR has an overload for exactly this and C# picks it whenever the argument is
+         * a char[]. The array records its element token (`0xFF000003`), so the case is
+         * recognisable without guessing (test-273 prints an attribute's char[] Separator). */
+        if (o->kind == WOBJ_ARR && (uint32_t)o->etok == 0xFF000003u && o->n >= 0) {
+            int nn = o->n;
+            int64_t *cu = nn ? (int64_t *)malloc(sizeof(int64_t) * (size_t)nn) : NULL;
+            if (nn && !cu) { fail(vm, "out of memory"); return 0; }
+            for (int i = 0; i < nn; i++) cu[i] = as_i(&o->v[i]);
+            wet_ilv sv = mk_str(vm, rt, cu, nn);
+            free(cu);
+            if (obj_of(&sv)) put_units(obj_of(&sv));
+            return 1;
+        }
+        { char wm[192];
+          snprintf(wm, sizeof wm,
+                   "Console.Write of an object with no type row and no known formatting "
+                   "(kind=%d ek=0x%02X n=%d row=%u img=%d etok=0x%08X)",
+                   (int)o->kind, (unsigned)o->ek, (int)o->n, (unsigned)o->type_row, (int)o->img,
+                   (unsigned)o->etok);
+          fail(vm, wm); }
         return 0;
     }
     char fq[2 * WET_NET_NAME_MAX + 2];
@@ -21982,7 +22018,7 @@ static int write_object_tostring(wet_ilvm *vm, wet_rt *rt, wet_ilv v) {
          * `Console.WriteLine(new MyClass())` prints "App+MyClass" instead of nothing. Refusing
          * here was refusing to implement a documented default. */
         char nm9[WET_NET_NAME_MAX * 6];
-        if (row && obj_full_name(vm, o, nm9, sizeof nm9)) {
+        if (obj_full_name(vm, o, nm9, sizeof nm9)) {
             int64_t u9[WET_NET_NAME_MAX * 6];
             int len9 = u8_units(nm9, u9, (int)(sizeof u9 / sizeof u9[0]));
             wet_ilv s9 = mk_str(vm, rt, u9, len9);
@@ -26896,9 +26932,31 @@ static int ca_fieldorprop_type(wet_ilvm *vm, const uint8_t *b, size_t bn, size_t
     return 1;
 }
 
+/* A FIELD named argument (ECMA-335 II.23.3, NamedArg kind 0x53) names a PUBLIC FIELD of the
+ * attribute type and stores the value straight into its slot -- `base_slots + fslot`, the index a
+ * `stfld` on that field computes. There is no setter to run, so the object is written directly; the
+ * instance was sized for the whole chain before its constructor ran, so the slot is inside it. */
+static int ca_field_set(wet_ilvm *vm, wet_rt *rt, wobj *inst, uint32_t decl, int cimg,
+                        const char *nm, wet_ilv *val) {
+    wet_netmeta_type ty;
+    if (!wet_netmeta_type_row(vm->buf, vm->len, decl, &ty)) return 0;
+    wet_netmeta_field fs[128];
+    int nf = wet_netmeta_fields(vm->buf, vm->len, &ty, fs, 128);
+    for (int i = 0; i < nf; i++) {
+        if (strcmp(fs[i].name, nm)) continue;
+        uint32_t fr = fs[i].row;
+        if (!fr || fr > (uint32_t)rt->nfields) return 0;
+        int slot = base_slots(vm, rt, cimg, decl) + rt->fslot[fr];
+        if (slot < 0 || slot >= inst->n) return 0;
+        inst->v[slot] = *val;
+        return 1;
+    }
+    return 0;
+}
+
 /* Apply a named argument to a constructed attribute instance by running the property's setter.
- * A FIELD named argument is not read: it would need the frame's slot-store rules, and this
- * answers 0 so the caller still refuses instead of leaving a default in place. */
+ * A FIELD named argument is stored by ca_field_set; anything else answers 0 so the caller still
+ * refuses instead of leaving a default in place. */
 static int ca_prop_set(wet_ilvm *vm, wet_rt *rt, wobj *inst, uint32_t decl, int cimg,
                        const char *nm, wet_ilv *val) {
     wet_netmeta_prop ps[128];
@@ -26919,11 +26977,33 @@ static int ca_prop_set(wet_ilvm *vm, wet_rt *rt, wobj *inst, uint32_t decl, int 
 static int ca_arg(wet_ilvm *vm, wet_rt *rt, const uint8_t *b, size_t bn, size_t *at,
                   uint8_t ek, uint8_t elem, wet_ilv *out) {
     memset(out, 0, sizeof *out);
+    /* 0x51 IS FieldOrPropType's BOXED -- how a NAMED argument of type `object` is spelled, where a
+     * fixed argument of type `object` spells it 0x1C. The value in both cases is a TaggedObject, so
+     * both are read by the same case (test-39: `public object D;` named D=new double[]{-1}). */
+    if (ek == 0x51) ek = 0x1C;
     switch (ek) {
     case 0x02: if (*at + 1 > bn) return 0; out->kind = ILV_I4; out->i = b[(*at)++] ? 1 : 0; return 1;
+    /* THE NARROW INTEGRALS ARE LEGAL ATTRIBUTE ARGUMENTS and the blob stores them at their own
+     * width: `byte`, `sbyte`, `ushort`, `short`, `char`. Only int32/int64 were read, so an attribute
+     * with a byte argument refused ("element type 0x05", test-492). Signedness is the signature's:
+     * I1/U1 are one byte, I2/U2 and CHAR two, and each is extended the way its ECMA type says. */
+    case 0x04:
+        if (*at + 1 > bn) return 0;
+        out->kind = ILV_I4; out->i = (int8_t)b[(*at)++]; return 1;
+    case 0x05:
+        if (*at + 1 > bn) return 0;
+        out->kind = ILV_I4; out->i = (int64_t)(uint8_t)b[(*at)++]; return 1;
+    case 0x06:
+        if (*at + 2 > bn) return 0;
+        { int16_t s2; memcpy(&s2, b + *at, 2); *at += 2; out->kind = ILV_I4; out->i = s2; }
+        return 1;
+    case 0x07: case 0x03:
+        if (*at + 2 > bn) return 0;
+        { uint16_t u2; memcpy(&u2, b + *at, 2); *at += 2; out->kind = ILV_I4; out->i = (int64_t)u2; }
+        return 1;
     case 0x08: case 0x09:
         if (*at + 4 > bn) return 0;
-        { uint32_t u; memcpy(&u, b + *at, 4); *at += 4; out->kind = ILV_I4; out->i = (int32_t)u; }
+        { uint32_t u; memcpy(&u, b + *at, 4); *at += 4; out->kind = ILV_I4; out->i = (ek == 0x08) ? (int32_t)u : (int64_t)(uint32_t)u; }
         return 1;
     case 0x0A: case 0x0B:
         if (*at + 8 > bn) return 0;
@@ -26944,8 +27024,23 @@ static int ca_arg(wet_ilvm *vm, wet_rt *rt, const uint8_t *b, size_t bn, size_t 
             memcpy(&cnt, b + *at, 4);
             *at += 4;
             if (cnt > 4096) return 0;                 /* a count that big is a misread, not data */
-            wobj *ar2 = obj_new(vm, rt, WOBJ_ARR, 0, (int)cnt, 0x1C);
+            /* AN ARRAY BUILT HERE IS BUILT LIKE `newarr` BUILDS ONE: `ek` is the kind of its
+             * SLOTS and the element's identity is the token it records. Storing the ECMA element
+             * code in `ek` made `(double[])` a failed cast instead of the same array
+             * (`arr->ek == want4` compares slot kinds) and left ToString unable to name it. */
+            uint8_t ek5 = ILV_REF, esz5 = 8;
+            switch (elem) {
+            case 0x02: case 0x03: case 0x04: case 0x05: case 0x06: case 0x07:
+            case 0x08: case 0x09: case 0x18: case 0x19: ek5 = ILV_I4; esz5 = 4; break;
+            case 0x0A: case 0x0B: ek5 = ILV_I8; esz5 = 8; break;
+            case 0x0C: case 0x0D: ek5 = ILV_R8; esz5 = 8; break;
+            default: ek5 = ILV_REF; esz5 = 8; break;
+            }
+            wobj *ar2 = obj_new(vm, rt, WOBJ_ARR, 0, (int)cnt, ek5);
             if (!ar2) return 0;
+            ar2->esz = esz5;
+            ar2->etok = (int32_t)(0xFF000000u | (uint32_t)elem);
+            ar2->eimg = (uint8_t)vm->cur;
             for (uint32_t q2 = 0; q2 < cnt; q2++) {
                 wet_ilv e2;
                 if (!ca_arg(vm, rt, b, bn, at, elem, 0, &e2)) return 0;
@@ -27032,6 +27127,15 @@ static int ca_arg(wet_ilvm *vm, wet_rt *rt, const uint8_t *b, size_t bn, size_t 
             if (tag == 0x50)                          /* Type: a SerString name, same as 0x50 */
                 return ca_arg(vm, rt, b, bn, at, 0x50, 0, out);
             if (tag == 0x51) return ca_arg(vm, rt, b, bn, at, 0x1C, 0, out);   /* TaggedObject */
+            /* A BOXED ARRAY carries its element type after the tag, exactly like a SZARRAY in a
+             * signature: `public object D = new double[]{-1}` writes 1C 1D 0D <count> <elements>, and
+             * passing elem=0 on made the element reader give up (test-39). */
+            if (tag == 0x1D || tag == 0x14) {
+                uint8_t el4 = 0;
+                if (*at >= bn) return 0;
+                el4 = b[(*at)++];
+                return ca_arg(vm, rt, b, bn, at, tag, el4, out);
+            }
             return ca_arg(vm, rt, b, bn, at, tag, 0, out);                     /* a plain tag */
         }
     case 0x0E: case 0x12: case 0x50:
@@ -27041,6 +27145,16 @@ static int ca_arg(wet_ilvm *vm, wet_rt *rt, const uint8_t *b, size_t bn, size_t 
            * marker is optional rather than required -- requiring it refused every mcs-emitted
            * attribute in the corpus. */
           if (ek == 0x50 && *at < bn && b[*at] == 0x80) (*at)++;
+          /* 0xFF IS THE NULL SerString (ECMA-335 II.23.3), not a length. A null string argument --
+           * `[Attr(null)]`, or an `object` argument whose tag is 0x0E and whose value is null --
+           * arrived as a refusal ("argument whose element type is 0x1C"); the answer is a null
+           * reference, and an empty string would be a different value (test-492). */
+          if (*at < bn && b[*at] == 0xFF) {
+              (*at)++;
+              memset(out, 0, sizeof *out);
+              out->kind = ILV_REF;
+              return 1;
+          }
           if (!ca_serstring(b, bn, at, tmp, sizeof tmp)) return 0;
           if (ek == 0x12 || ek == 0x50) {
               /* A Type argument is a NAME in the blob and a HANDLE in the constructor. The
@@ -27186,13 +27300,21 @@ static int attrs_build(wet_ilvm *vm, wet_rt *rt, uint32_t ptag, uint32_t prow, i
         int nbad = 0;
         for (uint32_t ni = 0; ni < named; ni++) {
             if (vo >= vbn) { nbad = 1; break; }
+            if (wet_tr()) fprintf(stderr, "[canamed] enter ni=%u vo=%u vbn=%u\n", ni, (unsigned)vo, (unsigned)vbn);
             uint8_t skind = vb[vo++];
             uint8_t sek = 0, selem = 0;
             if (!ca_fieldorprop_type(vm, vb, vbn, &vo, &sek, &selem)) { nbad = 2; break; }
             char pn[WET_NET_NAME_MAX];
             if (!rd_ser_str(vb, vbn, &vo, pn, sizeof pn)) { nbad = 3; break; }
             wet_ilv nv;
+            if (wet_tr()) fprintf(stderr, "[canamed] name='%s' sek=0x%02X selem=0x%02X vo=%u\n",
+                                  pn, (unsigned)sek, (unsigned)selem, (unsigned)vo);
             if (!ca_arg(vm, rt, vb, vbn, &vo, sek, selem, &nv)) { nbad = 4; break; }
+            if (wet_tr())
+                fprintf(stderr, "[canamed] row=%u kind=0x%02X name='%s' sek=0x%02X selem=0x%02X nvkind=%d\n",
+                        cas[i2].row, (unsigned)skind, pn, (unsigned)sek, (unsigned)selem, (int)nv.kind);
+            if (skind == 0x53 && pn[0] && ca_field_set(vm, rt, inst, decl, (int)cc.img, pn, &nv))
+                continue;
             if (skind == 0x54 && pn[0] && ca_prop_set(vm, rt, inst, decl, (int)cc.img, pn, &nv))
                 continue;
             nbad = 5;
@@ -27202,7 +27324,7 @@ static int attrs_build(wet_ilvm *vm, wet_rt *rt, uint32_t ptag, uint32_t prow, i
             if (sw) img_switch(vm, save_cur);
             snprintf(g_msg, sizeof g_msg,
                      "GetCustomAttributes: attribute row %u has %u named argument(s) and this "
-                     "runtime applies only PROPERTY arguments with a setter (stopped at %d)",
+                     "runtime applies only FIELD and PROPERTY arguments it can name (stopped at %d)",
                      cas[i2].row, named, nbad);
             fail(vm, g_msg);
             return 0;

@@ -7337,3 +7337,37 @@ to matter, and both are recorded in `docs/net-parity.md` rather than reverted.
   `ExecuteSynchronously` asks for — and the returned task carries the continuation's outcome.
 
 `test-async-32` prints `ok`. Corpus **477 same / 15 differ / 53 refused**, suite 92/92.
+
+### The CA decoder: null SerStrings, narrow integrals, name/arity gaps, and how an array is built
+
+Four refusals out of `GetCustomAttributes` were one function reading slightly less than the blob
+format defines (ECMA-335 II.23.3):
+
+- **`0xFF` is the null `SerString`**, not a length. `[Attr(null)]`, and an `object` argument whose tag
+  is `0x0E` and whose value is null, refused with "argument whose element type is 0x1C". The answer
+  is a null reference; an empty string would be a different value (test-492).
+- **The narrow integrals are legal attribute arguments** and the blob stores them at their own
+  width: `byte`, `sbyte`, `short`, `ushort`, `char`. Only int32/int64 were read, so a `byte`
+  argument refused ("element type 0x05"). Each is now extended the way its ECMA type says, and
+  U4 no longer sign-extends (test-492: `Test.My1Attribute` … `Test.My2Attribute`, matching the
+  reference).
+- **`0x51` is FieldOrPropType's BOXED** — the spelling a NAMED argument of type `object` uses, where
+  a fixed argument uses `0x1C`. Both hold a TaggedObject and are now read by the same case. A boxed
+  ARRAY carries its element type after the tag (`1C 1D 0D …`), which the reader now consumes
+  (test-39).
+- **Named FIELD arguments were not applied at all** ("applies only PROPERTY arguments with a
+  setter"). A field named argument stores straight into the slot `base_slots + fslot` — there is no
+  setter to run — and the instance is sized for the whole chain before its ctor runs, so the slot is
+  inside it.
+
+Two more came out of printing what the decoder built:
+
+- **An array built from a CA is built like `newarr` builds one**: `ek` is the kind of its SLOTS
+  (ILV_I4/I8/R8/REF) and the element's identity is the token it records (`0xFF00000D` for double).
+  Storing the ECMA element code in `ek` made `(double[])` a failed cast — `arr->ek == want4`
+  compares slot kinds — and left ToString unable to name the array (test-39).
+- **`Console.Write(char[])` writes the characters**, not the array's type name; the element token
+  says which array is a char array (test-273 prints an attribute's `char[] Separator`).
+
+Corpus **481 same / 15 differ / 49 refused** (test-492, test-329, test-39, test-273 REFUSED → SAME),
+suite 92/92.
