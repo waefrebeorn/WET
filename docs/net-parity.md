@@ -7715,3 +7715,38 @@ Corpus 546: **494 same / 5 differ / 44 refused / 3 excluded**; suite 92/92. The 
 named: `test-455`/`gtest-iter-14` print a struct hash built from a MethodTable pointer, `test-437` needs
 the runtime's unstable native sort order for duplicate enum values, and `dtest-007`/`dtest-050` are the
 System.Core DLR cluster.
+
+### An awaiter is a struct, an exception keeps `_innerException`, and a runtime belongs to its image
+
+`test-async-17` refused at four different points in a row, each one a wrong assumption of its own.
+`test-async-17` moves REFUSED -> DIFFER (six of its seven checks pass; the seventh asks for
+`e.StackTrace`), and `test-async-02` REFUSED -> DIFFER with it.
+
+- **`i_task_getawaiter` answered the receiver.** When the awaitable is a REAL mscorlib struct
+  (`ConfiguredTaskAwaitable`1::.ctor` builds one) its single field, `m_configuredTaskAwaiter`
+  (measured with reflection on both the generic and non-generic form; it is NOT `m_awaiter`), is the
+  awaiter, and that is what `GetAwaiter` answers. Answering the receiver put the awaitable into the
+  awaiter local, and `IsCompleted` then asked an awaitable for its completion state. And an ADDRESS
+  must never leave a call: the awaiter local was receiving a raw `ldloca` pointer that died with the
+  frame (`recv kind=5 ... cellkind=-1`).
+- **`IsCompleted`/`GetResult` must find the task through the awaiter**: `ConfiguredTaskAwaiter` is a
+  value type handed to its methods by address, so neither the ADDR nor the cell is a task -- the
+  `m_task` field is. `awaiter_task_of` reads exactly that field, which is the reference's own
+  definition of the property.
+- **`bcl_obj_make` sized an object by its OWN TypeDef and index its per-image table with another
+  image's runtime.** An `AggregateException` declares one field but its base chain declares the rest,
+  and `rt->ext[57]` read through the PROGRAM's runtime answered `0x5C3A433D` -- a word of somebody
+  else's memory -- so the object came out one slot wide and the framework's own
+  `Exception.get_InnerException` refused on slot 5. The object is now as wide as
+  `base_slots + own_slots` computed on the runtime that OWNS the image, and each named value is put
+  at the slot `type_field_slot_named` computes for ldfld, so the two can never disagree.
+- **The inner-exception field is `_innerException` on this framework**, not CoreCLR's
+  `m_innerException` (reflection on Exception's DeclaredOnly fields is the evidence). Asking only the
+  CoreCLR name found slot -1 and built an AggregateException with a null inner, which is what the
+  harness reported as "FAILED with wrong exception" -- the value was present and put nowhere.
+- **`await` rethrows the FIRST INNER exception**, never the AggregateException (referencesource
+  `TaskAwaiter.GetResult` -> `ThrowForNonSuccess` -> `throw edi.InnerException`). The unwrap asks the
+  type by name, so an exception that merely chains an inner one keeps its own identity.
+
+Corpus 546: **494 same / 7 differ / 42 refused / 3 excluded**; suite 92/92. Two refusals became
+named DIFFERs (`test-async-02`, `test-async-17`), which is the direction the rule asks for.

@@ -19132,6 +19132,25 @@ static int awaiter_task_null(wet_ilvm *vm, wet_ilv *a) {
     return !(t && t->kind == WOBJ_BOX && t->ek == WET_TASK_EK);
 }
 
+/* The task an AWAITER STRUCT carries: `ConfiguredTaskAwaiter.m_task`. An awaiter is a value type,
+ * so `call` hands it to its method BY ADDRESS, and the receiver is therefore an ADDR to a cell that
+ * holds the struct -- neither is a task, and asking `task_through_refs` about either refused
+ * (test-async-17's fourth check: `recv kind=5 ... cellkind=5 ... celln=1`). The field is the
+ * documented definition (`ConfiguredTaskAwaiter<T>.IsCompleted => m_task.IsCompleted`). */
+static wobj *task_through_refs(wet_ilvm *vm, const wet_ilv *v);
+
+static wobj *awaiter_task_of(wet_ilvm *vm, const wet_ilv *a) {
+    wobj *o = obj_of(a);
+    if (!o) {
+        wet_ilv *c = cell_of(a);
+        o = c ? obj_of(c) : NULL;
+    }
+    if (!o || o->kind != WOBJ_VAL || !o->type_row) return NULL;
+    int fs = type_field_slot_named(vm, o->type_row, (int)o->img, "m_task");
+    if (fs < 0 || fs >= (int)o->n) return NULL;
+    return task_through_refs(vm, &o->v[fs]);
+}
+
 /* A task built by MSCORLIB'S OWN IL -- `newobj Task`1` inside Task.Factory.StartNew -- is not this
  * runtime's marker: no WET_TASK_EK, nine slots, and its state in `m_stateFlags` (measured:
  * n=9 tr=1356 c5=0x1000000 on test-async-32). The type chain is what says it is a task, so the
@@ -19260,7 +19279,7 @@ static wobj *bld_task(wet_ilvm *vm, wet_rt *rt, wet_ilv *a) {
 static int drain_pending(wet_ilvm *vm, wet_rt *rt, wobj *until);
 
 static int i_task_getawaiter(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
-    (void)vm; (void)rt; (void)n;
+    (void)n;
     /* The task IS its own awaiter here: there is no separate struct to carry, and every question
      * the compiler asks an awaiter (IsCompleted, GetResult) is a question about the task, which
      * `tast_of` still recognises through the state machine's local.
@@ -19276,7 +19295,40 @@ static int i_task_getawaiter(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_il
             wet_ilv *c = cell_of(&a[0]);
             if (c) t = tast_of(c);
         }
-        *out = t ? ref_of(t) : a[0];
+        if (t) { *out = ref_of(t); return 1; }
+        /* A REAL awaitable struct -- mscorlib built it with its own IL
+         * (`new ConfiguredTaskAwaitable(task, false)` = `ConfiguredTaskAwaitable`1::.ctor`) -- has
+         * exactly one field -- `m_configuredTaskAwaiter`, measured with reflection on both the
+         * generic and the non-generic form -- and GetAwaiter answers THAT field. Answering the receiver
+         * instead put the awaitable into the awaiter local, and the following
+         * `ldloca.s 5; call get_IsCompleted` asked an awaitable for its completion state: measured
+         * on test-async-17 as `cellkind=5 celln=1` with a single field pointing at a
+         * ConfiguredTaskAwaiter (2 slots). */
+        {
+            wobj *o9 = obj_of(&a[0]);
+            if (!o9) { wet_ilv *c9 = cell_of(&a[0]); o9 = c9 ? obj_of(c9) : NULL; }
+            if (o9 && o9->kind == WOBJ_VAL && o9->type_row) {
+                int f9 = type_field_slot_named(vm, o9->type_row, (int)o9->img,
+                                               "m_configuredTaskAwaiter");
+                if (f9 >= 0 && f9 < (int)o9->n) {
+                    *out = (o9->v[f9].kind == ILV_REF) ? copy_val(vm, rt, o9->v[f9]) : o9->v[f9];
+                    return 1;
+                }
+            }
+        }
+        /* NEVER hand back an ADDRESS: the local it points into dies with this frame and the caller
+         * stores the result (`stloc.s 5`) into a state-machine local it reads later. Measured on
+         * test-async-17's TestException_1: the awaiter local received the raw ADDRESS, and the
+         * following `ldloca.s 5; call get_IsCompleted` then asked a cell that holds an address,
+         * which is the `recv kind=5 ... cellkind=-1` refusal. A value type is answered by value. */
+        {
+            wet_ilv *c = cell_of(&a[0]);
+            if (c) {
+                *out = (c->kind == ILV_REF) ? copy_val(vm, rt, *c) : *c;
+                return 1;
+            }
+        }
+        *out = a[0];
     }
     return 1;
 }
@@ -19295,6 +19347,7 @@ static int i_task_result(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *o
 
 static int i_cfg_awaiter_result(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     wobj *t = task_through_refs(vm, &a[0]);
+    if (!t) t = awaiter_task_of(vm, &a[0]);
     if (!t && awaiter_task_null(vm, a))
         return intrin_raise(vm, rt, "System.NullReferenceException");
     if (!t) {
@@ -19307,6 +19360,7 @@ static int i_cfg_awaiter_result(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet
 static int i_task_iscompleted(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     (void)rt; (void)n;
     wobj *t = task_through_refs(vm, &a[0]);
+    if (!t) t = awaiter_task_of(vm, &a[0]);
     if (!t && awaiter_task_null(vm, a))
         return intrin_raise(vm, rt, "System.NullReferenceException");
     if (!t) {
@@ -19373,6 +19427,7 @@ static int i_task_getstatus(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv
 static int i_task_isfaulted(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     (void)rt; (void)n;
     wobj *t = task_through_refs(vm, &a[0]);
+    if (!t) t = awaiter_task_of(vm, &a[0]);
     if (!t) { fail(vm, "IsFaulted on a reference that is not a Task"); return 0; }
     memset(out, 0, sizeof *out);
     out->kind = ILV_I4;
@@ -19380,9 +19435,12 @@ static int i_task_isfaulted(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv
     return 1;
 }
 
+static int exc_inner_slot(wet_ilvm *vm, uint32_t row, int img, const char **name);
+
 static int i_task_result(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     (void)n;
     wobj *t = task_through_refs(vm, &a[0]);
+    if (!t) t = awaiter_task_of(vm, &a[0]);
     if (!t) {
         fail(vm, "GetResult/Result on something that is not the task its awaiter came from");
         return 0;
@@ -19400,7 +19458,26 @@ static int i_task_result(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *o
         if (!drain_pending(vm, rt, t)) return 0;
         st = task_state_of(vm, t);
     }
-    if (st == 2) { vm->exc_value = t->v[2]; return 2; }
+    if (st == 2) {
+        /* `await` rethrows the FIRST inner exception of a fault, never the AggregateException the
+         * framework wraps it in (referencesource TaskAwaiter.GetResult -> ThrowForNonSuccess ->
+         * throw edi.InnerException). Measured on test-async-17: every test reported "FAILED with
+         * wrong exception" because the harness caught an AggregateException where the desktop
+         * throws the ArgumentException inside it. The unwrap asks the type by NAME -- an exception
+         * that merely chains an inner one must keep its own identity. */
+        wet_ilv ex = t->v[2];
+        wobj *eo = obj_of(&ex);
+        if (eo && eo->type_row) {
+            wet_rt *ert = rt_for(vm, (int)eo->img);
+            if (ert && eo->type_row <= (uint32_t)ert->ntypes &&
+                !strcmp(ert->types[eo->type_row - 1].name, "AggregateException")) {
+                int fs = exc_inner_slot(vm, eo->type_row, (int)eo->img, NULL);
+                if (fs >= 0 && fs < (int)eo->n && obj_of(&eo->v[fs])) ex = eo->v[fs];
+            }
+        }
+        vm->exc_value = ex;
+        return 2;
+    }
     if (st != 1) { fail(vm, "Result of a task that has not completed"); return 0; }
     if (t->kind == WOBJ_BOX && t->ek == WET_TASK_EK) {
         *out = t->v[1];
@@ -19530,6 +19607,21 @@ static void set_exc_name_from_obj(wet_ilvm *vm, const wobj *o);
  * exception in the field the type actually declares (`m_innerException`), which is also what its
  * `InnerException` reads back. A continuation inspects exactly this (test-async-32 returns 22 when
  * it is null). */
+/* Where an exception keeps its inner exception. The NAME differs by runtime: the desktop framework
+ * declares `_innerException` (measured with reflection: Exception's own fields are _className,
+ * _message, _data, _innerException, ... _HResult), while CoreCLR spells it `m_innerException`.
+ * Asking only the CoreCLR name found no slot at all (-1) and built an AggregateException with a null
+ * inner -- test-async-17 then reported "FAILED with wrong exception" on all seven tests. */
+static int exc_inner_slot(wet_ilvm *vm, uint32_t row, int img, const char **name) {
+    static const char *cand[2] = { "_innerException", "m_innerException" };
+    for (int i = 0; i < 2; i++) {
+        int sl = type_field_slot_named(vm, row, img, cand[i]);
+        if (sl >= 0) { if (name) *name = cand[i]; return sl; }
+    }
+    if (name) *name = cand[0];
+    return -1;
+}
+
 static int i_task_getexception(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     if (n < 1) { fail(vm, "get_Exception without a receiver"); return 0; }
     wobj *t = task_through_refs(vm, &a[0]);
@@ -19537,7 +19629,14 @@ static int i_task_getexception(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_
     memset(out, 0, sizeof *out);
     out->kind = ILV_REF;
     if (t->v[0].i != 2 || !obj_of(&t->v[2])) return 1;      /* null */
-    const char *names[1] = { "m_innerException" };
+    const char *inm = NULL;
+    {
+        uint32_t arow = 0;
+        int aimg = (int)vm->cur;
+        if (type_row_by_fullname(vm, "System.AggregateException", &arow, &aimg) && arow)
+            exc_inner_slot(vm, arow, aimg, &inm);
+    }
+    const char *names[1] = { inm ? inm : "_innerException" };
     wet_ilv vals[1];
     vals[0] = t->v[2];
     wobj *agg = bcl_obj_make(vm, rt, "System.AggregateException", names, vals, 1);
@@ -20107,26 +20206,29 @@ static wobj *bcl_obj_make(wet_ilvm *vm, wet_rt *rt, const char *full, const char
     if (!type_row_by_fullname(vm, full, &row, &img) || !row) return NULL;
     int save = (int)vm->cur;
     if (img != save && !img_switch(vm, img)) return NULL;
-    wet_netmeta_type t;
-    wet_netmeta_field fs[256];
-    int nf = 0, ni = 0;
-    if (wet_netmeta_type_row(vm->buf, vm->len, row, &t))
-        nf = wet_netmeta_fields(vm->buf, vm->len, &t, fs, 256);
-    for (int i = 0; i < nf; i++)
-        if (!(fs[i].flags & 0x0010) && !(fs[i].flags & 0x0040)) ni++;
-    wobj *o = ni ? obj_new(vm, rt, WOBJ_OBJ, row, ni, 0) : NULL;
+    /* The object must be as wide as the WHOLE field chain, not just its own TypeDef: an
+     * AggregateException declares one field of its own, and the framework reads the INHERITED ones
+     * (`Exception.InnerException` is `ldfld m_innerException`, slot 5) -- a one-slot object refused
+     * there with "made smaller than the field table of its type says" (test-async-17, whose await
+     * error path asks for InnerException). Each named value is placed at the slot the same
+     * `type_field_slot_named` computes for ldfld, so the two can never disagree. */
+    /* The runtime must be the one that OWNS the image the row lives in. `rt->ext[]`/`ninst[]` are
+     * per-image tables, so reading mscorlib's row 57 through the PROGRAM's runtime answered
+     * `ext[57] = 0x5C3A433D` -- a word of somebody else's memory -- and the layout came out one
+     * slot wide for an AggregateException whose base chain declares twelve. Measured:
+     * `base=0 own=1 slots=1` for `System.AggregateException row=57 img=1`, and the framework's own
+     * `Exception.get_InnerException` then refused on slot 5 (test-async-17). */
+    wet_rt *trt = rt_get(vm);
+    if (!trt) trt = rt;
+    int nslots = base_slots(vm, trt, img, row) + own_slots(vm, row);
+    if (nslots < 1) nslots = 1;
+    wobj *o = obj_new(vm, trt, WOBJ_OBJ, row, nslots, 0);
     if (o) {
         o->img = (uint8_t)img;
-        int slot = 0;
-        for (int i = 0; i < nf; i++) {
-            if (fs[i].flags & 0x0010) continue;
-            if (fs[i].flags & 0x0040) continue;
-            for (int v = 0; v < nv; v++)
-                if (names[v] && !strcmp(fs[i].name, names[v])) {
-                    o->v[slot] = vals[v];
-                    break;
-                }
-            slot++;
+        for (int v = 0; v < nv; v++) {
+            if (!names[v]) continue;
+            int slot = type_field_slot_named(vm, row, img, names[v]);
+            if (slot >= 0 && slot < nslots) o->v[slot] = vals[v];
         }
     }
     if (save != img) img_switch(vm, save);
