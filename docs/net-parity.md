@@ -8638,3 +8638,32 @@ a subsystem rather than one function. Recorded, not attempted blind.
 stayed 504/5/34/3 and suite 92/92 -- this closed a latent wrong branch, not a refusal: the path it
 guards (a method found up the inheritance chain whose name an intrinsic also carries) is rare in this
 corpus. Recorded as a no-change fix rather than claimed as progress.
+
+### PLAN (measured, not yet implemented): answer `MetadataImport` at its PUBLIC methods
+
+`test-397` and `gtest-exmethod-01` now both stop at `ModuleHandle._GetMetadataImport` (row 4816).
+The consumer chain is measured exactly:
+
+```
+RuntimeModule::get_MetadataImport (18392)
+  -> ModuleHandle._GetMetadataImport (4816)            InternalCall
+  -> RuntimeParameterInfo::GetParameters (18481)
+       MetadataImport.EnumParams(ref MetadataEnumResult, int token)   18081, instance
+       MetadataEnumResult.get_Length / get_Item                       18068 / 18069 (managed IL)
+       MetadataImport.GetDefaultValue(int token, out ConstArray)      18086, instance
+       newobj RuntimeParameterInfo                                     18480+ (managed IL)
+```
+
+The `_Xxx(scope, ...)` InternalCalls (about twenty of them) are what mscorlib's PUBLIC `MetadataImport`
+methods wrap. So the cheap door is not the private natives: register intrinsics on the public methods
+and answer them from the metadata this runtime already parses.
+
+1. `_GetMetadataImport(RuntimeModule)` -> a `MetadataImport` struct whose single pointer slot holds the
+   module object; the intrinsics below ignore it and use the token's own image.
+2. `EnumParams(ref MetadataEnumResult, int methodToken)` -> write the Param rows of
+   `0x06000000 | row` as `0x08000000 | paramRow` (sequence 0 skipped), set the struct's length, leave
+   the rest of the buffer alone.
+3. `get_Length` / `get_Item` are managed IL over that struct, so they need nothing.
+4. `GetDefaultValue(int token, out ConstArray)` -> `false` (no default) unless the Constant table says
+   otherwise; returning `false` where a default EXISTS would be a wrong value, so the Constant row must
+   be checked before answering rather than assumed absent.
