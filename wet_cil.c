@@ -12,6 +12,7 @@
 #include "wet_sig.h"
 
 #include <stdlib.h>
+#include <stdio.h>
 #include <string.h>
 
 static int rd16(const uint8_t *b, size_t n, size_t o, uint32_t *v) {
@@ -201,23 +202,28 @@ const char *wet_cil_opname(const wet_cil_ins *ins) {
  */
 int wet_cil_eh_parse(const uint8_t *buf, size_t len, const wet_cil_body *body, wet_cil_eh *out,
                      int max) {
-    /* A SMALL header can carry sections too (CorILMethod_SmallFormat + CorILMethod_MoreSects), and
-     * returning 0 for every small-header method left `f->neh` at 0 -- measured on dtest-005, where
-     * eight frames unwound with clauses=0 and a framework exception escaped a method that has a
-     * try block. */
     if (!buf || !body || !body->ok || !out || max <= 0) return 0;
+    /* MORE SECTIONS IS A FAT-FORMAT FLAG, AND ONLY A FAT-FORMAT FLAG.
+     *
+     * The tiny header is ONE byte: `Size<<2 | CorILMethod_TinyFormat(0x02)`, with the code length in
+     * bits 2..7 and no flag positions left over -- CorILMethod_MoreSects (0x08) cannot be expressed
+     * there at all (ECMA-335 II.25.4.2, and II.25.4.6 says the EH table follows "if the header's
+     * Flags has MoreSects set", which only the fat header can do).
+     *
+     * Testing `flags & 0x08` on that byte read the SIZE as a flag: a 5- or 7-byte method came out as
+     * "more sections", and the parser then read an EH section header out of the opcodes that follow,
+     * producing clauses like `try=il_8A1C..il_8A27 handler=il_0200 kind=0 catch token=0x34782802`.
+     * Measured on test-async-80, where mscorlib's Task.Run is a 7-byte tiny method and the garbage
+     * clause refused the unwind ("catch clause names a token this interpreter cannot match").
+     *
+     * An earlier note here claimed a small header could carry sections because eight dtest-005
+     * frames unwound with clauses=0; those frames have no EH table at all, so the claim was wrong --
+     * a wrong clause list is worse than an empty one. */
+    if (!body->fat) return 0;
     /* re-read the header's flags: they are not kept in wet_cil_body */
-    uint32_t lfanew = 0;
-    (void)lfanew;
-    /* the header starts at code_off minus hdr dwords; walk back through the fat layout */
     size_t hdr = body->code_off;
-    uint32_t flags;
-    if (body->fat) {
-        flags = ((uint32_t)buf[hdr - 12] | ((uint32_t)buf[hdr - 11] << 8)) & 0x0FFF;
-    } else {
-        if (hdr < 1) return 0;
-        flags = buf[hdr - 1];                       /* the one-byte small-format header */
-    }
+    if (hdr < 12) return 0;
+    uint32_t flags = ((uint32_t)buf[hdr - 12] | ((uint32_t)buf[hdr - 11] << 8)) & 0x0FFF;
     if (!(flags & 0x08)) return 0;
     size_t sec = body->code_off + (((size_t)body->code_size + 3) & ~(size_t)3);
     if (sec + 4 > len) return 0;
@@ -262,8 +268,12 @@ int wet_cil_eh_parse(const uint8_t *buf, size_t len, const wet_cil_body *body, w
         case 4: e->kind = 3; break;              /* fault          */
         default: e->kind = 0; break;
         }
-        if (e->kind == 0) e->filter_off = 0;
+            if (e->kind == 0) e->filter_off = 0;
     }
+    if (getenv("WET_EHDBG"))
+        fprintf(stderr, "[ehdbg] code_off=%zu code_size=%zu fat=%d flags=0x%X sec=%zu kind=0x%02X "
+                        "dsize=%u n=%d\n", (size_t)body->code_off, (size_t)body->code_size,
+                (int)body->fat, (unsigned)flags, sec, (unsigned)kind, (unsigned)dsize, n);
     return n;
 }
 

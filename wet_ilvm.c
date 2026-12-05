@@ -7336,6 +7336,24 @@ static wobj *mk_event_handle(wet_ilvm *vm, wet_rt *rt, uint32_t erow, int eimg) 
     return b;
 }
 
+/* `Microsoft.Win32.UnsafeNativeMethods::RoGetActivationFactory(class, ref Guid, out IntPtr)`.
+ *
+ * This answer is a DECLARED FAILURE, and that is the true answer on a desktop host: there is no
+ * Windows Runtime metadata resolver here, so activation of
+ * "Windows.Foundation.Diagnostics.AsyncCausalityTracer" cannot succeed, exactly as on a plain .NET
+ * Framework desktop process where the HRESULT is REGDB_E_CLASSNOTREG and mscorlib's own
+ * AsyncCausalityTracer type initialiser leaves its tracer null and its LoggingOn at 0. Returning the
+ * HRESULT (not throwing from the VM) lets the framework's own error handling run -- measured: the
+ * caller of this native is AsyncCausalityTracer's .cctor through InternalGetActivationFactory
+ * (row 16959's LoggingOn is what Task's await machinery reads). */
+static int i_rogetactivationfactory(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)vm; (void)rt; (void)a; (void)n;
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_I4;
+    out->i = (int64_t)(int32_t)0x80040154;      /* REGDB_E_CLASSNOTREG */
+    return 1;
+}
+
 /* Type.GetNestedTypes() / GetNestedTypes(BindingFlags). NestedClass 0x29 (II.22.31) names the
  * ENCLOSING type of every nested one, and `wet_netmeta_type_row` already fills that in, so the
  * enumeration is a scan of the TypeDef table for rows whose enclosing row is this type. A nested
@@ -20984,6 +21002,7 @@ static const wet_intrin g_intrin[] = {
     {"Microsoft.Win32.Win32Native", "GetFileType", 0, 1, i_win32_getfiletype, 1},
     {"System.Globalization.EncodingTable", "nativeCreateOpenFileMapping", 0, 3,
      i_native_createopenfilemapping, 1},
+    {"Microsoft.Win32.UnsafeNativeMethods", "RoGetActivationFactory", 3, 0, i_rogetactivationfactory, 1},
     {"Microsoft.Win32.UnsafeNativeMethods", "WriteFile", 5, 0, i_win32_writefile, 1},
     {"System.IO.__ConsoleStream", "WriteFileNative", 4, 0, i_console_writefile_native, 1},
     {"System.IO.__ConsoleStream", "WriteFileNative", 5, 0, i_console_writefile_native, 1},
@@ -29707,15 +29726,21 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                     f.st[f.sp - 1] = ref_of(en);
                     break;
                 }
-                /* The implicit domain this runtime runs in (i_get_domain) and the DomainManager
-                 * mscorlib asks it for. Both are markers; what mscorlib asks NEXT is traced by
-                 * name instead of guessed, because a DomainManager carries real per-domain state
-                 * that cannot be invented. */
-                if (o->kind == WOBJ_BOX && (o->ek == 0xE2u || o->ek == 0xE3u)) {
-                    if (o->ek == 0xE2u && !strcmp(c.name, "get_DomainManager") && !c.sig.nparams) {
-                        wobj *dm = obj_new(vm, rt, WOBJ_BOX, 0, 1, 0xE3u);
-                        if (!dm) { fail(vm, "out of memory"); ok = 0; break; }
-                        f.st[f.sp - 1] = ref_of(dm);
+                /* The implicit domain this runtime runs in (i_get_domain, marker 0xE2), and what
+                 * mscorlib asks of it.
+                 *
+                 * `AppDomain.DomainManager` answers NULL. This runtime simulates no CLR host, so no
+                 * AppDomainManager was ever installed, and the reference's own consumer of the value
+                 * proves that path is the live one: HostExecutionContextManager.
+                 * GetCurrentHostExecutionContextManager (mscorlib row 15444) reads it into a local and
+                 * branches `brfalse` straight to `ldnull; ret`. A synthetic DomainManager object was
+                 * tried before this -- a BOX with marker 0xE3, holding nothing -- and it only moved
+                 * the refusal one frame along: the framework then asked that empty object for
+                 * `HostExecutionContextManager`, which is per-host state that cannot be invented
+                 * (test-async-80). Null is both true and sufficient. */
+                if (o->kind == WOBJ_BOX && o->ek == 0xE2u) {
+                    if (!strcmp(c.name, "get_DomainManager") && !c.sig.nparams) {
+                        f.st[f.sp - 1] = (wet_ilv){ .kind = ILV_REF, .i = 0 };
                         break;
                     }
                     if (wet_tr())
@@ -29816,6 +29841,9 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                                         "np=%u recv_kind=%d recv_i=%lld\n", (unsigned)vm->mrow,
                                         (int)vm->mimg, (int)vm->cur, (unsigned)pc, (unsigned)np,
                                         (int)self.kind, (long long)self.i);
+                                fprintf(stderr, "[where]   recv row=%u nslots=%d ek=0x%02X img=%u "
+                                        "name=%s\n", (unsigned)o->type_row, (int)o->n,
+                                        (unsigned)o->ek, (unsigned)o->img, own2);
                             snprintf(why2, sizeof why2,
                                      "callvirt on a %s receiver (token 0x%08X, kind %d): no intrinsic "
                                      "covers %s::%s/%u", own2[0] ? own2 : sown,

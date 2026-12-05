@@ -7225,3 +7225,44 @@ for "this is a string", so the callvirt branch looked the method up as
   HasCustomAttribute **tag 19** (GenericParam row), not tag 3 (TypeDef row).
 
 Corpus: **473 same / 14 differ / 58 refused**. Suite 92/92.
+
+### MoreSects is a fat-header flag: a tiny method has no EH table
+
+`wet_cil_eh_parse` re-read the header flags for a tiny-format method by testing `flags & 0x08` on the
+one-byte header. That byte is `Size<<2 | CorILMethod_TinyFormat(0x02)` — the size lives in bits 2..7,
+so a 5- or 7-byte method always has bit 3 set by its own length. The parser then read an EH section
+header out of the opcodes that follow and produced clauses like
+
+```
+[eh]   [12] kind=0 try=il_8A1C..il_8A27 handler=il_0200 done=0
+REFUSED: catch clause names a token this interpreter cannot match (token=0x34782802 tbl=0x34)
+```
+
+which is what stopped `test-async-80` in mscorlib's 7-byte `Task.Run`. ECMA-335 II.25.4.2 gives the
+tiny header no flag positions beyond the two format bits, and II.25.4.6 attaches the EH table to the
+fat header's MoreSects — so a non-fat method now has no clauses, full stop. The earlier claim here
+that a small header could carry sections (from "eight dtest-005 frames unwound with clauses=0") was
+wrong: those frames have no EH table, and a wrong clause list is worse than an empty one.
+`WET_EHDBG=1` prints `code_off/code_size/fat/flags/section kind/dsize/clause count` for every method,
+which is what named it.
+
+### `AppDomain.DomainManager` is null, and the synthetic one was a mistake
+
+The runtime used to hand `AppDomain.get_DomainManager` a marker object (BOX, ek 0xE3, one empty
+slot) to stop an earlier refusal. mscorlib's own consumer proves the live path is null:
+`HostExecutionContextManager.GetCurrentHostExecutionContextManager` (row 15444) reads it into a local
+and branches `brfalse` straight to `ldnull; ret`. With the empty marker, the framework asked that
+object for `HostExecutionContextManager` instead — per-host state that cannot be invented. This
+runtime simulates no CLR host, so **no AppDomainManager was ever installed** and the answer is null.
+
+### `RoGetActivationFactory` answers REGDB_E_CLASSNOTREG
+
+`AsyncCausalityTracer`'s type initialiser activates
+`Windows.Foundation.Diagnostics.AsyncCausalityTracer` through `InternalGetActivationFactory` →
+`Microsoft.Win32.UnsafeNativeMethods::RoGetActivationFactory`. There is no WinRT metadata resolver
+here, so activation cannot succeed; returning `0x80040154` (not throwing from the VM) lets the
+framework's own error handling run, exactly as on a desktop .NET Framework process without the
+diagnostics class registered.
+
+Corpus after these three: **474 same / 14 differ / 57 refused** (`test-async-47` REFUSED → SAME, no
+program regressed). Suite 92/92.
