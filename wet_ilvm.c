@@ -18820,6 +18820,25 @@ static int i_delegate_createdelegate(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n
     return 1;
 }
 
+/* String.GetEnumerator: a CharEnumerator over the string's code units. It is the SAME enumerator
+ * object the array path builds (WOBJ_BOX, ek 0xE1, [source, index]) because a string here already
+ * stores its characters as one I4 cell each -- so MoveNext/get_Current/Reset/Dispose, which the
+ * callvirt path already implements for arrays, answer for a string without a second model. */
+static int i_string_getenumerator(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)n;
+    wobj *s = obj_of(&a[0]);
+    if (!s || s->kind != WOBJ_STR) {
+        fail(vm, "String.GetEnumerator on a receiver that is not a string");
+        return 0;
+    }
+    wobj *en = obj_new(vm, rt, WOBJ_BOX, 0, 2, 0xE1u);
+    if (!en) { fail(vm, "out of memory"); return 0; }
+    en->v[0] = ref_of(s);
+    en->v[1] = (wet_ilv){ .kind = ILV_I4, .i = -1 };
+    *out = ref_of(en);
+    return 1;
+}
+
 /* ParameterInfo.DefaultValue / IsOptional.
  *
  * `[Optional][DefaultParameterValue(1)] int u` keeps BOTH facts in metadata: the flag in the Param
@@ -19140,6 +19159,7 @@ static const wet_intrin g_intrin[] = {
     {"System.Math", "Log", 1, 0, i_math_log, 1},
     {"System.Math", "Log10", 1, 0, i_math_log10, 1},
     {"System.Math", "Exp", 1, 0, i_math_exp, 1},
+    {"System.String", "GetEnumerator", 0, 1, i_string_getenumerator, 0},
     {"System.Reflection.ParameterInfo", "GetDefaultValue", 0, 1, i_param_defaultvalue, 1},
     {"System.Reflection.ParameterInfo", "get_DefaultValue", 0, 1, i_param_defaultvalue, 1},
     {"System.Reflection.ParameterInfo", "get_IsOptional", 0, 1, i_param_isoptional, 1},
