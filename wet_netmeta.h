@@ -142,6 +142,18 @@ typedef struct {
 int wet_netmeta_props_of_type(const uint8_t *buf, size_t len, uint32_t typedef_row,
                               wet_netmeta_prop *out, int cap, int *n_out);
 /* ONE Property row (0x17) with its MethodSemantics, by row number. */
+/* An EVENT (EventMap 0x12 + Event 0x14, II.22.12/II.22.14). Its add/remove/fire methods come from
+ * MethodSemantics with HasSemantics tag 0 (tag 1 is a property), flags 0x0008/0x0010/0x0020. */
+typedef struct {
+    uint32_t row;
+    uint32_t flags;               /* EventAttributes */
+    uint32_t add, rem, fire;      /* MethodDef rows, 0 when the run does not have one */
+    char name[WET_NET_NAME_MAX];
+} wet_netmeta_event;
+
+int wet_netmeta_events_of_type(const uint8_t *buf, size_t len, uint32_t typedef_row,
+                               wet_netmeta_event *out, int cap, int *n_out);
+int wet_netmeta_event_at(const uint8_t *buf, size_t len, uint32_t erow, wet_netmeta_event *out);
 int wet_netmeta_prop_at(const uint8_t *buf, size_t len, uint32_t prow, wet_netmeta_prop *out);
 /* The type a PropertySig names (the getter's return type), as a readable name. */
 int wet_netmeta_prop_type_name(const uint8_t *buf, size_t len, uint32_t blobidx, char *out,

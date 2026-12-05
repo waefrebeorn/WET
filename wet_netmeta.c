@@ -1235,6 +1235,110 @@ int wet_netmeta_props_of_type(const uint8_t *buf, size_t len, uint32_t typedef_r
     return 1;
 }
 
+/* ---- events: EventMap 0x12, Event 0x14, MethodSemantics 0x18 (II.22.12, II.22.14) ------------
+ * The same shape as properties with two differences that are easy to get wrong: the HasSemantics
+ * coded index carries tag 0 for an EVENT (tag 1 is a property), and the Event row's TypeDefOrRef
+ * column is the DELEGATE the event carries, not the type that owns it -- so it is deliberately not
+ * decoded here, because nothing that reads this table needs it yet and a half-read token is worse
+ * than an absent one. `RuntimeType.GetEvents` reaches this table through mscorlib's member cache,
+ * which needs the native metadata import this runtime does not have. */
+
+static int event_fill(const uint8_t *buf, size_t len, const netimg *img, uint32_t erow,
+                      wet_netmeta_event *q) {
+    const deftables *d = &img->d;
+    size_t o = d->off[T_EVENT] + (size_t)(erow - 1) * d->rowsize[T_EVENT];
+    int ok = 1;
+    uint32_t fl = 0;
+    if (!rd_u16(img->tbl, img->tblsz, o, &fl)) return 0;
+    uint32_t sidx = rd_idx(img->tbl, img->tblsz, o + 2, d->wide_str, &ok);
+    if (!ok) return 0;
+    memset(q, 0, sizeof *q);
+    q->row = erow;
+    q->flags = fl;
+    const char *nm = wet_netmeta_heap_string(buf, len, sidx);
+    if (nm) snprintf(q->name, sizeof q->name, "%s", nm);
+    return 1;
+}
+
+/* One pass over MethodSemantics for the event rows in [first,last]: three bits, and the coded
+ * index's LOW tag bit distinguishes an event (0) from a property (1). */
+static int event_semantics(const netimg *img, uint32_t first, uint32_t last, wet_netmeta_event *out,
+                           int n) {
+    const deftables *d = &img->d;
+    size_t wmeth = idxsz(d, T_METHODDEF), wassoc = codedsz(d, &CODED_HASSEMANTICS);
+    for (uint32_t m = 1; m <= d->nrows[T_METHODSEMANTICS]; m++) {
+        size_t o = d->off[T_METHODSEMANTICS] + (size_t)(m - 1) * d->rowsize[T_METHODSEMANTICS];
+        int ok = 1;
+        uint32_t sem = 0;
+        if (!rd_u16(img->tbl, img->tblsz, o, &sem)) return 0;
+        uint32_t meth = rd_idx(img->tbl, img->tblsz, o + 2, wmeth == 4, &ok);
+        uint32_t assoc = rd_idx(img->tbl, img->tblsz, o + 2 + wmeth, wassoc == 4, &ok);
+        if (!ok) return 0;
+        if ((assoc & 1u) != 0u) continue;                      /* tag 1 = Property, not Event */
+        uint32_t erow = assoc >> 1;
+        if (erow < first || erow > last) continue;
+        for (int i = 0; i < n; i++) {
+            if (out[i].row != erow) continue;
+            if (sem & 0x0008u) out[i].add = meth;               /* AddOn */
+            if (sem & 0x0010u) out[i].rem = meth;               /* RemoveOn */
+            if (sem & 0x0020u) out[i].fire = meth;              /* Fire */
+        }
+    }
+    return 1;
+}
+
+int wet_netmeta_event_at(const uint8_t *buf, size_t len, uint32_t erow, wet_netmeta_event *out) {
+    const netimg *img = NULL;
+    const char *why = "ok";
+    if (!out || !erow) return 0;
+    memset(out, 0, sizeof *out);
+    if (!(img = net_load(buf, len, &why))) return 0;
+    const deftables *d = &img->d;
+    if (erow > d->nrows[T_EVENT] || !d->rowsize[T_EVENT]) return 0;
+    if (!event_fill(buf, len, img, erow, out)) return 0;
+    return event_semantics(img, erow, erow, out, 1);
+}
+
+int wet_netmeta_events_of_type(const uint8_t *buf, size_t len, uint32_t typedef_row,
+                               wet_netmeta_event *out, int cap, int *n_out) {
+    const netimg *img = NULL;
+    const char *why = "ok";
+    if (n_out) *n_out = 0;
+    if (!typedef_row || !(img = net_load(buf, len, &why))) return 0;
+    const deftables *d = &img->d;
+    if (!d->nrows[T_EVENTMAP] || !d->rowsize[T_EVENTMAP] || !d->rowsize[T_EVENT])
+        return 1;                                  /* a type with no events at all */
+    size_t wpar = idxsz(d, T_TYPEDEF), wel = idxsz(d, T_EVENT);
+    uint32_t start = 0, end = 0;
+    int found = 0;
+    for (uint32_t r = 1; r <= d->nrows[T_EVENTMAP] && !found; r++) {
+        size_t o = d->off[T_EVENTMAP] + (size_t)(r - 1) * d->rowsize[T_EVENTMAP];
+        int ok = 1;
+        uint32_t par = rd_idx(img->tbl, img->tblsz, o, wpar == 4, &ok);
+        uint32_t el = rd_idx(img->tbl, img->tblsz, o + wpar, wel == 4, &ok);
+        if (!ok) return 0;
+        if (par != typedef_row) continue;
+        start = el;
+        end = d->nrows[T_EVENT] + 1;               /* the run ends at the next map row, if any */
+        if (r < d->nrows[T_EVENTMAP]) {
+            int ok2 = 1;
+            uint32_t el2 = rd_idx(img->tbl, img->tblsz, o + d->rowsize[T_EVENTMAP], wel == 4, &ok2);
+            if (ok2 && el2 > el) end = el2;
+        }
+        found = 1;
+    }
+    if (!found) return 1;
+    if (end > d->nrows[T_EVENT] + 1) end = d->nrows[T_EVENT] + 1;
+    int n = 0;
+    for (uint32_t e = start; e < end && n < cap; e++) {
+        if (!event_fill(buf, len, img, e, &out[n])) return 0;
+        n++;
+    }
+    if (n && !event_semantics(img, start, end - 1, out, n)) return 0;
+    if (n_out) *n_out = n;
+    return 1;
+}
+
 int wet_netmeta_param_at(const uint8_t *buf, size_t len, uint32_t row, char *name, size_t cap,
                          uint32_t *flags, uint32_t *seq) {
     const netimg *img = NULL;

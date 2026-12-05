@@ -7150,3 +7150,40 @@ answers 16 for 0xFE and would need 2 for it). `NodeInserted` is an event, so the
 right without it.
 
 Corpus and suite unchanged at **467 / 14 / 64** and **92/92**.
+
+### The Event table, and the member handle's GetType
+
+`RuntimeType.GetEvents` reached mscorlib's member cache and stopped at
+`RuntimeTypeHandle._GetMetadataImport`; `GetNestedTypes` stopped at `ModuleHandle._GetMetadataImport`
+the same way. Both are now answered from the metadata, and the two programs at the back of the
+refused list are **SAME**:
+
+```
+same     test-xml-037.cs      System.Reflection.RuntimeEventInfo ×2
+same     test-xml-038.cs      System.Reflection.RuntimeEventInfo
+```
+
+What that took, in the order the measurements named it:
+
+- **EventMap 0x12 / Event 0x14** (II.22.12, II.22.14) parsed in `wet_netmeta.c`, with the
+  MethodSemantics pass reading **tag 0** as the event (tag 1 is the property) and the three bits
+  0x0008 AddOn / 0x0010 RemoveOn / 0x0020 Fire. The row's TypeDefOrRef column is the *delegate* the
+  event carries, not the type that owns it, so it is deliberately left undecoded.
+- **Accessibility lives on the add method, not the Event row.** EventAttributes has no accessibility
+  bits at all; filtering on the Event row's own flags answered every event as public. The filter now
+  reads the AddOn method's MethodAttributes (Public 6 in the 0x0007 mask, Static 0x0010), and an
+  Event whose add row cannot be parsed refuses rather than guessing.
+- **`Type.GetEvents` had to be registered on `System.Type`**, not only on `System.RuntimeType`: the
+  call site's MemberRef names `System.Type`, which is bodyless, so that is where the intrinsic lookup
+  happens (`intrinsic 0 (replace=-1)` in the trace was the missing registration); dispatch only falls
+  back to RuntimeType's body afterwards.
+- **A member handle's `GetType` must name its Runtime*Info class.** `mk_prop_handle` stores the
+  metadata row in `type_row`, and `i_obj_gettype` read it as a TypeDef row — which is exactly the
+  "single control byte" the old comment described. Member handles (FieldInfo 0xFB, ParameterInfo
+  0xFC, MethodInfo 0xFD, PropertyInfo 0xFE, EventInfo 0xF0) now answer GetType through
+  `recv_runtime_type`, the same table that already knew which class each marker is.
+- **EventInfo needed a marker**: 0xFB..0xFE were taken, so events use **0xF0**, stated in one place
+  (`recv_runtime_type`), with `get_MemberType` answering 2 and `MemberInfo.get_Name` forwarding to
+  the Event row.
+
+Corpus: **469 same / 14 differ / 62 refused**. Suite unchanged at 92/92.

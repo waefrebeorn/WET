@@ -3242,6 +3242,9 @@ static int type_row_of_typeref(wet_ilvm *vm, uint32_t tr, uint32_t *row_out, int
 
 static int type_row_by_fullname(wet_ilvm *vm, const char *full, uint32_t *row, int *img);
 
+/* Defined with the reflection helpers below; a MEMBER handle answers GetType through it. */
+static void recv_runtime_type(wet_ilvm *vm, const wobj *o, uint32_t *row, int *img);
+
 static int i_obj_gettype(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     (void)n;
     wobj *o = obj_of(&a[0]);
@@ -3310,6 +3313,25 @@ static int i_obj_gettype(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *o
             o->type_row = row3;
             o->img = (uint8_t)img3;
         }
+    }
+    /* A MEMBER handle's `type_row` is a METADATA row -- Field, Param, Method, Property, Event -- and
+     * not a TypeDef row. Reading it as one named whichever TypeDef happened to share the number,
+     * which is how an element of `Type.FindMembers` printed a single control byte where the
+     * reference prints System.Reflection.RuntimeEventInfo (test-xml-037). The member-kind table
+     * (recv_runtime_type) knows which Runtime*Info class each handle is. */
+    if (o->kind == WOBJ_BOX &&
+        (o->ek == 0xFB || o->ek == 0xFC || o->ek == 0xFD || o->ek == 0xFE || o->ek == 0xF0)) {
+        uint32_t mrow = 0;
+        int mimg = (int)vm->cur;
+        recv_runtime_type(vm, o, &mrow, &mimg);
+        if (mrow) {
+            wobj *mk = mk_type_token(vm, rt, mrow, mimg);
+            if (!mk) { fail(vm, "out of memory"); return 0; }
+            *out = ref_of(mk);
+            return 1;
+        }
+        fail(vm, "GetType on a member handle whose Runtime*Info type is in no loaded image");
+        return 0;
     }
     if (!o->type_row) {
         char w[256];
@@ -6024,6 +6046,7 @@ static int i_type_membertype(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_il
     memset(out, 0, sizeof *out);
     out->kind = ILV_I4;
     if (o->ek == 0xFB) { out->i = 4;  return 1; }    /* FieldInfo      -> MemberTypes.Field */
+    if (o->ek == 0xF0) { out->i = 2;  return 1; }    /* EventInfo      -> MemberTypes.Event */
     if (o->ek == 0xFE) { out->i = 16; return 1; }    /* PropertyInfo   -> MemberTypes.Property */
     if (o->ek == 0xFD) {                             /* MethodInfo / ConstructorInfo */
         wobj *tt = o;
@@ -7039,6 +7062,30 @@ static int i_prop_name(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out
     return mk_str_u8(vm, rt, p.name, out);
 }
 
+/* The EVENT handle (ek 0xF0) reads its row the same way a property handle does: the handle's
+ * `type_row` is an Event row and its `img` the image that row lives in. */
+static int event_handle(wet_ilvm *vm, wet_ilv *v, wet_netmeta_event *out, int *eimg) {
+    wobj *o = obj_of(v);
+    if (!o || o->ek != 0xF0 || !o->type_row) {
+        fail(vm, "the receiver is not an event handle");
+        return 0;
+    }
+    int save = vm->cur, sw = ((int)o->img != save);
+    if (sw && !img_switch(vm, (int)o->img)) { fail(vm, "event: cannot switch image"); return 0; }
+    int ok = wet_netmeta_event_at(vm->buf, vm->len, o->type_row, out);
+    if (sw) img_switch(vm, save);
+    if (!ok) { fail(vm, "no Event row for this handle"); return 0; }
+    if (eimg) *eimg = (int)o->img;
+    return 1;
+}
+
+static int i_event_name(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    wet_netmeta_event e;
+    (void)n;
+    if (!event_handle(vm, &a[0], &e, NULL)) return 0;
+    return mk_str_u8(vm, rt, e.name, out);
+}
+
 static int i_prop_attributes(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     wet_netmeta_prop p;
     (void)rt; (void)n;
@@ -7270,6 +7317,129 @@ static int i_type_getproperties(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet
     for (int i2 = 0; i2 < np; i2++) {
         if (want && strcmp(ps[i2].name, want)) continue;
         wobj *b = mk_prop_handle(vm, rt, ps[i2].row, timg, tt->type_row, &ps[i2]);
+        if (!b) { if (sw) img_switch(vm, save_cur); fail(vm, "out of memory"); return 0; }
+        arr->v[at++] = ref_of(b);
+    }
+    if (sw) img_switch(vm, save_cur);
+    arr->n = k;
+    *out = ref_of(arr);
+    return 1;
+}
+
+/* An EVENT handle: a BOX whose `type_row` is the Event row (0x14) and whose marker is 0xF0, the
+ * same bargain the FieldInfo (0xFB) and PropertyInfo (0xFE) handles make. Its Runtime*Info class
+ * comes from the member-kind table, so `mi.GetType()` answers System.Reflection.RuntimeEventInfo. */
+static wobj *mk_event_handle(wet_ilvm *vm, wet_rt *rt, uint32_t erow, int eimg) {
+    wobj *b = obj_new(vm, rt, WOBJ_BOX, erow, 1, 0xF0);
+    if (!b) return NULL;
+    b->img = (uint8_t)eimg;
+    return b;
+}
+
+/* Type.GetNestedTypes() / GetNestedTypes(BindingFlags). NestedClass 0x29 (II.22.31) names the
+ * ENCLOSING type of every nested one, and `wet_netmeta_type_row` already fills that in, so the
+ * enumeration is a scan of the TypeDef table for rows whose enclosing row is this type. A nested
+ * type's accessibility is the Nested* range of TypeAttributes (mask 0x0007: NestedPublic 2,
+ * NestedPrivate 3, NestedFamily 4, NestedAssembly 5, NestedFamANDAssem 6, NestedFamORAssem 7) --
+ * the plain Public flag does not exist for them, which is why filtering on it answered nothing. */
+static int i_type_getnestedtypes(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    if (n < 1) { fail(vm, "GetNestedTypes with no receiver"); return 0; }
+    wobj *tt = type_token(a[0], 0xFF);
+    if (!tt) { fail(vm, "GetNestedTypes on a receiver that is not a type handle"); return 0; }
+    uint32_t bf = (n >= 2) ? (uint32_t)as_i(&a[1]) : 0;
+    int want_pub = (bf & 0x10u) != 0 || bf == 0;
+    int allow_nonpub = (bf & 0x20u) != 0;
+    int timg = (int)tt->img;
+    int save_cur = (int)vm->cur;
+    int sw = (timg != save_cur);
+    if (sw && !img_switch(vm, timg)) { fail(vm, "GetNestedTypes: cannot switch image"); return 0; }
+    wet_rt *trt = rt_for(vm, timg);
+    uint32_t rows[256];
+    int k = 0;
+    if (trt && trt->ntypes > 0) {
+        for (uint32_t r = 1; r <= (uint32_t)trt->ntypes; r++) {
+            wet_netmeta_type ty2;
+            memset(&ty2, 0, sizeof ty2);
+            if (!wet_netmeta_type_row(vm->buf, vm->len, r, &ty2)) {
+                if (sw) img_switch(vm, save_cur);
+                fail(vm, "GetNestedTypes: a TypeDef row did not parse");
+                return 0;
+            }
+            if (ty2.enclosing != tt->type_row) continue;
+            int nested_pub = (ty2.flags & 0x0007u) == 0x0002u;      /* NestedPublic */
+            if (nested_pub ? !want_pub : !allow_nonpub) continue;
+            if (k >= 256) {
+                if (sw) img_switch(vm, save_cur);
+                fail(vm, "GetNestedTypes: more than 256 nested types, and this walk does not grow");
+                return 0;
+            }
+            rows[k++] = r;
+        }
+    }
+    wobj *arr = obj_new(vm, rt, WOBJ_ARR, 0, k, ILV_REF);
+    if (!arr) { if (sw) img_switch(vm, save_cur); fail(vm, "out of memory"); return 0; }
+    arr_elem_type(vm, arr, "System", "Type");
+    int at = 0;
+    for (int i2 = 0; i2 < k; i2++) {
+        wobj *tok = mk_type_token(vm, rt, rows[i2], timg);
+        if (!tok) { if (sw) img_switch(vm, save_cur); fail(vm, "out of memory"); return 0; }
+        arr->v[at++] = ref_of(tok);
+    }
+    if (sw) img_switch(vm, save_cur);
+    arr->n = k;
+    *out = ref_of(arr);
+    return 1;
+}
+
+/* Type.GetEvents() / GetEvents(BindingFlags). `RuntimeType.GetEvents` runs mscorlib's member cache,
+ * which needs the native metadata import this runtime does not have (measured: it stopped at
+ * RuntimeTypeHandle._GetMetadataImport), so the enumeration is answered from the Event table the
+ * same way GetProperties is answered from Property. Accessibility and staticness come from the
+ * event's ADD method -- EventAttributes has no accessibility bits at all, which is why filtering on
+ * the Event row's own flags would answer every event as if it were public. */
+static int i_type_getevents(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    if (n < 1) { fail(vm, "GetEvents with no receiver"); return 0; }
+    wobj *tt = type_token(a[0], 0xFF);
+    if (!tt) { fail(vm, "GetEvents on a receiver that is not a type handle"); return 0; }
+    uint32_t bf = (n >= 2) ? (uint32_t)as_i(&a[1]) : 0;
+    int want_pub = (bf & 0x10u) != 0 || bf == 0;
+    int allow_nonpub = (bf & 0x20u) != 0;
+    int only_static = (bf & 0x08u) != 0 && !(bf & 0x04u);
+    int only_inst = (bf & 0x04u) != 0 && !(bf & 0x08u);
+    int timg = (int)tt->img;
+    int save_cur = (int)vm->cur;
+    int sw = (timg != save_cur);
+    if (sw && !img_switch(vm, timg)) { fail(vm, "GetEvents: cannot switch image"); return 0; }
+    wet_netmeta_event es[128];
+    int ne = 0;
+    if (!wet_netmeta_events_of_type(vm->buf, vm->len, tt->type_row, es, 128, &ne)) {
+        if (sw) img_switch(vm, save_cur);
+        fail(vm, "GetEvents: the Event/EventMap tables did not parse");
+        return 0;
+    }
+    int keep[128], k = 0;
+    for (int i2 = 0; i2 < ne && k < 128; i2++) {
+        wet_netmeta_method am;
+        int have_m = es[i2].add && wet_netmeta_method_at(vm->buf, vm->len, es[i2].add, &am);
+        if (es[i2].add && !have_m) {
+            if (sw) img_switch(vm, save_cur);
+            fail(vm, "GetEvents: an event's AddOn method row did not parse, so its accessibility is "
+                     "unknown and a filter on it would be a guess");
+            return 0;
+        }
+        int is_static = have_m ? (am.flags & 0x0010u) != 0 : 0;
+        int is_pub = have_m ? ((am.flags & 0x0007u) == 0x0006u) : 0;
+        if (is_pub ? !want_pub : !allow_nonpub) continue;
+        if (only_static && !is_static) continue;
+        if (only_inst && is_static) continue;
+        keep[k++] = i2;
+    }
+    wobj *arr = obj_new(vm, rt, WOBJ_ARR, 0, k, ILV_REF);
+    if (!arr) { if (sw) img_switch(vm, save_cur); fail(vm, "out of memory"); return 0; }
+    arr_elem_type(vm, arr, "System.Reflection", "EventInfo");
+    int at = 0;
+    for (int i2 = 0; i2 < k; i2++) {
+        wobj *b = mk_event_handle(vm, rt, es[keep[i2]].row, timg);
         if (!b) { if (sw) img_switch(vm, save_cur); fail(vm, "out of memory"); return 0; }
         arr->v[at++] = ref_of(b);
     }
@@ -8275,6 +8445,7 @@ static int i_type_op_ne(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *ou
 static int i_method_name(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out);
 static int mk_str_u8(wet_ilvm *vm, wet_rt *rt, const char *s, wet_ilv *out);
 static int i_prop_name(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out);
+static int i_event_name(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out);
 
 static int i_type_name(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     wobj *mo0 = obj_of(&a[0]);
@@ -8298,6 +8469,8 @@ static int i_type_name(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out
      * one dispatch finds first for a PropertyInfo handle too -- so it must forward a property handle
      * to the Property table rather than answer "not a type token". */
     if (mo0 && mo0->kind == WOBJ_BOX && mo0->ek == 0xFE) return i_prop_name(vm, rt, a, n, out);
+    /* An EventInfo handle reaches MemberInfo::get_Name the same way a PropertyInfo one does. */
+    if (mo0 && mo0->kind == WOBJ_BOX && mo0->ek == 0xF0) return i_event_name(vm, rt, a, n, out);
     (void)n;
     wobj *tt = type_token(a[0], 0xFF);
     if (!tt) { fail(vm, "get_Name on a receiver that is not a type token from GetType"); return 0; }
@@ -20897,6 +21070,10 @@ static const wet_intrin g_intrin[] = {
     {"System.Reflection.RuntimePropertyInfo", "GetSetMethod", 1, 0, i_prop_setmethod, 1},
     {"System.Reflection.PropertyInfo", "GetSetMethod", 0, 1, i_prop_setmethod, 1},
     {"System.Reflection.RuntimePropertyInfo", "GetSetMethod", 0, 1, i_prop_setmethod, 1},
+    {"System.Type", "GetNestedTypes", 0, 1, i_type_getnestedtypes, 1},
+    {"System.Type", "GetNestedTypes", 1, 1, i_type_getnestedtypes, 1},
+    {"System.Type", "GetEvents", 0, 1, i_type_getevents, 1},
+    {"System.Type", "GetEvents", 1, 1, i_type_getevents, 1},
     {"System.Type", "GetProperties", 0, 1, i_type_getproperties, 1},
     {"System.Type", "GetProperties", 1, 1, i_type_getproperties, 1},
     {"System.Type", "GetProperties", 2, 1, i_type_getproperties, 1},
@@ -20905,6 +21082,10 @@ static const wet_intrin g_intrin[] = {
      * native metadata import (measured: it stopped at _GetMetadataImport); the Property walk was
      * already answered here from the metadata, so these two join it and the framework's own filter
      * loop runs. */
+    {"System.RuntimeType", "GetNestedTypes", 0, 1, i_type_getnestedtypes, 1},
+    {"System.RuntimeType", "GetNestedTypes", 1, 1, i_type_getnestedtypes, 1},
+    {"System.RuntimeType", "GetEvents", 0, 1, i_type_getevents, 1},
+    {"System.RuntimeType", "GetEvents", 1, 1, i_type_getevents, 1},
     {"System.RuntimeType", "GetMethods", 0, 1, i_type_getmethods, 1},
     {"System.RuntimeType", "GetMethods", 1, 1, i_type_getmethods, 1},
     {"System.RuntimeType", "GetFields", 0, 1, i_type_getfields, 1},
@@ -25090,6 +25271,14 @@ static void recv_runtime_type(wet_ilvm *vm, const wobj *o, uint32_t *row, int *i
             *row = r;
             *img = i2;
         }
+    } else if (o->ek == 0xF0) {
+        /* An EVENT handle's `type_row` is an Event row (0x14). No marker was free below 0xFB, so
+         * events use 0xF0 -- chosen here and stated in one place: this table, get_MemberType, and
+         * mk_event_handle. */
+        if (type_row_of_name(vm, "System.Reflection", "RuntimeEventInfo", &r, &i2, NULL, 0)) {
+            *row = r;
+            *img = i2;
+        }
     } else if (o->ek == 0xFC) {
         /* A PARAMETER handle's `type_row` is a Param row number. Read as a TypeDef row it landed on
          * <Module>, which is why `p.Attributes` on a ParameterInfo refused (gtest-262). */
@@ -25102,15 +25291,12 @@ static void recv_runtime_type(wet_ilvm *vm, const wobj *o, uint32_t *row, int *i
 
 static int dispatch_in_image(wet_ilvm *vm, const call_t *c, uint32_t rtype, int img,
                              uint32_t *row, int *target_img) {
-    /* `Type.FindMembers` walks a type's member table through mscorlib's own reflection IL, which
-     * this model cannot run faithfully: it returned an element whose ToString printed a single
-     * control byte where the CLR prints `System.Reflection.RuntimeEventInfo` (test-xml-037). A named
-     * refusal is the honest answer until the member objects exist. */
-    if (c->name && !strcmp(c->name, "FindMembers") && !getenv("WET_FM")) {
-        fail(vm, "Type.FindMembers: reflection over member lists is not modelled, and a wrong "
-                 "value is worse than none");
-        return 0;
-    }
+    /* `Type.FindMembers` USED to refuse here, because running mscorlib's own IL returned an element
+     * whose GetType printed a single control byte where the reference prints
+     * `System.Reflection.RuntimeEventInfo` (test-xml-037). The member objects exist now -- the Event
+     * table, the event handle, and the rule that a member handle's GetType names its Runtime*Info
+     * class instead of reading a metadata row as a TypeDef -- so the framework's own filter loop runs
+     * and both programs print what the reference prints. */
 
     *target_img = img;
     if (img < 0 || img >= vm->nimg || img == vm->cur) {
