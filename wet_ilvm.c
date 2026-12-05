@@ -3156,6 +3156,10 @@ static int i_obj_gettype(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *o
     (void)n;
     wobj *o = obj_of(&a[0]);
     if (!o) { fail(vm, "NullReferenceException (GetType on null)"); return 0; }
+    if (wet_tr() && !o->type_row)
+        fprintf(stderr, "[gettype-norow] kind=%d ek=0x%02X pri=%d n=%d img=%d row=%u\n",
+                (int)o->kind, (unsigned)o->ek, (int)o->pri, (int)o->n, (int)o->img,
+                (unsigned)o->type_row);
     if (!o->type_row && o->kind == WOBJ_BOX && o->pri) {
         /* A boxed primitive deliberately carries no type row -- a row makes Int32.Equals' IL
          * compare types instead of values -- but GetType still has to answer, and the box
@@ -4744,7 +4748,13 @@ static int i_param_ptype(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *o
     if (n < 1) { fail(vm, "get_ParameterType with no receiver"); return 0; }
     wobj *pp = obj_of(&a[0]);
     if (!pp || pp->ek != 0xFC || !pp->type_row) {
-        fail(vm, "get_ParameterType on something that is not a parameter handle");
+        if (wet_tr()) {
+        wobj *rr0 = obj_of(&a[0]);
+        fprintf(stderr, "[ptype] recv kind=%d ek=0x%02X row=%u img=%d\n", (int)a[0].kind,
+                rr0 ? (unsigned)rr0->ek : 0u, rr0 ? (unsigned)rr0->type_row : 0u,
+                rr0 ? (int)rr0->img : -1);
+    }
+    fail(vm, "get_ParameterType on something that is not a parameter handle");
         return 0;
     }
     int save = vm->cur, sw = ((int)pp->img != save);
@@ -20650,10 +20660,39 @@ static int open_type_of_token(wet_ilvm *vm, uint32_t tok, uint32_t *row, int *im
     if (tbl == 0x1B) {
         const uint8_t *sb = NULL;
         size_t sl = 0;
-        if (!wet_netmeta_typespec_blob(vm->buf, vm->len, r, &sb, &sl) || sl < 2) return 0;
+        if (!wet_netmeta_typespec_blob(vm->buf, vm->len, r, &sb, &sl) || sl < 2) {
+            if (getenv("WET_TS"))
+                fprintf(stderr, "[ts-blob] row=%u got=%d sl=%d cur=%d\n", (unsigned)r,
+                        sb != NULL, (int)sl, (int)vm->cur);
+            return 0;
+        }
+        if (getenv("WET_TS")) {
+            fprintf(stderr, "[ts-bytes] row=%u sl=%d:", (unsigned)r, (int)sl);
+            for (size_t z = 0; z < sl && z < 10; z++) fprintf(stderr, " %02X", sb[z]);
+            fprintf(stderr, "\n");
+        }
+        /* A cast target that IS a generic parameter (`(T)x`, `(TKey)k`): the blob is
+         * `13 <idx>` / `1E <idx>` with no type row at all, so the old code fell into the
+         * "not CLASS or VALUETYPE" branch and answered ok=0 -- measured on gtest-304, blob
+         * `1E 00`, MVAR 0. decode_type_arg already knows how to substitute the binding. */
+        if (sb[0] == 0x13 || sb[0] == 0x1E) {
+            size_t o0 = 0;
+            int8_t gimg = 0;
+            uint32_t gt = decode_type_arg(vm, sb, sl, &o0, &gimg);
+            if (!gt) return 0;
+            if ((gt >> 24) == 0xFFu) {          /* a primitive parameter: name it */
+                static const char *const pn2[] = { NULL };
+                (void)pn2;
+                return 0;
+            }
+            return open_type_of_token(vm, gt, row, img);
+        }
         size_t o = 0;
         if (sb[o] == 0x15) o++;
-        if (o >= sl || (sb[o] != 0x11 && sb[o] != 0x12)) return 0;
+        if (o >= sl || (sb[o] != 0x11 && sb[o] != 0x12)) {
+            if (getenv("WET_TS")) fprintf(stderr, "[ts-elem] o=%d sl=%d b=%02X\n", (int)o, (int)sl, sb[o]);
+            return 0;
+        }
         o++;
         uint8_t b0 = sb[o];
         uint32_t coded = 0;
@@ -20664,7 +20703,15 @@ static int open_type_of_token(wet_ilvm *vm, uint32_t tok, uint32_t *row, int *im
                     ((uint32_t)sb[o + 2] << 8) | sb[o + 3];
         else return 0;
         uint32_t ck = coded & 3u, cr = coded >> 2;
-        return open_type_of_token(vm, (ck == 1 ? 0x01000000u : 0x02000000u) | cr, row, img);
+        if (getenv("WET_TS"))
+            fprintf(stderr, "[ts-open] row=%u coded=%u ck=%u cr=%u cur=%d\n", (unsigned)r,
+                    (unsigned)coded, (unsigned)ck, (unsigned)cr, (int)vm->cur);
+        /* TypeDefOrRefEncoded tags (II.23.1.16): 0 TypeDef, 1 TypeRef, 2 TypeSpec. The old
+         * condition sent tag 2 to the TypeDef table with row `cr`, i.e. it answered row 1 of
+         * the TypeDefs for a spec that names row 2 of the TypeSpecs. */
+        if (ck == 0) return open_type_of_token(vm, 0x02000000u | cr, row, img);
+        if (ck == 1) return open_type_of_token(vm, 0x01000000u | cr, row, img);
+        return open_type_of_token(vm, 0x1B000000u | cr, row, img);
     }
     return 0;
 }
@@ -25135,7 +25182,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                             vm->cur, row, m.name, vm->depth, vm->ntarg, vm->ngbind);
     if (getenv("WET_ESRC") && m.name && strstr(m.name, "EventSource")) {
         fprintf(stderr, "[esrc] enter %s row=%u img=%d ring:", m.name, row, (int)vm->cur);
-        for (int ci = 1; ci < 48 && ci <= vm->callringn; ci++) {
+        for (int ci = 1; ci < 128 && ci <= vm->callringn; ci++) {
             int k = (vm->callringn - ci) % WET_CRING;
             if (k < 0) k += 16;
             char cn[WET_NET_NAME_MAX * 2];
@@ -25360,6 +25407,20 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                                 (unsigned)vm->callring[k], (int)vm->callringimg[k]);
                     }
                     fprintf(stderr, "\n");
+                    {   /* the MESSAGE, not just the type: an ArgumentException's text is the only
+                         * thing that says WHICH argument was rejected. Strings are one char per
+                         * slot here, so a text slot is a REF whose object is WOBJ_STR. */
+                        wobj *xo = obj_of(&exc);
+                        for (int si = 0; xo && si < (int)xo->n && si < 12; si++) {
+                            wobj *sc = obj_of(&xo->v[si]);
+                            char sb[320];
+                            sb[0] = 0;
+                            if (sc && sc->kind == WOBJ_STR && sc->n > 0)
+                                str_ascii_of(xo->v[si], sb, sizeof sb);
+                            fprintf(stderr, "[throw-slot] %d k=%d obj=%d \"%s\"\n", si,
+                                    (int)xo->v[si].kind, sc ? (int)sc->kind : -1, sb);
+                        }
+                    }
                 }
                 uint32_t npc = pc;
                 int h = eh_throw(vm, rt, &f, pc, exc, &npc);
