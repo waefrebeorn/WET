@@ -2927,6 +2927,8 @@ static int i_env_resstring(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv 
             *out = mk_str(vm, rt, u, len);
             return 1;
         }
+        if (getenv("WET_RSTR"))
+            fprintf(stderr, "[rstr] key='%s' img=%d r=%d\n", key, k, r);
         if (r < 0) unreadable = 1;
     }
     if (unreadable) {
@@ -2934,11 +2936,18 @@ static int i_env_resstring(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv 
                  "reader cannot parse (not a RuntimeResourceSet, or truncated)");
         return 0;
     }
-    char why[512];
-    snprintf(why, sizeof why, "Environment.GetResourceString: no resource named '%.200s' in any "
-             "loaded image", key);
-    fail(vm, why);
-    return 0;
+    /* A key that is in no loaded image answers NULL, which is what the reference does: the
+     * intrinsic is the native `Environment.GetResourceString`, whose documented answer for a
+     * missing key is null, and the framework's own callers fall back to the exception type's
+     * default message. MEASURED: mscorlib.resources does not contain "Arg_OutOfMemoryException"
+     * at all (the string is absent from the 353031-byte blob), so a refusal here would refuse a
+     * question the BCL answers with null. */
+    if (getenv("WET_RSTR"))
+        fprintf(stderr, "[rstr] key='%s' missing in every image -> null\n", key);
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_REF;
+    out->i = 0;
+    return 1;
 }
 
 /* ---- System.Type, as far as a program can observe it without reflection ------------
@@ -19963,6 +19972,74 @@ static int i_rmh_getdeclaringtype(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, w
  * the desktop takes when it runs an unsigned local exe with no CAS policy -- so the demand is
  * satisfied and the reference's answer in that situation is void. Refusing instead named a
  * security engine in a runtime that has none (test-anon-172). */
+/* mscorlib keeps the code page tables in a NAMED shared section so every process maps the same
+ * bytes: `BaseCodePageEncoding.GetSharedMemory` asks `EncodingTable.nativeCreateOpenFileMapping`
+ * for the section and then, if it is not yet initialized, fills it from the `prcp.nlp` resource.
+ * WET runs on Windows, so the honest answer is the real mapping -- CreateFileMappingW over the page
+ * file under that name, then MapViewOfFile. A failure returns the Win32 error code and the
+ * framework throws its own OutOfMemoryException, which is what the CLR does when the section cannot
+ * be created. The handle is deliberately NOT closed: the framework keeps pointers into the view for
+ * the life of the process, and closing it under them would be the worse answer. */
+static int i_native_createopenfilemapping(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)rt;
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_I4;
+    if (n < 3) {
+        fail(vm, "nativeCreateOpenFileMapping expects (name, size, out ptr)");
+        return 0;
+    }
+    wobj *s = obj_of(&a[0]);
+    if (!s || s->kind != WOBJ_STR) {
+        fail(vm, "nativeCreateOpenFileMapping without a section name");
+        return 0;
+    }
+    wet_ilv *dst = (a[2].kind == ILV_ADDR) ? cell_of(&a[2]) : NULL;
+    if (!dst) {
+        fail(vm, "nativeCreateOpenFileMapping without an out slot for the view");
+        return 0;
+    }
+#ifdef _WIN32
+    wchar_t wname[300];
+    int k = 0;
+    for (int i = 0; i < s->n && k < (int)(sizeof wname / sizeof wname[0]) - 1; i++)
+        wname[k++] = (wchar_t)(s->v[i].i & 0xFFFF);
+    wname[k] = 0;
+    DWORD sz = (DWORD)(a[1].kind == ILV_I8 ? (uint64_t)a[1].i : (uint32_t)a[1].i);
+    HANDLE h = CreateFileMappingW(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, sz, wname);
+    /* The answer is a WIN32 BOOL, not an HRESULT: the caller is
+     *     if (nativeCreateOpenFileMapping(name, size, out ptr) == 0) throw new OutOfMemoryException();
+     * which the IL states outright -- `ldc.i4.0; conv.u; bne.un.s success` falls THROUGH to the
+     * throw when the call returned 0 (measured: answering 0 made GetSharedMemory throw with a
+     * perfectly good view). Nonzero means the section is mapped. */
+    if (!h) {
+        out->i = 0;
+        if (getenv("WET_MEMMAP"))
+            fprintf(stderr, "[memmap] CreateFileMappingW('%ls', %lu) failed err=%lu -> 0\n", wname,
+                    (unsigned long)sz, (unsigned long)GetLastError());
+        return 1;
+    }
+    void *v = MapViewOfFile(h, FILE_MAP_ALL_ACCESS, 0, 0, 0);
+    if (!v) {
+        fprintf(stderr, "[memmap] MapViewOfFile failed err=%lu\n", (unsigned long)GetLastError());
+        CloseHandle(h);
+        out->i = 0;
+        return 1;
+    }
+    out->i = 1;
+    memset(dst, 0, sizeof *dst);
+    dst->kind = ILV_I8;
+    dst->i = (int64_t)(uintptr_t)v;
+    if (getenv("WET_MEMMAP"))
+        fprintf(stderr, "[memmap] '%ls' size=%lu -> %p ret=%lld slot_kind=%d slot_i=%lld\n", wname,
+                (unsigned long)sz, v, (long long)out->i, (int)dst->kind, (long long)dst->i);
+    return 1;
+#else
+    fail(vm, "nativeCreateOpenFileMapping: named shared sections are a Windows facility and this "
+             "host has none");
+    return 0;
+#endif
+}
+
 static int i_cas_check(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     (void)vm; (void)rt; (void)a; (void)n;
     memset(out, 0, sizeof *out);
@@ -20419,6 +20496,8 @@ static const wet_intrin g_intrin[] = {
     {"Microsoft.Win32.Win32Native", "CreateEvent", 4, 0, i_win32_createevent, 1},
     {"Microsoft.Win32.Win32Native", "WriteFile", 5, 0, i_win32_writefile, 1},
     {"Microsoft.Win32.Win32Native", "GetConsoleOutputCP", 0, 1, i_win32_getconsoleoutputcp, 1},
+    {"System.Globalization.EncodingTable", "nativeCreateOpenFileMapping", 0, 3,
+     i_native_createopenfilemapping, 1},
     {"Microsoft.Win32.UnsafeNativeMethods", "WriteFile", 5, 0, i_win32_writefile, 1},
     {"System.IO.__ConsoleStream", "WriteFileNative", 4, 0, i_console_writefile_native, 1},
     {"System.IO.__ConsoleStream", "WriteFileNative", 5, 0, i_console_writefile_native, 1},
@@ -27442,6 +27521,15 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
             case 0x2A:                                                         /* ret      */
                 if (f.sp > 0) ret = f.st[f.sp - 1];
                 else { ret.kind = ILV_VOID; ret.i = 0; ret.d = 0; }
+                if (getenv("WET_RET")) {
+                    fprintf(stderr, "[ret] img=%d row=%u kind=%d i=0x%llX loc:",
+                            (int)vm->cur, (unsigned)row, (int)ret.kind,
+                            (unsigned long long)(uint64_t)ret.i);
+                    for (int q = 0; q < 4; q++)
+                        fprintf(stderr, " [%d]k=%d i=0x%llX", q, (int)f.loc[q].kind,
+                                (unsigned long long)(uint64_t)f.loc[q].i);
+                    fprintf(stderr, "\n");
+                }
                 have_ret = 1;
                 ok = 2;                    /* sentinel: normal completion */
                 break;
@@ -30246,7 +30334,13 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                 /* A raw pointer (`stackalloc`) addresses BYTES, so the load reads exactly the
                  * width the opcode names -- ldind.i1 of a byte written by stind.i1 has to see
                  * that byte and not the eight-byte slot a managed pointer would index. */
-                if (f.st[f.sp - 1].kind == ILV_RAW) {
+                /* ECMA-335 III.4.9: the address `ldind.*` takes may be a managed pointer OR a
+                 * NATIVE INT, which is what C#'s `*(int*)p` and every `byte*` field emit. The
+                 * shared-memory view GetSharedMemory answers is exactly such a native int, and
+                 * accepting only ILV_RAW refused `ldind` on a perfectly good address (measured on
+                 * test-358 reading the code page section's initialization marker). */
+                if (f.st[f.sp - 1].kind == ILV_RAW ||
+                    (f.st[f.sp - 1].kind == ILV_I8 && !obj_of(&f.st[f.sp - 1]))) {
                     const unsigned char *q = (const unsigned char *)(intptr_t)f.st[f.sp - 1].i;
                     switch (op) {
                     case 0x46: f.st[f.sp - 1] = (wet_ilv){ILV_I4, (int64_t)*(const int8_t *)q, 0}; break;
@@ -30266,7 +30360,18 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                     break;
                 }
                 wet_ilv *cell = cell_of(&f.st[f.sp - 1]);
-                if (!cell) { fail(vm, "ldind on a value that is not a managed pointer"); ok = 0; break; }
+                if (!cell) {
+                    char w[220];
+                    wobj *ov = obj_of(&f.st[f.sp - 1]);
+                    snprintf(w, sizeof w, "ldind on a value that is not a managed pointer (kind=%d "
+                             "ek=0x%02X type_row=%u img=%d obj=%d objkind=%d op=0x%02X val=0x%llX)",
+                             (int)f.st[f.sp - 1].kind, ov ? ov->ek : 0, ov ? ov->type_row : 0,
+                             ov ? (int)ov->img : -1, ov ? 1 : 0, ov ? (int)ov->kind : -1, (int)op,
+                             (unsigned long long)(uint64_t)f.st[f.sp - 1].i);
+                    fail(vm, w);
+                    ok = 0;
+                    break;
+                }
                 int boff = (int)f.st[f.sp - 1].d;
                 /* A cell whose kind is R8 keeps its PAYLOAD in the double, so the byte view of an
                  * 8-byte load is the double's bits, not the integer half of the cell. mscorlib's

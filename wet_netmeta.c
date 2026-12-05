@@ -1686,7 +1686,12 @@ static int res_stream_string(const uint8_t *buf, size_t len, size_t base, uint32
 int wet_netmeta_resource_string(const uint8_t *buf, size_t len, const char *key, char *out,
                                 size_t cap) {
     uint32_t rva = 0, size = 0;
-    if (!wet_netmeta_resources(buf, len, &rva, &size)) return -1;
+    /* No resources directory at all is not damage: it means this image has no resources, so no
+     * key can be in it. Answering -1 here made EVERY assembly without resources look
+     * unparseable, and since the scan visits the program image first, a key that is genuinely
+     * absent everywhere was reported as a broken reader (measured on test-358). */
+    if (!wet_netmeta_resources(buf, len, &rva, &size)) return 0;
+    if (!rva || !size) return 0;
     size_t dirbase = 0;
     if (!wet_netmeta_rva_to_off(buf, len, rva, &dirbase)) return -1;
     int rows = wet_netmeta_manifest_resource_count(buf, len);
@@ -1698,12 +1703,23 @@ int wet_netmeta_resource_string(const uint8_t *buf, size_t len, const char *key,
             continue;
         if (itag != 0xFFu) continue;             /* File/AssemblyRef: the bytes are not in here */
         if (roff >= size) continue;
+        /* Only a `.resources` stream can be unparseable in a way that must be reported: an
+         * image's other embedded resources (mscorlib carries codepages.nlp) are simply not
+         * resource sets, and treating them as damage turned every ABSENT key into "this reader
+         * cannot parse", which is a wrong reason and hides the real answer (measured on
+         * test-358 asking for Arg_OutOfMemoryException). */
+        char rname[256];
+        rname[0] = 0;
+        wet_netmeta_manifest_resource(buf, len, (uint32_t)i, NULL, NULL, rname, sizeof rname,
+                                      NULL, NULL);
+        size_t rn = strlen(rname);
+        int is_set = rn > 10 && strcmp(rname + rn - 10, ".resources") == 0;
         int r = res_stream_string(buf, len, dirbase + roff, size - roff, key, out, cap);
         tried++;
         if (r == 1) return 1;
-        if (r < 0) bad = 1;
+        if (r < 0 && is_set) bad = 1;
     }
-    if (!tried) return -1;
+    if (!tried) return 0;                       /* a directory with nothing embedded in it */
     return bad ? -1 : 0;
 }
 
