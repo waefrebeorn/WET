@@ -21298,6 +21298,9 @@ static int dl_run_now(wet_ilvm *vm, wet_rt *rt, wobj *d, wet_ilv *args, int narg
     int dn = 0;
     if (obj_of(&d->v[0])) da[dn++] = d->v[0];
     for (int i = 0; i < nargs && dn < 17; i++) da[dn++] = args[i];
+    if (getenv("WET_MDDBG"))
+        fprintf(stderr, "[dl] n=%u img=%d eimg=%d vimg=%d vrow=%u nargs=%d dn=%d cur=%d\n",
+                (unsigned)d->n, (int)d->img, (int)d->eimg, vimg, vrow, nargs, dn, (int)vm->cur);
     return run_in_image(vm, vimg, vrow, da, dn, out);
 }
 
@@ -31478,8 +31481,12 @@ static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_i
         wet_netmeta_method mm2;
         if (pc >= 0 && wet_netmeta_method_at(vm->buf, vm->len, row, &mm2) && mm2.rva &&
             nargs > pc + inst) {
-            fprintf(stderr, "[arity] %s row=%u declares %d param(s), call supplied %d:", mm2.name,
-                    row, pc, nargs - inst);
+            fprintf(stderr, "[arity] %s row=%u declares %d param(s), call supplied %d d=%d caller=%u "
+                    "chain=", mm2.name, row, pc, nargs - inst, (int)vm->depth,
+                    (unsigned)(vm->depth > 0 ? vm->stkrow[vm->depth - 1] : 0));
+            for (int q = (int)vm->depth; q >= 0 && q > (int)vm->depth - 4; q--)
+                fprintf(stderr, "%u,", (unsigned)vm->stkrow[q]);
+            fprintf(stderr, ":");
             for (int k = 0; k < nargs && k < 5; k++) {
                 wobj *ao = obj_of(&args[k]);
                 wet_ilv *ac = (args[k].kind == ILV_ADDR) ? cell_of(&args[k]) : NULL;
