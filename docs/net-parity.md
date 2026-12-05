@@ -7398,3 +7398,15 @@ nothing — and a fresh handle per call made the same assembly unequal to itself
 InvalidOperationException from inside `CultureInfo`'s constructor.
 
 Corpus **482 same / 15 differ / 48 refused**, suite 92/92.
+
+### A parameter with no Constant row has a default: `DBNull.Value`
+
+`ParameterInfo.GetDefaultValue` on a parameter with no Constant row answers the **DBNull singleton**
+on the desktop -- not null, and not a refusal, because the object itself is what
+`HasDefaultValue`/`DefaultValue != DBNull.Value` compares against. It is cached here for exactly that
+reason: two distinct DBNull objects would compare unequal. (Built from the TypeDef directly rather
+than through `bcl_obj_make`, which resolves `System.DBNull` only when the parameter's own image is
+current.)
+
+`gtest-optional-01` then walks on to its next gap -- a `decimal` default, which metadata cannot store
+in a Constant row at all (C# emits `DecimalConstantAttribute`), so it now DIFFERS instead of refusing.

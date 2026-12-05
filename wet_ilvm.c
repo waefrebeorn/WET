@@ -20595,11 +20595,32 @@ static int i_param_defaultvalue(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet
     size_t have = okc ? bn : 0;
     if (sw) img_switch(vm, save);
     if (!okc) {
-        /* No Constant row: the desktop's ParameterInfo.GetDefaultValue answers DBNull.Value, which
-         * is a different object from `null` and is what `HasDefaultValue` is derived from. */
-        fail(vm, "GetDefaultValue of a parameter with no Constant row (the desktop answers "
-                 "DBNull.Value, which this runtime has not modelled)");
-        return 0;
+        /* NO Constant ROW MEANS `DBNull.Value`, not null and not a refusal: the desktop answers the
+         * DBNull singleton, and that object is what its own HasDefaultValue compares against. It is
+         * cached here because it IS a singleton there -- two different DBNull objects would compare
+         * unequal under the reference's `!=` (gtest-optional-01). */
+        static wobj *dbnull = NULL;
+        if (!dbnull) {
+            /* DBNull lives in mscorlib, and the parameter's image is the one to ask: the caller has
+             * already switched back, so switch again just for this lookup. */
+            int sv3 = (int)vm->cur;
+            int sw3 = ((int)p->img != sv3);
+            if (sw3 && !img_switch(vm, (int)p->img)) { fail(vm, "GetDefaultValue: cannot switch image"); return 0; }
+            uint32_t dbr = 0;
+            int dbi = -1;
+            char dbw[96];
+            dbw[0] = 0;
+            if (type_row_of_name(vm, "System", "DBNull", &dbr, &dbi, dbw, sizeof dbw) && dbr) {
+                wobj *d2 = obj_new(vm, rt, WOBJ_OBJ, dbr, 0, 0);
+                if (d2) { d2->img = (uint8_t)dbi; dbnull = d2; }
+            } else if (wet_tr()) {
+                fprintf(stderr, "[dbnull] not found: '%s'\n", dbw);
+            }
+            if (sw3) img_switch(vm, sv3);
+        }
+        if (!dbnull) { fail(vm, "GetDefaultValue: System.DBNull is not in any loaded image"); return 0; }
+        *out = ref_of(dbnull);
+        return 1;
     }
     (void)have;
     const char *tn = NULL;
