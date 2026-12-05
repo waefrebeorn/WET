@@ -5705,6 +5705,14 @@ static int str_ascii_of(wet_ilv v, char *buf, size_t cap) {
     return 1;
 }
 static int method_row_of_token(wet_ilv v, wobj **out) {
+    /* A struct receiver arrives by ADDRESS: `ldarga.s rmh; call instance native int
+     * RuntimeMethodHandle::get_Value()` passes ILV_ADDR, and `obj_of` on an address answers NULL.
+     * Dereference first -- measured on the LambdaCompiler path, where GetDeclaringType refused with
+     * `h == NULL` while the stack slot held the struct. */
+    if (v.kind == ILV_ADDR) {
+        wet_ilv *cp = cell_of(&v);
+        if (cp) v = *cp;
+    }
     wobj *o = obj_of(&v);
     if (!o) return 0;
     if (o->kind == WOBJ_BOX && o->ek == 0xFD) { *out = o; return 1; }
@@ -8284,6 +8292,155 @@ static int i_method_getparameters(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, w
         arr->v[i] = ref_of(p);
     }
     *out = ref_of(arr);
+    return 1;
+}
+/* ---- System.RuntimeMethodHandle::GetMethodDef (InternalCall, mscorlib MethodDef row 4694) ------
+ * The answer is an int32 METADATA TOKEN, not a pointer: measured from the only consumer,
+ * `RuntimeParameterInfo.GetParameters` (row 18481), which stores the result and hands it straight to
+ * `MetadataToken.IsNullToken(int32)`, then to `MetadataImport.GetParamDefProps`. A MethodDef row this
+ * runtime holds as `type_row` becomes `0x06000000 | row`; anything it did not produce answers 0,
+ * which is the documented "no metadata token" case rather than a plausible-looking wrong token. */
+static int i_rtmh_getmethoddef(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)rt;
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_I4;
+    out->i = 0;
+    if (n < 1) { fail(vm, "RuntimeMethodHandle.GetMethodDef with no method"); return 0; }
+    wobj *m = obj_of(&a[0]);
+    if (!m || !m->type_row) {
+        fail(vm, "RuntimeMethodHandle.GetMethodDef: the member is not a method this runtime produced");
+        return 0;
+    }
+    out->i = (int64_t)(0x06000000u | m->type_row);
+    return 1;
+}
+
+/* ---- System.Signature::GetSignature (InternalCall, mscorlib MethodDef row 4819) ---------------
+ * mscorlib constructs the managed `Signature` object itself (`RuntimeConstructorInfo.get_Signature`
+ * does `newobj Signature::.ctor`, and that ctor empties the object and calls this InternalCall with
+ * `sig = NULL`, `csig = 0` and a default RuntimeMethodHandleInternal -- the member arrives as the
+ * IRuntimeMethodInfo keepalive argument). The native side then FILLS the object:
+ *
+ *   m_arguments                                RuntimeType[] of the parameter types
+ *   m_returnTypeORfieldType                    the return type
+ *   m_keepalive                                the member, so its metadata stays reachable
+ *   m_managedCallingConventionAndArgIteratorFlags   lowest byte = CallingConventions
+ *
+ * Everything `Signature.GetParameters()`, `GetReturnType()` and the expression-tree validation read
+ * comes from those slots, so a refusal here stopped `test-562`, `test-397` and all three
+ * `gtest-etree-*` fixtures at `method row 4819 (GetSignature) has no body`. The types are built with
+ * the same `type_obj_of_sig` the parameter getter uses -- the signature grammar has one decoder in
+ * this runtime, not two.
+ *
+ * The calling-convention byte is the one value here that is NOT read from a fixture: managed metadata
+ * DEFAULT (0x00) means CallingConventions.Standard (0x01), VARARG (0x05) means VarArgs (0x02), and
+ * everything else is Any (0x03); HasThis (0x20) / ExplicitThis (0x40) are copied through. Stated
+ * explicitly because it is derived from ECMA-335 II.23.2.3 + CallingConventions, not measured. */
+static int i_signature_getsignature(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_VOID;
+    if (n < 5) { fail(vm, "Signature.GetSignature with too few arguments"); return 0; }
+    wobj *sig = obj_of(&a[0]);
+    wobj *mem = obj_of(&a[4]);
+    if (!sig || !sig->v) { fail(vm, "Signature.GetSignature: the Signature object has no field slots"); return 0; }
+    if (!mem || !mem->type_row) {
+        fail(vm, "Signature.GetSignature: the member is not a method handle this runtime produced");
+        return 0;
+    }
+    if (!rt_for(vm, (int)mem->img)) {
+        fail(vm, "Signature.GetSignature: the member's row is not in a loaded image");
+        return 0;
+    }
+    int save = (int)vm->cur, sw = 0;
+    if ((int)mem->img != save) {
+        vm->img[save].rt = vm->rt;
+        if (!img_switch(vm, (int)mem->img)) { fail(vm, "Signature.GetSignature: cannot switch image"); return 0; }
+        sw = 1;
+    }
+    wet_netmeta_method md;
+    const uint8_t *blob = NULL;
+    size_t blen = 0;
+    wet_sig_method sg;
+    int okm = wet_netmeta_method_at(vm->buf, vm->len, mem->type_row, &md) &&
+              wet_netmeta_blob(vm->buf, vm->len, md.sig_idx, &blob, &blen) &&
+              wet_sig_parse_method(blob, blen, &sg);
+    if (!okm || !blob || blen == 0) {
+        if (sw) { vm->img[(int)mem->img].rt = vm->rt; img_switch(vm, save); }
+        fail(vm, "Signature.GetSignature: the member's signature blob is not readable");
+        return 0;
+    }
+    wobj *arr = obj_new(vm, rt, WOBJ_ARR, 0, (uint8_t)(sg.nparams ? sg.nparams : 1), ILV_REF);
+    if (!arr) {
+        if (sw) { vm->img[(int)mem->img].rt = vm->rt; img_switch(vm, save); }
+        fail(vm, "Signature.GetSignature: out of memory");
+        return 0;
+    }
+    arr_elem_type(vm, arr, "System", "RuntimeType");
+    arr->n = sg.nparams;
+    wobj *rv = NULL;
+    size_t so = 1;
+    uint32_t gcnt = 0, np = 0;
+    int okw = 1;
+    if (blob[0] & 0x10) okw = rd_cu(blob, blen, &so, &gcnt);   /* GENERIC calling convention */
+    if (okw) okw = rd_cu(blob, blen, &so, &np);
+    if (okw) {
+        rv = type_obj_of_sig(vm, rt, blob, blen, &so, (int)mem->img, 0);   /* the RETURN type */
+        if (!rv) okw = 0;
+    }
+    for (uint32_t i = 0; okw && i < np; i++) {
+        wobj *pt = type_obj_of_sig(vm, rt, blob, blen, &so, (int)mem->img, 0);
+        if (!pt) { okw = 0; break; }
+        if (i < arr->n) arr->v[i] = ref_of(pt);
+    }
+    int cc = (blob[0] & 0x20) ? 0x20 : 0;
+    if (blob[0] & 0x40) cc |= 0x40;
+    switch (blob[0] & 0x0F) {
+    case 0x00: cc |= 0x01; break;                 /* DEFAULT -> CallingConventions.Standard */
+    case 0x05: cc |= 0x02; break;                 /* VARARG  -> CallingConventions.VarArgs  */
+    default:   cc |= 0x03; break;                 /* ANY     -> CallingConventions.Any     */
+    }
+    uint32_t trow = 0;
+    int timg = 0;
+    int haveT = type_row_by_fullname(vm, "System.Signature", &trow, &timg);
+    int okwrote = 0;
+    if (haveT) {
+        int ssave = (int)vm->cur, ssw = 0;
+        if (timg != ssave) {
+            vm->img[ssave].rt = vm->rt;
+            if (img_switch(vm, timg)) ssw = 1;
+            else haveT = 0;
+        }
+        wet_netmeta_type st;
+        wet_netmeta_field fs[96];
+        int nf = haveT && wet_netmeta_type_at(vm->buf, vm->len, trow, &st)
+                     ? wet_netmeta_fields(vm->buf, vm->len, &st, fs, 96) : 0;
+        wet_rt *srt = rt_for(vm, timg);
+        for (int i = 0; i < nf && srt; i++) {
+            int slot = field_slot(vm, srt, fs[i].row);
+            if (slot < 0 || !sig->v || slot >= sig->n) continue;
+            if (!strcmp(fs[i].name, "m_arguments")) {
+                sig->v[slot] = ref_of(arr);
+                okwrote = 1;
+            } else if (!strcmp(fs[i].name, "m_returnTypeORfieldType")) {
+                sig->v[slot] = ref_of(rv);
+            } else if (!strcmp(fs[i].name, "m_keepalive")) {
+                sig->v[slot] = a[4];
+            } else if (!strcmp(fs[i].name, "m_managedCallingConventionAndArgIteratorFlags")) {
+                wet_ilv cv = ref_of(NULL);
+                cv.kind = ILV_I4;
+                cv.i = cc;
+                sig->v[slot] = cv;
+            } else if (!strcmp(fs[i].name, "m_declaringType")) {
+                sig->v[slot] = (n >= 6 && obj_of(&a[5])) ? a[5] : ref_of(NULL);
+            }
+        }
+        if (ssw) { vm->img[timg].rt = vm->rt; img_switch(vm, ssave); }
+    }
+    if (sw) { vm->img[(int)mem->img].rt = vm->rt; img_switch(vm, save); }
+    if (!haveT || !okwrote) {
+        fail(vm, "Signature.GetSignature: the Signature type or its m_arguments field is not in mscorlib");
+        return 0;
+    }
     return 1;
 }
 static int i_param_name(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
@@ -22489,10 +22646,19 @@ static int i_rmh_getdeclaringtype(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, w
     wobj *h = NULL;
     if (n < 1 || !method_row_of_token(a[0], &h) || !h->type_row) {
         char wz[200];
+        wobj *a0 = obj_of(&a[0]);
         snprintf(wz, sizeof wz, "GetDeclaringType on something that is not a method handle this "
-                 "runtime made (kind=%d ek=0x%02X type_row=%u img=%d)",
+                 "runtime made (kind=%d ek=0x%02X type_row=%u img=%d n=%d nargs=%d ak=%d ai=%lld)",
                  h ? (int)h->kind : -1, h ? (unsigned)h->ek : 0, h ? (unsigned)h->type_row : 0,
-                 h ? (int)h->img : -1);
+                 h ? (int)h->img : -1, a0 ? (int)a0->n : -1, n, (int)a[0].kind,
+                 (long long)a[0].i);
+        if (a0) {
+            wobj *s0 = (a0->n >= 1) ? obj_of(&a0->v[0]) : NULL;
+            fprintf(stderr, "[gdt-arg] okind=%d oek=0x%02X orow=%u oimg=%d s0=%s kind=%d ek=0x%02X row=%u img=%d\n",
+                    (int)a0->kind, (unsigned)a0->ek, (unsigned)a0->type_row, (int)a0->img,
+                    s0 ? "obj" : "val", s0 ? (int)s0->kind : (int)a0->v[0].kind,
+                    s0 ? (unsigned)s0->ek : 0, s0 ? (unsigned)s0->type_row : 0, s0 ? (int)s0->img : -1);
+        }
         fail(vm, wz);
         return 0;
     }
@@ -23436,6 +23602,18 @@ static const wet_intrin g_intrin[] = {
     {"System.RuntimeType", "GetMethodImpl", 6, 0, i_type_getmethodimpl, 1},
     {"System.Reflection.MethodBase", "GetParameters", 0, 0, i_method_getparameters, 1},
     {"System.Reflection.MethodInfo", "GetParameters", 0, 0, i_method_getparameters, 1},
+     /* System.Signature::GetSignature fills the managed Signature object from the member's
+      * signature blob; 5 DECLARED arguments (void*, int32, RuntimeMethodHandleInternal,
+      * IRuntimeMethodInfo, RuntimeType). */
+     {"System.RuntimeMethodHandle", "GetMethodDef", 1, 0, i_rtmh_getmethoddef, 0},
+     {"System.Signature", "GetSignature", 5, 0, i_signature_getsignature, 1},
+     /* The CONSTRUCTOR and the Runtime* flavours declare GetParameters themselves: without these
+      * the call fell into mscorlib's RuntimeParameterInfo.GetParameters, which needs the
+      * `GetMethodDef` InternalCall and a ParameterInfo layout this runtime does not build.
+      * The metadata answer is the same one the MethodBase entry above already gives. */
+     {"System.Reflection.ConstructorInfo", "GetParameters", 0, 0, i_method_getparameters, 1},
+     {"System.Reflection.RuntimeConstructorInfo", "GetParameters", 0, 0, i_method_getparameters, 1},
+     {"System.Reflection.RuntimeMethodInfo", "GetParameters", 0, 0, i_method_getparameters, 1},
     {"System.Reflection.MemberInfo", "get_Attributes", 0, 0, i_method_attributes, 1},
     {"System.Reflection.MethodBase", "get_Attributes", 0, 0, i_method_attributes, 1},
     {"System.Reflection.MethodInfo", "get_Attributes", 0, 0, i_method_attributes, 1},
@@ -30084,6 +30262,10 @@ static int do_call(wet_ilvm *vm, frame *f, uint32_t token, wet_ilv *out) {
      * receiver on the stack and shifted every argument -- inside a constructor that meant
      * `this` was the first ARGUMENT, so the base ctor wrote through a null pointer. */
     int np = (int)sg.nparams + ((sg.cc & 0x20) ? 1 : 0);
+    if (trace_on() && !strcmp(c.name, "GetDeclaringType"))
+        fprintf(stderr, "[gdt] '%s' row=%u img=%d cc=0x%02X nparams=%u np=%d sp=%d owner=%u\n",
+                c.name, (unsigned)row, dimg, (unsigned)sg.cc, (unsigned)sg.nparams, np, f->sp,
+                (unsigned)c.owner);
     if (f->sp < np) {
         char why[200];
         snprintf(why, sizeof why,

@@ -8586,3 +8586,38 @@ silently shifted arguments, i.e. a wrong-value generator, not a refusal.
 How it was read: ildasm from the .NET 4.8.1 SDK (`ildasm /text /item:...`) confirmed the IL, our own
 ildump agreed with it byte for byte, and then the per-instruction dump named the exact opcode whose
 stack delta was wrong. Two independent decoders plus the spec, not a guess.
+
+### NEW SAME: test-562 -- `Signature::GetSignature` and `RuntimeMethodHandle::GetMethodDef`
+
+Corpus **504 same / 5 differ / 34 refused / 3 excluded** (was 503/5/35/3). `test-562` moved from
+`REFUSED: method row 4819 (GetSignature) has no body` to SAME.
+
+What was needed, all measured from mscorlib's own IL rather than assumed:
+
+- **`Signature::GetSignature`** (row 4819). `RuntimeConstructorInfo.get_Signature` does
+  `newobj Signature::.ctor`; that ctor empties the object and calls this InternalCall with
+  `sig = NULL`, `csig = 0`, a default `RuntimeMethodHandleInternal`, and the member as the
+  `IRuntimeMethodInfo` keepalive. The runtime side must FILL the object: `m_arguments` (RuntimeType[]
+  of the parameter types), `m_returnTypeORfieldType`, `m_keepalive`, and
+  `m_managedCallingConventionAndArgIteratorFlags` (lowest byte = CallingConventions). The types are
+  built with the same `type_obj_of_sig` the parameter getter uses -- one signature decoder, not two.
+  The calling-convention byte is the only derived value there (metadata DEFAULT 0x00 -> Standard 0x01,
+  VARARG 0x05 -> VarArgs 0x02, else Any 0x03, with HasThis/ExplicitThis copied): stated as derived,
+  not measured.
+- **`RuntimeMethodHandle::GetMethodDef`** (row 4694). Its consumer `RuntimeParameterInfo.GetParameters`
+  (row 18481) hands the result to `MetadataToken.IsNullToken(int32)`, so the answer is the int32
+  metadata TOKEN, not a pointer: `0x06000000 | MethodDef row`, and 0 for a member this runtime did not
+  produce (the documented "no token" case, not a plausible wrong one).
+- **`ConstructorInfo`/`RuntimeConstructorInfo`/`RuntimeMethodInfo` `GetParameters`** are answered from
+  metadata by the same intrinsic as `MethodBase.GetParameters`, so the call never enters mscorlib's
+  `RuntimeParameterInfo.GetParameters`, which wants a ParameterInfo layout this runtime does not build.
+- **`method_row_of_token` now dereferences an ILV_ADDR receiver.** `ldarga.s rmh; call instance native
+  int RuntimeMethodHandle::get_Value()` passes an ADDRESS, and `obj_of` on an address is NULL -- the
+  refusal read `h == NULL` while the stack slot held the struct.
+
+### PARKED: the `gtest-etree-*` cluster needs Reflection.Emit, not a reflection fix
+
+After those fixes all three stop at `newobj System.Reflection.Emit.DynamicMethod` (MemberRef 4511 of
+System.Core, called from `LambdaCompiler::.ctor` row 5925). Expression-tree compilation emits IL into
+a DynamicMethod; that is a subsystem this runtime does not have, so these three are not a small
+InternalCall away and are recorded as such rather than chased.
