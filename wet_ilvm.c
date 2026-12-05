@@ -34585,8 +34585,17 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                 }
                 if (is_real(&a) || is_real(&b)) {
                     double x = as_d(&a), y = as_d(&b);
+                    /* `.un` on reals is the UNORDERED case, not an unsigned reading: ECMA-335
+                     * III.1.1.6/III.1.1.7 make `cgt.un`/`clt.un` TRUE when either operand is NaN.
+                     * C# compiles `a <= b` as `cgt.un; ldc.i4.0; ceq`, so a plain `x > y` there made
+                     * EVERY NaN comparison of the <= / >= form answer True (measured: the desktop
+                     * prints False for NaN<=NaN and for NaN<=1.0, this runtime printed True; the
+                     * BRANCH forms were already right, which is why only the value-producing form
+                     * showed up). */
+                    int un = (x != x) || (y != y);
                     take = (op == 0x01) ? (x == y) : (op == 0x02) ? (x > y)
-                         : (op == 0x03) ? (x > y) : (x < y);
+                         : (op == 0x03) ? (un || x > y)
+                         : (op == 0x04) ? (x < y) : (un || x < y);
                 } else {
                     int64_t x = as_i(&a), y = as_i(&b);
                     int wide = (a.kind == ILV_I8 || b.kind == ILV_I8);

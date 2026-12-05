@@ -7567,3 +7567,25 @@ Two more of the same shape came out of the same probe:
   from metadata, so `test-455` and `gtest-iter-14` (which print `base.GetHashCode()` of a struct) are
   printing an ADDRESS: they stay DIFFER, and that is the honest answer rather than a fabricated
   constant. Corpus 487 / 15 / 43, suite 92/92.
+
+### `.un` on reals is UNORDERED, not unsigned
+
+`test-233`'s `test_15_float_cmp_un` failed with 3 of 15 comparisons passed; the desktop passes all 15.
+The failing form was `NaN <= NaN` -- and with it every `<=`/`>=` involving NaN, for `double` and
+`float`: this runtime answered True where the desktop answers False. ECMA-335 III.1.1.6/III.1.1.7 make
+`cgt.un` and `clt.un` TRUE when either operand is NaN (the "un" is *unordered*, the unsigned reading
+is for the integer case only), and C# compiles `a <= b` as `cgt.un; ldc.i4.0; ceq` -- so a plain
+`x > y` in the real branch made the negation constant. Measured with a csc probe over all six
+relations in both operand orders, plus the branch forms: the BRANCHES (`bge.un`, `blt.un`) were
+already right, which is why only the value-producing form showed up, and `==`/`!=` were right too.
+Corpus 488 / 14 / 43, suite 92/92.
+
+### Duplicate enum values are the native sort's tie order, not metadata order
+
+`test-437` still answers "c" where the desktop answers "a" for `-3`: the enum declares `a = -3` AND
+`c = -3`. `Type.GetEnumName` (row 5265) calls `Type.BinarySearch` (5266), which converts the values to
+`ulong[]` and calls `Array.BinarySearch` -- so the answer for a duplicated value is whichever index
+that search lands on, and the order of the equal elements is set by the runtime's own (unstable)
+native sort. A csc probe with four duplicate patterns shows the CLR picking index 1, 2, 0 and 1
+depending on the shape, which is not reproducible from metadata order; the stable sort + binary search
+here cannot match it. Left as DIFFER rather than faking a rule that the measurement contradicts.
