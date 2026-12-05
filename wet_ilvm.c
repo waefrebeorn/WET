@@ -4831,6 +4831,9 @@ static int i_rth_isinterface(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_il
     return 1;
 }
 
+static int genericinst_args(wet_ilvm *vm, const uint8_t *tb, size_t tn, uint32_t *t, int8_t *img,
+                            int cap, int *np);
+
 static int i_type_basetype(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     (void)rt;
     if (n < 1) { fail(vm, "Type.get_BaseType with no receiver"); return 0; }
@@ -4872,6 +4875,68 @@ static int i_type_basetype(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv 
             fail(vm, w6);
             return 0;
         }
+    } else if (tbl == 0x1B) {
+        /* A GENERIC BASE IS SPELLED AS A TYPESPEC: `class D : Base<int>` extends
+         * `GENERICINST CLASS Base`1 <int32>`, not a TypeDef row. The TypeSpec lives in the image the
+         * type handle names, so decode it there and answer a type handle that CARRIES the arguments
+         * -- the open `Base`1` would be the wrong type, and `pri` is how this runtime marks an
+         * instantiation. (gtest-282.) */
+        const uint8_t *tbs = NULL;
+        size_t tls = 0;
+        int save5 = vm->cur;
+        if (img_here != save5) {
+            vm->img[save5].rt = vm->rt;
+            if (!img_switch(vm, img_here)) {
+                fail(vm, "Type.get_BaseType: cannot switch to the image the type lives in");
+                return 0;
+            }
+        }
+        int gots = wet_netmeta_typespec_blob(vm->buf, vm->len, r3, &tbs, &tls);
+        uint32_t ptok = 0;
+        int pimg2 = img_here;
+        uint32_t gargs[8];
+        int8_t gaimg[8];
+        int ngargs = 0;
+        if (gots && tls >= 3 && tbs[0] == 0x15) {
+            size_t offs = 2;                     /* 0x15, CLASS|VALUETYPE */
+            int8_t dimg = (int8_t)img_here;
+            ptok = decode_type_arg(vm, tbs, tls, &offs, &dimg);
+            pimg2 = dimg;
+            genericinst_args(vm, tbs, tls, gargs, gaimg, 8, &ngargs);
+        }
+        if (img_here != save5) { vm->img[img_here].rt = vm->rt; img_switch(vm, save5); }
+        if (!ptok) {
+            fail(vm, "Type.get_BaseType: the base TypeSpec is not a generic instantiation");
+            return 0;
+        }
+        brow2 = ptok & 0x00FFFFFFu;
+        bimg = pimg2;
+        if ((ptok >> 24) == 0x01) {
+            char why7[192];
+            why7[0] = 0;
+            uint32_t trow7 = 0;
+            int timg7 = -1;
+            int save6 = vm->cur;
+            if (img_here != save6) {
+                vm->img[save6].rt = vm->rt;
+                if (!img_switch(vm, img_here)) { fail(vm, "Type.get_BaseType: cannot switch image"); return 0; }
+            }
+            int got7 = type_row_of_typeref(vm, brow2, &trow7, &timg7, why7, sizeof why7);
+            if (img_here != save6) { vm->img[img_here].rt = vm->rt; img_switch(vm, save6); }
+            if (!got7) {
+                char w8[288];
+                snprintf(w8, sizeof w8, "Type.get_BaseType: the base type reference does not resolve%s%s",
+                         why7[0] ? ": " : "", why7);
+                fail(vm, w8);
+                return 0;
+            }
+            brow2 = trow7;
+            bimg = timg7;
+        }
+        wobj *mki = mk_type_token_inst(vm, rt_get(vm), brow2, bimg, gargs, gaimg, ngargs);
+        if (!mki) { fail(vm, "out of memory"); return 0; }
+        *out = ref_of(mki);
+        return 1;
     } else {
         fail(vm, "Type.get_BaseType: the base is not a TypeDef or TypeRef");
         return 0;
@@ -28089,7 +28154,15 @@ static int do_call(wet_ilvm *vm, frame *f, uint32_t token, wet_ilv *out) {
          * Treating 0 as "carry on" pushed a garbage value and kept executing -- the shape of a
          * bug that hangs instead of stopping. */
         if (ir == 2) return 2;
-        if (ir != 1) return 0;
+        if (ir != 1) {
+            /* A SILENT ZERO IS A BUG IN THE INTRINSIC, not in the program: every refusal path is
+             * supposed to `fail()` with a reason. Naming the intrinsic here keeps a bare
+             * "stopped without a reason" from hiding which native gave up. */
+            if (wet_tr() && !vm->error)
+                fprintf(stderr, "[intrin] %s.%s answered %d with no reason (np=%d)\n", it->type,
+                        it->method, ir, np);
+            return 0;
+        }
         if (wet_tr())
             fprintf(stderr, "[intrin] %s.%s ret='%s' np=%d rvkind=%d\n", it->type, it->method,
                     sg.ret, (int)sg.nparams, (int)rv.kind);

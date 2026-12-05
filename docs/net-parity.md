@@ -7445,3 +7445,18 @@ of its declared type**. A `decimal` local never stored to is one flat zero cell 
 so `wetdec_read` could not see it; zero is also a valid decimal (mag 0, scale 0) and the intrinsic's
 parameters are decimals by signature, so the default is the honest answer.
 `gtest-435` and `gtest-644` become SAME; corpus **484 / 16 / 45**.
+
+### A generic base is a TypeSpec, and a silent zero names its own culprit
+
+`Type.BaseType` refused with "the base is not a TypeDef or TypeRef" whenever the base is CLOSED:
+`class D : Base<int>` extends `GENERICINST CLASS Base`1 <int32>`, which is a TypeSpec (0x1B), not a
+row. The TypeSpec is decoded in the image the type handle names, the parent token resolved (TypeDef or
+TypeRef) and the arguments carried into the answer through `mk_type_token_inst` -- the open `Base`1`
+would be the wrong type.
+
+Also: an intrinsic that answers 0 without setting `vm->error` used to surface only as "the body
+stopped without a reason". The dispatch now names it (`[intrin] Console.WriteLine answered 0 with no
+reason (np=1)`), because a silent zero is a bug in the native, not in the program.
+
+`gtest-282` moves past the BaseType refusal; its next wall is `Console.WriteLine` of a type handle,
+which answers 0 without a reason.
