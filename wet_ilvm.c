@@ -5812,6 +5812,11 @@ static uint32_t bound_var_token(wet_ilvm *vm, wet_rt *rt, uint32_t token, int *i
             if (vi >= (uint32_t)nn) continue;
             uint32_t tk3 = (uint32_t)tn[vi];
             uint8_t tb3 = (uint8_t)(tk3 >> 24);
+            /* 0xF0 -- a whole instantiation -- is deliberately NOT answered here: the consumers of
+             * this function compare the answer against an object's type row, and a record index is
+             * not a row. Accepting it made `unbox.any !0` on the DLR's own delegate succeed by
+             * comparing record 2 against a row and then fail later with ArgumentException inside
+             * the delegate it had accepted (measured on test-async-20, which was SAME before). */
             if (tb3 == 0x01 || tb3 == 0x02 || tb3 == 0xFF) {
                 *img_out = (tb3 == 0xFF) ? (int)vm->cur : (int)ti[vi];
                 return tk3;
@@ -17662,10 +17667,13 @@ static int dl_run_now(wet_ilvm *vm, wet_rt *rt, wobj *d, wet_ilv *args, int narg
         for (int i = 0; i < nargs && i < 17; i++) ia[i] = args[i];
         return g_intrin[d->n - 2].fn(vm, rt, ia, nargs, out);
     }
-    int vimg = (int)d->img;
+    /* `img` is the delegate TYPE's image and `eimg` the METHOD's: a delegate carries two images
+     * and they are not the same one whenever a framework method backs a program's own delegate
+     * type. Running the method needs its own image. */
+    int vimg = (int)((d->ek != 1 && d->eimg) ? d->eimg : d->img);
     uint32_t dro = (uint32_t)d->n;
     uint32_t vrow = (d->ek == 2) ? dro
-                                : delegate_virtual_row(vm, d->img, dro, obj_of(&d->v[0]), &vimg);
+                                : delegate_virtual_row(vm, vimg, dro, obj_of(&d->v[0]), &vimg);
     wet_ilv da[17];
     int dn = 0;
     if (obj_of(&d->v[0])) da[dn++] = d->v[0];
@@ -19252,7 +19260,21 @@ static int i_delegate_createdelegate(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n
     if (!d) { fail(vm, "out of memory"); return 0; }
     d->type_row = dt->type_row;             /* the delegate TYPE, not the method */
     d->v[0] = target;
-    d->img = (uint8_t)mh->img;
+    /* The IMAGE travels with the type row, exactly as it does everywhere else: taking it from the
+     * METHOD paired mscorlib's `Func`3` row 71 with System.Core and named
+     * `System.Reflection.PortableExecutable.Subsystem` -- a wrong type, not a missing one. Measured
+     * on the DLR's `CallSite`1::MakeUpdateDelegate`, whose `unbox.any !0` then refused its own
+     * delegate. The instantiation travels too, so a cast can compare arguments and not only the
+     * open type. */
+    /* `img` stays the METHOD's image -- dl_run_now switches on it to run the method body -- so the
+     * delegate TYPE's image goes in the element-image field, which a delegate never uses. Storing
+     * the type's image in `img` instead paired the delegate type row with the method's image and
+     * broke a working await (test-async-20); storing the method's image alone is what made a
+     * delegate of mscorlib's `Func`3` look like System.Core's
+     * `System.Reflection.PortableExecutable.Subsystem`. */
+    d->img = dt->img;                       /* the image the delegate TYPE row lives in */
+    d->eimg = (uint8_t)mh->img;             /* the image the METHOD row lives in (see dl_run_now) */
+    d->gin = dt->gin;
     *out = ref_of(d);
     return 1;
 }
@@ -29088,7 +29110,8 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                      * type -- measured on test-27, nine programs in the Mono corpus. */
                     d->type_row = (uint32_t)c.owner;
                     d->v[0] = f.st[f.sp - 2];        /* target; null for a static method */
-                    d->img = (uint8_t)fimg;
+                    d->img = (uint8_t)(c.img ? c.img : vm->cur);   /* the TYPE's image */
+                    d->eimg = (uint8_t)fimg;                       /* the METHOD's image */
                     f.sp -= 2;
                     f.st[f.sp++] = ref_of(d);
                     break;
@@ -29810,7 +29833,14 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                             f.st[f.sp - 1] = copy_val(vm, rt, v0);
                             break;
                         }
-                        fail(vm, "ldobj on a value that is not a managed pointer");
+                        {
+                            char wz[160];
+                            snprintf(wz, sizeof wz, "ldobj on a value that is not a managed pointer "
+                                     "(kind=%d ek=0x%02X type_row=%u img=%d)",
+                                     o0 ? (int)o0->kind : -1, o0 ? (unsigned)o0->ek : 0,
+                                     o0 ? (unsigned)o0->type_row : 0, o0 ? (int)o0->img : -1);
+                            fail(vm, wz);
+                        }
                         ok = 0;
                         break;
                     }
@@ -31190,6 +31220,11 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                 {
                     int bimg_v = 0;
                     uint32_t btok_v = b ? bound_var_token(vm, rt, in.token, &bimg_v) : 0;
+                    if (getenv("WET_UBX") && (in.token >> 24) == 0x1Bu)
+                        fprintf(stderr, "[ubx] tok=0x%08X bt=0x%08X bimg=%d obj kind=%d ek=0x%02X "
+                                "tr=%u img=%d gin=%d\n", (unsigned)in.token, (unsigned)btok_v, bimg_v,
+                                b ? b->kind : -1, b ? (unsigned)b->ek : 0, b ? (unsigned)b->type_row : 0,
+                                b ? (int)b->img : -1, b ? (int)b->gin : -1);
                     if (btok_v) {
                         uint8_t bt8 = (uint8_t)(btok_v >> 24);
                         int okv = 0;
@@ -31221,6 +31256,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                                 okv = 1;
                         }
                         if (okv) break;
+                        if (getenv("WET_UBX")) fprintf(stderr, "[ubx-ice] A at il=%u\n", (unsigned)pc);
                         int rzv = raise_bcl(vm, rt, &f, (b && as_i(&uv) != 0)
                                                           ? "System.InvalidCastException"
                                                           : "System.NullReferenceException",
@@ -32177,7 +32213,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
     }
 
     if (ok == 0 && wet_tr())
-        fprintf(stderr, "[stop] method row=%u at il offset %u: %s\n", row, pc,
+        fprintf(stderr, "[stop] method row=%u img=%d at il offset %u: %s\n", row, (int)vm->cur, pc,
                 vm->error ? vm->error : "(no reason)");
     vm->depth--;
     if (ok == 3) {
