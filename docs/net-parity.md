@@ -7992,3 +7992,21 @@ separate mechanisms had to agree:
   site left: measured `p0='string' p1='object'` while converting a double), and not every intrinsic
   invocation path records it even now -- so when no numeric parameter type is recorded the VALUE's
   kind picks the signed conversion, which is named in the code rather than presented as complete.
+
+### `MethodBase.GetCurrentMethod` is the interpreter's own frame, not a stack walk
+
+`test-885` is SAME; the corpus reads **501 same / 5 differ / 37 refused / 3 excluded**.
+
+mscorlib cannot answer this one: its body builds a `RuntimeMethodHandleInternal` and reads the
+physical stack (row 18164 -> `RuntimeType.GetMethodBase` 4367 -> `RuntimeMethodHandle.GetDeclaringType`
+4690, InternalCall). The failure looked like a missing handle slot -- the argument arrived as
+ILV_VOID, kind=-1 -- and a previous segment had already recorded the experiment of filling that slot
+as a measured NON-fix.
+
+The missing piece was the interpreter's own state: `vm->mrow` was **zero while a method's IL was
+running**, so an intrinsic that has to name the executing method has nothing to read. `run()` now
+publishes `(row, vm->cur)` as `(mrow, mimg)` for the duration of the body and restores the caller's
+pair on the way out, and `GetCurrentMethod` answers a 0xFD member handle from it. That handle is
+exactly the shape the member-handle hooks already read, so `GetCustomAttributes(false)` on it goes
+through the attribute tables directly and the attribute's `double` comes back through
+`DecimalConstantAttribute`-independent blob decoding.

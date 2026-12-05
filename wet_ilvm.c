@@ -5546,7 +5546,9 @@ static wobj *mk_row_token(wet_ilvm *vm, wet_rt *rt, uint32_t row, int img, uint8
     /* MEASURED NON-FIX, KEPT AS A NOTE: setting the handle's `m_handle` slot to a one-slot struct
      * that points back at this object changed nothing -- mscorlib's `ldfld m_handle` still arrived
      * at RuntimeMethodHandle.GetDeclaringType as ILV_VOID (kind=-1), i.e. the argument was never
-     * pushed at all, so the slot was not the missing piece (test-885). The slot COUNT is kept
+     * pushed at all, so the slot was not the missing piece.  The real cause (test-885, fixed later):
+     * the call came from `MethodBase.GetCurrentMethod` walking a physical stack this interpreter
+     * does not have, and it is now answered by an intrinsic from `vm->mrow`. The slot COUNT is kept
      * because it did move both programs past the bounds refusal (test-562 now asks for
      * `RuntimeMethodBase.GetSignature`, row 4819). */
     return m;
@@ -22201,6 +22203,22 @@ static int i_rmh_getcallertype(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_
     return 1;
 }
 
+/* MethodBase.GetCurrentMethod(): the method whose IL is running when the call is made. mscorlib
+ * cannot answer it here -- its body builds a RuntimeMethodHandleInternal and walks the physical
+ * stack (row 18164 -> RuntimeType.GetMethodBase row 4367 -> RuntimeMethodHandle.GetDeclaringType
+ * row 4690, which is InternalCall and receives NO argument at all, i.e. the handle was never pushed:
+ * measured kind=-1). The interpreter's own `vm->mrow`/`vm->mimg` ARE that answer, because the
+ * intrinsic runs inside the caller's frame, and a 0xFD handle is the shape the member-handle hooks
+ * (GetCustomAttributes, get_Attributes) already read. */
+static int i_mb_getcurrentmethod(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)a; (void)n;
+    if (!vm->mrow) { fail(vm, "GetCurrentMethod with no method executing"); return 0; }
+    wobj *h = mk_row_token(vm, rt, vm->mrow, (int)vm->mimg, 0xFD);
+    if (!h) { fail(vm, "out of memory"); return 0; }
+    *out = ref_of(h);
+    return 1;
+}
+
 /* RuntimeMethodHandle.GetDeclaringType: the TypeDef the handle's method row belongs to. The
  * handle carries the method row in `type_row` and its image in `img` (that is what ldftn's
  * delegate slots read), so the answer needs no lookup beyond the row's own TypeDef link
@@ -22933,6 +22951,7 @@ static const wet_intrin g_intrin[] = {
     {"System.RuntimeMethodHandle", "IsDynamicMethod", 0, 0, i_rmh_isdynamic, 0},
     {"System.RuntimeMethodHandle", "GetCallerType", 0, 0, i_rmh_getcallertype, 0},
     {"System.RuntimeMethodHandle", "GetDeclaringType", 0, 0, i_rmh_getdeclaringtype, 0},
+    {"System.Reflection.MethodBase", "GetCurrentMethod", 0, 0, i_mb_getcurrentmethod, 1},
     {"System.Security.CodeAccessSecurityEngine", "Check", 0, 0, i_cas_check, 0},
     {"System.Runtime.CompilerServices.RuntimeHelpers", "EnsureSufficientExecutionStack", 0, 0,
      i_runtimehelpers_ensurestack, 0},
@@ -29970,7 +29989,18 @@ static int decl_type_full_name(wet_ilvm *vm, uint32_t row, char *fq, size_t cap)
 
 static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_ilv *result) {
     int mark = vm->nraw;
+    /* WHICH METHOD IS EXECUTING, published for the intrinsics that have to name it. Measured:
+     * `vm->mrow` was 0 while a method's own IL was running, so `MethodBase.GetCurrentMethod`
+     * refused with "no method executing" although a method plainly was. `vm->cur` is the image
+     * `row` means something in, so the pair is set together and restored on the way out --
+     * nested calls restore the caller's pair. */
+    uint32_t save_row = vm->mrow;
+    int8_t save_img = vm->mimg;
+    vm->mrow = row;
+    vm->mimg = (int8_t)vm->cur;
     int r = run_body(vm, row, args, nargs, result);
+    vm->mrow = save_row;
+    vm->mimg = save_img;
     while (vm->nraw > mark) free(vm->raw[--vm->nraw]);
     return r;
 }
