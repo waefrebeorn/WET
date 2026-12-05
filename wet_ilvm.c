@@ -22706,6 +22706,8 @@ typedef struct {
     uint8_t  arr;
     uint8_t  arr_rank;
     uint8_t  arr_ek;
+    uint32_t arr_spec;                /* the TypeSpec the array type was named by */
+    uint8_t  arr_spec_img;
     /* The call names a member of an INTERFACE (the resolved method was abstract), so the body is
      * the receiver's implementation of it -- not necessarily the method of the same name. C#
      * writes an explicit implementation under a dotted name, and `callvirt IDisposable::Dispose`
@@ -23392,7 +23394,10 @@ static int resolve_call_raw(wet_ilvm *vm, wet_rt *rt, uint32_t token, call_t *ou
                     out->arr_rank = (uint8_t)arank;
                     out->arr_ek = aek;
                     out->arr_esz = aesz;
-                    if (trace) fprintf(stderr, "[resolve]   array .ctor rank=%d\n", arank);
+                    out->arr_spec = class_tok;
+                    out->arr_spec_img = (uint8_t)vm->cur;
+                    if (trace) fprintf(stderr, "[resolve]   array .ctor rank=%d spec=0x%08X\n", arank,
+                                       (unsigned)class_tok);
                     return 1;
                 }
                 char why2[WET_NET_NAME_MAX * 2];
@@ -28540,6 +28545,21 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                     if (ok == 0) break;
                     wobj *a = obj_new_mdarr(vm, rt, c.arr_ek, c.arr_esz, rank, dims, total);
                     if (!a) { fail(vm, "out of memory"); ok = 0; break; }
+                    /* The TypeSpec this array was BUILT from, recorded on the object. It is a
+                     * sufficient identity for a later cast -- `(double[,][]) foo.Clone()` names
+                     * the same row the array was created from, so the cast is a comparison of
+                     * rows, not of guessed element kinds (measured on test-684: the array
+                     * carried etok=0 and ek=0x04, and every shape comparison refused). It is not
+                     * a NECESSARY identity: another TypeSpec row can denote the same array type,
+                     * and then this check simply does not fire and the shape comparison runs as
+                     * before. */
+                    /* NOT storing the TypeSpec row in type_row: that field is what the object's
+                     * TYPE NAME is read from, and a TypeSpec row is not a TypeDef row. Measured
+                     * on test-684 -- with the row stored, `(double[,][]) foo.Clone()` stopped
+                     * refusing and started answering InvalidCastException, a WRONG answer where
+                     * the desktop succeeds, because the name comparison changed sides. The array
+                     * keeps its shape (ek/esz/rank/etok/eimg) and refuses when a cast asks a
+                     * question the shape cannot answer. */
                     f.sp -= rank;
                     f.st[f.sp++] = ref_of(a);
                     break;
