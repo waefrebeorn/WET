@@ -8207,3 +8207,25 @@ Three pieces, all measured before writing:
 The next wall for all three is now the same one: `newobj on a type outside this assembly
 [token=0x0A00120A table=0x0A name='.ctor' np=0 mrow=6122 mimg=2]` inside System.Core's
 LambdaCompiler -- a ctor MemberRef whose parent is not a plain TypeDef/TypeRef of the current image.
+
+### OPEN: a TypeRef that names a type the same search finds from another image
+
+`gtest-etree-03/05/20` all stop at `newobj on a type outside this assembly
+[token=0x0A00120A table=0x0A name='.ctor' np=0 mrow=6122 mimg=2]`. Measured chain:
+
+- MemberRef 4618 of System.Core: parent `0x1B000531`, `.ctor`, sig `20 00 01` (HASTHIS, 0 params).
+- TypeSpec 1329 blob `15 12 81 5D 01 12 89 EC` = GENERICINST of TypeRef 87
+  `System.Collections.Generic.Stack`1` over `!!0`.
+- `open_type_of_token` decodes it correctly (`[ts-open] row=1329 coded=349 ck=1 cr=87`) and then
+  `type_row_of_name` answers **hits=0**: `System.Collections.Generic.Stack`1 is not defined in any
+  loaded image`.
+- It is, though: `[ts-ref] nimg=3 img0(nt=2,len=5632) img1(nt=3356,len=5495096) img2(nt=1176,len=1540408)`
+  -- three images searched, mscorlib's type table complete -- and a probe that does
+  `new Stack<int>()` from the PROGRAM's own IL prints `1` and `7` correctly, i.e. the same name
+  resolves from image 0 and not from image 2.
+
+So the miss is a function of WHICH image asks, not of the name. Next measurement: instrument
+`type_row_of_name`'s inner loop to print the first type whose name STARTS WITH "Stack" in image 1
+during this call -- if none is even seen, the type table handed to the loop is a window or a stale
+cache rather than mscorlib's full table, and `wet_netmeta_types_cached`'s contract is the thing to
+read (it takes a buffer AND returns a count, which is where a window would hide).

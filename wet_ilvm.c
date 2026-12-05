@@ -25519,7 +25519,27 @@ static int open_type_of_token(wet_ilvm *vm, uint32_t tok, uint32_t *row, int *im
                 }
             }
         }
-        return type_row_of_name(vm, ns, nm, row, img, why, sizeof why);
+        int okt = type_row_of_name(vm, ns, nm, row, img, why, sizeof why);
+        if (!okt && getenv("WET_TS")) {
+            fprintf(stderr, "[ts-ref] fail ns='%s' nm='%s' why='%s' img=%d cur=%d row=%u\n", ns, nm,
+                    why, *img, (int)vm->cur, (unsigned)r);
+            /* WHICH images were searched and what each one actually holds: "not defined in any
+             * loaded image" is either a missing image or a type table that came back empty, and the
+             * two need different answers. */
+            fprintf(stderr, "[ts-ref] nimg=%d", vm->nimg);
+            for (int q = 0; q < vm->nimg; q++) {
+                int sv = (int)vm->cur;
+                if (q != sv) {
+                    vm->img[sv].rt = vm->rt;
+                    if (!img_switch(vm, (uint8_t)q)) { fprintf(stderr, " img%d=SWITCHFAIL", q); continue; }
+                }
+                int nt = wet_netmeta_types_cached(vm->buf, vm->len, NULL);
+                fprintf(stderr, " img%d(nt=%d,len=%zu)", q, nt, vm->len);
+                if (q != sv) img_switch(vm, (uint8_t)sv);
+            }
+            fprintf(stderr, "\n");
+        }
+        return okt;
     }
     if (tbl == 0x1B) {
         const uint8_t *sb = NULL;
