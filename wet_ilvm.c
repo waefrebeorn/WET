@@ -8339,7 +8339,7 @@ static wobj *deref_obj(wet_ilv v) {
  * attribute on the caller's own type has a token that is out of range in mscorlib -- measured as
  * "row 23960 is not a CustomAttribute" while running mscorlib IL. Falls back to the current image when
  * the scope names no module this runtime made. */
-static void md_buf(wet_ilvm *vm, wet_ilv self, const uint8_t **b, size_t *l) {
+static int md_buf(wet_ilvm *vm, wet_ilv self, const uint8_t **b, size_t *l) {
     *b = vm->buf;
     *l = vm->len;
     wobj *mi = deref_obj(self);
@@ -8348,9 +8348,13 @@ static void md_buf(wet_ilvm *vm, wet_ilv self, const uint8_t **b, size_t *l) {
      * measured as vk=4 (I8), so `obj_of` alone never finds it. */
     if (!mod && mi && mi->v && mi->n && mi->v[0].kind == ILV_I8 && mi->v[0].i)
         mod = (wobj *)(intptr_t)mi->v[0].i;
-    if (!mod) return;
+    if (getenv("WET_MDDBG"))
+        fprintf(stderr, "[mdbuf] cur=%d mi=%s mod=%s img=%d\n", (int)vm->cur, mi ? "y" : "n",
+                mod ? "y" : "n", mod ? (int)mod->img : -1);
+    if (!mod) return 0;                       /* unknown scope: the caller must REFUSE, not guess */
     int img = (int)mod->img;
     if (img >= 0 && img != (int)vm->cur) { *b = vm->img[img].buf; *l = vm->img[img].len; }
+    return 1;
 }
 
 static int set_struct_field(wet_ilvm *vm, wobj *o, uint32_t trow, int timg, const char *name,
@@ -8391,10 +8395,15 @@ static int i_modhandle_getmdimport(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, 
     if (!o) { fail(vm, "out of memory"); return 0; }
     o->img = (uint8_t)timg;
     o->n = 2;
+    /* The module argument may arrive by ADDRESS (`ldarga`), so storing a[0].i would record the
+     * address of the slot instead of the module: measured as a scope that resolved to mscorlib while
+     * the token belonged to the caller's own assembly (parent 0x02000002, mscorlib's 20891
+     * CustomAttribute rows, 1 accidental match). */
+    wobj *mod = deref_obj(a[0]);
     memset(&o->v[0], 0, sizeof o->v[0]);
-    o->v[0].kind = ILV_I8;                 /* m_metadataImport2: the module, by reference */
-    o->v[0].i = a[0].i;
-    o->v[1] = a[0];                        /* m_keepalive */
+    o->v[0].kind = ILV_I8;                 /* m_metadataImport2: the module's address */
+    o->v[0].i = (int64_t)(intptr_t)mod;
+    o->v[1] = mod ? ref_of(mod) : a[0];    /* m_keepalive */
     *out = ref_of(o);
     return 1;
 }
@@ -8402,7 +8411,7 @@ static int i_modhandle_getmdimport(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, 
 static int i_mdimport_enumparams(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     const uint8_t *b = NULL;
     size_t l = 0;
-    md_buf(vm, a[0], &b, &l);
+    if (!md_buf(vm, a[0], &b, &l)) { fail(vm, "the MetadataImport names no module this runtime loaded"); return 0; }
     memset(out, 0, sizeof *out);
     out->kind = ILV_I4;
     out->i = 0;
@@ -8454,7 +8463,7 @@ static int i_mdimport_enumparams(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, we
 static int i_mdimport_enumcattrs(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     const uint8_t *b = NULL;
     size_t l = 0;
-    md_buf(vm, a[0], &b, &l);
+    if (!md_buf(vm, a[0], &b, &l)) { fail(vm, "the MetadataImport names no module this runtime loaded"); return 0; }
     memset(out, 0, sizeof *out);
     out->kind = ILV_I4;
     out->i = 0;
@@ -8501,6 +8510,9 @@ static int i_mdimport_enumcattrs(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, we
     }
     uint32_t rows[32];
     int cnt = wet_netmeta_parent_attrs(b, l, (uint32_t)tag, prow, rows, 32);
+    if (getenv("WET_MDDBG"))
+        fprintf(stderr, "[ecattrs] parent=0x%08X tag=%d prow=%u img=%d nca=%u cnt=%d\n", tok, tag, prow,
+                b == vm->buf ? (int)vm->cur : -1, wet_netmeta_ca_rows(b, l), cnt);
     wobj *arr = obj_new(vm, rt, WOBJ_ARR, 0, (uint8_t)(cnt ? cnt : 1), ILV_I4);
     if (!arr) { fail(vm, "out of memory"); return 0; }
     arr_elem_type(vm, arr, "System", "Int32");
@@ -8531,6 +8543,80 @@ static int i_mdimport_enumcattrs(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, we
  * HasCustomAttribute is a coded index; mscorlib wants a plain metadata token, so the tag is decoded to
  * a table id here (see wet_netmeta_cattr_parent). */
 /* MetadataImport.IsValidToken(int token) -> bool: the row exists in THIS image's tables. */
+/* Read one named field of a struct value (the counterpart of set_struct_field). */
+static int struct_field_of(wet_ilvm *vm, wobj *o, uint32_t trow, int timg, const char *name,
+                           wet_ilv *val) {
+    memset(val, 0, sizeof *val);
+    if (!o || !o->v) return 0;
+    int save = (int)vm->cur, sw = 0;
+    if (timg != save) {
+        vm->img[save].rt = vm->rt;
+        if (!img_switch(vm, timg)) return 0;
+        sw = 1;
+    }
+    wet_netmeta_type t;
+    wet_netmeta_field fs[64];
+    int nf = wet_netmeta_type_at(vm->buf, vm->len, trow, &t)
+                 ? wet_netmeta_fields(vm->buf, vm->len, &t, fs, 64) : 0;
+    wet_rt *srt = rt_for(vm, timg);
+    int ok = 0;
+    for (int i = 0; i < nf && srt; i++) {
+        if (strcmp(fs[i].name, name)) continue;
+        int slot = field_slot(vm, srt, fs[i].row);
+        if (slot >= 0 && slot < o->n) { *val = o->v[slot]; ok = 1; }
+        break;
+    }
+    if (sw) { vm->img[timg].rt = vm->rt; img_switch(vm, save); }
+    return ok;
+}
+
+/* ModuleHandle.ResolveType(int token, Type[] typeArgs, Type[] methodArgs) -> RuntimeType.
+ * ModuleHandle carries `private class RuntimeModule m_ptr`, so the token belongs to THAT module's
+ * image, not necessarily the executing one. TypeDef and TypeRef tokens answer directly through
+ * mk_type_token. A TypeSpec token names a constructed type and needs the generic context -- refused
+ * rather than answered as the open type, which would be a wrong value. */
+static int i_modhandle_resolvetype(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out)
+    __attribute__((unused));
+static int i_modhandle_resolvetype(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_REF;
+    if (n < 2) { fail(vm, "ModuleHandle.ResolveType with too few arguments"); return 0; }
+    int img = (int)vm->cur;
+    uint32_t mrow = 0;
+    int mimg = 0;
+    if (type_row_by_fullname(vm, "System.ModuleHandle", &mrow, &mimg)) {
+        wobj *mh = deref_obj(a[0]);
+        wet_ilv mv;
+        if (mh && struct_field_of(vm, mh, mrow, mimg, "m_ptr", &mv)) {
+            wobj *mod = obj_of(&mv);
+            if (mod) img = (int)mod->img;
+        }
+    }
+    uint32_t tok = (uint32_t)as_i(&a[1]);
+    uint32_t table = tok >> 24, row = tok & 0x00FFFFFFu;
+    char wz[200];
+    if (!row) { fail(vm, "ModuleHandle.ResolveType: not a token"); return 0; }
+    wet_rt *r2 = (img == (int)vm->cur) ? rt : rt_for(vm, img);
+    if (table == 0x02u || table == 0x01u) {
+        wobj *t = mk_type_token(vm, r2 ? r2 : rt, row, img);
+        if (!t) {
+            snprintf(wz, sizeof wz, "ModuleHandle.ResolveType: 0x%08X does not name a type", tok);
+            fail(vm, wz);
+            return 0;
+        }
+        *out = ref_of(t);
+        return 1;
+    }
+    if (table == 0x1Bu) {
+        fail(vm, "ModuleHandle.ResolveType: a TypeSpec token needs a generic instantiation context "
+                 "this runtime does not model");
+        return 0;
+    }
+    snprintf(wz, sizeof wz, "ModuleHandle.ResolveType: token 0x%08X is not a type token", tok);
+    fail(vm, wz);
+    return 0;
+}
+
 static int i_mdimport_isvalidtoken(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     (void)rt;
     memset(out, 0, sizeof *out);
@@ -8538,7 +8624,7 @@ static int i_mdimport_isvalidtoken(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, 
     out->i = 0;
     const uint8_t *b = NULL;
     size_t l = 0;
-    md_buf(vm, a[0], &b, &l);
+    if (!md_buf(vm, a[0], &b, &l)) { fail(vm, "the MetadataImport names no module this runtime loaded"); return 0; }
     if (n < 2) { fail(vm, "IsValidToken with too few arguments"); return 0; }
     out->i = wet_netmeta_token_valid(b, l, (uint32_t)as_i(&a[1])) ? 1 : 0;
     return 1;
@@ -8551,7 +8637,7 @@ static int i_mdimport_getparenttoken(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n
     out->i = 0;
     const uint8_t *b = NULL;
     size_t l = 0;
-    md_buf(vm, a[0], &b, &l);
+    if (!md_buf(vm, a[0], &b, &l)) { fail(vm, "the MetadataImport names no module this runtime loaded"); return 0; }
     if (n < 2) { fail(vm, "GetParentToken with too few arguments"); return 0; }
     /* The argument is a MEMBER token (a ctor's MethodDef/MemberRef, or a MethodSpec), and the answer
      * is its declaring type -- NOT a CustomAttribute row. See wet_netmeta_parent_of_token. */
@@ -8570,11 +8656,13 @@ static int i_mdimport_getparenttoken(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n
 static int i_mdimport_cattrprops(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     const uint8_t *b = NULL;
     size_t l = 0;
-    md_buf(vm, a[0], &b, &l);
+    if (!md_buf(vm, a[0], &b, &l)) { fail(vm, "the MetadataImport names no module this runtime loaded"); return 0; }
     memset(out, 0, sizeof *out);
     if (n < 4) { fail(vm, "GetCustomAttributeProps with too few arguments"); return 0; }
     uint32_t row = (uint32_t)as_i(&a[1]) & 0x00FFFFFFu;
     uint32_t ctor = 0, bidx = 0;
+    if (getenv("WET_MDDBG"))
+        fprintf(stderr, "[cattrprops] row=%u bcur=%d\n", row, b == vm->buf ? (int)vm->cur : -1);
     if (!wet_netmeta_cattr_at(b, l, row, &ctor, &bidx)) {
         char wz[120];
         snprintf(wz, sizeof wz, "GetCustomAttributeProps: row %u is not a CustomAttribute", row);
@@ -8618,7 +8706,7 @@ static int i_mdimport_cattrprops(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, we
 static int i_mdimport_getdefaultvalue(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     const uint8_t *b = NULL;
     size_t l = 0;
-    md_buf(vm, a[0], &b, &l);
+    if (!md_buf(vm, a[0], &b, &l)) { fail(vm, "the MetadataImport names no module this runtime loaded"); return 0; }
     (void)rt;
     memset(out, 0, sizeof *out);
     out->kind = ILV_I4;
@@ -23979,6 +24067,13 @@ static const wet_intrin g_intrin[] = {
      {"System.Reflection.MetadataImport", "GetCustomAttributeProps", 3, 0, i_mdimport_cattrprops, 1},
      {"System.Reflection.MetadataImport", "GetParentToken", 1, 0, i_mdimport_getparenttoken, 1},
      {"System.Reflection.MetadataImport", "IsValidToken", 1, 0, i_mdimport_isvalidtoken, 1},
+     /* DISABLED on purpose: with ResolveType answered, `gtest-exmethod-01` stops refusing and returns
+      * a WRONG value (exit 1, no output), because the MetadataImport scope resolves to mscorlib's
+      * module while the token belongs to the caller's assembly -- measured `[mdbuf] cur=1 mod=y
+      * img=1` with `parent=0x02000002` matching one of mscorlib's 20891 CustomAttribute rows. A
+      * refusal is worth more than that; re-enable when the module -> image map is trustworthy.
+      * {"System.ModuleHandle", "ResolveType", 3, 0, i_modhandle_resolvetype, 1},
+      * {"System.Reflection.RuntimeModule", "ResolveType", 3, 0, i_modhandle_resolvetype, 1}, */
      {"System.RuntimeMethodHandle", "GetMethodDef", 1, 0, i_rtmh_getmethoddef, 0},
      {"System.Signature", "GetSignature", 5, 0, i_signature_getsignature, 1},
      /* The CONSTRUCTOR and the Runtime* flavours declare GetParameters themselves: without these
