@@ -28418,8 +28418,10 @@ static int dispatch_method(wet_ilvm *vm, wet_rt *rt, const call_t *c, uint32_t r
         snprintf(msg, sizeof msg,
                  "dispatch: '%s' with %d argument(s) has no body on the runtime type chain; type "
                  "'%s' declares %d method(s) of that name and arity, so the overload had to be "
-                 "chosen at the call site and was not",
-                 c->name, (int)c->sig.nparams, tm[0] ? tm : "?", nc);
+                 "chosen at the call site and was not [owner=%u ownerimg=%d rtype=%u ntypes=%d "
+                 "cur=%d mrow=%u]",
+                 c->name, (int)c->sig.nparams, tm[0] ? tm : "?", nc, (unsigned)c->owner,
+                 (int)c->img, (unsigned)rtype, (int)rt->ntypes, (int)vm->cur, (unsigned)vm->mrow);
         fail(vm, msg);
     }
     return 0;

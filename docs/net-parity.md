@@ -8538,3 +8538,24 @@ a clean `REFUSED: dispatch: 'get_Count' ... type 'System.Linq.Expressions.Compil
 
 This was a WRONG VALUE, not a refusal: any `newobj` whose type lived in another image could run an
 unrelated body as its constructor. Worth remembering when reading the remaining refusals.
+
+### NEXT WALL: a STATIC method is dispatched with the caller's `this` in its first argument slot
+
+After the dispatch fix, `gtest-etree-05` refuses (cleanly) at:
+
+```
+dispatch: 'get_Count' ... [owner=1206 ownerimg=1 rtype=646 ntypes=1176 cur=2 mrow=5008]
+```
+
+- `mrow=5008` = `System.Linq.Expressions.ExpressionVisitor::Visit`, flags `0x96` = public + hidebysig
+  + **Static**, i.e. the .NET 4.0 helper `static ReadOnlyCollection<T> Visit<T>(ReadOnlyCollection<T>
+  nodes, Func<T,T>)`.
+- Its IL at `il_0004` is `ldarg.0; callvirt 0x0A00102D`, and MemberRef 4141's parent is TypeSpec 1190
+  = `GENERICINST ReadOnlyCollection`1 over !!0` -- so `ldarg.0` is the `nodes` PARAMETER.
+- The receiver our runtime hands that call reports `type_row=646, img=2` = `VariableBinder`, i.e. the
+  caller's `this`, not the parameter.
+
+So the argument slots of a static generic method are being filled as if the method were an instance
+method (or the callee frame starts one slot early). Measured, not assumed: the refusal now prints the
+owner, the owner image, the runtime type row, the type count, the current image and the method row,
+so the next run of any similar failure is self-describing.
