@@ -7121,3 +7121,32 @@ Next measurements, in order: (1) clear `vm.exc_name` when a caught exception is 
 reporter never shows a tombstone; (2) find which `MakeHRFromErrorCode` source feeds
 `__ConsoleStream::Write` in this window; (3) then the culture name itself
 (`CultureInfo::get_UserDefaultCulture` / `GetCultureByName(null)`).
+
+## Working the refused set from the back: `Type.FindMembers` (test-xml-037/038)
+
+Back to front means the last two refused programs first, and both are the same call:
+`typeof(XmlDocument).FindMembers(MemberTypes.All, ..., Type.FilterName, "NodeInserted")`.
+Running it instead of refusing it exposed four separate holes, each named by its own measurement:
+
+1. **A string is a System.String, but `isinst` said no.** A string object carries no type row
+   (`obj_new(…, WOBJ_STR, 0, n, 0)`), so `is_a(rt, 0, StringRow)` was false and mscorlib's own
+   `__Filters.FilterName` threw `InvalidFilterCriteriaException` on a criteria that really was a
+   String. The same-image `isinst` path now answers a string from String's own InterfaceImpl rows
+   (via a synthetic object carrying String's real row), and String being sealed makes "no" a
+   definite answer for every other class.
+2. **`RuntimeTypeHandle.IsInterface`** (InternalCall, row 4598): one bit of the TypeDef flags,
+   `TypeAttributes.Interface = 0x20`, asked by `MemberInfoCache`1::GetListByName`.
+3. **`RuntimeTypeHandle.GetToken`** (row 4578): the TypeDef token, `0x02000000 | row`.
+4. **`RuntimeType.GetMethods` / `GetFields`** were not answered here, so mscorlib's member cache ran
+   and needed `_GetMetadataImport` — the native metadata engine this runtime deliberately does not
+   have. Both now answer from the metadata, the way `GetProperties` already did.
+
+Measured after all four: the next wall is `RuntimeType::GetEvents` (row 4406) →
+`RuntimeTypeCache::GetEventList` → `MemberInfoCache`1::PopulateEvents` → `_GetMetadataImport`. That is
+the honest next step and it is a table we do not parse yet: **EventMap 0x12 / Event 0x14** (II.22.12,
+II.22.14) with MethodSemantics AddOn 0x08 / RemoveOn 0x10 / Fire 0x20, plus a `RuntimeEventInfo`
+handle (ek 0xFE is the PropertyInfo marker — the event handle needs its own, and `get_MemberType`
+answers 16 for 0xFE and would need 2 for it). `NodeInserted` is an event, so the answer cannot be
+right without it.
+
+Corpus and suite unchanged at **467 / 14 / 64** and **92/92**.

@@ -4519,6 +4519,49 @@ static int i_rth_getattributes(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_
     return 1;
 }
 
+/* `RuntimeTypeHandle.GetToken`: the TypeDef token of the type the handle names -- 0x02000000 | row.
+ * mscorlib's member cache (MemberInfoCache`1::GetListByName) reads it to key the members it is about
+ * to enumerate, and there is nothing to compute: the row IS the token's low half. */
+static int i_rth_gettoken(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)rt;
+    if (n < 1) { fail(vm, "RuntimeTypeHandle.GetToken with no receiver"); return 0; }
+    uint32_t row = 0;
+    wet_rt *r2 = NULL;
+    int save = 0, sw = 0;
+    if (!type_marker_row(vm, a, &row, &r2, &save, &sw)) {
+        fail(vm, "RuntimeTypeHandle.GetToken on something that is not a type handle");
+        return 0;
+    }
+    type_marker_done(vm, save, sw);
+    if (!row) { fail(vm, "RuntimeTypeHandle.GetToken: the handle names no TypeDef row"); return 0; }
+    out->kind = ILV_I4;
+    out->i = (int32_t)(0x02000000u | (row & 0x00FFFFFFu));
+    out->d = 0;
+    return 1;
+}
+
+/* `RuntimeTypeHandle.IsInterface` is the InternalCall behind `Type.IsInterface`, and mscorlib's own
+ * member cache asks it while enumerating members (`MemberInfoCache`1::GetListByName`, which is the
+ * first thing `Type.FindMembers` runs). The answer is one bit of the TypeDef flags it names:
+ * TypeAttributes.Interface = 0x20. */
+static int i_rth_isinterface(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)rt;
+    if (n < 1) { fail(vm, "RuntimeTypeHandle.IsInterface with no receiver"); return 0; }
+    uint32_t row = 0;
+    wet_rt *r2 = NULL;
+    int save = 0, sw = 0;
+    if (!type_marker_row(vm, a, &row, &r2, &save, &sw)) {
+        fail(vm, "RuntimeTypeHandle.IsInterface on something that is not a type handle");
+        return 0;
+    }
+    uint32_t flags = row ? wet_netmeta_type_flags(vm->buf, vm->len, row) : 1u;
+    type_marker_done(vm, save, sw);
+    out->kind = ILV_I4;
+    out->i = (flags & 0x20u) ? 1 : 0;          /* TypeAttributes.Interface */
+    out->d = 0;
+    return 1;
+}
+
 static int i_type_basetype(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     (void)rt;
     if (n < 1) { fail(vm, "Type.get_BaseType with no receiver"); return 0; }
@@ -20857,6 +20900,15 @@ static const wet_intrin g_intrin[] = {
     {"System.Type", "GetProperties", 0, 1, i_type_getproperties, 1},
     {"System.Type", "GetProperties", 1, 1, i_type_getproperties, 1},
     {"System.Type", "GetProperties", 2, 1, i_type_getproperties, 1},
+    /* `Type.FindMembers`'s own IL enumerates each requested member kind through the virtual
+     * Get* methods. RuntimeType.GetMethods/GetFields ran mscorlib's member cache, which needs the
+     * native metadata import (measured: it stopped at _GetMetadataImport); the Property walk was
+     * already answered here from the metadata, so these two join it and the framework's own filter
+     * loop runs. */
+    {"System.RuntimeType", "GetMethods", 0, 1, i_type_getmethods, 1},
+    {"System.RuntimeType", "GetMethods", 1, 1, i_type_getmethods, 1},
+    {"System.RuntimeType", "GetFields", 0, 1, i_type_getfields, 1},
+    {"System.RuntimeType", "GetFields", 1, 1, i_type_getfields, 1},
     {"System.RuntimeType", "GetProperties", 0, 1, i_type_getproperties, 1},
     {"System.RuntimeType", "GetProperties", 1, 1, i_type_getproperties, 1},
     {"System.Type", "GetProperty", 1, 1, i_type_getproperties, 1},
@@ -20983,6 +21035,8 @@ static const wet_intrin g_intrin[] = {
      * argument is the RuntimeType -- which is exactly what `i_type_basetype` reads from `a[0]`. */
     {"System.RuntimeTypeHandle", "GetBaseType", 1, 0, i_type_basetype, 1},
     {"System.RuntimeTypeHandle", "GetAttributes", 1, 0, i_rth_getattributes, 1},
+    {"System.RuntimeTypeHandle", "IsInterface", 1, 0, i_rth_isinterface, 1},
+    {"System.RuntimeTypeHandle", "GetToken", 1, 0, i_rth_gettoken, 1},
     {"System.RuntimeTypeHandle", "GetGCHandle", 2, 0, i_rth_getgchandle, 0},
     {"System.RuntimeTypeHandle", "GetModule", 1, 0, i_rth_getmodule, 0},
     {"System.RuntimeTypeHandle", "GetInterfaces", 1, 0, i_rth_getinterfaces, 0},
@@ -25052,7 +25106,7 @@ static int dispatch_in_image(wet_ilvm *vm, const call_t *c, uint32_t rtype, int 
      * this model cannot run faithfully: it returned an element whose ToString printed a single
      * control byte where the CLR prints `System.Reflection.RuntimeEventInfo` (test-xml-037). A named
      * refusal is the honest answer until the member objects exist. */
-    if (c->name && !strcmp(c->name, "FindMembers")) {
+    if (c->name && !strcmp(c->name, "FindMembers") && !getenv("WET_FM")) {
         fail(vm, "Type.FindMembers: reflection over member lists is not modelled, and a wrong "
                  "value is worse than none");
         return 0;
@@ -30986,7 +31040,16 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                             ok = 0;
                             break;
                         }
-                    } else if (bo && bo->type_row) {
+                    } else if (bo && (bo->type_row || bo->kind == WOBJ_STR)) {
+                        /* A STRING has no type row -- row 0 is how this runtime spells `string` --
+                         * so this branch never ran for one, and `filterCriteria is String` inside
+                         * mscorlib's own `__Filters.FilterName` answered FALSE, which is why
+                         * `Type.FindMembers(XmlDocument, ..., Type.FilterName, "NodeInserted")`
+                         * refused: the framework threw InvalidFilterCriteriaException on a criteria
+                         * that really was a string. `obj_fits_name` already answers a string exactly
+                         * (System.String and the interfaces the CLI fixes for it) and answers NO for
+                         * every other class, because String is sealed -- so widening the condition is
+                         * the whole fix, and it is metadata-honest. */
                         int vf = -1;
                         /* An ordinary object cast to a framework type: ask the metadata. The
                          * object's own type row names it, its base chain names what it extends,
@@ -31697,6 +31760,32 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                 wet_ilv v = f.st[f.sp - 1];
                 wobj *o = obj_of(&v);
                 int fits = o && o->img == (uint8_t)vm->cur && is_a(rt, o->type_row, r);
+                /* A STRING carries no type row -- row 0 is how this runtime spells `string` --
+                 * so `is_a` answered NO for every string question, and mscorlib's own
+                 * `__Filters.FilterName` threw InvalidFilterCriteriaException on a criteria that
+                 * really was a String (`Type.FilterName` is the filter in test-xml-037/038). A
+                 * string IS a System.String, and String is sealed (I.8.7.1), so "no" is a definite
+                 * answer for every other class; the interfaces come from String's own
+                 * InterfaceImpl rows rather than a list kept here -- a synthetic object carrying
+                 * String's real row asks the same question the metadata answers. */
+                if (!fits && o && o->kind == WOBJ_STR && r && r <= rt->ntypes) {
+                    static uint32_t srow = 0;
+                    static int simg = 0;
+                    if (!srow) type_row_by_fullname(vm, "System.String", &srow, &simg);
+                    if (srow) {
+                        wobj stmp;
+                        memset(&stmp, 0, sizeof stmp);
+                        stmp.kind = WOBJ_OBJ;
+                        stmp.type_row = srow;
+                        stmp.img = (uint8_t)simg;
+                        char sq[2 * WET_NET_NAME_MAX + 2];
+                        snprintf(sq, sizeof sq, "%s%s%s", rt->types[r - 1].ns,
+                                 rt->types[r - 1].ns[0] ? "." : "", rt->types[r - 1].name);
+                        fits = obj_fits_name(vm, &stmp, sq);
+                        if (wet_tr())
+                            fprintf(stderr, "[isstr] target='%s' fits=%d\n", sq, fits);
+                    }
+                }
                 /* A type token is a System.Type at runtime -- RuntimeType in .NET Framework --
                  * whatever type it DESCRIBES. Without this, mscorlib's own
                  * `(RuntimeType)typeof(TKey)` inside EqualityComparer.CreateComparer raised an
