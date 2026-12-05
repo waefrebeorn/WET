@@ -3409,6 +3409,38 @@ static int32_t rtype_slots(wet_ilvm *vm) {
 }
 
 extern char __ImageBase[];
+/* ---- ONE RuntimeType OBJECT PER TYPE --------------------------------------------------------
+ * mscorlib compares RuntimeTypeHandle VALUES, and a handle here is the marker object's own address,
+ * so identity is object identity: two markers for the same type made `typeof(X) == ResolveType(tok)`
+ * answer false and `IsDefined` with it (measured on gtest-exmethod-01, which returns 1 instead of
+ * printing "1foo"). The CLR canonicalises exactly where this does: Type.GetTypeFromHandle.
+ * The key is (image, row, pri) -- row numbers are TypeDef rows on every path that builds a marker
+ * (TypeRefs are resolved through type_row_of_typeref first), and pri distinguishes a plain type
+ * (0) from a generic instantiation (1) and an array (2). */
+typedef struct { int img; uint32_t row; uint8_t pri; wobj *o; } tcanon;
+static tcanon *g_tc;
+static int g_tcn, g_tcc;
+
+static wobj *canon_type(wobj *mk) {
+    if (!mk || !mk->ek || mk->ek != 0xFF) return mk;
+    for (int i = 0; i < g_tcn; i++)
+        if (g_tc[i].img == (int)mk->img && g_tc[i].row == mk->type_row && g_tc[i].pri == mk->pri)
+            return g_tc[i].o;
+    if (g_tcn == g_tcc) {
+        int nc = g_tcc ? g_tcc * 2 : 512;
+        tcanon *np = (tcanon *)realloc(g_tc, (size_t)nc * sizeof *np);
+        if (!np) return mk;
+        g_tc = np;
+        g_tcc = nc;
+    }
+    g_tc[g_tcn].img = (int)mk->img;
+    g_tc[g_tcn].row = mk->type_row;
+    g_tc[g_tcn].pri = mk->pri;
+    g_tc[g_tcn].o = mk;
+    g_tcn++;
+    return mk;
+}
+
 static wobj *mk_type_token(wet_ilvm *vm, wet_rt *rt, uint32_t row, int img) {
     /* ek 0xFF marks a type token; the slots are the ones every RuntimeType member touches. */
     wobj *tt = obj_new(vm, rt, WOBJ_BOX, row, (uint16_t)rtype_slots(vm), 0xFF);
@@ -5596,7 +5628,7 @@ static int i_type_basetype(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv 
     }
     wobj *mk = mk_type_token(vm, rt_get(vm), brow2, (uint8_t)bimg);
     if (!mk) { fail(vm, "out of memory"); return 0; }
-    *out = ref_of(mk);
+    *out = ref_of(canon_type(mk));        /* Type.GetTypeFromHandle IS where the CLR canonicalises */
     return 1;
 }
 
@@ -8593,8 +8625,6 @@ static int struct_field_of(wet_ilvm *vm, wobj *o, uint32_t trow, int timg, const
  * image, not necessarily the executing one. TypeDef and TypeRef tokens answer directly through
  * mk_type_token. A TypeSpec token names a constructed type and needs the generic context -- refused
  * rather than answered as the open type, which would be a wrong value. */
-static int i_modhandle_resolvetype(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out)
-    __attribute__((unused));
 static int i_modhandle_resolvetype(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     memset(out, 0, sizeof *out);
     out->kind = ILV_REF;
@@ -8607,6 +8637,7 @@ static int i_modhandle_resolvetype(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, 
         wet_ilv mv;
         if (mh && struct_field_of(vm, mh, mrow, mimg, "m_ptr", &mv)) {
             wobj *mod = obj_of(&mv);
+            if (!mod && mv.kind == ILV_I8 && mv.i) mod = (wobj *)(intptr_t)mv.i;
             if (mod) img = (int)mod->pri;        /* pri = the image the module IS (see md_buf) */
         }
     }
@@ -8615,6 +8646,36 @@ static int i_modhandle_resolvetype(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, 
     char wz[200];
     if (!row) { fail(vm, "ModuleHandle.ResolveType: not a token"); return 0; }
     wet_rt *r2 = (img == (int)vm->cur) ? rt : rt_for(vm, img);
+    if (table == 0x01u) {                    /* TypeRef: resolve to the TypeDef it names FIRST, so
+                                              * the marker matches the one ldtoken would build */
+        uint32_t trow = 0;
+        int timg = img;
+        char wr[200];
+        wr[0] = 0;
+        /* The TypeRef row lives in the MODULE's image, and this method runs in mscorlib's: reading
+         * it with vm->cur still on mscorlib found nothing (measured: "names no loaded type"). */
+        int savei = (int)vm->cur, swi = 0;
+        if (img != savei) {
+            vm->img[savei].rt = vm->rt;
+            if (img_switch(vm, img)) swi = 1;
+        }
+        int rok = type_row_of_typeref(vm, row, &trow, &timg, wr, sizeof wr);
+        if (swi) { vm->img[img].rt = vm->rt; img_switch(vm, savei); }
+        if (!rok) {
+            char tns[160] = "", tnm[160] = "";
+            const uint8_t *ub = (img == (int)vm->cur) ? vm->buf : vm->img[img].buf;
+            size_t ul = (img == (int)vm->cur) ? vm->len : vm->img[img].len;
+            wet_netmeta_typeref_name(ub, ul, row, tns, sizeof tns, tnm, sizeof tnm);
+            snprintf(wz, sizeof wz,
+                     "ModuleHandle.ResolveType: TypeRef 0x%08X (img=%d '%s.%s') names no loaded type "
+                     "(%s)", tok, img, tns, tnm, wr[0] ? wr : "no reason given");
+            fail(vm, wz);
+            return 0;
+        }
+        row = trow;
+        img = timg;
+        r2 = (img == (int)vm->cur) ? rt : rt_for(vm, img);
+    }
     if (table == 0x02u || table == 0x01u) {
         wobj *t = mk_type_token(vm, r2 ? r2 : rt, row, img);
         if (!t) {
@@ -8622,7 +8683,7 @@ static int i_modhandle_resolvetype(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, 
             fail(vm, wz);
             return 0;
         }
-        *out = ref_of(t);
+        *out = ref_of(canon_type(t));
         return 1;
     }
     if (table == 0x1Bu) {
@@ -24085,13 +24146,8 @@ static const wet_intrin g_intrin[] = {
      {"System.Reflection.MetadataImport", "GetCustomAttributeProps", 3, 0, i_mdimport_cattrprops, 1},
      {"System.Reflection.MetadataImport", "GetParentToken", 1, 0, i_mdimport_getparenttoken, 1},
      {"System.Reflection.MetadataImport", "IsValidToken", 1, 0, i_mdimport_isvalidtoken, 1},
-     /* DISABLED until RuntimeType IDENTITY is canonical: with these live, `gtest-exmethod-01` returns
-      * exit 1 (IsDefined false) where the desktop prints "1foo" -- because `mk_type_token` builds a
-      * NEW wobj on every call, so mscorlib's handle equality between two RuntimeTypes for the same
-      * TypeRef never holds. A wrong value is worse than this refusal; the fix is one canonical type
-      * object per (image, type), not another table of special cases.
-      * {"System.ModuleHandle", "ResolveType", 3, 0, i_modhandle_resolvetype, 1},
-      * {"System.Reflection.RuntimeModule", "ResolveType", 3, 0, i_modhandle_resolvetype, 1}, */
+     {"System.ModuleHandle", "ResolveType", 3, 0, i_modhandle_resolvetype, 1},
+     {"System.Reflection.RuntimeModule", "ResolveType", 3, 0, i_modhandle_resolvetype, 1},
      {"System.RuntimeMethodHandle", "GetMethodDef", 1, 0, i_rtmh_getmethoddef, 0},
      {"System.Signature", "GetSignature", 5, 0, i_signature_getsignature, 1},
      /* The CONSTRUCTOR and the Runtime* flavours declare GetParameters themselves: without these
