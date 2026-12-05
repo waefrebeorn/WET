@@ -7425,3 +7425,23 @@ in a Constant row at all (C# emits `DecimalConstantAttribute`), so it now DIFFER
 `test-607` now walks deeper into `AssemblyName.FullName` (next: `GetPublicKey`) rather than stopping at
 the first bodyless member, and `test-230` reaches its own NRE inside the framework. Neither is SAME
 yet; the counts are unchanged at **482 / 16 / 47**.
+
+### A member handle must be as big as the mscorlib class that reads it
+
+`ldfld of field slot 0 on an object of kind 0xFD with 0 slot(s)` (test-885, test-562) is not a
+program bug: mscorlib's own `RuntimeMethodInfo` methods take the handle as `this` and read instance
+fields of the class they belong to. `mk_row_token` now allocates the handle with
+`base_slots + ninst` of the matching `System.Reflection.Runtime*Info` class (method, constructor,
+field, property, parameter, event), numbered the same way `field_slot` numbers the declaring type's
+table. Both programs moved past the bounds refusal.
+
+**Measured non-fix, kept as a note:** filling the handle's `m_handle` slot with a one-slot struct
+pointing back at the handle changed nothing -- mscorlib's `ldfld m_handle` still reached
+`RuntimeMethodHandle.GetDeclaringType` with `kind=-1` (ILV_VOID), i.e. the argument was never pushed,
+so the slot content was not the missing piece.
+
+And the same family of bug in the decimal intrinsics: **an unmaterialised struct slot is the default
+of its declared type**. A `decimal` local never stored to is one flat zero cell here, not four slots,
+so `wetdec_read` could not see it; zero is also a valid decimal (mag 0, scale 0) and the intrinsic's
+parameters are decimals by signature, so the default is the honest answer.
+`gtest-435` and `gtest-644` become SAME; corpus **484 / 16 / 45**.

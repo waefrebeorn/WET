@@ -4891,9 +4891,53 @@ static int i_type_basetype(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv 
  * range, and a parameter's name and position, are all in the image. A method token is a WOBJ_BOX
  * with ek 0xFD (a type token is 0xFF) and a parameter token one with ek 0xFC; the row lives in
  * type_row and the image in `img`, exactly as for a type. */
+/* A MEMBER HANDLE MUST BE AT LEAST AS BIG AS THE mscorlib CLASS THAT READS IT. mscorlib's own
+ * RuntimeMethodInfo / RuntimeFieldInfo / ... methods take these handles as `this` and read their
+ * instance fields -- measured: `ldfld of field slot 0 on an object of kind 0xFD with 0 slot(s)`
+ * (test-885, test-562). A field's slot is numbered by the table of the type that DECLARES it, so the
+ * count has to be that type's total including bases (base_slots + ninst). Where the class is not in
+ * the loaded metadata the count stays 0, which is the old behaviour rather than a different guess. */
+static int32_t handle_slots_for(wet_ilvm *vm, int img, uint8_t ek) {
+    const char *n1 = NULL, *n2 = NULL;
+    switch (ek) {
+    case 0xFD: n1 = "RuntimeMethodInfo";     n2 = "RuntimeConstructorInfo"; break;
+    case 0xFB: n1 = "RtFieldInfo";           n2 = "RuntimeFieldInfo";       break;
+    case 0xFE: n1 = "RuntimePropertyInfo";   break;
+    case 0xFC: n1 = "RuntimeParameterInfo";  break;
+    case 0xF0: n1 = "RuntimeEventInfo";      break;
+    default: return 0;
+    }
+    const char *names[2] = { n1, n2 };
+    int32_t best = 0;
+    for (int i = 0; i < 2; i++) {
+        if (!names[i]) continue;
+        uint32_t row = 0;
+        int ti = -1;
+        char w[96];
+        w[0] = 0;
+        if (!type_row_of_name(vm, "System.Reflection", names[i], &row, &ti, w, sizeof w) || !row)
+            continue;
+        wet_rt *r2 = rt_for(vm, ti);
+        if (!r2 || (int32_t)row > r2->ntypes) continue;
+        int32_t tot = r2->ninst[row] + base_slots(vm, r2, ti, row);
+        if (tot > best) best = tot;
+    }
+    (void)img;
+    return best;
+}
+
 static wobj *mk_row_token(wet_ilvm *vm, wet_rt *rt, uint32_t row, int img, uint8_t ek) {
-    wobj *m = obj_new(vm, rt, WOBJ_BOX, row, 0, ek);
-    if (m) { m->img = (uint8_t)img; m->pri = 0; }
+    int32_t ns = handle_slots_for(vm, img, ek);
+    wobj *m = obj_new(vm, rt, WOBJ_BOX, row, ns, ek);
+    if (!m) return NULL;
+    m->img = (uint8_t)img;
+    m->pri = 0;
+    /* MEASURED NON-FIX, KEPT AS A NOTE: setting the handle's `m_handle` slot to a one-slot struct
+     * that points back at this object changed nothing -- mscorlib's `ldfld m_handle` still arrived
+     * at RuntimeMethodHandle.GetDeclaringType as ILV_VOID (kind=-1), i.e. the argument was never
+     * pushed at all, so the slot was not the missing piece (test-885). The slot COUNT is kept
+     * because it did move both programs past the bounds refusal (test-562 now asks for
+     * `RuntimeMethodBase.GetSignature`, row 4819). */
     return m;
 }
 /* An ASCII view of a string value, for matching a NAME against metadata. Names in metadata are
@@ -9433,7 +9477,22 @@ static int i_dec_compare(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *o
         if (v0.kind == ILV_ADDR) { wet_ilv *c0 = cell_of(&v0); if (c0) v0 = *c0; }
         if (v1.kind == ILV_ADDR) { wet_ilv *c1 = cell_of(&v1); if (c1) v1 = *c1; }
     }
-    if (n < 2 || !wetdec_read(v0, &x, NULL) || !wetdec_read(v1, &y, NULL)) {
+    /* AN UNMATERIALISED STRUCT SLOT IS THE DEFAULT OF ITS DECLARED TYPE. A `decimal` local that was
+     * never stored to is one flat zero cell here, not four slots, so wetdec_read cannot see it --
+     * but zero is also a perfectly good decimal (mag 0, scale 0), and this intrinsic's parameters
+     * are both decimals by signature. Answering the default is not a guess about the program: it is
+     * what the declared type says the unwritten slot holds (measured: gtest-435/644 compare a
+     * decimal that was never assigned). */
+    int zx = 0, zy = 0;
+    if (n >= 2) {
+        if (!wetdec_read(v0, &x, NULL) && (v0.kind == ILV_I4 || v0.kind == ILV_I8) && v0.i == 0) {
+            memset(&x, 0, sizeof x); zx = 1;
+        }
+        if (!wetdec_read(v1, &y, NULL) && (v1.kind == ILV_I4 || v1.kind == ILV_I8) && v1.i == 0) {
+            memset(&y, 0, sizeof y); zy = 1;
+        }
+    }
+    if (n < 2 || (!zx && !wetdec_read(v0, &x, NULL)) || (!zy && !wetdec_read(v1, &y, NULL))) {
         if (wet_tr()) {
             wobj *o0 = obj_of(&a[0]), *o1 = obj_of(&a[1]);
             wobj *d0 = obj_of(&v0), *d1 = obj_of(&v1);
