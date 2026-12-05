@@ -732,8 +732,9 @@ static wobj *obj_new(wet_ilvm *vm, wet_rt *rt, int kind, uint32_t type_row, int3
     }
     rt->heap[rt->nheap++] = o;
     if (fld_trace_on())
-        fprintf(stderr, "[objnew] ptr=%lld kind=%d row=%u n=%d ek=%u\n", (long long)o, kind,
-                (unsigned)type_row, (int)n, (unsigned)ek);
+        fprintf(stderr, "[objnew] ptr=%lld kind=%d row=%u n=%d ek=%u mrow=%u depth=%d\n",
+                (long long)o, kind, (unsigned)type_row, (int)n, (unsigned)ek, (unsigned)vm->mrow,
+                (int)vm->depth);
     return o;
 }
 
@@ -4557,6 +4558,7 @@ static wobj *asm_obj_for_image(wet_ilvm *vm, wet_rt *rt, int img) {
             || !row) return NULL;
     }
     wobj *o = obj_new(vm, rt, WOBJ_OBJ, row, 0, 0);
+    if (fld_trace_on()) fprintf(stderr, "[objmk] 4559 row=%u ptr=%lld\n", row, (long long)o);
     if (!o) return NULL;
     /* TWO images are in play and they are not the same one: `img` is the image whose assembly this
      * object REPRESENTS, while the object's own type row (RuntimeAssembly) lives in mscorlib. The
@@ -22238,6 +22240,7 @@ static int i_param_defaultvalue(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet
             dbw[0] = 0;
             if (type_row_of_name(vm, "System", "DBNull", &dbr, &dbi, dbw, sizeof dbw) && dbr) {
                 wobj *d2 = obj_new(vm, rt, WOBJ_OBJ, dbr, 0, 0);
+                if (fld_trace_on()) fprintf(stderr, "[objmk] 22240 row=%u ptr=%lld\n", dbr, (long long)d2);
                 if (d2) { d2->img = (uint8_t)dbi; dbnull = d2; }
             } else if (wet_tr()) {
                 fprintf(stderr, "[dbnull] not found: '%s'\n", dbw);
@@ -29649,6 +29652,7 @@ static int attrs_build(wet_ilvm *vm, wet_rt *rt, uint32_t ptag, uint32_t prow, i
             if (top3 > need) need = top3;
         }
         wobj *inst = obj_new(vm, rt, WOBJ_OBJ, decl, need > 0 ? need : 1, 0);
+        if (fld_trace_on()) fprintf(stderr, "[objmk] 29651 decl=%u need=%d ptr=%lld\n", decl, need, (long long)inst);
         if (!inst) { if (sw) img_switch(vm, save_cur); fail(vm, "out of memory"); return 0; }
         inst->img = (uint8_t)cc.img;
         wet_ilv cargs[16];

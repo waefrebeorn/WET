@@ -8460,3 +8460,24 @@ is not the `newobj` case (that one logs its own `[newobj]` line and never fired 
 
 Next measurement: log the caller at that site (and at 4559 / 22240, the other two literal-row
 allocations) -- whichever double-allocates row 966 is the copy, and the fix belongs there.
+
+### MEASURED: both allocations come from the SAME call site, in the SAME method frame
+
+```
+[objnew] ptr=2468974160992 kind=1 row=966 n=4  mrow=6122 depth=6
+[objnew] ptr=2468974161696 kind=1 row=966 n=4  mrow=6122 depth=6
+```
+
+Identical method row (6122, System.Core), identical depth (6), and an identical return address for
+both calls. So this is ONE instruction path allocating twice -- not two `newobj` executions in two
+functions, and not a loop.
+
+Which means `newobj` (or the `resolve_call`/intrinsic plumbing it calls) pre-creates an instance and
+then the ordinary path creates the real one; the constructor fills the FIRST and the stack gets the
+SECOND. That is the defect shape, and it is exactly what a `new X()` looks like from inside
+System.Core's expression compiler.
+
+Next measurement: print inside the `newobj` case a counter/flag around `resolve_call` and the two
+`obj_new` calls it can reach (33032 intrinsic branch, 33287 ordinary branch) for row 966 -- if both
+fire in one `newobj`, the fix is to make the intrinsic branch RETURN the instance it made instead of
+allocating a second one.
