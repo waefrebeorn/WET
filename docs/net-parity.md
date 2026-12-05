@@ -8143,3 +8143,40 @@ with no regression (503/5/35/3, 92/92):
 **Next target is now named by three programs at once**: exception FILTER clauses (ECMA-335 II.25.4.6,
 `FILTER` handlers, flags word 0x0001 in the small exception-handling table). `gtest-etree-05` was
 already refused for the same reason, so implementing filters is worth four programs.
+
+### PLAN: exception filters (four programs and the expression compiler wait on this)
+
+Named by `gtest-etree-03`, `gtest-etree-20`, `gtest-etree-05` and `dtest-046`, all refused at
+`filter clauses are not implemented` (eh_throw's last line). Measured facts before writing code:
+
+- **The parser already does its half.** `wet_cil.c:265-268` maps the clause flags to
+  `e->kind` (`0` catch, `1` filter, `2` finally, `3` fault) and stores the filter offset in
+  `e->filter_off` (`e->filter_off = e->class_token`, the two share one 4-byte word).
+  ECMA-335 II.25.4.6, read from the cached full text: small clause words are Flags(2) TryOffset(2)
+  TryLength(1) HandlerOffset(2) HandlerLength(1) then **ClassToken or FilterOffset**, one word; the
+  flag values are `0x0000` typed, `0x0001` filter, `0x0002` finally, `0x0004` fault.
+- **The interpreter does not.** There is no `endfilter` (0xFE 0x11) anywhere in `wet_ilvm.c`, and
+  `eh_throw` (28741) only walks catch/finally/fault. A filter is a FIRST-PASS construct: the filter
+  body runs with the exception object pushed on the stack, before any unwinding, and its answer
+  decides whether the handler runs at all (II.19.1.5; the spec's own example at the cached
+  `III.3.34 endfilter` entry shows `pop; ldc.i4.1; endfilter`).
+
+So the work is three parts, in this order:
+
+1. `endfilter` (0xFE 0x11): pops an int32 and ends a filter body. It needs somewhere to return
+   to -- the cleanest shape in this interpreter is a nested run of the same method from
+   `filter_off` with a one-item stack, i.e. a `run_filter(vm, rt, f, row, filter_off, exc)` that
+   runs IL in the frame until `endfilter`, then restores the frame's stack and pc. `run_body`
+   (30316) starts at the method's first instruction and pushes arguments, so it cannot be reused
+   as-is; the loop body is the part to factor out.
+2. `eh_throw`: for each clause with `kind == 1` whose try range covers the throw and is not already
+   done, call the filter; non-zero -> resume in `c->handler_off` with the exception pushed, exactly
+   as the catch branch does today (`f->sp = 0; f->st[f->sp++] = f->uw_exc;`), and mark the clause
+   done so it cannot run twice.
+3. A filter that throws: the filter's own exception replaces the original (II.19.1.5), and any
+   `finally` the filter's try protects still runs.
+
+Verification: `gtest-etree-05` is a filter-only fixture and is the first target; then the three
+others, then the whole corpus. Do not implement filters by catching everything and comparing inside
+the handler -- the filter must run BEFORE unwind so that `finally` blocks in the frames below do not
+run for an exception a filter rejects.
