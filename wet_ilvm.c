@@ -8375,11 +8375,13 @@ static int md_buf(wet_ilvm *vm, wet_ilv self, const uint8_t **b, size_t *l) {
     *b = vm->buf;
     *l = vm->len;
     wobj *mi = deref_obj(self);
-    wobj *mod = (mi && mi->v && mi->n) ? obj_of(&mi->v[0]) : NULL;
-    /* slot 0 is `native int m_metadataImport2`, which this runtime fills with the module's address --
-     * measured as vk=4 (I8), so `obj_of` alone never finds it. */
-    if (!mod && mi && mi->v && mi->n && mi->v[0].kind == ILV_I8 && mi->v[0].i)
-        mod = (wobj *)(intptr_t)mi->v[0].i;
+    /* slot 0 is `native int m_metadataImport2`: the module's address, exactly as
+     * `_GetMetadataImport` answers it. `obj_of` cannot find it (it is an I8, measured vk=4). */
+    wobj *mod = NULL;
+    if (mi && mi->v && mi->n) {
+        if (mi->v[0].kind == ILV_I8 && mi->v[0].i) mod = (wobj *)(intptr_t)mi->v[0].i;
+        else mod = obj_of(&mi->v[0]);
+    }
     if (getenv("WET_MDDBG")) {
         fprintf(stderr, "[mdbuf] cur=%d mi=%s mod=%s img=%d\n", (int)vm->cur, mi ? "y" : "n",
                 mod ? "y" : "n", mod ? (int)mod->img : -1);
@@ -8433,28 +8435,19 @@ static int set_struct_field(wet_ilvm *vm, wobj *o, uint32_t trow, int timg, cons
 }
 
 static int i_modhandle_getmdimport(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)rt;
     memset(out, 0, sizeof *out);
+    /* THE DECLARED RETURN IS `intptr` (measured: `[intrin] System.ModuleHandle._GetMetadataImport
+     * ret='intptr' np=1 rvkind=4`). Returning a MetadataImport STRUCT here put a REF where a native
+     * int belongs, and md_buf then read a struct's uninitialised `pri` as an image index -- an
+     * accidental answer. The native side of a MetadataImport IS the module, so that is what is
+     * returned: the module object's address, which md_buf turns back into an image.
+     */
     if (n < 1) { fail(vm, "ModuleHandle._GetMetadataImport with no module"); return 0; }
-    uint32_t trow = 0;
-    int timg = 0;
-    if (!type_row_by_fullname(vm, "System.Reflection.MetadataImport", &trow, &timg)) {
-        fail(vm, "ModuleHandle._GetMetadataImport: MetadataImport is not in mscorlib");
-        return 0;
-    }
-    wobj *o = obj_new(vm, rt, WOBJ_VAL, trow, 2, 0);
-    if (!o) { fail(vm, "out of memory"); return 0; }
-    o->img = (uint8_t)timg;
-    o->n = 2;
-    /* The module argument may arrive by ADDRESS (`ldarga`), so storing a[0].i would record the
-     * address of the slot instead of the module: measured as a scope that resolved to mscorlib while
-     * the token belonged to the caller's own assembly (parent 0x02000002, mscorlib's 20891
-     * CustomAttribute rows, 1 accidental match). */
     wobj *mod = deref_obj(a[0]);
-    memset(&o->v[0], 0, sizeof o->v[0]);
-    o->v[0].kind = ILV_I8;                 /* m_metadataImport2: the module's address */
-    o->v[0].i = (int64_t)(intptr_t)mod;
-    o->v[1] = mod ? ref_of(mod) : a[0];    /* m_keepalive */
-    *out = ref_of(o);
+    if (!mod) { fail(vm, "ModuleHandle._GetMetadataImport: the argument is not a module"); return 0; }
+    out->kind = ILV_I8;
+    out->i = (int64_t)(intptr_t)mod;
     return 1;
 }
 
