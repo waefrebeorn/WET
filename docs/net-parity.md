@@ -8024,3 +8024,21 @@ its element's token plus that marker, taken from, in order: a TypeDef-form `etok
 the name `wet_sig_type` renders off the blob (`1D` wrappers skipped) and which then resolves back to
 a TypeDef row the same way `Type.GetType("...")` resolves a name. A shape whose element cannot be
 named still refuses rather than answering a guessed `System.Object[]`.
+
+### A primitive generic argument is a TYPE, not an empty token
+
+`Type.GetGenericArguments` decoded this runtime's `0xFFxxxxEE` argument encoding (EE = the
+ELEMENT_TYPE code; measured `0xFF000008` for `Func<T?,bool>` instantiated with `S<int>`) into
+`mk_type_token(0, ...)` -- a type token with no row and no TypeSpec, which is not "unknown" but
+EMPTY.  The expression-tree parser asks `Type.GetTypeCode` of every such argument, and an empty
+token has nothing to name, so `gtest-etree-03` refused with
+`GetTypeCode on something that is not a type handle this runtime can name
+[ek=0xFF type_row=0 etok=0]`.  An all-zero code stays an empty token (an open generic parameter has
+no TypeDef row), everything else resolves through `prim_full_of_elem` + `prim_typedef_row`.
+
+Measured: corpus 502/5/36/3 and suite 92/92 unchanged -- this is correction of a wrong encoding, not
+a program win.  The same fixture then refuses one step earlier and more honestly:
+`GetGenericArguments: an argument this runtime cannot name [i=0 at=0xF0000000 ai=0 of 2]`, i.e. the
+`Func<Nullable<!0>, bool>` it is asked about was built with an UNBOUND `!0` (0xF0) -- the TypeSpec
+containing `!0` was decoded where no instantiation was in flight.  That is the remaining gap, not
+the encoding.

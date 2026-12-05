@@ -5868,6 +5868,30 @@ static int field_var_kind_of_sig(wet_ilvm *vm, wet_rt *rt, const wobj *o, uint32
 
 /* The TypeDef a PRIMITIVE element names. A signature says `int32`, the metadata says
  * `System.Int32`, and a parameter type is a Type object either way (II.23.2.12). */
+/* The BCL type name of a CLI ELEMENT_TYPE code (ECMA-335 II.23.1.16). One table so the signature
+ * decoder, the generic-argument decoder and `typeof(T)` all spell a primitive the same way. */
+static const char *prim_full_of_elem(uint32_t e) {
+    switch (e) {
+    case 0x02: return "System.Boolean";
+    case 0x03: return "System.Char";
+    case 0x04: return "System.SByte";
+    case 0x05: return "System.Byte";
+    case 0x06: return "System.Int16";
+    case 0x07: return "System.UInt16";
+    case 0x08: return "System.Int32";
+    case 0x09: return "System.UInt32";
+    case 0x0A: return "System.Int64";
+    case 0x0B: return "System.UInt64";
+    case 0x0C: return "System.Single";
+    case 0x0D: return "System.Double";
+    case 0x0E: return "System.String";
+    case 0x18: return "System.IntPtr";
+    case 0x19: return "System.UIntPtr";
+    case 0x1C: return "System.Object";
+    default: return NULL;
+    }
+}
+
 static uint32_t prim_typedef_row(wet_ilvm *vm, const char *full, int *img) {
     uint32_t row = 0;
     int im = img ? *img : (int)vm->cur;
@@ -9217,8 +9241,34 @@ static int i_type_getgenericargs(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, we
         int8_t ai = (int8_t)tt->v[2 * i + 1].i;
         wobj *arg = NULL;
         if ((at >> 24) == 0x02) arg = mk_type_token(vm, rt, at & 0x00FFFFFFu, ai);
-        else if ((at >> 24) == 0xFF) arg = mk_type_token(vm, rt, 0, ai);
-        if (!arg) { fail(vm, "Type.GetGenericArguments: an argument this runtime cannot name"); return 0; }
+        else if ((at >> 24) == 0xFF) {
+            /* `0xFFxxxxEE` is this runtime's encoding of a PRIMITIVE argument, EE being the
+             * ELEMENT_TYPE code (measured: 0xFF000008 = ELEMENT_TYPE_I4 for `Func<T?,bool>`
+             * instantiated with S<int>). Making that a `mk_type_token(0, ...)` produced a type
+             * token with no row AND no TypeSpec -- not "unknown", EMPTY -- and the expression-tree
+             * parser's `Type.GetTypeCode` then had nothing to name (gtest-etree-03), where the
+             * desktop answers Int32. An all-zero code stays an empty token: that is an open
+             * generic parameter, for which no TypeDef row exists at all. */
+            uint32_t e2 = at & 0xFFu;
+            const char *fn2 = prim_full_of_elem(e2);
+            uint32_t prow = 0;
+            int pimg = (int)ai;
+            if (fn2 && (prow = prim_typedef_row(vm, fn2, &pimg)) != 0)
+                arg = mk_type_token(vm, rt, prow, pimg);
+            else
+                arg = mk_type_token(vm, rt, 0, ai);
+            if (wet_tr())
+                fprintf(stderr, "[gargs] 0xFF argument at=0x%08X ai=%d -> '%s' type_row=%u\n",
+                        (unsigned)at, (int)ai, fn2 ? fn2 : "(open parameter)",
+                        arg ? (unsigned)arg->type_row : 0u);
+        }
+        if (!arg) {
+            char am[200];
+            snprintf(am, sizeof am, "Type.GetGenericArguments: an argument this runtime cannot name "
+                     "[i=%d at=0x%08X ai=%d of %d]", i, (unsigned)at, (int)ai, na);
+            fail(vm, am);
+            return 0;
+        }
         arr->v[i] = ref_of(arg);
     }
     *out = ref_of(arr);
