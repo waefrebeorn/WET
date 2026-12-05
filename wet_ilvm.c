@@ -4860,6 +4860,12 @@ static int i_param_ptype(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *o
         fail(vm, w);
     }
     return 0;
+    if (wet_tr()) {
+        wobj *o9 = obj_of(out);
+        fprintf(stderr, "[ptype-ok] prow=%u out.kind=%d outrow=%u outimg=%d\n",
+                (unsigned)pp->type_row, (int)out->kind, o9 ? (unsigned)o9->type_row : 0u,
+                o9 ? (int)o9->img : -1);
+    }
 }
 
 static int i_grovel_nrlang(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out);
@@ -15119,6 +15125,21 @@ static int i_memory_barrier(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv
     return 1;
 }
 
+/* Thread.SleepInternal(millisecondsTimeout): the desktop's Thread.Sleep is a thin managed wrapper
+ * that clamps and then calls this InternalCall. There is no IL to interpret, so sleeping the
+ * requested time IS the implementation -- a refusal here turned every program that waits for a
+ * timer into a refusal even though the answer is fully defined. */
+static int i_thread_sleepinternal(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)vm; (void)rt;
+    int64_t ms = (n >= 1) ? as_i(&a[0]) : 0;
+    if (ms < 0) ms = 0;
+    if (ms > 60000) ms = 60000;
+    if (ms > 0) Sleep((DWORD)ms);
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_VOID;
+    return 1;
+}
+
 /* `Interlocked.CompareExchange<T>(ref T loc, T value, T comparand)`: a compare-and-swap on a
  * location the caller hands over as a managed pointer. This runtime runs ONE thread, so the
  * operation is exactly the read-compare-write the CLR's lock makes atomic -- the answer is the
@@ -18982,6 +19003,7 @@ static const wet_intrin g_intrin[] = {
     {"System.Runtime.CompilerServices.JitHelpers", "UnsafeEnumCast", 1, 0, i_jit_unsafe_cast, 1},
     {"System.Threading.Thread", "GetCurrentThreadNative", 0, 0, i_thread_current, 1},
     {"System.Threading.Thread", "get_CurrentThread", 0, 0, i_thread_current, 1},
+    {"System.Threading.Thread", "SleepInternal", 1, 0, i_thread_sleepinternal, 1},
     {"System.Security.SecurityContext", "GetImpersonationFlowMode", 0, 0, i_impersonation_mode, 1},
     {"System.RuntimeType", "get_IsEnum", 0, 1, i_type_isenum, 1},
     {"System.Type", "GetTypeCode", 0, 1, i_type_gettypecode, 1},
