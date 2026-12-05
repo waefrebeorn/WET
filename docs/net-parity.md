@@ -8010,3 +8010,17 @@ pair on the way out, and `GetCurrentMethod` answers a 0xFD member handle from it
 exactly the shape the member-handle hooks already read, so `GetCustomAttributes(false)` on it goes
 through the attribute tables directly and the attribute's `double` comes back through
 `DecimalConstantAttribute`-independent blob decoding.
+
+### An array's Type is its ELEMENT's type with the array marker
+
+`gtest-188` is SAME and the corpus reads **502 same / 5 differ / 36 refused / 3 excluded**
+(`array.GetType().IsArray` -- an array object has no TypeDef row, so `GetType` refused).
+
+The runtime already had the shape and only the construction was missing: `Type.GetType("System.Int32[]")`
+builds the element's type token and sets `pri = 2`, and both `IsArray` (pri == 2) and
+`GetElementType` (type_row is the element) read exactly that. So an array object now answers with
+its element's token plus that marker, taken from, in order: a TypeDef-form `etok`, a TypeRef-form
+`etok` resolved through the image, or the TypeSpec the array was created from -- whose element is
+the name `wet_sig_type` renders off the blob (`1D` wrappers skipped) and which then resolves back to
+a TypeDef row the same way `Type.GetType("...")` resolves a name. A shape whose element cannot be
+named still refuses rather than answering a guessed `System.Object[]`.

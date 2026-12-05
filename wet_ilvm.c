@@ -1022,6 +1022,7 @@ static int trace_on(void) {
 }
 
 static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_ilv *result);
+static int resolve_name_to_row(wet_ilvm *vm, const char *nm, uint32_t *row, int *img);
 static int find_method_in_image_by_name(wet_ilvm *vm, int img, uint32_t tyrow, const char *mname,
                                         int nparams, uint32_t *row_out, int *img_out,
                                         char *why, size_t whycap);
@@ -3580,11 +3581,80 @@ static int i_obj_gettype(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *o
         fail(vm, "GetType on a member handle whose Runtime*Info type is in no loaded image");
         return 0;
     }
+    /* An ARRAY knows its own shape (element kind, rank, and the TypeSpec it was created from), and
+     * the desktop answers `array.GetType()` with the array TYPE -- `IsArray` true, name
+     * "System.Object[]". An array object has no TypeDef row, so this used to refuse and
+     * gtest-188 died on the first line of the fixture (`array.GetType().IsArray`). The type token
+     * for an array is the ELEMENT's token with `pri == 2`, which is the same shape
+     * `Type.GetType("System.Int32[]")` builds and `IsArray`/`GetElementType` already read. */
+    if (o->kind == WOBJ_ARR && !o->type_row) {
+        uint32_t erow = 0;
+        int eimg = (int)o->img;
+        if (o->etok && (o->etok >> 24) == 0x02u) {            /* TypeDef form: the element type */
+            erow = (uint32_t)o->etok & 0x00FFFFFFu;
+            eimg = o->eimg;
+        } else if (o->etok && (o->etok >> 24) == 0x01u) {     /* TypeRef form: resolve it */
+            int okr = 1;
+            uint32_t rr = 0;
+            if (!type_row_of_typeref(vm, (uint32_t)o->etok & 0x00FFFFFFu, &rr, &eimg,
+                                     (char *)NULL, 0))
+                okr = 0;
+            if (okr) erow = rr;
+        } else if (o->stok) {
+            /* The TypeSpec the array was made from: its ELEMENT type is the name wet_sig_type
+             * renders off the blob (an SZARRAY's `1D` wrapper is skipped; a multi-dimensional
+             * array's element comes first), and that name resolves back to a TypeDef row the same
+             * way `Type.GetType("...")` resolves one. */
+            int simg = (int)o->simg;
+            int save2 = (int)vm->cur;
+            int sw2 = 0;
+            if (simg != save2 && simg >= 0 && simg < vm->nimg) {
+                vm->img[save2].rt = vm->rt;
+                if (img_switch(vm, simg)) sw2 = 1;
+            }
+            const uint8_t *sb2 = NULL;
+            size_t sn2 = 0;
+            if (wet_netmeta_typespec_blob(vm->buf, vm->len, (uint32_t)o->stok, &sb2, &sn2) && sn2) {
+                const uint8_t *p9 = sb2;
+                size_t n9 = sn2;
+                while (n9 >= 1 && *p9 == 0x1Du) { p9++; n9--; }
+                wet_sig r9;
+                r9.p = p9;
+                r9.n = n9;
+                r9.i = 0;
+                r9.err = 0;
+                char nm9[WET_SIG_NAME_MAX];
+                nm9[0] = 0;
+                if (wet_sig_type(&r9, nm9, sizeof nm9, 0) && nm9[0]) {
+                    const char *plain = nm9;
+                    if (!strncmp(plain, "class ", 6)) plain += 6;
+                    else if (!strncmp(plain, "valuetype ", 10)) plain += 10;
+                    uint32_t rr2 = 0;
+                    int ri2 = simg;
+                    if (resolve_name_to_row(vm, plain, &rr2, &ri2) && rr2) { erow = rr2; eimg = ri2; }
+                    else if (wet_tr())
+                        fprintf(stderr, "[gettype] array element '%s' resolves to no row\n", plain);
+                }
+            }
+            if (sw2) img_switch(vm, save2);
+        } else if (o->ek) {
+            /* A primitive element with no TypeSpec: name it by the element code. */
+            erow = 0;
+        }
+        if (erow) {
+            wobj *tk9 = mk_type_token(vm, rt, erow, eimg);
+            if (!tk9) { fail(vm, "out of memory"); return 0; }
+            tk9->pri = 2;                    /* the array marker: IsArray/GetElementType read it */
+            *out = ref_of(tk9);
+            return 1;
+        }
+    }
     if (!o->type_row) {
         char w[256];
         snprintf(w, sizeof w, "GetType on an object with no type row: this interpreter cannot name "
-                 "its type (kind=%d ek=0x%02X pri=%d img=%u exc_name='%s')",
-                 (int)o->kind, (unsigned)o->ek, (int)o->pri, (unsigned)o->img, vm->exc_name);
+                 "its type (kind=%d ek=0x%02X pri=%d img=%u exc_name='%s' stok=%d etok=0x%08X "
+                 "rank=%d)", (int)o->kind, (unsigned)o->ek, (int)o->pri, (unsigned)o->img,
+                 vm->exc_name, (int)o->stok, (unsigned)o->etok, (int)o->rank);
         fail(vm, w);
         return 0;
     }
@@ -5701,6 +5771,8 @@ static wobj *mk_gparam_token(wet_ilvm *vm, wet_rt *rt, uint32_t gpr, int img) {
     tt->eimg = (uint8_t)img;
     return tt;
 }
+
+static int resolve_name_to_row(wet_ilvm *vm, const char *nm, uint32_t *row, int *img);
 
 static int is_gparam_token(wobj *o) {
     return o && o->kind == WOBJ_BOX && o->ek == 0xFF && !o->type_row && o->etok > 0;
@@ -8885,7 +8957,15 @@ static int i_type_gettypecode(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_i
         return 1;
     }
     if (!token_full_name(vm, tt, nm, sizeof nm)) {
-        fail(vm, "Type.GetTypeCode on something that is not a type handle this runtime can name");
+        {
+            char tm[220];
+            snprintf(tm, sizeof tm, "Type.GetTypeCode on something that is not a type handle this "
+                     "runtime can name [tt=%p kind=%d ek=0x%02X pri=%d type_row=%u img=%d etok=0x%08X]",
+                     (void *)tt, tt ? (int)tt->kind : -1, tt ? (unsigned)tt->ek : 0,
+                     tt ? (int)tt->pri : -1, tt ? (unsigned)tt->type_row : 0,
+                     tt ? (int)tt->img : -1, tt ? (unsigned)tt->etok : 0);
+            fail(vm, tm);
+        }
         return 0;
     }
     static const struct { const char *n; int code; } map[] = {
