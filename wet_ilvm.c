@@ -3609,6 +3609,8 @@ static int i_type_declaringtype(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet
  * type row is mscorlib's System.Reflection.Assembly, which means a member asked of it walks the real
  * Assembly chain and refuses by name if it is one this runtime cannot answer. That is an honest
  * object with one known fact, not a stand-in that pretends to be more. */
+static int type_field_slot_named(wet_ilvm *vm, uint32_t trow, int timg, const char *nm);
+
 static wobj *asm_obj_for_image(wet_ilvm *vm, wet_rt *rt, int img) {
     uint32_t row = 0;
     int rimg = -1;
@@ -3997,25 +3999,145 @@ static int i_asm_executing(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv 
     return 1;
 }
 
-/* Assembly.GetManifestResourceStream: this runtime maps an image's metadata and IL, not its
- * resource directory, so it refuses here and names the resource -- which is also the fastest way to
- * see WHAT the caller wanted instead of watching a resource loader recurse. */
+/* Assembly.GetManifestResourceStream(name): an EMBEDDED manifest resource is bytes inside this
+ * image's CLI header Resources block, and ECMA-335 II.22.24 gives each one only an OFFSET -- the
+ * length is the distance to the next resource's offset, or the end of the block for the last one.
+ * The stream handed back is a real System.IO.MemoryStream with its own fields set, so the
+ * framework's ResourceReader runs its own IL over it instead of this runtime re-implementing
+ * .resources. A name that is not in the manifest is answered NULL, which is the reference's
+ * documented answer, not a refusal. */
 static int i_asm_getresstream(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
-    (void)rt; (void)n; (void)out;
-    char nmb[256];
-    nmb[0] = 0;
+    wobj *asm = (n >= 1) ? obj_of(&a[0]) : NULL;
     wobj *sarg = (n >= 2) ? obj_of(&a[1]) : NULL;
-    if (sarg && sarg->kind == WOBJ_STR) {
-        int k = 0;
-        for (int i = 0; i < sarg->n && k < (int)sizeof nmb - 1; i++)
-            nmb[k++] = (char)(unsigned char)sarg->v[i].i;
-        nmb[k] = 0;
+    if (!sarg || sarg->kind != WOBJ_STR) {
+        fail(vm, "GetManifestResourceStream without a name string");
+        return 0;
     }
-    char why[384];
-    snprintf(why, sizeof why, "Assembly.GetManifestResourceStream('%s'): embedded resources are not "
-             "read by this runtime -- an image's resource directory is not mapped", nmb);
-    fail(vm, why);
-    return 0;
+    char nmb[300];
+    int k = 0;
+    for (int i = 0; i < sarg->n && k < (int)sizeof nmb - 1; i++)
+        nmb[k++] = (char)(unsigned char)sarg->v[i].i;
+    nmb[k] = 0;
+    int save = (int)vm->cur;
+    int sw = asm && (int)asm->img != save;
+    if (sw && !img_switch(vm, (int)asm->img)) {
+        fail(vm, "GetManifestResourceStream: cannot switch to the assembly's image");
+        return 0;
+    }
+    char why[352];
+#define RESFAIL(...) do { snprintf(why, sizeof why, __VA_ARGS__); if (sw) img_switch(vm, save); \
+                          fail(vm, why); return 0; } while (0)
+    uint32_t row = wet_netmeta_manifest_resource_find(vm->buf, vm->len, nmb);
+    if (!row) {
+        /* Not in the ManifestResource table: the reference returns null. */
+        if (wet_tr()) fprintf(stderr, "[res] '%s' not in image %d -> null\n", nmb, (int)vm->cur);
+        if (sw) img_switch(vm, save);
+        memset(out, 0, sizeof *out);
+        out->kind = ILV_REF;
+        return 1;
+    }
+    uint32_t roff = 0, flags = 0, itag = 0, irow = 0;
+    char nm2[300];
+    if (!wet_netmeta_manifest_resource(vm->buf, vm->len, row, &roff, &flags, nm2, sizeof nm2,
+                                      &itag, &irow))
+        RESFAIL("GetManifestResourceStream('%s'): ManifestResource row %u does not read", nmb,
+                (unsigned)row);
+    /* 0xFF is the null coded index, i.e. no Implementation -- an EMBEDDED resource. 0/1/2 name a
+     * File, AssemblyRef or ExportedType row, which live outside this image. */
+    if (itag != 0xFFu)
+        RESFAIL("GetManifestResourceStream('%s'): the resource is not embedded in image %d "
+                "(Implementation tag %u row %u), and this runtime loads no satellite assembly",
+                nmb, (int)vm->cur, (unsigned)itag, (unsigned)irow);
+    uint32_t rrva = 0, rsz = 0;
+    if (!wet_netmeta_resources(vm->buf, vm->len, &rrva, &rsz))
+        RESFAIL("GetManifestResourceStream('%s'): the image has no CLI Resources block", nmb);
+    if (roff >= rsz)
+        RESFAIL("GetManifestResourceStream('%s'): offset %u is outside the %u-byte resources block",
+                nmb, (unsigned)roff, (unsigned)rsz);
+    /* The length is the next EMBEDDED resource's offset, else the end of the block. */
+    uint32_t lim = rsz;
+    int cnt = wet_netmeta_manifest_resource_count(vm->buf, vm->len);
+    for (int r = 1; r <= cnt; r++) {
+        uint32_t o2 = 0, f2 = 0, t2 = 0, r2 = 0;
+        char n2[300];
+        if ((uint32_t)r == row) continue;
+        if (!wet_netmeta_manifest_resource(vm->buf, vm->len, (uint32_t)r, &o2, &f2, n2, sizeof n2,
+                                           &t2, &r2)) continue;
+        if (t2) continue;
+        if (o2 > roff && o2 < lim) lim = o2;
+    }
+    size_t foff = 0;
+    if (!wet_netmeta_rva_to_off(vm->buf, vm->len, rrva + roff, &foff))
+        RESFAIL("GetManifestResourceStream('%s'): RVA 0x%X is in no section", nmb,
+                (unsigned)(rrva + roff));
+    size_t blen = (size_t)(lim - roff);
+    if (foff + blen > vm->len)
+        RESFAIL("GetManifestResourceStream('%s'): %zu bytes at offset %zu run past the image",
+                nmb, blen, foff);
+    /* The bytes as a byte[] -- element kind 0x05 (ELEMENT_TYPE_U1), one byte wide. */
+    wobj *arr = obj_new(vm, rt, WOBJ_ARR, 0, (int32_t)blen, 0x05);
+    if (!arr) { if (sw) img_switch(vm, save); fail(vm, "out of memory"); return 0; }
+    arr->esz = 1;
+    for (size_t i = 0; i < blen; i++) {
+        memset(&arr->v[i], 0, sizeof arr->v[i]);
+        arr->v[i].kind = ILV_I4;
+        arr->v[i].i = (int64_t)vm->buf[foff + i];
+    }
+    /* The reference hands back an UnmanagedMemoryStream over the mapped image -- measured, not
+     * guessed: mscorlib's GlobalizationAssembly::GetGlobalizationResourceBytePtr does
+     * `GetManifestResourceStream(...) as UnmanagedMemoryStream` and then reads PositionPointer, and
+     * throws InvalidOperationException when the cast fails. So the object built here must BE one,
+     * with referencesource's own field names, `_mem` pointing into the mapped image (which is what
+     * the desktop does too) and `_buffer` null (a SafeBuffer-backed stream refuses PositionPointer).
+     */
+    uint32_t msrow = 0;
+    int msimg = -1;
+    if (!type_row_of_name(vm, "System.IO", "UnmanagedMemoryStream", &msrow, &msimg, why, sizeof why)
+        || !msrow)
+        RESFAIL("GetManifestResourceStream('%s'): System.IO.UnmanagedMemoryStream is not in any "
+                "image (%s)", nmb, why[0] ? why : "no row");
+    if (msimg != (int)vm->cur) {
+        if (!img_switch(vm, msimg))
+            RESFAIL("GetManifestResourceStream('%s'): cannot switch to the stream's image", nmb);
+        rt = rt_get(vm);
+    }
+    const char *fnames[9] = { "_buffer", "_mem", "_length", "_capacity", "_position", "_offset",
+                              "_access", "_isOpen", "_lastReadTask" };
+    int fslot[9];
+    int need = 1;
+    for (int i = 0; i < 9; i++) {
+        fslot[i] = type_field_slot_named(vm, msrow, (int)vm->cur, fnames[i]);
+        if (fslot[i] < 0) {
+            if (sw) img_switch(vm, save);
+            snprintf(why, sizeof why, "GetManifestResourceStream('%s'): UnmanagedMemoryStream has "
+                     "no '%s' field in image %d, so a stream built here would not be one", nmb,
+                     fnames[i], (int)vm->cur);
+            fail(vm, why);
+            return 0;
+        }
+        if (fslot[i] + 1 > need) need = fslot[i] + 1;
+    }
+    wobj *ms = obj_new(vm, rt, WOBJ_OBJ, msrow, need, 0);
+    if (!ms) { if (sw) img_switch(vm, save); fail(vm, "out of memory"); return 0; }
+    ms->img = (uint8_t)vm->cur;
+    for (int i = 0; i < need; i++) { memset(&ms->v[i], 0, sizeof ms->v[i]); ms->v[i].kind = ILV_I8; }
+    ms->v[fslot[0]].kind = ILV_REF;                    /* _buffer: null, so PositionPointer answers */
+    ms->v[fslot[1]].i = (int64_t)(uintptr_t)(vm->buf + foff);   /* _mem */
+    ms->v[fslot[2]].i = (int64_t)blen;                 /* _length */
+    ms->v[fslot[3]].i = (int64_t)blen;                 /* _capacity */
+    ms->v[fslot[4]].i = 0;                             /* _position */
+    ms->v[fslot[5]].i = 0;                             /* _offset */
+    ms->v[fslot[6]].i = 1;                             /* _access: FileAccess.Read */
+    ms->v[fslot[7]].i = 1;                             /* _isOpen */
+    ms->v[fslot[8]].kind = ILV_REF;                    /* _lastReadTask: null */
+    if (wet_tr())
+        fprintf(stderr, "[res] '%s' row=%u off=%u len=%zu img=%d -> UnmanagedMemoryStream row=%u "
+                "slots=%d mem=%p\n", nmb, (unsigned)row, (unsigned)roff, blen, (int)vm->cur,
+                (unsigned)msrow, need, (void *)(vm->buf + foff));
+    if (sw) img_switch(vm, save);
+#undef RESFAIL
+    *out = ref_of(ms);
+    return 1;
 }
 
 static int i_type_assembly(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
