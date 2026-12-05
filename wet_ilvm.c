@@ -10434,10 +10434,116 @@ static int i_dec_todouble(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *
     return 1;
 }
 
+/* `.NET`'s `new decimal(double)` rounds to 15 SIGNIFICANT digits (the documented rule for the
+ * Double overload), which `%.15g` produces correctly: glibc's conversion is correctly rounded, so the
+ * 15-digit decimal it prints is the nearest one to the double. The digits are then held EXACTLY --
+ * mag/10^scale -- and an exponent that would need more than 28 fractional digits is rounded half to
+ * even, digit by digit, which is the only place the desktop's own value is not exact. */
+static int dec_from_r8(double v, wetdec *d) {
+    if (!(v == v) || v > 7.9228162514264337593543950335e28 ||
+        v < -7.9228162514264337593543950335e28)
+        return 0;
+    char buf[64];
+    snprintf(buf, sizeof buf, "%.15g", v);
+    int i = 0, negx = 0, frac = 0, seen_dot = 0, expv = 0;
+    unsigned __int128 mag = 0;
+    if (buf[0] == '-') { negx = 1; i = 1; }
+    for (; buf[i]; i++) {
+        char ch = buf[i];
+        if (ch >= '0' && ch <= '9') {
+            mag = mag * 10 + (unsigned)(ch - '0');
+            if (seen_dot) frac++;
+        } else if (ch == '.') {
+            seen_dot = 1;
+        } else if (ch == 'e' || ch == 'E') {
+            expv = atoi(buf + i + 1);
+            break;
+        }
+    }
+    int sc = frac - expv;
+    while (sc < 0) { mag *= 10; sc++; }
+    while (sc > 28) {
+        unsigned r = (unsigned)(mag % 10);
+        mag /= 10;
+        if (r > 5 || (r == 5 && (mag & 1))) mag++;
+        sc--;
+    }
+    if (mag > WETDEC_MAX) return 0;
+    d->mag = mag;
+    d->neg = (mag && negx) ? 1 : 0;
+    d->scale = sc;
+    return 1;
+}
+
+/* `new decimal(int|uint|long|ulong|float|double)`. The float and double forms are INTERNALCALL in
+ * mscorlib (rows 3349/3350), so the whole one-argument family is answered here. The DECLARED
+ * parameter type decides how the raw bits are read -- `(uint)4000000000` arrives as an ILV_I4
+ * holding -294967296, and reading that as an int would answer a negative decimal -- so the call
+ * site's signature (`vm->cparam`) is what picks the conversion. */
+static int dec_from_one(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, wetdec *d) {
+    const char *pt = "";
+    for (int q = 0; q < vm->ncparam; q++) {
+        const char *cp = vm->cparam[q];
+        if (!strcmp(cp, "int32") || !strcmp(cp, "uint32") || !strcmp(cp, "int64") ||
+            !strcmp(cp, "uint64") || !strcmp(cp, "float32") || !strcmp(cp, "single") ||
+            !strcmp(cp, "float64") || !strcmp(cp, "double")) {
+            pt = cp;
+            break;
+        }
+    }
+    if (!pt[0]) {
+        /* Not every path records the call site's signature before an intrinsic runs (measured: a
+         * `new Decimal(d)` reached here with the PREVIOUS site's 'string'/'object' still in place).
+         * The value itself still says which conversion is meant -- a float or double arrives as
+         * ILV_R8, an integer as ILV_I4/ILV_I8 -- so the answer is the signed form of that width.
+         * A uint/ulong whose raw bits are negative cannot be told from an int/long this way, and
+         * that is named here rather than guessed at silently. */
+        if (a[1].kind == ILV_R8) pt = "float64";
+        else if (a[1].kind == ILV_I8) pt = "int64";
+        else if (a[1].kind == ILV_I4) pt = "int32";
+        if (wet_tr())
+            fprintf(stderr, "[dec-ctor] no call-site type; value kind=%d -> '%s'\n", (int)a[1].kind, pt);
+    }
+    memset(d, 0, sizeof *d);
+    int64_t iv = as_i(&a[1]);
+    if (!strcmp(pt, "uint32")) {
+        d->mag = (unsigned __int128)(uint32_t)iv;
+    } else if (!strcmp(pt, "int32")) {
+        d->mag = (iv < 0) ? (unsigned __int128)(-(unsigned __int128)(uint64_t)iv) : (unsigned __int128)(uint64_t)iv;
+        d->neg = (iv < 0) ? 1 : 0;
+    } else if (!strcmp(pt, "uint64")) {
+        d->mag = (unsigned __int128)(uint64_t)iv;
+    } else if (!strcmp(pt, "int64")) {
+        d->mag = (iv < 0) ? (unsigned __int128)(-(unsigned __int128)(uint64_t)iv) : (unsigned __int128)(uint64_t)iv;
+        d->neg = (iv < 0) ? 1 : 0;
+    } else if (!strcmp(pt, "float32") || !strcmp(pt, "single")) {
+        double dv = (double)(float)((a[1].kind == ILV_R8) ? a[1].d : (double)iv);
+        if (!dec_from_r8(dv, d))
+            return wetdec_raise(vm, rt, "System.OverflowException",
+                                "Value was either too large or too small for a Decimal.");
+    } else if (!strcmp(pt, "float64") || !strcmp(pt, "double")) {
+        double dv = (a[1].kind == ILV_R8) ? a[1].d : (double)iv;
+        if (!dec_from_r8(dv, d))
+            return wetdec_raise(vm, rt, "System.OverflowException",
+                                "Value was either too large or too small for a Decimal.");
+    } else {
+        {
+            char dm[220];
+            snprintf(dm, sizeof dm, "Decimal.ctor(value): the call site names no numeric parameter type "
+                     "[ncparam=%d p0='%s' p1='%s' kind=%d]", vm->ncparam,
+                     vm->ncparam > 0 ? vm->cparam[0] : "",
+                     vm->ncparam > 1 ? vm->cparam[1] : "", (int)a[1].kind);
+            fail(vm, dm);
+        }
+        return 0;
+    }
+    return 1;
+}
+
 /* `new decimal(int lo, int mid, int hi, bool isNegative, byte scale)`. */
 static int i_dec_ctor(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     (void)rt; (void)out;
-    if (n < 6) { fail(vm, "Decimal.ctor with an argument count this runtime does not model"); return 0; }
+    if (n < 2) { fail(vm, "Decimal.ctor with no arguments at all"); return 0; }
     wobj *o = NULL;
     if (a[0].kind == ILV_ADDR) {
         wet_ilv *c = cell_of(&a[0]);
@@ -10448,6 +10554,13 @@ static int i_dec_ctor(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out)
     if (!o || (o->kind != WOBJ_OBJ && o->kind != WOBJ_VAL) || o->n < 4) {
         fail(vm, "Decimal.ctor on something that is not a decimal");
         return 0;
+    }
+    if (n < 6) {
+        wetdec one;
+        if (n != 2) { fail(vm, "Decimal.ctor with an argument count this runtime does not model"); return 0; }
+        if (!dec_from_one(vm, rt, a, &one)) return 0;
+        wetdec_store(o, one);
+        return 1;
     }
     wetdec d;
     d.mag = ((unsigned __int128)(uint32_t)as_i(&a[3]) << 64) |
@@ -27750,6 +27863,9 @@ static int dispatch_method(wet_ilvm *vm, wet_rt *rt, const call_t *c, uint32_t r
         const char *sret = c->sig.ret;
         uint32_t np_site = c->sig.nparams < 8 ? c->sig.nparams : 8;
         const char (*sprm)[WET_SIG_NAME_MAX] = c->sig.params;
+        int nfound_nb = 0;
+        uint32_t nbrow = 0;
+        int nbimg = -1;
         for (int k = 0; k < vm->nimg && nfound < 2; k++) {
             int save = vm->cur;
             if (k != save) {
@@ -27767,7 +27883,13 @@ static int dispatch_method(wet_ilvm *vm, wet_rt *rt, const call_t *c, uint32_t r
                     if (wet_tr() && !ms2[i2].rva)
                         fprintf(stderr, "[disp-cand] img=%d type=%u row=%u '%s' NO BODY\n", k, t2,
                                 (unsigned)ms2[i2].row, ms2[i2].name);
-                    if (!ms2[i2].rva) continue;
+                    /* A body-less method is still a METHOD: `Decimal(#float64)` is internalcall in
+                     * mscorlib, so an overload search that skips every rva==0 candidate cannot find
+                     * it and reports "the type declares 0 method(s)" about a type that declares
+                     * eight. Record it as a BODYLESS match (used only when no bodied candidate
+                     * matches, and only when it is unique) and let the intrinsic table supply the
+                     * answer -- which is exactly how the Decimal FCalls already work. */
+                    int nobody2 = (ms2[i2].rva == 0);
                     const uint8_t *bl2 = NULL;
                     size_t bln2 = 0;
                     wet_sig_method sg2;
@@ -27780,9 +27902,14 @@ static int dispatch_method(wet_ilvm *vm, wet_rt *rt, const call_t *c, uint32_t r
                      * iterator's implementation of it (`class#35<!1,!!0>`) name the SAME
                      * `TResult` through different indices. Counted here, used only when the
                      * strict pass finds nothing and this candidate is the only one. */
-                    nloose++;
-                    lonerow = ms2[i2].row;
-                    loimg = k;
+                    /* A body-less candidate must not touch the loose counters: those decide the
+                     * "unique by name+arity" fallback for methods whose `!n` indices differ, and
+                     * counting an internalcall there made two LINQ `Select` calls ambiguous. */
+                    if (!nobody2) {
+                        nloose++;
+                        lonerow = ms2[i2].row;
+                        loimg = k;
+                    }
                     /* Compare by NAME, because a row number is a row of one image's tables: the
                      * site says `valuetype ref#4` and mscorlib's own method says
                      * `valuetype type#212` about the same type. */
@@ -27806,6 +27933,17 @@ static int dispatch_method(wet_ilvm *vm, wet_rt *rt, const call_t *c, uint32_t r
                         }
                     }
                     if (!allok) continue;
+                    if (nobody2) {
+                        /* AN ABSTRACT method is not this: an interface's own declaration has no
+                         * body either, and letting it win here stole four LINQ programs from the
+                         * explicit-implementation walk that resolves them. What this fallback is
+                         * for is an INTERNALCALL (`Decimal(#float64)`, `Decimal(#float32)`), which
+                         * has flags but no Abstract bit. */
+                        if (ms2[i2].flags & 0x0400u) continue;
+                        if (!nfound_nb) { nbrow = ms2[i2].row; nbimg = k; }
+                        nfound_nb++;
+                        continue;
+                    }
                     only = ms2[i2].row;
                     oimg = k;
                     nfound++;
@@ -27831,6 +27969,17 @@ static int dispatch_method(wet_ilvm *vm, wet_rt *rt, const call_t *c, uint32_t r
                         (unsigned)lonerow, loimg);
             *row = lonerow;
             *img = loimg;
+            return 1;
+        }
+        /* Only when nothing else answered: a single INTERNALCALL whose signature matches IS the
+         * method the call names, and the intrinsic table supplies its behaviour. Tried LAST so the
+         * explicit-implementation and loose-signature walks keep their precedence. */
+        if (!nfound && nfound_nb == 1) {
+            if (wet_tr())
+                fprintf(stderr, "[dispatch] bodyless match by signature: row=%u img=%d\n",
+                        (unsigned)nbrow, nbimg);
+            *row = nbrow;
+            *img = nbimg;
             return 1;
         }
     }
@@ -32431,6 +32580,12 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                     f.sp -= inp;
                     wet_ilv irv;
                     memset(&irv, 0, sizeof irv);
+                    /* The ctor's own signature is what the intrinsic reads its ARGUMENTS by:
+                     * `new decimal(d)` and `new decimal(4000000000u)` arrive as the same ILV_I4 and
+                     * differ only in the DECLARED parameter type. Without this the intrinsic saw
+                     * whatever the PREVIOUS call site had recorded -- measured: `p0='string'
+                     * p1='object'` while converting a double. */
+                    set_cparams(vm, &c.sig);
                     int iors = g_intrin[c.intrin - 2].fn(vm, rt, iargv, inp + 1, &irv);
                     if (iors != 1 && iors != 2) { ok = 0; break; }
                     if (iors == 2) {

@@ -7966,3 +7966,29 @@ static decimal, instance int / double / decimal, each with the right BOXED type)
 
 A value-type read is boxed on the way out (a decimal cell is a reference to a WOBJ_VAL, so its box is
 the one-slot wrapper the decimal-constant path already built); a reference read is returned as is.
+
+### An InternalCall method is still a method the overload search can find
+
+`test-649` is SAME and the corpus reads **500 same / 5 differ / 38 refused / 3 excluded**. Three
+separate mechanisms had to agree:
+
+- **`new decimal(double)` has no IL in mscorlib** -- the float and double constructors are
+  InternalCall (rows 3349/3350), so a dispatch that skips every `rva == 0` candidate cannot find
+  them and reports "the type declares 0 method(s)" about a type that declares eight. Body-less
+  candidates are now matched by signature too, but only when nothing else answered, only when the
+  match is unique, and never when the method is Abstract -- an interface's own declaration has no
+  body either, and letting it win stole four LINQ programs from the explicit-implementation walk.
+  A body-less candidate must also never touch the loose name+arity counters, which is what made two
+  `Select` calls ambiguous.
+- **The conversion is `%.15g`, exactly.** The Double overload rounds to fifteen significant digits;
+  glibc's conversion is correctly rounded, so the digits it prints ARE the nearest 15-digit decimal
+  to the double, and they are then held exactly as mag/10^scale. Only an exponent needing more than
+  28 fractional digits rounds further (half to even, digit by digit). Measured: the whole of
+  `test-649` agrees, including the `13.053438` line, which is the rounding case the program exists
+  to show.
+- **The call site's DECLARED parameter type decides how the raw bits are read.** `(uint)4000000000`
+  arrives as an ILV_I4 holding -294967296, so reading the kind alone answers a negative decimal.
+  `set_cparams` was missing from the newobj intrinsic path (it recorded whatever the previous call
+  site left: measured `p0='string' p1='object'` while converting a double), and not every intrinsic
+  invocation path records it even now -- so when no numeric parameter type is recorded the VALUE's
+  kind picks the signed conversion, which is named in the code rather than presented as complete.
