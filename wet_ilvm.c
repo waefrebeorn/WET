@@ -35128,8 +35128,9 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                                     snprintf(tn, sizeof tn, " type=row %u of '%s'", o0->type_row, an);
                                 }
                                 snprintf(wz + strlen(wz), sizeof wz - strlen(wz),
-                                         " mrow=%u d=%d%s", (unsigned)vm->stkrow[vm->depth],
-                                         (int)vm->depth, tn);
+                                         " stkrow=%u mrow=%u mimg=%d d=%d%s",
+                                         (unsigned)vm->stkrow[vm->depth], (unsigned)vm->mrow,
+                                         (int)vm->mimg, (int)vm->depth, tn);
                             }
                             fail(vm, wz);
                         }
