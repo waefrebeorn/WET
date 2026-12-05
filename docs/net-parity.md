@@ -7589,3 +7589,28 @@ that search lands on, and the order of the equal elements is set by the runtime'
 native sort. A csc probe with four duplicate patterns shows the CLR picking index 1, 2, 0 and 1
 depending on the shape, which is not reproducible from metadata order; the stable sort + binary search
 here cannot match it. Left as DIFFER rather than faking a rule that the measurement contradicts.
+
+### The clock: `Now` is local, and `dt_offset_min`'s 1 means "no offset"
+
+`gtest-056` print `DateTime.Now` and were caught being five hours out on a UTC-5 host: the desktop
+printed `12/5/2026 6:36:50 AM` and this runtime `11:36:51 AM`, which is exactly UTC. Two defects:
+
+- **`DateTime.Now` read `gmtime` and threw the conversion away.** It built the fields from UTC and then
+  called `mktime` on them and discarded the result, so `Now` answered what `UtcNow` answers. Measured
+  with a csc probe printing both: `now 2026-12-05 06:37:52 / utc 2026-12-05 11:37:52` on the desktop,
+  `11:37:52` for both here. Now reads `localtime` (with `gmtime` only as the failure fallback).
+- **`ToLocalTime` asked `dt_offset_min(ticks, 1)`, and 1 is that helper's "UTC, no offset" fast path**,
+  not "the local instant". A fixed instant `2000-01-01 12:00Z` stayed 12:00 with `Kind=Local` where the
+  desktop says 07:00, and `ToUtc → ToLocal → ToUtc` landed five hours late. The local instant is 2.
+
+Those two programs cannot be compared byte for byte: they print the wall clock to the second, so two
+processes started a second apart cannot agree and a SAME there would be luck. They are EXCLUDED, in
+`hosted/mono/exclude.txt`, with that reason -- and the signal they carried is kept by a new program,
+`hosted/mono/wet-now-01.cs`, which asserts what the clock MEANS instead of printing it: `Kind` for both,
+`Now.ToUniversalTime() == UtcNow` within 3 s, `UtcNow.ToLocalTime().ToUniversalTime() == UtcNow`, and a
+fixed instant surviving the round trip. It fails on both defects above and passes now (`ran 8, failed
+0`). The gate's reference cache is keyed on the exe only ("same binary, same answer"), which is true
+except for a program that reads the clock -- one more reason not to keep those in the compared set.
+
+Corpus 546 programs (the new check included): **489 same / 12 differ / 43 refused / 2 excluded**;
+suite 92/92.

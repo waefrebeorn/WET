@@ -1,0 +1,4 @@
+# Programs the gate compiles and runs but does not compare, with the reason. A refusal here is a
+# named gap, not a pass: the corpus number has to stay honest about what it covers.
+gtest-056.cs prints DateTime.Now to the second: two processes started a second apart cannot agree, so a SAME would be luck and a DIFFER would not name a defect. The clock ITSELF is checked by wet-now-01.cs, which asserts Kind, the Now->Utc identity and the round trip instead of printing a time.
+gtest-072.cs prints DateTime.Now to the second, same as gtest-056.cs; see wet-now-01.cs for the deterministic check.

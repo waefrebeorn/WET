@@ -13194,12 +13194,14 @@ static int i_datetime_tryparseexact(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n,
  * Utc (0x8000.../0x4000... in dateData's top bits). */
 static int i_datetime_now(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     (void)a; (void)n;
+    /* DateTime.Now is the LOCAL clock. This used to read `gmtime` and then hand those UTC fields to
+     * `mktime` -- whose result was thrown away, so Now answered exactly what UtcNow answers (measured
+     * on a UTC-5 host: the desktop printed 06:37 local / 11:37 UTC, this runtime 11:37 for both). */
     time_t now = time(NULL);
-    struct tm g = *gmtime(&now);
-    struct tm l = g;
-    l.tm_isdst = -1;
-    time_t lt = mktime(&l);
-    if (lt == (time_t)-1) l = g;
+    struct tm l;
+    struct tm *lp = localtime(&now);
+    if (lp) l = *lp;
+    else l = *gmtime(&now);
     uint64_t ticks = (uint64_t)dt_ticks_of(l.tm_year + 1900, l.tm_mon + 1, l.tm_mday, l.tm_hour,
                                            l.tm_min, l.tm_sec, 0);
     return dt_make(vm, rt, ticks | 0x8000000000000000ull, out);
@@ -13230,7 +13232,11 @@ static int i_datetime_tolocaltime(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, w
     if (!dt_read(vm, a[0], &dd)) { fail(vm, "DateTime.ToLocalTime on a non-DateTime"); return 0; }
     int kind = (int)((dd >> 62) & 3);
     int64_t ticks = (int64_t)(dd & 0x3FFFFFFFFFFFFFFFULL);
-    if (kind == 1) ticks += (int64_t)dt_offset_min(ticks, 1) * 600000000LL;
+    /* kind==1 in `dt_offset_min` means "UTC, so no offset" -- the fast path, not the local one. Asking
+     * it with 1 here returned 0 and ToLocalTime answered the UTC fields with Kind=Local (measured:
+     * the desktop turns 12:00Z into 07:00 local on a UTC-5 host and then round-trips back to 12:00Z;
+     * this runtime returned 12:00 unchanged and the round trip landed five hours late). */
+    if (kind == 1) ticks += (int64_t)dt_offset_min(ticks, 2) * 600000000LL;
     return dt_make(vm, rt, (uint64_t)ticks | (2ULL << 62), out);
 }
 
