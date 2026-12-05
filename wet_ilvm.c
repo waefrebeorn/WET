@@ -17336,6 +17336,37 @@ static int awaiter_task_null(wet_ilvm *vm, wet_ilv *a) {
     return !(t && t->kind == WOBJ_BOX && t->ek == WET_TASK_EK);
 }
 
+/* A task built by MSCORLIB'S OWN IL -- `newobj Task`1` inside Task.Factory.StartNew -- is not this
+ * runtime's marker: no WET_TASK_EK, nine slots, and its state in `m_stateFlags` (measured:
+ * n=9 tr=1356 c5=0x1000000 on test-async-32). The type chain is what says it is a task, so the
+ * chain is what is asked; the state is then read from the field the CLR keeps it in. */
+static int type_is_task(wet_ilvm *vm, wobj *o) {
+    if (!o || !o->type_row) return 0;
+    int img = (int)o->img;
+    wet_rt *r = rt_for(vm, img);
+    if (!r || (int)o->type_row > r->ntypes) return 0;
+    uint32_t t = o->type_row;
+    for (int g = 0; g < 64 && t && (int)t <= r->ntypes; g++) {
+        const wet_netmeta_type *ty = &r->types[t - 1];
+        if (!strcmp(ty->name, "Task") && !strcmp(ty->ns, "System.Threading.Tasks")) return 1;
+        t = (uint32_t)r->ext[t];
+    }
+    return 0;
+}
+
+static int task_state_of(wet_ilvm *vm, wobj *t) {
+    if (!t) return 0;
+    if (t->kind == WOBJ_BOX && t->ek == WET_TASK_EK) return (int)t->v[0].i;
+    int fs = t->type_row ? type_field_slot_named(vm, t->type_row, (int)t->img, "m_stateFlags") : -1;
+    if (fs >= 0 && fs < (int)t->n && t->v[fs].kind == ILV_I4) {
+        uint32_t f = (uint32_t)t->v[fs].i;
+        if (f & 0x400000u) return 2;                 /* TASK_STATE_CANCELED   */
+        if (f & 0x200000u) return 2;                 /* TASK_STATE_FAULTED    */
+        if (f & 0x1000000u) return 1;                /* RAN_TO_COMPLETION     */
+    }
+    return 0;
+}
+
 static wobj *task_through_refs(wet_ilvm *vm, const wet_ilv *v) {
     const wet_ilv *c = v;
     for (int i = 0; i < 6 && c; i++) {
@@ -17345,6 +17376,7 @@ static wobj *task_through_refs(wet_ilvm *vm, const wet_ilv *v) {
                     (int)c->kind, (void *)o, o ? (int)o->kind : -1, o ? (int)o->n : -1,
                     o ? (unsigned)o->ek : 0u, o ? (unsigned)o->type_row : 0u);
         if (o && o->kind == WOBJ_BOX && o->ek == WET_TASK_EK && o->n >= 3) return o;
+        if (o && type_is_task(vm, o)) return o;
         /* An awaiter STRUCT carries the task in its `m_task` field; asking for that field by NAME
          * is the only way in, because a struct's slot 0 is m_task only as long as the reference's
          * field order says so. Measured: the walk reached `ok=5 n=2 tr=3220` (the awaiter) and
@@ -17498,7 +17530,7 @@ static int i_task_iscompleted(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_i
     }
     memset(out, 0, sizeof *out);
     out->kind = ILV_I4;
-    out->i = (t->v[0].i == 1 || t->v[0].i == 2) ? 1 : 0;
+    out->i = (task_state_of(vm, t) == 1 || task_state_of(vm, t) == 2) ? 1 : 0;
     return 1;
 }
 
@@ -17508,7 +17540,7 @@ static int i_task_isfaulted(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv
     if (!t) { fail(vm, "IsFaulted on a reference that is not a Task"); return 0; }
     memset(out, 0, sizeof *out);
     out->kind = ILV_I4;
-    out->i = (t->v[0].i == 2) ? 1 : 0;
+    out->i = (task_state_of(vm, t) == 2) ? 1 : 0;
     return 1;
 }
 
@@ -17519,15 +17551,34 @@ static int i_task_result(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *o
         fail(vm, "GetResult/Result on something that is not the task its awaiter came from");
         return 0;
     }
-    if (t->v[0].i == 0) {
+    int st = task_state_of(vm, t);
+    if (st == 0) {
         /* Not complete: run what is waiting. This is where the single-threaded schedule shows
          * itself -- the reference blocks the calling thread until the continuation finishes, and
-         * draining the queue here IS that block. */
+         * draining the queue here IS that block. Only a MARKER can be drained: a task built by
+         * mscorlib's own IL is finished or it is not, and refusing says so. */
+        if (!(t->kind == WOBJ_BOX && t->ek == WET_TASK_EK)) {
+            fail(vm, "Result of a task built by mscorlib that has not completed");
+            return 0;
+        }
         if (!drain_pending(vm, rt, t)) return 0;
+        st = task_state_of(vm, t);
     }
-    if (t->v[0].i == 2) { vm->exc_value = t->v[2]; return 2; }
-    if (t->v[0].i != 1) { fail(vm, "Result of a task that has not completed"); return 0; }
-    *out = t->v[1];
+    if (st == 2) { vm->exc_value = t->v[2]; return 2; }
+    if (st != 1) { fail(vm, "Result of a task that has not completed"); return 0; }
+    if (t->kind == WOBJ_BOX && t->ek == WET_TASK_EK) {
+        *out = t->v[1];
+        return 1;
+    }
+    /* A real Task<T> keeps its result in `m_result`; the field is named, not guessed. */
+    {
+        int fr = t->type_row ? type_field_slot_named(vm, t->type_row, (int)t->img, "m_result") : -1;
+        if (fr < 0 || fr >= (int)t->n) {
+            fail(vm, "Result of a task whose m_result field this runtime cannot find");
+            return 0;
+        }
+        *out = t->v[fr];
+    }
     return 1;
 }
 
