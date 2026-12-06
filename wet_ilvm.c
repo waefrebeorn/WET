@@ -204,6 +204,10 @@ typedef struct {
                          * never read from it, because another row can name the same array type. */
     uint8_t  simg;      /* the image stok belongs to */
     int16_t  gin;       /* 0 = none; else 1 + the index of this object's instantiation */
+    uint32_t hid;       /* allocation sequence number: the identity hash. Address-derived
+                         * hashes made Hashtable probe order (hence binder rule-cache outcomes)
+                         * vary run to run with allocator addresses; the CLR's sync-block ids
+                         * are allocation-ordered the same way. */
     uint8_t *xb;        /* explicit-layout storage: the struct's BYTES, NULL for every normal type */
     uint32_t xn;        /* how many bytes xb holds */
     wet_ilv  v[1];
@@ -623,6 +627,7 @@ typedef struct {
 enum { OBJGEN_MAX = 1024 };
 static objgen g_objgen[OBJGEN_MAX];
 static int g_nobjgen = 0;
+static uint32_t g_objhid = 0;
 
 static int objgen_record(const uint32_t *t, const int8_t *img, int n) {
     if (n <= 0 || n > 4) return 0;
@@ -719,6 +724,7 @@ static wobj *obj_new(wet_ilvm *vm, wet_rt *rt, int kind, uint32_t type_row, int3
     wobj *o = (wobj *)calloc(1, bytes);
     if (!o) return NULL;
     o->kind = (uint8_t)kind;
+    o->hid = ++g_objhid;
     o->ek = ek;
     o->type_row = type_row;
     o->n = n < 0 ? 0 : n;
@@ -23279,7 +23285,7 @@ static int i_rt_hash(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) 
     wobj *o = obj_of(&a[0]);
     memset(out, 0, sizeof *out);
     out->kind = ILV_I4;
-    out->i = o ? (int32_t)(((intptr_t)o >> 4) & 0x7FFFFFFF) : 0;
+    out->i = o ? (int32_t)o->hid : 0;
     return 1;
 }
 
@@ -33202,6 +33208,13 @@ have_row:
         uint32_t ot[4];
         int8_t oi[4];
         wobj *robj = obj_of(argv);
+        if (!robj && np > 0 && argv->kind == ILV_ADDR) {
+            /* a struct receiver passed by address: the object is behind the managed pointer
+             * (measured: KeyPair.Equals reached on ldarga this never pushed its targ frame, so
+             * `box !0` inside borrowed the enclosing Dictionary's binding). */
+            wet_ilv *cp9 = cell_of(argv);
+            if (cp9) robj = obj_of(cp9);
+        }
         int on = objgen_of(robj, ot, oi);
         uint32_t own = c.owner;
         int ownimg = c.img;
@@ -34808,7 +34821,32 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                         wet_ilv crv;
                         memset(&crv, 0, sizeof crv);
                         int pushed = gbind_push_owned(vm, c.mv, c.mimg, c.nmv, c.owner, c.img);
-                        int tpushed2 = cnta ? targ_push_owned(vm, cta, ctaimg, cnta, c.owner, c.img) : 0;
+                        int tpushed2 = 0;
+                        {
+                            /* The constrained token names the RECEIVER TYPE, whose own arguments
+                             * are the receiver object's record -- pushing the prefix decode as the
+                             * callee's frame answered its `!0` with the enclosing instantiation
+                             * (measured: ObjectEqualityComparer<KeyPair<...>>.Equals constrained-
+                             * calls KeyPair.Equals; the prefix decode is the KeyPair instantiation
+                             * token itself, and `box !0` inside then boxed as the whole struct). */
+                            wobj *cro9 = obj_of(&cargv[0]);
+                            if (!cro9 && cargv[0].kind == ILV_ADDR) {
+                                wet_ilv *cp9 = cell_of(&cargv[0]);
+                                if (cp9) cro9 = obj_of(cp9);
+                            }
+                            wet_rt *crt9 = rt_for(vm, cimg);
+                            uint32_t own_t = (crt9 && ctarget && ctarget <= (uint32_t)crt9->nmethods)
+                                             ? crt9->mtype[ctarget] : crow;
+                            if (cro9 && own_t && objgen_klass_of(cro9) == own_t) {
+                                uint32_t ot9[4];
+                                int8_t oi9[4];
+                                int on9 = objgen_of(cro9, ot9, oi9);
+                                if (on9 > 0)
+                                    tpushed2 = targ_push_owned(vm, ot9, oi9, on9, own_t, cimg);
+                            }
+                            if (!tpushed2 && cnta)
+                                tpushed2 = targ_push_owned(vm, cta, ctaimg, cnta, c.owner, c.img);
+                        }
                         /* A type whose formatting THIS runtime owns must not run mscorlib's IL:
                          * Guid.ToString's body builds a 36-character array through internal
                          * helpers this interpreter does not model, and the answer was 35 NULs.
@@ -35360,7 +35398,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                     (o->ek == 0xFB || o->ek == 0xFC || o->ek == 0xFD || o->ek == 0xFE) &&
                     np == 0 && !strcmp(c.name, "GetHashCode")) {
                     f.sp -= np + 1;
-                    push_i4(&f, (int32_t)(((intptr_t)o >> 4) & 0x7FFFFFFF));
+                    push_i4(&f, (int32_t)o->hid);
                     break;
                 }
                 if (o && o->kind == WOBJ_BOX && (o->ek == 0xFB || o->ek == 0xFD ||
@@ -38436,6 +38474,9 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                              * bindings meant `t[0] == null` on a `T[]` boxed the null into a real
                              * object -- every such comparison answered False, and printing the
                              * element printed the type's ToString where the CLR prints nothing. */
+                            tx = 0;   /* decode_type_arg already substituted against the innermost
+                                       * frame (any owner's); the owner-matched search below is the
+                                       * authority for VAR, so its result must not pre-empt it. */
                             if (rd_cu(tbx, tbnx, &ov2, &vi)) {
                                 /* `!0` (VAR) is bound by the instantiation on the stack of targs;
                                  * `!!0` (MVAR) by the METHOD's own binding. Asking only targ left
@@ -38451,13 +38492,32 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                                         }
                                     }
                                 } else {
-                                    for (int fq = vm->ntarg - 1; fq >= 0; fq--) {
-                                        if (vi < (uint32_t)vm->targ[fq].n && vm->targ[fq].t[vi]) {
-                                            tx = vm->targ[fq].t[vi];
-                                            timg = (int)vm->targ[fq].img[vi];
-                                            break;
-                                        }
+                                    /* `!0` binds by the DECLARING type's frame, not merely the
+                                     * innermost frame that has an argument 0: inside
+                                     * Dictionary<KeyPair,...> the outer frame's t[0] is the
+                                     * KeyPair instantiation itself, and taking it answered
+                                     * KeyPair.Equals' `box !0` with the whole struct type
+                                     * (measured: dtest-050 binder). Two passes like the
+                                     * ldelem substitution: owner-matched first. */
+                                    uint32_t own_now = 0;
+                                    int own_img_now = -1;
+                                    if (vm->mrow && vm->mrow <= rt->nmethods) {
+                                        own_now = rt->mtype[vm->mrow];
+                                        own_img_now = vm->mimg;
                                     }
+                                    for (int pass = 0; pass < 2 && !tx; pass++)
+                                        for (int fq = vm->ntarg - 1; fq >= 0; fq--) {
+                                            if (pass == 0) {
+                                                if (!own_now) continue;
+                                                if (vm->targ[fq].owner != own_now ||
+                                                    vm->targ[fq].owner_img != own_img_now) continue;
+                                            }
+                                            if (vi < (uint32_t)vm->targ[fq].n && vm->targ[fq].t[vi]) {
+                                                tx = vm->targ[fq].t[vi];
+                                                timg = (int)vm->targ[fq].img[vi];
+                                                break;
+                                            }
+                                        }
                                 }
                             }
                         }
@@ -38649,6 +38709,16 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                     fprintf(stderr, "[box] tok=0x%08X brow=%u kind=%d\n", (unsigned)in.token,
                             brow, (int)v.kind);
                 if (brow) b->img = (uint8_t)bimg;
+                /* The box carries the VALUE's instantiation: frames entered through this box
+                 * (constrained. Equals on a boxed struct) take their generic arguments from the
+                 * receiver, and a box that drops them makes `box !0` inside lose its binding
+                 * (measured: KeyPair.Equals boxed m_pKey1 as the whole KeyPair instead of the
+                 * identity box for its reference-bound !0, and Object.Equals then dispatched
+                 * Equals on the field box as if it were the struct). */
+                if (!b->gin) {
+                    wobj *so9 = obj_of(&v);
+                    if (so9 && so9->kind == WOBJ_VAL) b->gin = so9->gin;
+                }
                 if (tbl == 0x1B && brow) {
                     /* `box Bar`1<int32>` names a CLOSED type through a GENERICINST TypeSpec, and the
                      * box kept only the OPEN row -- so ToString answered "Bar`1" where the desktop

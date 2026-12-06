@@ -9251,3 +9251,18 @@ holds an I4 where the KeyPair struct reference should be. Next: print slot2 kind
 (14936) stfld key and at FindEntry (14934) ldfld key for the TypeManager dictionary, and
 check UnsafeSetArrayElement's boxing condition (arr->ek == ILV_REF) against the entries array.
 Gate unchanged 508/4/31 (diagnostics removed).
+
+## MEASURED (neutral, kept): box/constrained generic-binding hygiene (dtest-050 progress)
+
+Five fixes, gate-neutral (508/4/31, suite 92/92, verdict diff empty): (1) identity hash is a
+sequential allocation id (wobj.hid), replacing address-derived hashes at both GetHashCode sites
+-- probe order no longer varies with allocator addresses. (2) `box` copies the source VAL's
+instantiation (gin) onto the box. (3) run_call dereferences an ADDR receiver when looking for
+the receiver's instantiation record. (4) `box !0` substitution is owner-filtered two-pass
+(declaring type's targ frame first), and decode_type_arg's innermost-frame pre-substitution no
+longer pre-empts it (tx reset to 0). (5) constrained. direct calls push the RECEIVER object's
+instantiation as the callee frame (by target-method owner), not the prefix-token decode.
+Measured effect: KeyPair`2.Equals cascade (1923 box !0 answering the whole KeyPair type) is
+gone; probe/dtest-050 now reach `get_ReturnType` refusal on Func`1.Invoke (row 589, sig
+`20 00 13 00` ret !0, FD gin=0). Next wall: Invoke FD boxes minted without gin on the
+MakeUpdateDelegate path.
