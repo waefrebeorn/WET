@@ -9215,3 +9215,14 @@ grows depth ~1/level to CALLMAX, LookupSym alternating hit/null for the same Nam
 Next: print LookupSym's parent argument vs the inserted symbol's parent field for the cycling
 name (MulticastDelegate), and 245's il_0052/il_0208 branch results. Gate unchanged 508/4/31
 (diagnostics removed).
+
+## MEASURED (not landed): priming loop via InitializePredefinedType (dtest-050)
+
+Parent identity is consistent (one SymbolTable/TypeManager; inserted sym.parent == lookup
+loc4 object; ildump's m_typeManager name for field 226 is offset). The remaining cycle:
+236 -> 245 -> PredefinedTypeFacts::IsPredefinedType (1740, Dictionary<Type,int> ContainsKey)
+-> InitializePredefinedType (1721) -> 1075/1077/1094 -> 236... Types cycling: MulticastDelegate,
+ICloneable, ISerializable, Object, Func`1. Suspect the done-guard inside 1721's callees
+(1075/1077) or Dictionary<Type,int> key equality for fresh Type tokens (ContainsKey by
+(row,img) vs pointer). Next: name 1075/1077/1094, print InitializePredefinedType entries at
+depth with its guard outcome. Gate unchanged 508/4/31 (diagnostics removed).
