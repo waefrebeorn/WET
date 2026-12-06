@@ -9064,3 +9064,36 @@ delegate by accident; the real binder path now refuses honestly at rule producti
 Bind returns a null rule delegate, NRE at UpdateAndExecute1 il_012D endfinally).
 dtest-046 remains refused one step deeper (UpdateAndExecute2 il_0139). Same-count
 failures, honest direction; the accidents are gone.
+
+## MEASURED (reverted, kept for the next step): binder path fixes flip test-async-21 through hash-order luck
+
+Three individually-correct fixes were applied, measured, and reverted together because the
+combination flips test-async-21 same -> refused in the gate (508 -> 507 same). Bisect,
+against the committed baseline, attributed the flip first to the 0xF0 open-type case and
+then to the boxed-null branch -- i.e. to the fixes being correct. Baseline async-21 "same"
+runs through an accidental path (BindCore's boxed-null test takes the wrong branch and the
+run reaches `ok` anyway); every correct step lands on the next real binder wall.
+
+- `box !!0` of a null generic result stayed a box OBJECT: BindCore's `result != null` test
+  (token 0x1B0000A9) boxed and branched wrong. Fix measured: identity for reference-type
+  box tokens (ECMA-335 III.4.6; value-type tokens still box, gtest-220/244 unaffected) plus
+  the missing 0xF0 generic-record case in open_type_of_token (the !!0 binding substitutes
+  to a grec token, which open could not name). dtest-046 then advanced into the binder.
+- `ComBinder.TryBindInvokeMember` is a STATIC in System.Dynamic.dll, named in
+  Microsoft.CSharp only by TypeRef 115's ResolutionScope. The MemberRef-parent resolve
+  branch searched loaded images only; adding the asm_load_once scope-load retry (the retry
+  type_row_of_typeref already had) reached the real body.
+- Bounded intrinsics measured on the way: Enum.InternalHasFlag (UInt64 mask test),
+  Marshal.IsComObject = false, RemotingServices.IsTransparentProxy = false (no COM or
+  remoting objects exist in this runtime).
+
+With box+scope-load active, dtest-046/050 advance to honest walls (GetType on a typeless
+SZARRAY object; Array.UnsafeSetArrayElement row 24015) but test-async-21 refuses with an
+array-bounds failure inside ContractUtils.RequiresNotNullItems' IList get_Item -- and the
+outcome flips with ANY address perturbation (argv spelling, env presence, batch vs single),
+which sequential identity hashes (the CLR's sync-block scheme, tried and also reverted: it
+made the refusal deterministic) did not fix. The underlying defect is order-sensitive
+collection execution in the binder caches (mscorlib Hashtable walks over decl 1215 precede
+the divergence in traced runs), not the hash distribution. Next step: find that collection
+bug under a fixed probe order, then re-land box identity + scope-load + the intrinsics.
+Gate after revert: 508 same / 4 differ / 31 refused, verdict diff empty; suite unchanged.
