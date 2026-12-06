@@ -9156,3 +9156,16 @@ Gate: 508 same / 4 differ / 31 refused, verdict diff empty; suite 92/92. dtest-0
 wall: ImplicitConversion.typeSrc holds a Type token where a CType is expected (dispatch of
 CType::IsErrorType through RuntimeType misses); the isolated probe additionally hits
 RuntimeParameterInfo::GetOptionalCustomModifiers reading a null m_signature.
+
+## MEASURED (not landed): EXPR.type receives a Type token for a LocalVariableSymbol (dtest-050 wall)
+
+Traced end to end: ExprFactory.CreateLocal (736) stores LocalVariableSymbol.GetType()'s result
+into EXPRLOCAL.type (field 1693, slot 7). The value read is an ek=0xFF Type token naming
+LocalVariableSymbol itself (row 142), where a CType is required; ImplicitConversion then
+dispatches CType::IsErrorType through RuntimeType and misses. SetType (1132) is the ONLY
+store to VariableSymbol.type (1645, slot 8) in the whole run and it stores a correct CType
+(AggregateType, ek=0) -- so the LocalVariableSymbol CreateLocal receives is not the instance
+SetType wrote, or its slot 8 was never written by stfld at all (no other store to that slot
+exists in the trace). Next: identify the second LocalVariableSymbol instance's origin
+(SymbolTable.CreateLocal row 178's argument) and why its type slot holds a token.
+Gate unchanged at 508 same / 4 differ / 31 refused (no code change).
