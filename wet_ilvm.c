@@ -23124,6 +23124,7 @@ static int i_delegate_createdelegate(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n
      * failure surfaced as `ldobj` on a CallSite. `img` carries the METHOD's row; `eimg` the type's. */
     d->img = (uint8_t)mh->img;              /* the image the METHOD row lives in */
     d->eimg = dt->img;                      /* the image the delegate TYPE row lives in */
+
     d->gin = dt->gin;
     *out = ref_of(d);
     return 1;
@@ -26696,6 +26697,15 @@ static int open_type_of_token(wet_ilvm *vm, uint32_t tok, uint32_t *row, int *im
 
 /* Is this object an instance of the type that name describes? Its own type, any base, or any
  * interface the chain implements. */
+/* Two names denote the same definition when they agree up to the generic argument list:
+ * `System.Func`3<object,object,object>` IS `System.Func`3`. Comparing the whole strings made
+ * `unbox.any Func`3` on a delegate refuse with InvalidCastException (measured on dtest-005, where
+ * the value's own token name carries `<...>` but the asked-for name is the open definition). */
+static int name_is_open_form(const char *have, const char *want) {
+    size_t h = strcspn(have, "<"), w = strcspn(want, "<");
+    return h == w && h > 0 && !strncmp(have, want, h);
+}
+
 static int obj_fits_name(wet_ilvm *vm, wobj *o, const char *fq) {
     if (!o || !fq[0]) return 0;
     if (!strcmp(fq, "System.Object")) return 1;
@@ -26712,6 +26722,12 @@ static int obj_fits_name(wet_ilvm *vm, wobj *o, const char *fq) {
         return 0;
     }
     int save = vm->cur;
+    /* MEASURED NON-FIX, reverted: reading a `Delegate.CreateDelegate` delegate's type row in
+     * `eimg` (where its TYPE image really does live) fixes the `unbox.any Func`3` cast -- measured,
+     * `[ofn] img=2 r=71 nm='System.Reflection.PortableExecutable.Subsystem'` was the wrong name --
+     * but it costs test-async-21 (same -> refused), so that construction marker is not enough to
+     * tell which pairing a consumer wants. The `eimg` question has to be settled at construction
+     * (one convention for every delegate) rather than at each reader. */
     int img = (int)o->img;
     uint32_t r = o->type_row;
     int answer = 0;
@@ -26727,7 +26743,9 @@ static int obj_fits_name(wet_ilvm *vm, wobj *o, const char *fq) {
         if (img < 0 || img >= vm->nimg || !img_switch(vm, img)) break;
         char nm[2 * WET_NET_NAME_MAX + 2];
         if (!wet_netmeta_token_name(vm->buf, vm->len, 0x02000000u | r, nm, sizeof nm)) break;
-        if (!strcmp(nm, fq)) { answer = 1; break; }
+        if (getenv("WET_UBX"))
+            fprintf(stderr, "[ofn] img=%d r=%u nm='%s' fq='%s'\n", img, r, nm, fq);
+        if (!strcmp(nm, fq) || name_is_open_form(nm, fq)) { answer = 1; break; }
         if (type_implements(vm, img, r, fq)) { answer = 1; break; }
         uint32_t etok = wet_netmeta_type_extends_token(vm->buf, vm->len, r);
         if (!etok) break;
@@ -36963,6 +36981,8 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                         }
                         if (okv) break;
                         if (getenv("WET_UBX")) fprintf(stderr, "[ubx-ice] A at il=%u\n", (unsigned)pc);
+                        if (getenv("WET_UBX")) fprintf(stderr, "[ide] A tok=0x%08X pc=%u bt=0x%08X\n",
+                                                    (unsigned)in.token, (unsigned)pc, (unsigned)btok_v);
                         int rzv = raise_bcl(vm, rt, &f, (b && as_i(&uv) != 0)
                                                           ? "System.InvalidCastException"
                                                           : "System.NullReferenceException",
@@ -37070,12 +37090,18 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                     ok = 0;
                     break;
                 }
+                if (getenv("WET_UBX"))
+                    fprintf(stderr, "[ubx2] tn='%s' bk=%d btr=%u fits=%d\n", tn,
+                            b ? (int)b->kind : -1, b ? b->type_row : 0,
+                            b ? obj_fits_name(vm, b, tn) : -1);
                 if (b && obj_fits_name(vm, b, tn)) break;              /* castclass: same reference */
                 if (!b && !tprim && as_i(&uv) == 0) break;             /* null to a class: null */
                 /* The CLR raises here, catchably: a null to a value type is NullReference, a
                  * reference that is not of the type is InvalidCast. */
                 const char *exn = (!b && as_i(&uv) == 0) ? "System.NullReferenceException"
                                                          : "System.InvalidCastException";
+                if (getenv("WET_UBX")) fprintf(stderr, "[ide] B exn=%s pc=%u op=0x%02X tok=0x%08X\n",
+                                            exn, (unsigned)pc, (unsigned)in.op, (unsigned)in.token);
                 int rz = raise_bcl(vm, rt, &f, exn, "", &pc, &esc);
                 if (rz < 0) { ok = 0; break; }
                 if (rz == 0) { ok = 3; break; }
