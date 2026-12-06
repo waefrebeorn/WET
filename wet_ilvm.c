@@ -27900,6 +27900,9 @@ static int resolve_call_raw(wet_ilvm *vm, wet_rt *rt, uint32_t token, call_t *ou
             return 0;
         }
         memcpy(out->name, nm, sizeof out->name);
+        if (getenv("WET_MDDBG") && !strcmp(nm, "Invoke"))
+            fprintf(stderr, "[mr2] row=%u parent=0x%08X sixtag=%u\n", row, (unsigned)class_tok,
+                    (unsigned)((class_tok >> 24) & 0xFF));
         char why[160];                    /* why the name was found but not usable */
         int bodyless_inst = 0;            /* the bodyless match was an interface member */
         why[0] = 0;
@@ -28556,6 +28559,10 @@ static int parse_geninst(wet_ilvm *vm, const uint8_t *b, size_t n, uint32_t *out
  * a token". */
 static int resolve_call(wet_ilvm *vm, wet_rt *rt, uint32_t token, call_t *out) {
     if (!resolve_call_raw(vm, rt, token, out)) return 0;
+    /* MEASURED NON-FIX, reverted: restoring the TypeSpec parent here (owner=71, img=1 for dtest-005's
+     * `Invoke`) made the corpus drop 505 -> 460 same and the suite 92 -> 70, because a call that
+     * legitimately dispatches by name on the receiver's runtime type was instead pinned to the
+     * static parent. The parent is restored where it is USED, not where it is resolved. */
     if (getenv("WET_MDDBG") && ((token >> 24) & 0xFF) == 0x0Au)
         fprintf(stderr, "[rc] tok=0x%08X name='%s' row=%u img=%d owner=%u nparams=%d cur=%d\n",
                 (unsigned)token, out->name, out->row, (int)out->img, out->owner,
