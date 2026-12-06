@@ -9179,3 +9179,16 @@ a store is downstream of the store: hash/text/bucket readback in Lookup (335), o
 declaration chain from BuildDeclarationChain (240) never terminates (BaseType of Object).
 Next: read back entry.Name.Text + entry.hash inside Lookup (335) for the cycle's name, and
 dump 240's loop exit. Gate unchanged at 508 same / 4 differ / 31 refused (no code change).
+
+## MEASURED (not landed): binder cycle is a depth corruption, not a lookup miss (dtest-050)
+
+Readbacks this round: Entry stores (2131 name / 2132 hash / 2133 next, slots 0/1/2) and Lookup
+reads agree; seed field 260 reads 0 on both tables; ComputeHashCode (336) reproduced exactly
+in Python from the IL (seed 0: 'System' -> -459811602, '.ctor' -> -1651239076, matching stored
+values); String.Equals from Lookup (335) always answered 1 with correct strings. The trace
+instead shows ONE garbled resolve line (`[resolve]   intrinsic <NULs>`) at the exact point
+vm->depth jumps 61 -> 291 between adjacent trace lines with no [enter] between -- memory
+corruption in the resolve/dispatch path (second resolve of String.get_Length MemberRef 477),
+after which CALLMAX eventually refuses. methods_of's small-buffer path already caps at 256.
+Next: ASAN build (mingw gcc -fsanitize=address) over the probe, or a gdb hardware watchpoint
+on vm->depth. Gate unchanged at 508 same / 4 differ / 31 refused (diagnostics removed).
