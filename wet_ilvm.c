@@ -31091,6 +31091,17 @@ static int do_call(wet_ilvm *vm, frame *f, uint32_t token, wet_ilv *out) {
     /* `call` is non-virtual: a MethodDef row is the target itself; a MemberRef names a type
      * and a method, so the row is looked up on that exact type. */
     if (c.intrin == 1) { out->kind = ILV_VOID; out->i = 0; out->d = 0; return 1; }  /* Object::.ctor */
+    /* A call that resolved to NO row and NO owner still has a receiver on the stack. Print what it is
+     * before deciding anything: `Invoke` on the DLR rule's `Func`2` arrives here with owner named and
+     * row 0, and the receiver's kind says whether the delegate can be run directly. */
+    if (getenv("WET_MDDBG") && c.name[0] && !strcmp(c.name, "Invoke")) {
+        int np0 = (int)c.sig.nparams;
+        int ri0 = f->sp - 1 - np0;
+        wobj *rc0 = ri0 >= 0 ? obj_of(&f->st[ri0]) : NULL;
+        fprintf(stderr, "[inv] row=%u owner=%u img=%d np=%d ri=%d kind=%d trow=%u timg=%d n=%d\n",
+                c.row, c.owner, (int)c.img, np0, ri0, rc0 ? (int)rc0->kind : -999,
+                rc0 ? rc0->type_row : 0, rc0 ? (int)rc0->img : -1, rc0 ? rc0->n : -1);
+    }
     uint32_t row = c.row;
     int dimg = c.img;
     wet_sig_method sg = c.sig;

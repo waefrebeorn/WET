@@ -8799,3 +8799,29 @@ Next measurement: in the `callvirt` that enters `DateTime::ToString`, print `rec
 `recv->img`, and the `rtype/img` pair handed to `dispatch_method`. If the pair differs from the
 receiver's own, the fix is to refuse a row that is not valid in the receiver's image rather than
 scan the running image's tables.
+
+### MEASURED: the DLR rule's `Invoke` names `MulticastDelegate` and still runs `DateTime`
+
+| step | measurement |
+|---|---|
+| MemberRef parent | `[mr2] row=12 parent=0x1B000002` -- a TypeSpec, as the file says |
+| TypeSpec -> type | `[ts] tok=0x1B000002 ok=1 row=71 img=1` -- mscorlib row 71 = `System.MulticastDelegate` |
+| the call | `[rc] tok=0x0A00000C name='Invoke' row=0 img=1 owner=71 nparams=2 cur=0` |
+| what runs | `DateTime::get_Year` (1586) then `DateTime::ToString` (1608), both with the rule's `(CallSite, test-object)` |
+
+So resolution is not the problem and the parent is not the problem: a call whose owner is
+`MulticastDelegate` and whose name is `Invoke` proceeds to **receiver dispatch by name**, and a
+delegate's `Invoke` has no body anywhere -- it is the runtime's job (II.14.5, "a callvirt to a
+delegate's Invoke calls the delegate's target").
+
+REVERTED NON-FIX (measured, corpus 505 -> 460 same, suite 92 -> 70): restoring `owner`/`img` onto
+the call at resolve time. It fixes this call but pins every call that legitimately dispatches by
+name on the receiver's RUNTIME type to the static parent, which is why the drop is 45 fixtures wide.
+The parent must be used where the receiver is KNOWN, not where the token is resolved.
+
+The correct place is the callvirt/call body, where the receiver value is in hand: when the receiver
+is a delegate object and the name is `Invoke`, run its target (the machinery already exists as
+`dl_run_now`, used for `ldftn` delegates and by `i_task_startnew`) instead of entering name+arity
+search. The probe `[inv]` printing receiver kind/type_row/img at `do_call`'s entry fired for NO
+call, which proves `callvirt` does not go through `do_call` -- the patch belongs in the inline
+`case 0x6F` body, next to the constrained-prefix branch.
