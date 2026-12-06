@@ -32529,6 +32529,12 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
             case 0x6F: {                                                       /* callvirt */
                 call_t c;
                 if (!resolve_call(vm, rt, in.token, &c)) { ok = 0; break; }
+                /* MEASURED NON-FIX, reverted: running a delegate's `Invoke` through `dl_run_now` at
+                 * the top of callvirt costs 9 fixtures (corpus 505 -> 503, suite 92 -> 84; the
+                 * regressions are test-anon-124, test-async-21 and dtest-050, which all work today).
+                 * The existing dispatch already handles those delegates correctly, so this hook must
+                 * fire only AFTER dispatch has failed to find anything -- i.e. at the point where the
+                 * call is about to refuse, never before it. */
                 /* `constrained. T callvirt M`: no boxing when T is a value type and M is declared
                  * ON T -- the managed pointer on the stack is `this` directly. Without this,
                  * `p.ToString()` on a struct (and every generic method over a struct) boxes
