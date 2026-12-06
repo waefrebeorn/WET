@@ -9192,3 +9192,15 @@ corruption in the resolve/dispatch path (second resolve of String.get_Length Mem
 after which CALLMAX eventually refuses. methods_of's small-buffer path already caps at 256.
 Next: ASAN build (mingw gcc -fsanitize=address) over the probe, or a gdb hardware watchpoint
 on vm->depth. Gate unchanged at 508 same / 4 differ / 31 refused (diagnostics removed).
+
+## MEASURED (not landed): priming recursion 236<->245 (dtest-050, after depth-leak fix)
+
+LookupSym (1342) hits (1892x, stable interned Name objects); the recursion that remains is
+LoadSymbolsFromType (236) <-> AddAggregateToSymbolTable (245) <-> GetCTypeFromType (244)** during
+binder priming over MulticastDelegate/ICloneable/ISerializable/Object, depth growing ~1 per
+level until CALLMAX. Suspect: FindCorrectKind (1345) kind-mask match -- LookupSym walks the
+nextSameName chain requiring (kind & 8); CreateAggregate (1254) symbols get kind from 245's
+loc1 branches (interface=3 etc.). If the created kind never has bit 8, LookupSym always misses
+for primed aggregates and 236 re-enters 245 forever. Next: print created symbol kind in
+CreateAggregate (1254) vs mask 8 in FindCorrectKind for the cycling name. Gate unchanged
+508 same / 4 differ / 31 refused (diagnostics removed; depth-leak fix landed in 8800861).
