@@ -33325,6 +33325,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                      * the one the row is valid in; a delegate whose `eimg` disagrees with the row it
                      * carries (an intrinsic target, ek=1, or a delegate reinterpreted as open
                      * instance) must keep the type's image. */
+                    int vimg = (int)o->img;
                     /* ek 2 says `ldftn` built this delegate: the token named the slot, so the
                      * override is the wrong answer and no walk happens. */
                     uint32_t dro = (uint32_t)o->n;
