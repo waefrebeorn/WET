@@ -9239,3 +9239,15 @@ correct REF-to-VAL row236 cells. Suspect the constrained. receiver boxing in 149
 box at 14984 il_0013 storing the ADDR instead of the struct copy. Next: print the constrained.
 box payload kind at creation vs the [ua] ek=0x08 box. Also open: gparam Name answers 'gBSTR'
 instead of 'TResult' (probe-gp) -- i_type_name on gparam handles.
+
+## MEASURED (not landed): Dictionary entry key slot corrupted to I4 (dtest-050 next wall)
+
+KeyPair`2.Equals (1923) crashes reading m_pKey1 on an I4 cell (i=3). Chain measured: FindEntry
+il_0063 ldfld Entry.key (frow 13808, slot 2 correct) returns an I4 cell for one entry; that I4
+flows into ObjectEqualityComparer.Equals (14984) as x, the constrained. prefix cannot resolve
+the receiver, the boxing case (34854) boxes the I4 (ek=0x08), unbox.any at 1924 yields the I4,
+and 1923's second ldfld dereferences it. So the corruption is at INSERT: Entry slot2 (key)
+holds an I4 where the KeyPair struct reference should be. Next: print slot2 kind at Insert
+(14936) stfld key and at FindEntry (14934) ldfld key for the TypeManager dictionary, and
+check UnsafeSetArrayElement's boxing condition (arr->ek == ILV_REF) against the entries array.
+Gate unchanged 508/4/31 (diagnostics removed).

@@ -38625,9 +38625,9 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                 if (v.kind == ILV_REF && !obj_of(&v)) { f.st[f.sp++] = v; break; }
                 if (getenv("WET_BOXDBG")) {
                     unsigned bt = ((unsigned)in.token >> 24) & 0xFF;
-                    fprintf(stderr, "[boxdbg] tok=0x%08X table=0x%02X row=%u vkind=%d vrow=%u cur=%d\n",
+                    fprintf(stderr, "[boxdbg] tok=0x%08X table=0x%02X row=%u vkind=%d vrow=%u cur=%d mrow=%u\n",
                             (unsigned)in.token, bt, (unsigned)in.token & 0x00FFFFFFu, (int)v.kind,
-                            obj_of(&v) ? (unsigned)obj_of(&v)->type_row : 0u, (int)vm->cur);
+                            obj_of(&v) ? (unsigned)obj_of(&v)->type_row : 0u, (int)vm->cur, (unsigned)vm->mrow);
                     /* `box` takes a TYPE token: TypeDef, TypeRef or TypeSpec. Any other table means the
                      * operand was rewritten or misread before here and the box carries a wrong type --
                      * the silent kind of wrong. */
