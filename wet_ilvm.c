@@ -23117,8 +23117,13 @@ static int i_delegate_createdelegate(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n
      * broke a working await (test-async-20); storing the method's image alone is what made a
      * delegate of mscorlib's `Func`3` look like System.Core's
      * `System.Reflection.PortableExecutable.Subsystem`. */
-    d->img = dt->img;                       /* the image the delegate TYPE row lives in */
-    d->eimg = (uint8_t)mh->img;             /* the image the METHOD row lives in (see dl_run_now) */
+    /* The two images were CROSSED: `n` holds the METHOD row but `img` held the delegate TYPE's
+     * image, while the invoke path (and dl_run_now) switch on `img` to run that row. Measured on
+     * dtest-005: `[dlg] row=1586 img=1 ek=2` -- System.Core's `UpdateAndExecute1` row executed in
+     * mscorlib, where 1586 is `DateTime::get_Year`, so the rule's arguments ran get_Year and the
+     * failure surfaced as `ldobj` on a CallSite. `img` carries the METHOD's row; `eimg` the type's. */
+    d->img = (uint8_t)mh->img;              /* the image the METHOD row lives in */
+    d->eimg = dt->img;                      /* the image the delegate TYPE row lives in */
     d->gin = dt->gin;
     *out = ref_of(d);
     return 1;
