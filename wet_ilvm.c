@@ -23051,6 +23051,13 @@ static int i_delegate_createdelegate(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n
                 snprintf(nm3, sizeof nm3, "%s", md3.name);
             img_switch(vm, save3);
         }
+        for (int kk = 0; kk < vm->nimg && kk < 4; kk++) {
+            char an[64] = "?";
+            wet_netmeta_assembly_name(vm->img[kk].buf, vm->img[kk].len, an, sizeof an);
+            fprintf(stderr, "[img%d] '%s' cur=%d\n", kk, an, kk == (int)vm->cur);
+        }
+        fprintf(stderr, "[cdf] vm->buf==img2.buf:%d vm->len=%zu img2.len=%zu cur=%d\n",
+                vm->buf == vm->img[2].buf, vm->len, vm->img[2].len, (int)vm->cur);
         fprintf(stderr, "[cd] method handle row=%u img=%d name='%s' static=%d a0=0x%08X "
                 "n=%d delegtype=%u dtimg=%d\n",
                 mh->type_row, (int)mh->img, nm3, is_static, (unsigned)mh->ek,
