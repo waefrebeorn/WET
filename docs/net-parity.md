@@ -9002,3 +9002,25 @@ remains.
 Measured: corpus 546 = 508 same / 5 differ / 30 refused before and after; suite 92/92;
 verdict diff EMPTY. Next wall: AssemblyBuilder nCreateDynamicAssembly (row 18720) on the
 expression-tree compile path.
+
+## MEASURED (neutral, kept for the next step): framework struct fields by name, everywhere they were assumed
+
+Census pass over every remaining slot-0 read/write in wet_ilvm.c. Framework-layout sites
+converted to named-field lookup (type_field_slot_named over the object's own type): the two
+remaining type-handle slot-0 unwraps (RuntimeTypeHandle._IsVisible fallback,
+GetDefaultConstructor) now run on type_handle_unwrap; IntPtr.ToPointer reads m_value;
+TimeSpan reads _ticks; DateTimeOffset mints by m_dateTime/m_offsetMinutes with the type's
+own slot count (was a literal 2); Guid mints/reads _a.._k by name with the metadata slot
+count (was a literal 11 -- the legacy 4-slot packed representation remains as a documented
+fallback in guid_read only); Decimal wetdec_read/wetdec_store resolve flags/hi/lo/mid by
+name at both ends (vm threaded through ~30 call sites). Remaining slot-0 sites audited and
+left as definitional WET representations, each with its reason at the site: 1-slot surrogate
+objects WET itself mints (byref slots, string handles), WET BOX wrapping chains (box
+opcode's own layout), single-field structs where slot 0 is the only field by metadata,
+instantiated-type slot pairs, and string code-unit cells.
+
+Measured: corpus 546 = 508 same / 5 differ / 30 refused before and after; suite 92/92;
+verdict diff EMPTY. Next concrete build is Reflection.Emit (AssemblyBuilder/TypeBuilder/
+ILGenerator + runnable synthetic methods) for the expression-tree Compile path at
+nCreateDynamicAssembly (row 18720) -- a subsystem, not a wall: no synthetic-method
+machinery exists to build on yet.

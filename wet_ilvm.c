@@ -1025,6 +1025,7 @@ static int resolve_obj(wet_ilvm *vm, wet_rt *rt, wet_ilv *v, uint32_t owner, wob
 
 static int sig_same(const wet_sig_method *a, const wet_sig_method *b);
 static void sig_expand_sig(wet_ilvm *vm, int img, wet_sig_method *sg);
+static int type_handle_unwrap(wet_ilvm *vm, wet_ilv v, wobj **out, uint32_t *row, int *img, int depth);
 static uint32_t grec_token_for(uint32_t klass, int8_t kimg, const uint32_t *a, const int8_t *aimg, int n);
 static int ret_ok(const char *a, const char *b);
 static int img_switch(wet_ilvm *vm, int idx);
@@ -3795,9 +3796,10 @@ static int i_type_isvisible(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv
         /* `Type.get_IsVisible` reaches this through the HANDLE: the receiver can be a one-slot
          * RuntimeTypeHandle struct whose slot holds the type token, not the token itself. Unwrap
          * before refusing -- the answer is the same question one level down. */
-        wobj *hv = obj_of(&a[0]);
-        wobj *in = (hv && (hv->kind == WOBJ_VAL || hv->kind == WOBJ_BOX) && hv->n >= 1)
-                       ? obj_of(&hv->v[0]) : NULL;
+        wobj *in = NULL;
+        uint32_t trow9 = 0; int timg9 = -1;
+        if (type_handle_unwrap(vm, a[0], &in, &trow9, &timg9, 0) && in) { /* resolved below */ }
+        else in = NULL;
         if (!in || in->ek != 0xFF) {
             fail(vm, "RuntimeTypeHandle._IsVisible on a value that is not a type handle");
             return 0;
@@ -9272,9 +9274,10 @@ static int i_rth_getdefaultctor(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet
     uint32_t trow = 0;
     int timg = (int)vm->cur;
     if (h && h->ek == 0xFF) { trow = h->type_row; timg = (int)h->img; }
-    else if (h && h->v && h->n >= 1) {
-        wobj *in = obj_of(&h->v[0]);
-        if (in && in->ek == 0xFF) { trow = in->type_row; timg = (int)in->img; }
+    else {
+        wobj *in = NULL;
+        uint32_t tr2 = 0; int ti2 = -1;
+        if (type_handle_unwrap(vm, v, &in, &tr2, &ti2, 0)) { trow = tr2; timg = ti2; }
     }
     if (!trow) { fail(vm, "RuntimeTypeHandle.GetDefaultConstructor: the handle names no type"); return 0; }
     int save = (int)vm->cur, sw = 0;
@@ -9322,7 +9325,10 @@ static int i_intptr_topointer(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_i
     else if (a[0].kind == ILV_I8) out->i = a[0].i;
     else {
         wobj *o = obj_of(&a[0]);
-        if (o && o->v && o->n > 0) out->i = o->v[0].i;
+        if (o && o->type_row) {
+            int32_t smv = type_field_slot_named(vm, o->type_row, (int)o->img, "m_value");
+            if (smv >= 0 && smv < o->n) out->i = o->v[smv].i;
+        }
     }
     return 1;
 }
@@ -11770,7 +11776,7 @@ static unsigned __int128 wetdec_pow10(int k) {
 
 /* The four slots of a Decimal object, in the declaration order of the type's own fields:
  * flags, hi, lo, mid. A `ref decimal` arrives as a managed pointer to the cell holding it. */
-static int wetdec_read(wet_ilv v, wetdec *d, wobj **pobj) {
+static int wetdec_read(wet_ilvm *vm, wet_ilv v, wetdec *d, wobj **pobj) {
     wobj *o = NULL;
     if (v.kind == ILV_ADDR) {
         wet_ilv *c = cell_of(&v);
@@ -11781,8 +11787,16 @@ static int wetdec_read(wet_ilv v, wetdec *d, wobj **pobj) {
     if (!o) return 0;
     while (o->kind == WOBJ_BOX && o->n > 0 && o->v[0].kind == ILV_REF) o = obj_of(&o->v[0]);
     if (!o || (o->kind != WOBJ_OBJ && o->kind != WOBJ_VAL) || o->n < 4) return 0;
-    uint32_t flags = (uint32_t)o->v[0].i;
-    uint32_t hi = (uint32_t)o->v[1].i, lo = (uint32_t)o->v[2].i, mid = (uint32_t)o->v[3].i;
+    /* Decimal's four fields BY NAME (flags/hi/lo/mid in its own metadata); declaration
+     * order is the fallback only when the type does not resolve them. */
+    int32_t sf = type_field_slot_named(vm, o->type_row, (int)o->img, "flags");
+    int32_t shi = type_field_slot_named(vm, o->type_row, (int)o->img, "hi");
+    int32_t slo = type_field_slot_named(vm, o->type_row, (int)o->img, "lo");
+    int32_t smd = type_field_slot_named(vm, o->type_row, (int)o->img, "mid");
+    if (sf < 0 || shi < 0 || slo < 0 || smd < 0) { sf = 0; shi = 1; slo = 2; smd = 3; }
+    if (sf >= o->n || shi >= o->n || slo >= o->n || smd >= o->n) return 0;
+    uint32_t flags = (uint32_t)o->v[sf].i;
+    uint32_t hi = (uint32_t)o->v[shi].i, lo = (uint32_t)o->v[slo].i, mid = (uint32_t)o->v[smd].i;
     d->mag = ((unsigned __int128)hi << 64) | ((unsigned __int128)mid << 32) | lo;
     d->neg = (flags & WETDEC_SIGN) ? 1 : 0;
     d->scale = (int)((flags >> 16) & 0xFF);
@@ -11792,12 +11806,18 @@ static int wetdec_read(wet_ilv v, wetdec *d, wobj **pobj) {
     return 1;
 }
 
-static void wetdec_store(wobj *o, wetdec d) {
+static void wetdec_store(wet_ilvm *vm, wobj *o, wetdec d) {
     uint32_t flags = (uint32_t)((d.scale & 0xFF) << 16) | (d.neg ? WETDEC_SIGN : 0);
-    o->v[0].kind = ILV_I4; o->v[0].i = (int32_t)flags;  o->v[0].d = 0;
-    o->v[1].kind = ILV_I4; o->v[1].i = (int32_t)(uint32_t)(d.mag >> 64); o->v[1].d = 0;
-    o->v[2].kind = ILV_I4; o->v[2].i = (int32_t)(uint32_t)d.mag;          o->v[2].d = 0;
-    o->v[3].kind = ILV_I4; o->v[3].i = (int32_t)(uint32_t)(d.mag >> 32);  o->v[3].d = 0;
+    int32_t sf = type_field_slot_named(vm, o->type_row, (int)o->img, "flags");
+    int32_t shi = type_field_slot_named(vm, o->type_row, (int)o->img, "hi");
+    int32_t slo = type_field_slot_named(vm, o->type_row, (int)o->img, "lo");
+    int32_t smd = type_field_slot_named(vm, o->type_row, (int)o->img, "mid");
+    if (sf < 0 || shi < 0 || slo < 0 || smd < 0) { sf = 0; shi = 1; slo = 2; smd = 3; }
+    if (sf >= o->n || shi >= o->n || slo >= o->n || smd >= o->n) return;
+    o->v[sf].kind = ILV_I4; o->v[sf].i = (int32_t)flags;  o->v[sf].d = 0;
+    o->v[shi].kind = ILV_I4; o->v[shi].i = (int32_t)(uint32_t)(d.mag >> 64); o->v[shi].d = 0;
+    o->v[slo].kind = ILV_I4; o->v[slo].i = (int32_t)(uint32_t)d.mag;          o->v[slo].d = 0;
+    o->v[smd].kind = ILV_I4; o->v[smd].i = (int32_t)(uint32_t)(d.mag >> 32);  o->v[smd].d = 0;
 }
 
 /* Drop `drop` digits from the coefficient, rounding half to even on the digits that leave.
@@ -12032,7 +12052,7 @@ static int i_dec_addsub(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *ou
     (void)rt; (void)out;
     wetdec x, y;
     wobj *px = NULL;
-    if (n < 3 || !wetdec_read(a[0], &x, &px) || !wetdec_read(a[1], &y, NULL)) {
+    if (n < 3 || !wetdec_read(vm, a[0], &x, &px) || !wetdec_read(vm, a[1], &y, NULL)) {
         fail(vm, "Decimal.FCallAddSub on something that is not a decimal");
         return 0;
     }
@@ -12042,7 +12062,7 @@ static int i_dec_addsub(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *ou
         return wetdec_raise(vm, rt, "System.OverflowException",
                             "Value was either too large or too small for a Decimal.");
     }
-    wetdec_store(px, r);
+    wetdec_store(vm, px, r);
     return 1;
 }
 
@@ -12065,14 +12085,14 @@ static int i_dec_compare(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *o
      * decimal that was never assigned). */
     int zx = 0, zy = 0;
     if (n >= 2) {
-        if (!wetdec_read(v0, &x, NULL) && (v0.kind == ILV_I4 || v0.kind == ILV_I8) && v0.i == 0) {
+        if (!wetdec_read(vm, v0, &x, NULL) && (v0.kind == ILV_I4 || v0.kind == ILV_I8) && v0.i == 0) {
             memset(&x, 0, sizeof x); zx = 1;
         }
-        if (!wetdec_read(v1, &y, NULL) && (v1.kind == ILV_I4 || v1.kind == ILV_I8) && v1.i == 0) {
+        if (!wetdec_read(vm, v1, &y, NULL) && (v1.kind == ILV_I4 || v1.kind == ILV_I8) && v1.i == 0) {
             memset(&y, 0, sizeof y); zy = 1;
         }
     }
-    if (n < 2 || (!zx && !wetdec_read(v0, &x, NULL)) || (!zy && !wetdec_read(v1, &y, NULL))) {
+    if (n < 2 || (!zx && !wetdec_read(vm, v0, &x, NULL)) || (!zy && !wetdec_read(vm, v1, &y, NULL))) {
         if (wet_tr()) {
             wobj *o0 = obj_of(&a[0]), *o1 = obj_of(&a[1]);
             wobj *d0 = obj_of(&v0), *d1 = obj_of(&v1);
@@ -12096,7 +12116,7 @@ static int i_dec_mul(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) 
     (void)rt; (void)out;
     wetdec x, y;
     wobj *px = NULL;
-    if (n < 2 || !wetdec_read(a[0], &x, &px) || !wetdec_read(a[1], &y, NULL)) {
+    if (n < 2 || !wetdec_read(vm, a[0], &x, &px) || !wetdec_read(vm, a[1], &y, NULL)) {
         fail(vm, "Decimal.FCallMultiply on something that is not a decimal");
         return 0;
     }
@@ -12105,7 +12125,7 @@ static int i_dec_mul(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) 
         return wetdec_raise(vm, rt, "System.OverflowException",
                             "Value was either too large or too small for a Decimal.");
     }
-    wetdec_store(px, r);
+    wetdec_store(vm, px, r);
     return 1;
 }
 
@@ -12113,7 +12133,7 @@ static int i_dec_div(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) 
     (void)rt; (void)out;
     wetdec x, y;
     wobj *px = NULL;
-    if (n < 2 || !wetdec_read(a[0], &x, &px) || !wetdec_read(a[1], &y, NULL)) {
+    if (n < 2 || !wetdec_read(vm, a[0], &x, &px) || !wetdec_read(vm, a[1], &y, NULL)) {
         fail(vm, "Decimal.FCallDivide on something that is not a decimal");
         return 0;
     }
@@ -12125,7 +12145,7 @@ static int i_dec_div(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) 
         return wetdec_raise(vm, rt, "System.OverflowException",
                             "Value was either too large or too small for a Decimal.");
     }
-    wetdec_store(px, r);
+    wetdec_store(vm, px, r);
     return 1;
 }
 
@@ -12135,7 +12155,7 @@ static int i_dec_round(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out
     (void)rt; (void)out;
     wetdec x;
     wobj *px = NULL;
-    if (n < 2 || !wetdec_read(a[0], &x, &px)) {
+    if (n < 2 || !wetdec_read(vm, a[0], &x, &px)) {
         fail(vm, "Decimal.FCallRound on something that is not a decimal");
         return 0;
     }
@@ -12159,7 +12179,7 @@ static int i_dec_round(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out
         x.scale -= drop;
         if (x.mag == 0) x.neg = 0;
     }
-    wetdec_store(px, x);
+    wetdec_store(vm, px, x);
     return 1;
 }
 
@@ -12167,7 +12187,7 @@ static int i_dec_truncate(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *
     (void)rt; (void)out;
     wetdec x;
     wobj *px = NULL;
-    if (n < 1 || !wetdec_read(a[0], &x, &px)) {
+    if (n < 1 || !wetdec_read(vm, a[0], &x, &px)) {
         fail(vm, "Decimal.FCallTruncate on something that is not a decimal");
         return 0;
     }
@@ -12176,7 +12196,7 @@ static int i_dec_truncate(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *
         x.scale = 0;
         if (x.mag == 0) x.neg = 0;
     }
-    wetdec_store(px, x);
+    wetdec_store(vm, px, x);
     return 1;
 }
 
@@ -12184,7 +12204,7 @@ static int i_dec_floor(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out
     (void)rt; (void)out;
     wetdec x;
     wobj *px = NULL;
-    if (n < 1 || !wetdec_read(a[0], &x, &px)) {
+    if (n < 1 || !wetdec_read(vm, a[0], &x, &px)) {
         fail(vm, "Decimal.FCallFloor on something that is not a decimal");
         return 0;
     }
@@ -12195,14 +12215,14 @@ static int i_dec_floor(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out
         x.mag = q;
         x.scale = 0;
     }
-    wetdec_store(px, x);
+    wetdec_store(vm, px, x);
     return 1;
 }
 
 static int i_dec_toint32(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     (void)rt;
     wetdec x;
-    if (n < 1 || !wetdec_read(a[0], &x, NULL)) {
+    if (n < 1 || !wetdec_read(vm, a[0], &x, NULL)) {
         fail(vm, "Decimal.FCallToInt32 on something that is not a decimal");
         return 0;
     }
@@ -12220,7 +12240,7 @@ static int i_dec_toint32(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *o
 static int i_dec_todouble(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     (void)rt;
     wetdec x;
-    if (n < 1 || !wetdec_read(a[0], &x, NULL)) {
+    if (n < 1 || !wetdec_read(vm, a[0], &x, NULL)) {
         fail(vm, "Decimal.ToDouble on something that is not a decimal");
         return 0;
     }
@@ -12358,7 +12378,7 @@ static int i_dec_ctor(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out)
         wetdec one;
         if (n != 2) { fail(vm, "Decimal.ctor with an argument count this runtime does not model"); return 0; }
         if (!dec_from_one(vm, rt, a, &one)) return 0;
-        wetdec_store(o, one);
+        wetdec_store(vm, o, one);
         return 1;
     }
     wetdec d;
@@ -12372,7 +12392,7 @@ static int i_dec_ctor(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out)
                             "Decimal constructor arguments out of range.");
     }
     if (d.mag == 0) d.neg = 0;
-    wetdec_store(o, d);
+    wetdec_store(vm, o, d);
     return 1;
 }
 
@@ -12385,7 +12405,7 @@ static int i_dec_ctor(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out)
  */
 static int i_dec_tostring(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     wetdec x;
-    if (n < 1 || !wetdec_read(a[0], &x, NULL)) {
+    if (n < 1 || !wetdec_read(vm, a[0], &x, NULL)) {
         fail(vm, "Decimal.ToString on something that is not a decimal");
         return 0;
     }
@@ -12712,7 +12732,11 @@ static int i_timespan_tostring_c(wet_ilvm *vm, wet_rt *rt, wet_ilv recv, const c
         wobj *inner = obj_of(&o->v[0]);
         if (inner && inner->kind == WOBJ_VAL && inner->n > 0) o = inner;
     }
-    int64_t ticks = as_i(&o->v[0]);
+    int64_t ticks;
+    {
+        int32_t stk = type_field_slot_named(vm, o->type_row, (int)o->img, "_ticks");
+        ticks = (stk >= 0 && stk < o->n) ? as_i(&o->v[stk]) : as_i(&o->v[0]);
+    }
     char fmt[32] = {0};
     if (fmt_in) {
         int sl = (int)strlen(fmt_in);
@@ -14046,35 +14070,72 @@ static int guid_val(wet_ilvm *vm, wet_rt *rt, uint32_t a, uint32_t bc, uint32_t 
     }
     wet_rt *r2 = rt;
     if (img != vm->cur) { wet_rt *rr = rt_for(vm, img); if (rr) r2 = rr; }
-    /* ELEVEN slots -- one per metadata field (_a, _b, _c, then the eight loose bytes), because
-     * that is what initobj makes for a struct: `Guid.Empty` read as a four-slot value arrived
-     * empty, and ldfld of _e would have read the wrong field. */
-    wobj *o = obj_new(vm, r2, WOBJ_VAL, row, 11, 0);
+    /* One slot per metadata field (_a, _b, _c, then the eight loose bytes), found BY NAME
+     * over Guid's own layout -- the slot count and positions come from the type, not from a
+     * literal: `Guid.Empty` read as a four-slot value arrived empty, and ldfld of _e would
+     * have read the wrong field. */
+    int32_t nslots = base_slots(vm, r2, img, row) + r2->ninst[row];
+    wobj *o = obj_new(vm, r2, WOBJ_VAL, row, nslots, 0);
     if (!o) { fail(vm, "out of memory"); return 0; }
     o->img = (uint8_t)img;
-    o->n = 11;
-    o->v[0].kind = ILV_I4; o->v[0].i = (int32_t)a;      /* _a */
-    o->v[1].kind = ILV_I4; o->v[1].i = (int32_t)(int16_t)((bc >> 16) & 0xFFFF);   /* _b */
-    o->v[2].kind = ILV_I4; o->v[2].i = (int32_t)(int16_t)(bc & 0xFFFF);           /* _c */
-    o->v[3].kind = ILV_I4; o->v[3].i = (de >> 24) & 0xFF;   /* _d */
-    o->v[4].kind = ILV_I4; o->v[4].i = (de >> 16) & 0xFF;   /* _e */
-    o->v[5].kind = ILV_I4; o->v[5].i = (de >> 8) & 0xFF;    /* _f */
-    o->v[6].kind = ILV_I4; o->v[6].i = de & 0xFF;           /* _g */
-    o->v[7].kind = ILV_I4; o->v[7].i = (hj >> 24) & 0xFF;   /* _h */
-    o->v[8].kind = ILV_I4; o->v[8].i = (hj >> 16) & 0xFF;   /* _i */
-    o->v[9].kind = ILV_I4; o->v[9].i = (hj >> 8) & 0xFF;    /* _j */
-    o->v[10].kind = ILV_I4; o->v[10].i = hj & 0xFF;         /* _k */
+    {
+        static const char *const gfn[11] = {"_a", "_b", "_c", "_d", "_e", "_f", "_g", "_h", "_i", "_j", "_k"};
+        const int32_t gval[11] = {
+            (int32_t)a,
+            (int32_t)(int16_t)((bc >> 16) & 0xFFFF),
+            (int32_t)(int16_t)(bc & 0xFFFF),
+            (int32_t)((de >> 24) & 0xFF),
+            (int32_t)((de >> 16) & 0xFF),
+            (int32_t)((de >> 8) & 0xFF),
+            (int32_t)(de & 0xFF),
+            (int32_t)((hj >> 24) & 0xFF),
+            (int32_t)((hj >> 16) & 0xFF),
+            (int32_t)((hj >> 8) & 0xFF),
+            (int32_t)(hj & 0xFF),
+        };
+        for (int gi = 0; gi < 11; gi++) {
+            int32_t sf = type_field_slot_named(vm, row, img, gfn[gi]);
+            if (sf < 0 || sf >= o->n) {
+                fail(vm, "Guid: a field of System.Guid is not in this image's metadata for it");
+                return 0;
+            }
+            o->v[sf].kind = ILV_I4;
+            o->v[sf].i = gval[gi];
+            o->v[sf].d = 0;
+        }
+    }
     memset(out, 0, sizeof *out);
     out->kind = ILV_REF;
     out->i = (int64_t)(intptr_t)o;
     return 1;
 }
 
-static int guid_read(wet_ilv v, uint32_t *a, uint32_t *bc, uint32_t *de, uint32_t *hj) {
+static int guid_read(wet_ilvm *vm, wet_ilv v, uint32_t *a, uint32_t *bc, uint32_t *de, uint32_t *hj) {
     if (v.kind == ILV_ADDR) { wet_ilv *c = cell_of(&v); if (c) v = *c; }
     wobj *o = obj_of(&v);
     if (o && o->kind == WOBJ_BOX) { v = o->v[0]; o = obj_of(&v); }
     if (!o || o->kind != WOBJ_VAL) return 0;
+    {
+        /* Named fields first (the layout is Guid's own metadata); declaration-order indices
+         * are the same thing when every field resolves -- the fallback below only exists
+         * for values minted before named minting. */
+        static const char *const gfn[11] = {"_a", "_b", "_c", "_d", "_e", "_f", "_g", "_h", "_i", "_j", "_k"};
+        int32_t gs[11];
+        int alln = 1;
+        for (int gi = 0; gi < 11; gi++) {
+            gs[gi] = type_field_slot_named(vm, o->type_row, (int)o->img, gfn[gi]);
+            if (gs[gi] < 0 || gs[gi] >= o->n) { alln = 0; break; }
+        }
+        if (alln) {
+            *a = (uint32_t)o->v[gs[0]].i;
+            *bc = ((uint32_t)(o->v[gs[1]].i & 0xFFFF) << 16) | ((uint32_t)(o->v[gs[2]].i & 0xFFFF));
+            uint32_t dv[8];
+            for (int gi = 0; gi < 8; gi++) dv[gi] = (uint32_t)(o->v[gs[3 + gi]].i & 0xFF);
+            *de = (dv[0] << 24) | (dv[1] << 16) | (dv[2] << 8) | dv[3];
+            *hj = (dv[4] << 24) | (dv[5] << 16) | (dv[6] << 8) | dv[7];
+            return 1;
+        }
+    }
     if (o->n >= 11) {
         *a = (uint32_t)o->v[0].i;
         *bc = ((uint32_t)(o->v[1].i & 0xFFFF) << 16) | ((uint32_t)o->v[2].i & 0xFFFF);
@@ -14122,7 +14183,7 @@ static int guid_hex(char *buf, uint32_t a, uint32_t bc, uint32_t de, uint32_t hj
 
 static int i_guid_tostring(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     uint32_t g0, g1, g2, g3;
-    if (!guid_read(a[0], &g0, &g1, &g2, &g3)) {
+    if (!guid_read(vm, a[0], &g0, &g1, &g2, &g3)) {
         fail(vm, "Guid.ToString on something that is not a Guid");
         return 0;
     }
@@ -14144,7 +14205,7 @@ static int i_guid_tostring(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv 
 static int i_guid_tobytes(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     (void)n;
     uint32_t g0, g1, g2, g3;
-    if (!guid_read(a[0], &g0, &g1, &g2, &g3)) {
+    if (!guid_read(vm, a[0], &g0, &g1, &g2, &g3)) {
         fail(vm, "Guid.ToByteArray on something that is not a Guid");
         return 0;
     }
@@ -14291,7 +14352,7 @@ static int i_guid_equals(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *o
     (void)rt;
     memset(out, 0, sizeof *out);
     out->kind = ILV_I4;
-    if (n < 2 || !guid_read(a[0], &p0, &p1, &p2, &p3) || !guid_read(a[1], &q0, &q1, &q2, &q3))
+    if (n < 2 || !guid_read(vm, a[0], &p0, &p1, &p2, &p3) || !guid_read(vm, a[1], &q0, &q1, &q2, &q3))
         return 1;
     out->i = p0 == q0 && p1 == q1 && p2 == q2 && p3 == q3;
     return 1;
@@ -14308,7 +14369,7 @@ static int i_guid_compare(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *
     (void)rt;
     memset(out, 0, sizeof *out);
     out->kind = ILV_I4;
-    if (n < 2 || !guid_read(a[0], &p0, &p1, &p2, &p3) || !guid_read(a[1], &q0, &q1, &q2, &q3))
+    if (n < 2 || !guid_read(vm, a[0], &p0, &p1, &p2, &p3) || !guid_read(vm, a[1], &q0, &q1, &q2, &q3))
         return 1;
     /* field by field, and the 32-bit and 16-bit fields compare as UNSIGNED */
     int r = 0;
@@ -14326,7 +14387,7 @@ static int i_guid_hash(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out
     (void)rt;
     memset(out, 0, sizeof *out);
     out->kind = ILV_I4;
-    if (n < 1 || !guid_read(a[0], &p0, &p1, &p2, &p3)) return 1;
+    if (n < 1 || !guid_read(vm, a[0], &p0, &p1, &p2, &p3)) return 1;
     out->i = (int32_t)(p0 ^ p1 ^ p2 ^ p3);
     return 1;
 }
@@ -14430,16 +14491,21 @@ static int dto_val(wet_ilvm *vm, wet_rt *rt, int64_t clock, int offmin, wet_ilv 
     }
     wet_rt *r2 = rt;
     if (img != vm->cur) { wet_rt *rr = rt_for(vm, img); if (rr) r2 = rr; }
-    wobj *o = obj_new(vm, r2, WOBJ_VAL, row, 2, 0);
+    int32_t nslots = base_slots(vm, r2, img, row) + r2->ninst[row];
+    wobj *o = obj_new(vm, r2, WOBJ_VAL, row, nslots, 0);
     if (!o) { fail(vm, "out of memory"); return 0; }
     o->img = (uint8_t)img;
-    o->n = 2;
-    o->v[0].kind = ILV_I8;
-    o->v[0].i = clock;                            /* m_dateTime, Kind=Unspecified */
-    o->v[0].d = 0;
-    o->v[1].kind = ILV_I4;
-    o->v[1].i = offmin;                           /* m_offsetMinutes */
-    o->v[1].d = 0;
+    {
+        int32_t sdt = type_field_slot_named(vm, row, img, "m_dateTime");
+        int32_t som = type_field_slot_named(vm, row, img, "m_offsetMinutes");
+        if (sdt < 0 || som < 0) { fail(vm, "DateTimeOffset: its fields are not in this image's metadata"); return 0; }
+        o->v[sdt].kind = ILV_I8;
+        o->v[sdt].i = clock;                            /* m_dateTime, Kind=Unspecified */
+        o->v[sdt].d = 0;
+        o->v[som].kind = ILV_I4;
+        o->v[som].i = offmin;                           /* m_offsetMinutes */
+        o->v[som].d = 0;
+    }
     memset(out, 0, sizeof *out);
     out->kind = ILV_REF;
     out->i = (int64_t)(intptr_t)o;
@@ -16491,7 +16557,7 @@ static int dec_make(wet_ilvm *vm, wet_rt *rt, wetdec d, wet_ilv *out) {
     wobj *o = obj_new(vm, r2, WOBJ_VAL, row, 4, 0);
     if (!o) { fail(vm, "out of memory"); return 0; }
     o->img = (uint8_t)img;
-    wetdec_store(o, d);
+    wetdec_store(vm, o, d);
     memset(out, 0, sizeof *out);
     out->kind = ILV_REF;
     out->i = (int64_t)(intptr_t)o;
@@ -16727,7 +16793,7 @@ static int i_dec_tryparse(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *
 static int i_dec_getbits(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     (void)n;
     wetdec x;
-    if (!wetdec_read(a[0], &x, NULL)) { fail(vm, "Decimal.GetBits on something that is not a decimal"); return 0; }
+    if (!wetdec_read(vm, a[0], &x, NULL)) { fail(vm, "Decimal.GetBits on something that is not a decimal"); return 0; }
     wobj *arr = obj_new(vm, rt, WOBJ_ARR, 0, 4, 0);
     if (!arr) { fail(vm, "out of memory"); return 0; }
     uint32_t lo = (uint32_t)x.mag, mid = (uint32_t)(x.mag >> 32), hi = (uint32_t)(x.mag >> 64);
@@ -16748,7 +16814,7 @@ static int i_dec_getbits(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *o
 static int i_dec_remainder(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     (void)n;
     wetdec x, y, r;
-    if (!wetdec_read(a[0], &x, NULL) || !wetdec_read(a[1], &y, NULL)) {
+    if (!wetdec_read(vm, a[0], &x, NULL) || !wetdec_read(vm, a[1], &y, NULL)) {
         fail(vm, "Decimal.Remainder on something that is not a decimal");
         return 0;
     }
@@ -16770,7 +16836,7 @@ static int i_dec_remainder(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv 
     }
     wet_ilv cp;
     if (!dec_pub_copy(vm, rt, a[0], &cp)) return 0;
-    wetdec_store(obj_of(&cp), r);
+    wetdec_store(vm, obj_of(&cp), r);
     *out = cp;
     return 1;
 }
@@ -16867,9 +16933,9 @@ static int i_dec_p_neg(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out
     wet_ilv cp;
     wetdec x;
     if (!dec_pub_copy(vm, rt, a[0], &cp)) return 0;
-    if (!wetdec_read(cp, &x, NULL)) { fail(vm, "Decimal.Negate on something that is not a decimal"); return 0; }
+    if (!wetdec_read(vm, cp, &x, NULL)) { fail(vm, "Decimal.Negate on something that is not a decimal"); return 0; }
     if (x.mag) x.neg = !x.neg;
-    wetdec_store(obj_of(&cp), x);
+    wetdec_store(vm, obj_of(&cp), x);
     *out = cp;
     return 1;
 }
@@ -16877,7 +16943,7 @@ static int i_dec_p_neg(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out
 static int i_dec_p_equals(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     (void)rt; (void)n;
     wetdec x, y;
-    if (!wetdec_read(a[0], &x, NULL) || !wetdec_read(a[1], &y, NULL)) {
+    if (!wetdec_read(vm, a[0], &x, NULL) || !wetdec_read(vm, a[1], &y, NULL)) {
         fail(vm, "Decimal.Equals on something that is not a decimal");
         return 0;
     }
@@ -16890,7 +16956,7 @@ static int i_dec_p_equals(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *
 static int i_dec_gethashcode(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     (void)rt; (void)n;
     wetdec x;
-    if (!wetdec_read(a[0], &x, NULL)) { fail(vm, "Decimal.GetHashCode on something that is not a decimal"); return 0; }
+    if (!wetdec_read(vm, a[0], &x, NULL)) { fail(vm, "Decimal.GetHashCode on something that is not a decimal"); return 0; }
     wetdec y = x;
     while (y.scale > 0 && y.mag % 10 == 0) { y.mag /= 10; y.scale--; }
     out->kind = ILV_I4;
@@ -23845,7 +23911,7 @@ static int i_param_defaultvalue(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet
             wobj *bx = NULL;
             if (val) {
                 val->img = (uint8_t)dimg;
-                wetdec_store(val, dd);
+                wetdec_store(vm, val, dd);
                 bx = obj_new(vm, rt, WOBJ_BOX, drow, 1, 0x11);
                 if (bx) { bx->img = (uint8_t)dimg; bx->v[0] = ref_of(val); }
             }
@@ -23961,7 +24027,7 @@ static int i_param_defaultvalue(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet
         wobj *val = obj_new(vm, rt, WOBJ_VAL, drow, 4, 0x11);
         if (!val) { fail(vm, "out of memory"); return 0; }
         val->img = (uint8_t)dimg;
-        wetdec_store(val, d);
+        wetdec_store(vm, val, d);
         wobj *bx = obj_new(vm, rt, WOBJ_BOX, drow, 1, 0x11);
         if (!bx) { fail(vm, "out of memory"); return 0; }
         bx->v[0] = ref_of(val);
@@ -24623,7 +24689,7 @@ static int i_rfh_getvalue(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *
         wobj *bx = NULL;
         if (val) {
             val->img = (uint8_t)dimg;
-            wetdec_store(val, dd);
+            wetdec_store(vm, val, dd);
             bx = obj_new(vm, rt, WOBJ_BOX, drow, 1, 0x11);
             if (bx) { bx->img = (uint8_t)dimg; bx->v[0] = ref_of(val); }
         }
