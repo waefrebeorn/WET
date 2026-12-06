@@ -11012,6 +11012,15 @@ static int i_type_getgenericdef(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet
         return 0;
     }
     if (!tt->pri) {
+        /* Not an instantiation -- but an open DEFINITION (np > 0 generic parameters: measured
+         * row 69 of mscorlib from the binder's LoadSymbolsFromType) IS its own definition and
+         * the CLR returns it; only a non-generic type throws. pri==0 alone conflated the two. */
+        uint32_t rr9 = 0;
+        int ri9 = -1, np9 = 0;
+        if (token_type_info(vm, tt, &rr9, &ri9, &np9) && np9 > 0) {
+            *out = a[0];
+            return 1;
+        }
         fail(vm, "Type.GetGenericTypeDefinition on a type that is not an instantiation");
         return 0;
     }

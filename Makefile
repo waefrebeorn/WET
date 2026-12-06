@@ -22,8 +22,12 @@ LDLIBS  ?= -lm
 # calls that fit in the 1 MB stack Windows gives a process by default, so the limit was never about
 # recursion depth -- it was about stack size. Ask the linker for 16 MB and let CALLMAX be the real
 # guard. Measured: with 1 MB the guard trips at depth 24; with 16 MB the same run continues.
+# MinGW's dispatch walks keep a 256-method stack array per callvirt (~50 KB), so a binder
+# recursion that reaches CALLMAX=512 needs well over the 16 MB that sufficed when frames were
+# ~3 KB: measured segfault at depth ~350 on the dtest-050 binder path (gdb backtrace, 1046
+# C frames) before the guard could refuse. 64 MB makes CALLMAX the bound that actually trips.
 ifeq ($(OS),Windows_NT)
-LDLIBS  += -Wl,--stack,16777216
+LDLIBS  += -Wl,--stack,67108864
 endif
 
 # MinGW's gcc appends .exe to -o build/test_wet; ELF gcc does not. Name the
