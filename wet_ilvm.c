@@ -23042,6 +23042,20 @@ static int i_delegate_createdelegate(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n
             img_switch(vm, save);
         }
     }
+    if (getenv("WET_MDDBG")) {
+        wet_netmeta_method md3;
+        char nm3[WET_NET_NAME_MAX] = "?";
+        int save3 = (int)vm->cur;
+        if ((int)mh->img != save3 && img_switch(vm, (int)mh->img)) {
+            if (wet_netmeta_method_at(vm->buf, vm->len, mh->type_row, &md3))
+                snprintf(nm3, sizeof nm3, "%s", md3.name);
+            img_switch(vm, save3);
+        }
+        fprintf(stderr, "[cd] method handle row=%u img=%d name='%s' static=%d a0=0x%08X "
+                "n=%d delegtype=%u dtimg=%d\n",
+                mh->type_row, (int)mh->img, nm3, is_static, (unsigned)mh->ek,
+                n, dt ? dt->type_row : 0, dt ? (int)dt->img : -1);
+    }
     wobj *d = obj_new(vm, rt, WOBJ_DELEGATE, 0, (int32_t)mh->type_row, (uint8_t)(is_static ? 2 : 0));
     if (!d) { fail(vm, "out of memory"); return 0; }
     d->type_row = dt->type_row;             /* the delegate TYPE, not the method */
