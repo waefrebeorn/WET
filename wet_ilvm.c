@@ -36835,6 +36835,16 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                 break;
             case 0xA5: {                                                       /* unbox.any */
                 NEED(1);
+                if (getenv("WET_UBX") && (in.token >> 24) == 0x1Bu) {
+                    wobj *ub = obj_of(&f.st[f.sp - 1]);
+                    uint32_t nt0 = 0;
+                    int8_t ni0 = 0;
+                    printf("%s", "");
+                    fprintf(stderr, "[ua] pc=%u tok=0x%08X mrow=%u mimg=%d uk=%d bk=%d btr=%u "
+                            "nullable=%d\n", (unsigned)pc, (unsigned)in.token, (unsigned)vm->mrow,
+                            (int)vm->mimg, (int)f.st[f.sp - 1].kind, ub ? (int)ub->kind : -1,
+                            ub ? ub->type_row : 0, nullable_spec(vm, in.token, &nt0, &ni0));
+                }
                 wet_ilv uv = f.st[f.sp - 1];
                 wobj *b = obj_of(&uv);
                 /* `unbox.any` is TWO instructions in one: on a value type it is `unbox` + `ldobj`,
@@ -36949,6 +36959,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                              * `CallSite`1::MakeUpdateDelegate`, where bt=0 meant no branch below
                              * could accept anything and every dynamic call died with an ICE. */
                             okv = 1;
+                            if (getenv("WET_UBX")) fprintf(stderr, "[ubx-guard] il=%u\n", (unsigned)pc);
                         }
                         if (okv) break;
                         if (getenv("WET_UBX")) fprintf(stderr, "[ubx-ice] A at il=%u\n", (unsigned)pc);
