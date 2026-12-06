@@ -9169,3 +9169,13 @@ SetType wrote, or its slot 8 was never written by stfld at all (no other store t
 exists in the trace). Next: identify the second LocalVariableSymbol instance's origin
 (SymbolTable.CreateLocal row 178's argument) and why its type slot holds a token.
 Gate unchanged at 508 same / 4 differ / 31 refused (no code change).
+
+## MEASURED (not landed): binder GetName cycle (dtest-050)
+
+SymbolTable.GetName(Type) (227) -> GetName(string) (228) -> NameManager.Lookup/Add (324/323)
+-> NameTable.Lookup/Add/AddEntry (335/333/337) repeats with depth growing ~1 per cycle until
+CALLMAX refuses (356 enters of Add 333; AddEntry 337 runs 157x and stores). So the miss after
+a store is downstream of the store: hash/text/bucket readback in Lookup (335), or the
+declaration chain from BuildDeclarationChain (240) never terminates (BaseType of Object).
+Next: read back entry.Name.Text + entry.hash inside Lookup (335) for the cycle's name, and
+dump 240's loop exit. Gate unchanged at 508 same / 4 differ / 31 refused (no code change).
