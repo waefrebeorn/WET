@@ -26755,6 +26755,16 @@ static int obj_fits_name(wet_ilvm *vm, wobj *o, const char *fq) {
         r = r2; img = i2;
     }
     if (save != vm->cur && save >= 0 && save < vm->nimg) img_switch(vm, save);
+    if (!answer && o->kind == WOBJ_DELEGATE && o->eimg && (int)o->eimg != (int)o->img) {
+        /* The pair is ambiguous across constructions, so ask BOTH images instead of picking one:
+         * the same type row can name `System.Func`3` in one image and
+         * `System.Reflection.PortableExecutable.Subsystem` in the other (measured on dtest-005).
+         * The copy only redirects the image -- the recursion cannot loop because the copy's
+         * `img` equals its own `eimg`. */
+        wobj tmp = *o;
+        tmp.img = o->eimg;
+        answer = obj_fits_name(vm, &tmp, fq);
+    }
     return answer;
 }
 
@@ -33407,7 +33417,17 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                      * the one the row is valid in; a delegate whose `eimg` disagrees with the row it
                      * carries (an intrinsic target, ek=1, or a delegate reinterpreted as open
                      * instance) must keep the type's image. */
+                    /* The delegate's METHOD row (`o->n`) travels with `eimg` under this runtime's
+                     * one convention, but a construction that paired them the other way round
+                     * leaves `eimg` naming an image that does not contain the row at all. Rather
+                     * than guess which convention produced this object, VALIDATE THE PAIR: use
+                     * `eimg` only when that image really has the MethodDef row, else stay on `img`.
+                     * Measured: preferring `eimg` blindly fixed dtest-005's `unbox.any Func`3` cast
+                     * and killed test-async-21 (one "ok", then a refusal) -- the two objects differ
+                     * only in whether the pair holds. */
                     int vimg = (int)o->img;
+                    if (o->ek != 1 && o->eimg && method_row_in_img(vm, (int)o->eimg, (uint32_t)o->n))
+                        vimg = (int)o->eimg;
                     /* MEASURED NON-FIX, reverted: redirecting ek 0 rows to `eimg` moves dtest-005
                      * past the `ldobj DateTime` wall (it now refuses much later, in a static ctor)
                      * and costs test-async-21 and dtest-050 -- net 505 -> 504, no gain. The redirect

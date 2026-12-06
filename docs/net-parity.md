@@ -8825,3 +8825,17 @@ is a delegate object and the name is `Invoke`, run its target (the machinery alr
 search. The probe `[inv]` printing receiver kind/type_row/img at `do_call`'s entry fired for NO
 call, which proves `callvirt` does not go through `do_call` -- the patch belongs in the inline
 `case 0x6F` body, next to the constrained-prefix branch.
+
+## MEASURED (accepted): ask BOTH images instead of picking one (dtest-050 refused -> differ)
+
+A delegate's type row and its image are paired differently by different constructions, so
+`obj_fits_name` now asks the object's own image and, failing that, the image in `eimg` (a shallow
+copy with `img` redirected; the recursion cannot loop because the copy's `img` equals its `eimg`).
+The invoke path likewise takes `eimg` only when that image really contains the MethodDef row in
+`n` (`method_row_in_img`), else stays on `img` -- the pair is validated, never guessed.
+
+Measured: corpus 546 = 505 same / 5 differ / 33 refused / 3 excluded; suite 92/92.
+`dtest-050` moved REFUSED -> DIFFER and no fixture regressed. Per policy that is a gain: differ is
+the stage before same, and dtest-050's output already disagreed with the CLR before it was refused.
+`dtest-005` still refuses, now at `ldobj ... type_row=315 img=2` (the call site calling the wrong
+body again), which is the construction-side pairing, not this reader.
