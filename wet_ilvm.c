@@ -7014,6 +7014,7 @@ static int elem_same(wet_ilvm *vm, uint32_t ta, int ia, uint32_t tb, int ib) {
 
 static int i_type_getmethods(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out);
 static int i_type_getmethodimpl(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out);
+static int method_param_count(wet_ilvm *vm, uint32_t mrow, int *is_instance);
 
 /* Type.GetConstructorImpl / GetConstructor: a constructor IS a method named ".ctor", and this
  * runtime already answers method lookups by name and parameter types. mscorlib's own GetConstructor
@@ -7094,9 +7095,16 @@ static int i_type_getmethodimpl(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet
      * of handles, and each handle names one parameter type. */
     char pnames[8][WET_NET_NAME_MAX * 2];
     int npnames = 0;
+    /* An EMPTY Type[] is not "no filter": `GetConstructor(Type.EmptyTypes)` asks for the overload
+     * that takes exactly zero parameters, and answering it with an AmbiguousMatchException because
+     * the type has several constructors is a wrong exception where the desktop answers the
+     * zero-parameter ctor or null (measured: `typeof(PolicyStatement).GetConstructor(Type.EmptyTypes)`
+     * -- CLR null, this runtime AmbiguousMatchException). */
+    int exact_empty = 0;
     for (int ai = 2; ai < n && !npnames; ai++) {
         wobj *ta = obj_of(&a[ai]);
         if (!ta || ta->kind != WOBJ_ARR) continue;
+        if (ta->n == 0) { exact_empty = 1; continue; }
         for (int k = 0; k < ta->n && npnames < 8; k++) {
             wobj *th = obj_of(&ta->v[k]);
             if (!th || th->ek != 0xFF) { npnames = 0; break; }
@@ -7165,10 +7173,14 @@ static int i_type_getmethodimpl(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet
         size_t ml = strlen(mn);
         if (ml > wl && mn[ml - wl - 1] == '.' && !strcmp(mn + ml - wl, want)) found = i;
     }
+    if (found >= 0 && exact_empty) {
+        int pc0 = method_param_count(vm, (uint32_t)ms[found].row, NULL);
+        if (pc0 > 0) found = -1;      /* an empty Type[] names the ZERO-parameter overload only */
+    }
     /* No parameter types and SEVERAL overloads: the desktop raises AmbiguousMatchException, and
      * picking the first name match is a wrong answer where a refusal belongs ("Ambiguous match
      * found."). Same name rule as the scan above, including the explicit-implementation form. */
-    if (found >= 0 && npnames == 0) {
+    if (found >= 0 && npnames == 0 && !exact_empty) {
         int second = -1;
         size_t wl2 = strlen(want);
         for (int i = found + 1; i < nm && second < 0; i++) {
