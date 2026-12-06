@@ -33477,7 +33477,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                 wet_ilv dv9;
                 int dr9 = dl_run_now(vm, rt, rd9, args + 1, nargs - 1, &dv9);
                 if (dr9 == 1) { *result = dv9; vm->depth--; return 1; }
-                if (dr9 == 0) return 0;
+                if (dr9 == 0) { vm->depth--; return 0; }   /* was: leaked one depth level per refused delegate invoke -- the binder's depth counter ran away to CALLMAX on dtest-050 */
             }
         }
         /* Name it: "method has no body (abstract or native)" made the reader go back to the
