@@ -8850,3 +8850,12 @@ measured earlier and rejected (corpus 505 -> 503, suite 92 -> 84).
 
 Measured: corpus 546 = 506 same / 5 differ / 32 refused / 3 excluded; suite 92/92.
 `test-26` REFUSED -> SAME ("Delegate invocation of one returned : 5 ... All tests pass").
+
+## MEASURED (neutral, kept for the next step): an array's runtime type is System.Array
+
+An unresolved call whose receiver is an array object now dispatches against the `System.Array`
+TypeDef, which is the CLI rule (every array's base type is System.Array). Corpus unchanged:
+506 same / 5 differ / 32 refused, suite 92/92 -- the fixture refuses one step later instead of at
+resolution, now on NAME+ARITY matching inside the generic `Array.Sort<T>(T[], Comparison<T>)`
+overload (`type '?' declares 0 method(s) of that name and arity`). Kept because the rule is the
+standard's, not a guess, and the next failure is sharper.

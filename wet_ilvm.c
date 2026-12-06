@@ -31371,7 +31371,25 @@ static int do_call(wet_ilvm *vm, frame *f, uint32_t token, wet_ilv *out) {
                 *out = rv;
                 return 1;
             }
+            /* The runtime type of EVERY array is System.Array, and a static member of it
+             * (`Array.Sort (T[])`, measured on gtest-lambda-31: `[noname] name='Sort' owner=0 np=2
+             * rk=2 rrow=0`) is resolved against that TypeDef, not against the element type. This is
+             * the same rule the CLR uses when it binds a call on an array's base class. */
+            uint32_t arw = 0;
+            int aim = 0;
+            if (!row && type_row_by_fullname(vm, "System.Array", &arw, &aim)) {
+                int sv4 = (int)vm->cur;
+                int swapped = (aim == sv4) ? 1 : img_switch(vm, aim);
+                if (swapped) dispatch_method(vm, rt, &c, arw, &row, &dimg);
+                if (aim != sv4 && sv4 >= 0 && sv4 < vm->nimg) img_switch(vm, sv4);
+            }
+            if (row) { if (c.nta > 0) { /* the instantiation is carried below */ } goto have_row; }
         }
+        if (getenv("WET_MDDBG"))
+            fprintf(stderr, "[noname] name='%s' owner=%u np=%d ro=%p rk=%d rrow=%u rimg=%d "
+                    "mrow=%u mimg=%d\n", c.name ? c.name : "(none)", (unsigned)c.owner, np,
+                    (void *)ro, ro ? (int)ro->kind : -1, ro ? ro->type_row : 0u,
+                    ro ? (int)ro->img : -1, (unsigned)vm->mrow, (int)vm->mimg);
         if (!ro || !ro->type_row) {
             fail(vm, "call: the method could not be resolved and the receiver names no type");
             return 0;
@@ -31388,6 +31406,7 @@ static int do_call(wet_ilvm *vm, frame *f, uint32_t token, wet_ilv *out) {
             fprintf(stderr, "[disp] name=%s recv=(%u,%d) asked=(%u,%d) -> row=%u img=%d\n",
                     c.name, ro->type_row, (int)ro->img, drtype, drimg, row, dimg);
     }
+have_row:
     int pushed = gbind_push_owned(vm, c.mv, c.mimg, c.nmv, c.owner, c.img); /* a MethodSpec call binds the callee's !!T's */
     int tpushed = 0;
     /* Which type is the body DECLARED in? A virtual call names the base (`sorter.Sort`), and

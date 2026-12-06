@@ -28,6 +28,16 @@ CLR side:
 
 ## Measured
 
+- `[noname] name='Sort' owner=0 np=2 rk=2 rrow=0 mrow=2 mimg=0` — the unresolved call is a STATIC
+  `System.Array` member (`Sort`, 2 arguments) on a receiver that is an array object (kind 2, no row).
+- The array branch now resolves it against the `System.Array` TypeDef (the array's runtime type), and
+  the refusal moves forward to:
+  `dispatch: 'Sort' with 2 argument(s) has no body on the runtime type chain; type '?' declares 0
+  method(s) of that name and arity [owner=0 rtype=85 cur=1 mrow=2]`
+  — i.e. the remaining gap is NAME+ARITY matching for the generic `Array.Sort<T>(T[], Comparison<T>)`
+  overload, not resolution.
+
+
 REFUSED: call: the method could not be resolved and the receiver names no type
 
 ## Notes
