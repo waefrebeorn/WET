@@ -33316,7 +33316,15 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                     int dn = 0;
                     /* A delegate over a VIRTUAL method calls the override for its target, not the
                      * row it was built from -- see delegate_virtual_row. */
-                    int vimg = (int)o->img;
+                    /* MEASURED NON-FIX, reverted: preferring `eimg` here fixes the dtest-005 chain
+                     * (the `ldobj DateTime` refusal is replaced by a much later static-ctor refusal)
+                     * but costs two fixtures -- test-async-21 (same -> refused) and dtest-050
+                     * (differ -> refused) -- and gains none, so the row and its image cannot be
+                     * judged separately. What is needed is the PAIR: a delegate must record the
+                     * image of the METHOD it was built from at construction AND that image must be
+                     * the one the row is valid in; a delegate whose `eimg` disagrees with the row it
+                     * carries (an intrinsic target, ek=1, or a delegate reinterpreted as open
+                     * instance) must keep the type's image. */
                     /* ek 2 says `ldftn` built this delegate: the token named the slot, so the
                      * override is the wrong answer and no walk happens. */
                     uint32_t dro = (uint32_t)o->n;
