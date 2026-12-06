@@ -20798,6 +20798,46 @@ static int i_cur_thread_id(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv 
     return 1;
 }
 
+/* Enum.InternalHasFlag(object) (InternalCall): the EE converts both values to UInt64 by
+ * their underlying integral type and tests (this & flag) == flag. */
+static int i_enum_hasflag(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)rt;
+    if (n < 2) { fail(vm, "Enum.InternalHasFlag without an argument"); return 0; }
+    wobj *o = obj_of(&a[0]);
+    wobj *bo = obj_of(&a[1]);
+    if (!o || o->kind != WOBJ_BOX || !o->type_row || !bo || bo->kind != WOBJ_BOX) {
+        fail(vm, "Enum.InternalHasFlag on values that are not boxed enums");
+        return 0;
+    }
+    uint64_t bits = (uint64_t)as_i(&o->v[0]);
+    uint64_t mask = (uint64_t)as_i(&bo->v[0]);
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_I4;
+    out->i = (bits & mask) == mask;
+    return 1;
+}
+
+/* RemotingServices.IsTransparentProxy(object): this runtime has no remoting, hence no
+ * transparent proxies; the desktop answers false for every ordinary managed object. */
+static int i_remoting_isproxy(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)rt; (void)a; (void)n;
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_I4;
+    out->i = 0;
+    return 1;
+}
+
+/* Marshal.IsComObject(object): this runtime has no COM objects -- every object it can
+ * produce is a managed one -- so the answer is false for every argument, exactly as the
+ * desktop answers for a non-RCW object. */
+static int i_marshal_iscomobject(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)rt; (void)a; (void)n;
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_I4;
+    out->i = 0;
+    return 1;
+}
+
 static int i_enum_compareto(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     if (n < 2) { fail(vm, "Enum.CompareTo without an argument"); return 0; }
     wobj *o = obj_of(&a[0]);
@@ -25166,6 +25206,9 @@ static const wet_intrin g_intrin[] = {
     {"System.Threading.Thread", "get_ManagedThreadId", 0, 0, i_cur_thread_id, 1},
     {"System.Enum", "ToString", 0, 1, i_enum_tostring, 1},
     {"System.Enum", "CompareTo", 1, 1, i_enum_compareto, 1},
+    {"System.Enum", "InternalHasFlag", 1, 1, i_enum_hasflag, 0},
+    {"System.Runtime.InteropServices.Marshal", "IsComObject", 1, 0, i_marshal_iscomobject, 0},
+    {"System.Runtime.Remoting.RemotingServices", "IsTransparentProxy", 1, 0, i_remoting_isproxy, 0},
     {"System.Enum", "ToString", 1, 1, i_enum_tostring_fmt, 1},
     {"System.String", "get_Length", 0, 1, i_str_length, 0},
     {"System.String", "IsAscii", 0, 1, i_str_isascii, 0},
@@ -27882,6 +27925,16 @@ static int open_type_of_token(wet_ilvm *vm, uint32_t tok, uint32_t *row, int *im
         if (ck == 1) return open_type_of_token(vm, 0x01000000u | cr, row, img);
         return open_type_of_token(vm, 0x1B000000u | cr, row, img);
     }
+    if (tbl == 0xF0) {
+        /* A generic-record token (`0xF0000000 | index`): the runtime's encoding of a
+         * constructed type with no metadata row. Its open type is the record's klass
+         * token, in the record's image. (A `!!0` box token reaches here after binding
+         * substitution lands on the record.) */
+        uint32_t gi5 = tok & 0x00FFFFFFu;
+        if (gi5 >= (uint32_t)g_ngrec) return 0;
+        *img = (int)g_grec[gi5].kimg;
+        return open_type_of_token(vm, g_grec[gi5].klass, row, img);
+    }
     return 0;
 }
 
@@ -28235,10 +28288,13 @@ static uint64_t type_key_of(wet_ilvm *vm, uint32_t decl) {
         at = vm->targ[i].t; ai = vm->targ[i].img; n = vm->targ[i].n; src = 1;
         break;
     }
-    if (!n && vm->ngbind > 0) {
-        at = vm->gbind[vm->ngbind - 1].t; ai = vm->gbind[vm->ngbind - 1].img;
-        n = vm->gbind[vm->ngbind - 1].n; src = 2;
-    }
+    /* No gbind fallback: gbind entries are a METHOD's generic arguments and carry no owner,
+     * so keying a TYPE's statics by the top-of-stack method bindings put the same static in
+     * a different block depending on which caller touched it (measured: CallSite statics
+     * keyed by UpdateAndExecute's (object,object) gbind -- the binder cache read back
+     * whatever another instantiation's caller had written, order-dependent). The targ search
+     * above is owner-verified; a TypeSpec token names its instantiation at the token
+     * (field_row_of_token_0), so the fallback only ever fired wrongly. */
     if (n <= 0) return 0;
     char nm[4][WET_SIG_NAME_MAX];
     memset(nm, 0, sizeof nm);
@@ -29362,6 +29418,26 @@ static int resolve_call_raw(wet_ilvm *vm, wet_rt *rt, uint32_t token, call_t *ou
                         fprintf(stderr, "[resolve]   found in image %d: type %u row %u\n", k,
                                 owner, row);
                     return 1;
+                }
+                /* The declaring type may live in an assembly no loaded image names -- `System.
+                 * Dynamic.ComBinder` is named only by a TypeRef ResolutionScope in
+                 * Microsoft.CSharp, and its home (System.Dynamic.dll) is never referenced by the
+                 * program. Load it by that scope name and search again -- the retry
+                 * type_row_of_typeref has always done -- or every C# binder fallback refuses at
+                 * ComBinder.TryBindInvokeMember (measured on dtest-046/test-async-21). */
+                if (asm_load_once(vm, class_tok & 0x00FFFFFFu)) {
+                    for (int k = 0; k < vm->nimg; k++) {
+                        uint32_t owner = 0, row = 0;
+                        if (!find_in_image(vm, k, tns, tnm, nm, &out->sig, &owner, &row, why,
+                                           sizeof why, &bodyless_inst)) continue;
+                        out->owner = owner;
+                        out->row = row;
+                        out->img = k;
+                        if (trace)
+                            fprintf(stderr, "[resolve]   found in image %d after scope load: type %u row %u\n",
+                                    k, owner, row);
+                        return 1;
+                    }
                 }
                 /* A GENERIC METHOD on a NON-generic type -- `Enumerable.OrderBy<TSource,TKey>` is
                  * called with its type arguments already substituted into the call site's
@@ -35035,17 +35111,24 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                  * the slot, CopyTo copies slots, IsReadOnly is true. */
                 if (o->kind == WOBJ_ARR) {
                     int an = (int)c.sig.nparams;
+                    /* Every case in this block must consume the RECEIVER cell below the
+                     * arguments: leaving it leaked one cell per call, and a following
+                     * two-operand branch (the `i < coll.Count` loop check) then compared
+                     * against the leaked receiver's address -- taken or not by the sign of
+                     * its low bits (measured on test-async-21 via RequiresNotNullItems). */
                     if (an == 0 && (!strcmp(c.name, "get_Count") || !strcmp(c.name, "get_Length"))) {
+                        f.sp -= 1 + an;
                         push_i4(&f, o->n);
                         break;
                     }
                     if (an == 0 && !strcmp(c.name, "get_IsReadOnly")) {
+                        f.sp -= 1 + an;
                         push_i4(&f, 1);
                         break;
                     }
                     if (an == 1 && !strcmp(c.name, "get_Item")) {
                         wet_ilv ix = f.st[f.sp - 1];
-                        f.sp--;
+                        f.sp -= 1 + an;   /* index AND receiver */
                         int64_t k2 = as_i(&ix);
                         if (k2 < 0 || k2 >= o->n) {
                             fail(vm, "an array index outside its bounds");
@@ -35063,7 +35146,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                          * whose receiver was an array -- collections2.cs and everyday.cs. */
                         wet_ilv idxs[2];
                         for (int i2 = 0; i2 < an; i2++) idxs[i2] = f.st[f.sp - an + i2];
-                        f.sp -= an;
+                        f.sp -= 1 + an;   /* indices AND receiver */
                         int64_t k2 = wet_arr_index(vm, o, idxs, an);
                         if (k2 < 0 || k2 >= o->n) {
                             fail(vm, "an array index outside its bounds");
@@ -35095,7 +35178,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                         int ni2 = an - 1;
                         wet_ilv idxs[2];
                         for (int i2 = 0; i2 < ni2; i2++) idxs[i2] = f.st[f.sp - ni2 + i2];
-                        f.sp -= an;
+                        f.sp -= 1 + an;   /* value, indices AND receiver */
                         int64_t k2 = wet_arr_index(vm, o, idxs, ni2);
                         if (k2 < 0 || k2 >= o->n) {
                             fail(vm, "an array index outside its bounds");
@@ -35112,7 +35195,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                             fprintf(stderr, "[getvalue] an=%d n=%d a0=%lld a1=%lld sp=%d\n", an, o->n,
                                     (long long)as_i(&idxs[0]), an > 1 ? (long long)as_i(&idxs[1]) : 0,
                                     f.sp);
-                        f.sp -= an;
+                        f.sp -= 1 + an;   /* indices AND receiver */
                         int64_t k2 = (an == 1) ? as_i(&idxs[0]) : mdarr_index(vm, o, idxs, an);
                         if (k2 < 0 || k2 >= o->n) {
                             fail(vm, "an array index outside its bounds");
@@ -35124,7 +35207,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                     }
                     if (an == 2 && !strcmp(c.name, "CopyTo")) {
                         wet_ilv dstv = f.st[f.sp - 2], offv = f.st[f.sp - 1];
-                        f.sp -= 2;
+                        f.sp -= 1 + an;   /* destination, offset AND receiver */
                         wobj *dst = obj_of(&dstv);
                         int64_t off = as_i(&offv);
                         if (!dst || dst->kind != WOBJ_ARR || off < 0 || off + o->n > dst->n) {
@@ -37767,6 +37850,23 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                  * VARIABLE. */
                 uint32_t boxtok = in.token;
                 if (tbl == 0x02 && !rt->isval[r]) { f.st[f.sp++] = v; break; }   /* boxing a ref is identity */
+                {
+                    /* The same rule for the other token forms: `box` of a reference-typed
+                     * value is the identity (ECMA-335 III.4.6), TypeSpec tokens included --
+                     * BindCore's `result != null` test boxes the generic result and branches
+                     * on it, and a boxed null that stayed a box object took the wrong branch
+                     * (measured on dtest-046). A value-type token still boxes, so
+                     * `default(bool)` under `box bool` keeps its box. */
+                    uint32_t br2 = 0;
+                    int bi2 = -1;
+                    if (open_type_of_token(vm, in.token, &br2, &bi2) && br2) {
+                        wet_rt *brt = rt_for(vm, bi2);
+                        if (brt && br2 <= (uint32_t)brt->ntypes && !brt->isval[br2]) {
+                            f.st[f.sp++] = v;
+                            break;
+                        }
+                    }
+                }
                 {
                     /* The target may be a TYPE PARAMETER whose binding this frame does not record
                      * (`box !0` inside a method of `Foo<T>`). Then the VALUE is the only witness,

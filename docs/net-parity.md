@@ -9097,3 +9097,28 @@ collection execution in the binder caches (mscorlib Hashtable walks over decl 12
 the divergence in traced runs), not the hash distribution. Next step: find that collection
 bug under a fixed probe order, then re-land box identity + scope-load + the intrinsics.
 Gate after revert: 508 same / 4 differ / 31 refused, verdict diff empty; suite unchanged.
+
+## MEASURED (accepted): the array-interface block leaked the receiver; the binder fixes re-land
+
+Root cause of the hash-order flips: the WOBJ_ARR interface block in callvirt (get_Count,
+get_Length, get_IsReadOnly, get_Item, GetValue, SetValue, CopyTo) popped the ARGUMENTS but
+never the RECEIVER cell beneath them, leaking one stack cell per call. A following
+two-operand branch then compared against the leaked receiver's address --
+`ContractUtils.RequiresNotNullItems`' `i < coll.Count` check read the collection pointer as
+the index operand, taken or not by the sign of its low 32 bits, which is why the outcome
+flipped with argv spelling, environment, and batch vs single mode alike. Every case now
+consumes receiver + arguments (`f.sp -= 1 + an`).
+
+Also landed: `type_key_of`'s owner-blind gbind fallback removed -- method-var bindings have
+no owner, so keying a type's statics by the top gbind put CallSite statics in a different
+block per caller (order-dependent cache splits). The targ search is owner-verified and a
+TypeSpec token names its instantiation itself, so the fallback only ever fired wrongly.
+
+And the previously reverted set: `box` identity for reference-type tokens (TypeSpec
+included, ECMA-335 III.4.6; value types still box), the 0xF0 generic-record case in
+open_type_of_token, the MemberRef-parent scope-load retry (System.Dynamic.ComBinder),
+and Enum.InternalHasFlag / Marshal.IsComObject / RemotingServices.IsTransparentProxy.
+Measured: corpus 546 = 508 same / 4 differ / 31 refused, verdict diff vs the pre-fix
+baseline EMPTY; suite 92/92. test-async-21 batch passes repeatedly through the correct
+binder path. dtest-046 next wall: GetType on a typeless SZARRAY (kind=6 ek=0x02 type_row=0);
+dtest-050: Array.UnsafeSetArrayElement (row 24015, called from Microsoft.CSharp row 246).
