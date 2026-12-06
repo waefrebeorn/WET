@@ -8889,3 +8889,21 @@ interface call.
 
 Measured: corpus 546 = 507 same / 5 differ / 31 refused; suite 92/92. Verdict diff against
 the pre-fix baseline is exactly `gtest-lambda-31` REFUSED -> SAME ("ok" = CLR "ok").
+
+## MEASURED (accepted): the generic-binding stacks size for DEPTH, not arguments (gtest-linq-23)
+
+A three-key `orderby` sorts through `EnumerableSorter`2.CompareKeys` recursing once per key,
+each level entering `GenericComparer<T>.Compare`. At the third level `!0` inside Compare
+resolved to Foo (the sorter's element type) instead of int32, and the `constrained.`
+`IComparable<T>.CompareTo` callvirt raised NullReferenceException on an int value cell.
+Trace pinpointed it: `[enter] Compare ... ntarg=8` at every level -- the third comparer's
+targ frame was never pushed, because `WET_ILVM_GENSTACK` was 8 and `targ_push_owned` refuses
+at the cap. The constant's own comment sized it by ARGUMENTS per frame (`t[4]`) while it also
+bounds frame DEPTH, and depth is generic call nesting -- sorter chain x comparer -- which
+ECMA-335 does not limit. Raised to 64; the refusal at the cap is unchanged in kind (a silent
+non-push), so the cap must stay above realistic nesting.
+
+Measured: corpus 546 = 508 same / 5 differ / 30 refused; suite 92/92. Verdict diff: exactly
+`gtest-linq-23` REFUSED -> SAME. Build trap measured the same day: `wet_ilvm.h` is not a
+listed dependency of `build/runmain.exe`, so a header-only change silently keeps the old
+binary until a listed source is touched.

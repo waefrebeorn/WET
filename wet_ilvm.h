@@ -104,9 +104,15 @@ typedef struct {
     int binder;             /* Microsoft.CSharp: refuses by name, see wet_ilvm_add_image */
 } wet_ilvm_image;
 
-/* Depth of the generic-binding stack. Four instantaneous arguments is what a MethodSpec in
- * this corpus carries; a deeper one is refused by name rather than truncated. */
-#define WET_ILVM_GENSTACK 8
+/* Depth of the generic-binding stacks (type arguments and method arguments alike). Four
+ * instantaneous arguments is what a MethodSpec in this corpus carries -- that bounds the
+ * ARGS per frame (`t[4]`), not the frame DEPTH. Depth is call nesting through generic
+ * instantiations and ECMA-335 sets no limit on it: a three-key `orderby` holds sorter +
+ * comparer frames for all three keys at once and needs 9 (measured on gtest-linq-23, where
+ * the 9th push was refused silently and `!0` resolved against the caller's frame, naming
+ * Foo where int32 belonged). 64 frames covers realistic LINQ/generic nesting; each frame is
+ * a few dozen bytes. */
+#define WET_ILVM_GENSTACK 64
 
 typedef struct {
     const uint8_t *buf;
