@@ -3362,6 +3362,7 @@ static int obj_full_name(wet_ilvm *vm, const wobj *o, char *out, size_t cap) {
 static uint32_t decode_type_arg(wet_ilvm *vm, const uint8_t *tb, size_t tn, size_t *o, int8_t *img);
 static int gbind_push_owned(wet_ilvm *vm, const uint32_t *t, const int8_t *img, int n,
                             uint32_t owner, int owner_img);
+static void gen_pop(wet_ilvm *vm);
 static int drain_pending(wet_ilvm *vm, wet_rt *rt, wobj *until);
 
 /* A box of a STRUCT holds one slot: the struct itself, as a wet_ilv pointing at a WOBJ_VAL.
@@ -7536,8 +7537,8 @@ static int i_type_getmethodimpl(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet
                 own, (unsigned)trow, timg, want, (unsigned)ms[found].row, ms[found].name, npnames);
     }
     if (getenv("WET_PDBG"))
-        fprintf(stderr, "[getm-tt] row=%u img=%d ek=0x%02X gin=%d n=%d cur=%d\n",
-                (unsigned)tt->type_row, (int)tt->img, (unsigned)tt->ek, (int)tt->gin, (int)tt->n,
+        fprintf(stderr, "[getm-tt] row=%u img=%d ek=0x%02X gin=%d n=%d pri=%d cur=%d\n",
+                (unsigned)tt->type_row, (int)tt->img, (unsigned)tt->ek, (int)tt->gin, (int)tt->n, (int)tt->pri,
                 (int)vm->cur);
     wobj *m = mk_row_token(vm, rt, ms[found].row, timg, 0xFD);
     if (!m) { fail(vm, "out of memory"); return 0; }
@@ -7568,6 +7569,9 @@ static int i_type_getmethodimpl(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet
             if (!gt[j]) all = 0;
         }
         if (all) m->gin = (int16_t)objgen_record_class(tt->type_row, (int8_t)tt->img, gt, gi, gn);
+        if (getenv("WET_PDBG"))
+            fprintf(stderr, "[getm-stamp] row=%u gn=%d all=%d gin=%d gt0=0x%08X\n",
+                    (unsigned)ms[found].row, gn, all, (int)m->gin, gn > 0 ? gt[0] : 0u);
     }
     *out = ref_of(m);
     return 1;
@@ -19389,6 +19393,57 @@ static uint32_t virt_row_for_type(wet_ilvm *vm, int dimg, uint32_t row, uint32_t
 
 /* The same question for a receiver known only by its type row (an interface call resolved by
  * mapping does not carry the object into the resolver). */
+/* Which image a delegate's method row lives in. A delegate carries TWO image fields and
+ * the mint sites have not always agreed which is which (img = type's or method's, eimg the
+ * other); when both images contain the row, existence cannot decide -- mscorlib has a
+ * method at most row numbers. What decides: the candidate method's SIGNATURE arity must
+ * match the call (the delegate's Invoke shape), and, for an instance delegate, the
+ * candidate's declaring type must be assignable from the target's runtime type. Ties keep
+ * the historical preference (eimg first, then img). */
+static int delegate_method_image(wet_ilvm *vm, wobj *o, uint32_t row, wobj *recv_o, int np) {
+    int cands[2];
+    int nc = 0;
+    int both[2] = {(int)o->eimg, (int)o->img};
+    for (int k = 0; k < 2; k++) {
+        int ci = both[k];
+        if (ci < 0 || ci >= vm->nimg) continue;
+        int dup = 0;
+        for (int q = 0; q < nc; q++) if (cands[q] == ci) dup = 1;
+        if (!dup && method_row_in_img(vm, ci, row)) cands[nc++] = ci;
+    }
+    if (nc == 0) return (int)o->img;
+    if (nc == 1) return cands[0];
+    int expect = np - (o->ek == 3 ? 1 : 0);
+    int best = cands[0], bestscore = -1;
+    for (int k = 0; k < nc; k++) {
+        int ci = cands[k];
+        const uint8_t *b = (ci == (int)vm->cur) ? vm->buf : vm->img[ci].buf;
+        size_t l = (ci == (int)vm->cur) ? vm->len : vm->img[ci].len;
+        int score = 0;
+        wet_netmeta_method mm;
+        if (b && wet_netmeta_method_at(b, l, row, &mm)) {
+            const uint8_t *sb = NULL;
+            size_t sl = 0;
+            wet_sig_method sg;
+            if (wet_netmeta_blob(b, l, mm.sig_idx, &sb, &sl) && wet_sig_parse_method(sb, sl, &sg)) {
+                if ((int)sg.nparams == expect) score += 2;
+                else if (abs((int)sg.nparams - expect) == 1) score += 1;
+            }
+            if (recv_o && recv_o->type_row) {
+                uint32_t drow = 0;
+                if (type_of_method(b, l, row, &drow) && drow) {
+                    wet_rt *crt = rt_for(vm, ci);
+                    wobj *dtok = crt ? mk_type_token(vm, crt, drow, ci) : NULL;
+                    if (dtok && assignable_walk(vm, dtok, recv_o->type_row, (int)recv_o->img, 0, NULL, NULL, 0) == 1)
+                        score += 1;
+                }
+            }
+        }
+        if (score > bestscore) { bestscore = score; best = ci; }
+    }
+    return best;
+}
+
 static uint32_t delegate_virtual_row(wet_ilvm *vm, int dimg, uint32_t row, wobj *target,
                                      int *out_img) {
     if (!target || !target->type_row) return row;
@@ -22268,8 +22323,8 @@ static int dl_run_now(wet_ilvm *vm, wet_rt *rt, wobj *d, wet_ilv *args, int narg
     /* `img` is the delegate TYPE's image and `eimg` the METHOD's: a delegate carries two images
      * and they are not the same one whenever a framework method backs a program's own delegate
      * type. Running the method needs its own image. */
-    int vimg = (int)((d->ek != 1 && d->eimg) ? d->eimg : d->img);
     uint32_t dro = (uint32_t)d->n;
+    int vimg = delegate_method_image(vm, d, dro, obj_of(&d->v[0]), nargs);
     uint32_t vrow = (d->ek == 2) ? dro
                                 : delegate_virtual_row(vm, vimg, dro, obj_of(&d->v[0]), &vimg);
     wet_ilv da[17];
@@ -22279,7 +22334,17 @@ static int dl_run_now(wet_ilvm *vm, wet_rt *rt, wobj *d, wet_ilv *args, int narg
     if (getenv("WET_MDDBG"))
         fprintf(stderr, "[dl] n=%u img=%d eimg=%d vimg=%d vrow=%u nargs=%d dn=%d cur=%d\n",
                 (unsigned)d->n, (int)d->img, (int)d->eimg, vimg, vrow, nargs, dn, (int)vm->cur);
-    return run_in_image(vm, vimg, vrow, da, dn, out);
+    int depushed2 = 0;
+    if (vm->ngbind == 0 && d->ek != 1 && d->gin > 0) {
+        uint32_t dot[4];
+        int8_t doi[4];
+        int don = objgen_of(d, dot, doi);
+        if (don > 1)
+            depushed2 = gbind_push_owned(vm, dot + 1, doi + 1, don - 1, d->type_row, (int)d->img);
+    }
+    int rc2 = run_in_image(vm, vimg, vrow, da, dn, out);
+    if (depushed2) gen_pop(vm);
+    return rc2;
 }
 
 /* TaskFactory.StartNew / Task.Run: run the work now and hand back a completed task. The delegate
@@ -24080,6 +24145,25 @@ static int i_delegate_createdelegate(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n
     d->eimg = dt->img;                      /* the image the delegate TYPE row lives in */
 
     d->gin = dt->gin;
+    if (dt->pri && dt->n >= 2) {
+        /* A Type object's own gin is 0 (it is not an instance of the type it names), so the
+         * delegate's instantiation must be recorded from the type token's argument pairs --
+         * the invoke path reads them back as the target method's generic bindings. */
+        int ar2 = type_arity_declared(vm, dt->type_row, (int)dt->img);
+        uint32_t gt2[4];
+        int8_t gi2[4];
+        int gn2 = (int)dt->n / 2;
+        if (gn2 > ar2) gn2 = ar2;
+        if (gn2 > 4) gn2 = 4;
+        int all2 = gn2 > 0;
+        for (int j2 = 0; j2 < gn2; j2++) {
+            gt2[j2] = (uint32_t)dt->v[2 * j2].i;
+            gi2[j2] = (int8_t)dt->v[2 * j2 + 1].i;
+            if (!gt2[j2]) all2 = 0;
+        }
+        if (all2)
+            d->gin = (int16_t)objgen_record_class(dt->type_row, (int8_t)dt->img, gt2, gi2, gn2);
+    }
     *out = ref_of(d);
     return 1;
 }
@@ -34613,9 +34697,8 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                      * Measured: preferring `eimg` blindly fixed dtest-005's `unbox.any Func`3` cast
                      * and killed test-async-21 (one "ok", then a refusal) -- the two objects differ
                      * only in whether the pair holds. */
-                    int vimg = (int)o->img;
-                    if (o->ek != 1 && o->eimg && method_row_in_img(vm, (int)o->eimg, (uint32_t)o->n))
-                        vimg = (int)o->eimg;
+                    /* (the pair is chosen below by delegate_method_image: signature arity +
+                     * declaring-type assignability, not mere existence in both images) */
                     /* MEASURED NON-FIX, reverted: redirecting ek 0 rows to `eimg` moves dtest-005
                      * past the `ldobj DateTime` wall (it now refuses much later, in a static ctor)
                      * and costs test-async-21 and dtest-050 -- net 505 -> 504, no gain. The redirect
@@ -34638,9 +34721,10 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                      * IS the receiver -- the hidden `this` written out in the delegate's signature. */
                     wet_ilv *recv = (o->ek == 3 && np >= 1) ? &f.st[f.sp - np] : NULL;
                     wobj *recv_o = recv ? obj_of(recv) : obj_of(&o->v[0]);
+                    int vimg = delegate_method_image(vm, o, dro, recv_o, np);
                     uint32_t vrow = (o->ek == 2)
                                   ? dro
-                                  : delegate_virtual_row(vm, o->img, dro, recv_o, &vimg);
+                                  : delegate_virtual_row(vm, vimg, dro, recv_o, &vimg);
                     if (getenv("WET_DLG")) {
                         wobj *t0 = obj_of(&o->v[0]);
                         fprintf(stderr,
@@ -34665,7 +34749,24 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                     memset(&drv, 0, sizeof drv);
                     int pushed = gbind_push_owned(vm, c.mv, c.mimg, c.nmv, c.owner, c.img);
                     int tpushed3 = push_receiver_bindings(vm, rt, vimg, vrow, recv_o);
+                    /* The target method's OWN generic parameters (!!0..) when the callsite
+                     * resolution recorded none (a bodyless Invoke resolved by name carries
+                     * no mv): they are the delegate type's arguments after the CallSite
+                     * slot -- UpdateAndExecute2<T1,T2,T3> over Func<CallSite,T1,T2,T3> --
+                     * and without them its castclass decode leaves the !!vars unbound and
+                     * LambdaSignature's first-argument check throws (measured on
+                     * dtest-046/test-async-21 once the image choice lands right). */
+                    int depushed = 0;
+                    if (vm->ngbind == 0 && o->ek != 1 && o->gin > 0) {
+                        uint32_t dot[4];
+                        int8_t doi[4];
+                        int don = objgen_of(o, dot, doi);
+                        if (don > 1)
+                            depushed = gbind_push_owned(vm, dot + 1, doi + 1, don - 1,
+                                                        o->type_row, (int)o->img);
+                    }
                     int rr = run_in_image(vm, vimg, vrow, dargv, dn, &drv);
+                    if (depushed) gen_pop(vm);
                     if (tpushed3) targ_pop(vm);
                     if (pushed) gen_pop(vm);
                     if (rr == 2) {

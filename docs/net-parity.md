@@ -9042,3 +9042,25 @@ qcall_out_slot rather than cell_of alone, covering the REF-to-slot-object shape 
 Measured: corpus 546 = 508 same / 5 differ / 30 refused before and after; suite 92/92;
 verdict diff EMPTY. dtest-046's next wall is dynamic-binder Invoke dispatch: the
 CallSite<Func`4> callsite resolves to DateTime.Parse instead of the delegate target.
+
+## MEASURED (mixed verdict, kept for the next step): delegate (row,image) chosen by signature + assignability
+
+Delegate invokes chose between the object's two image fields by mere existence of the row
+in eimg first. Mscorlib has a method at most row numbers, so that picked DateTime.Parse
+(row 1588 img1) for a delegate whose method is UpdateAndExecute2 (row 1588 img2) -- measured
+end-to-end in dtest-046. delegate_method_image now scores both candidate images by
+signature arity against the call (open-instance adjusted) and, for instance delegates,
+declaring-type assignability from the target's runtime type; ties keep the historical
+eimg-first preference that test-async-21/dtest-050 measurements established. Both invoke
+sites use it. Delegate mints now stamp gin from the delegate type token's argument pairs
+(a Type object's own gin is always 0), and the invoke path pushes delegate args[1..] as
+the target method's generic bindings when the callsite recorded none -- without them
+UpdateAndExecute2's castclass decode leaves !!1/!!2 unbound and LambdaSignature throws.
+
+Measured: corpus 546 = 508 same / 4 differ / 31 refused (was 508/5/30); suite 92/92.
+test-async-21 is SAME through the correct UpdateAndExecute1 path; dtest-050 moves
+differ -> refused (its previous same-looking run executed DateTime.get_Year as the
+delegate by accident; the real binder path now refuses honestly at rule production:
+Bind returns a null rule delegate, NRE at UpdateAndExecute1 il_012D endfinally).
+dtest-046 remains refused one step deeper (UpdateAndExecute2 il_0139). Same-count
+failures, honest direction; the accidents are gone.

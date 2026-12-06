@@ -2,7 +2,7 @@
 
 **Module:** M-GENERIC
 **Verdict (case runner):** `REFUSED`
-**Detail:** `REFUSED: NullReferenceException (String.Length on a null string) -- DateTime.Parse dispatch receives a Signature object (dynamic Invoke mis-dispatch)`
+**Detail:** `UNHANDLED: System.NullReferenceException raised in row=1588 il_0139 (UpdateAndExecute2 rule invocation)`
 
 ## Reproduce
 
@@ -29,6 +29,8 @@ CLR side:
 ## Measured
 
 REFUSED: MakeGenericMethod with a nested generic argument: not modelled
+- Delegate image-pair dispatch fixed: delegate_method_image chooses between img/eimg by signature arity + declaring-type assignability (existence in both images decided nothing -- row 1588 is DateTime.Parse in mscorlib and UpdateAndExecute2 in System.Core, and the old eimg-if-valid rule picked Parse). Delegate mints stamp gin from the type token's argument pairs; invoke pushes delegate args[1..] as method-var bindings when the callsite recorded none (UpdateAndExecute2's !!vars then decode). test-async-21 returns to SAME through the correct path.
+- Next wall: binder rule production -- CallSiteBinder.Bind returns a null rule delegate (NRE at UpdateAndExecute2 il_0139 / UpdateAndExecute1 il_012D endfinally). dtest-050 moves differ->refused: the accidental wrong-answer path (get_Year executed as the delegate) is gone and the real binder path is entered instead. Gate: 508 same / 4 differ / 31 refused (same count of failures, honest direction).
 - Culture-data chain closed (neutral): CalendarData.nativeGetCalendarData fills by named field from GetCalendarInfoEx/EnumCalendarInfoExEx (Sunday-first day arrays, era count -> iCurrentEra); CultureData.LocaleNameToLCID via Win32; nativeEnumCultureNames via EnumSystemLocalesEx; nativeEnumTimeFormats via EnumTimeFormatsEx. QCall out-object writes follow the ObjectHandleOnStack m_ptr to the real local cell (qcall_out_slot).
 - Next wall: dynamic-binder Invoke dispatch. The CallSite<Func`4> Invoke callsite resolves to DateTime.Parse (row 1588) instead of the delegate target, so TryParse receives a Signature object as its string. Gate delta: none (508/5/30, verdict diff empty).
 
