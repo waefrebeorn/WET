@@ -33326,6 +33326,11 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                      * carries (an intrinsic target, ek=1, or a delegate reinterpreted as open
                      * instance) must keep the type's image. */
                     int vimg = (int)o->img;
+                    /* MEASURED: even gated on "the row is a real method WITH A BODY in that image",
+                     * preferring eimg still costs test-async-21 and dtest-050, so `eimg` as recorded
+                     * today is not a trustworthy pairing -- the delegate that matters here (ek=0,
+                     * measured by the [dlg] trace) has no eimg at all. The fix belongs at the
+                     * construction that leaves ek=0, not at the invocation. */
                     /* ek 2 says `ldftn` built this delegate: the token named the slot, so the
                      * override is the wrong answer and no walk happens. */
                     uint32_t dro = (uint32_t)o->n;
