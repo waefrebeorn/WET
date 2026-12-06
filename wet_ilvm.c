@@ -28152,6 +28152,12 @@ static int open_type_of_token(wet_ilvm *vm, uint32_t tok, uint32_t *row, int *im
                 (void)pn2;
                 return 0;
             }
+            /* The substituted token's image travels with it (targ/gbind carry pairs);
+             * discarding gimg here resolved the row in the EXECUTING image instead --
+             * `box !0` inside Dictionary<OperatorKind,...>::Insert read OperatorKind
+             * (row 45 of Microsoft.CSharp) as row 45 of mscorlib, a reference type, and
+             * boxed by identity where the CLR boxes the enum value. */
+            *img = gimg;
             return open_type_of_token(vm, gt, row, img);
         }
         size_t o = 0;
@@ -35819,6 +35825,28 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                         break;
                     }
                 }
+                int has_own_body3 = 0;
+                if (o->type_row) {
+                    /* Only when the call site resolves to that very bodied method: a base
+                     * intrinsic answering a DIFFERENT slot (Assembly.GetType(string)'s EE
+                     * internal is the measured case) must still answer. */
+                    uint32_t own3 = 0;
+                    int own3_found = own_method_in_image(vm, (int)o->img, o->type_row, c.name, np, &own3);
+                    if (own3_found && own3 && c.row && c.img == (int)o->img && c.row == own3) {
+                        int saveo = vm->cur;
+                        if ((int)o->img != saveo) { vm->img[saveo].rt = vm->rt; img_switch(vm, (int)o->img); }
+                        wet_netmeta_method omm3;
+                        if (wet_netmeta_method_at(vm->buf, vm->len, own3, &omm3) && omm3.rva)
+                            has_own_body3 = 1;
+                        if ((int)o->img != saveo) img_switch(vm, saveo);
+                    }
+                }
+                /* A bodied override on the receiver's own type wins over a base type's
+                 * intrinsic: LocalVariableSymbol::GetType (returns its CType field) was
+                 * preempted by Object::GetType found on the base walk, answering a Type
+                 * token where the binder then stored it as a CType (measured dtest-050).
+                 * A bodyless (InternalCall) declaration does not preempt: the intrinsic is
+                 * its model. */
                 if (o->type_row) {
                     char fq3[2 * WET_NET_NAME_MAX + 2];
                     int save3 = vm->cur;
@@ -35861,6 +35889,13 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                             img_switch(vm, saveb);
                         }
                     }
+                    /* The own-body gate yields only to a System.Object intrinsic: the measured
+                     * flaw is Object::GetType answering for LocalVariableSymbol::GetType.
+                     * Other bases' intrinsics (EE models such as Assembly's) must keep
+                     * answering cells dispatch would refuse or mis-run. */
+                    if (sid3 && has_own_body3 && g_intrin[sid3 - 2].type &&
+                        !strcmp(g_intrin[sid3 - 2].type, "System.Object"))
+                        sid3 = 0;
                     if (sid3) {
                     wet_ilv oargv[17];
                         for (int i = 0; i < np + 1; i++) oargv[i] = f.st[f.sp - np - 1 + i];
@@ -38332,6 +38367,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                  * and the same mistake made EqualityComparer<string>.Default.Equals disagree with
                  * String.Equals on identical literals. */
                 if (tbl == 0x1B) {
+                    int timg = -1;   /* the binding's paired image (see ti9 below) */
                     const uint8_t *tbx = NULL;
                     size_t tbnx = 0, ox = 0;
                     int8_t imx = (int8_t)vm->cur;
@@ -38371,6 +38407,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                                     for (int fq = vm->ngbind - 1; fq >= 0; fq--) {
                                         if (vi < (uint32_t)vm->gbind[fq].n && vm->gbind[fq].t[vi]) {
                                             tx = vm->gbind[fq].t[vi];
+                                            timg = (int)vm->gbind[fq].img[vi];
                                             break;
                                         }
                                     }
@@ -38378,6 +38415,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                                     for (int fq = vm->ntarg - 1; fq >= 0; fq--) {
                                         if (vi < (uint32_t)vm->targ[fq].n && vm->targ[fq].t[vi]) {
                                             tx = vm->targ[fq].t[vi];
+                                            timg = (int)vm->targ[fq].img[vi];
                                             break;
                                         }
                                     }
@@ -38410,7 +38448,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                                 uint32_t kl10 = g_grec[gi10].klass;
                                 if (kl10 == 0x1D000000u || kl10 == 0x14000000u) refok = 1;
                                 else if ((kl10 >> 24) == 0x02u) {
-                                    wet_rt *kr = rt_for(vm, (int)vm->cur);
+                                    wet_rt *kr = rt_for(vm, (int)g_grec[gi10].kimg);
                                     uint32_t krw = kl10 & 0xFFFFFFu;
                                     if (kr && krw && krw <= (uint32_t)kr->ntypes && !kr->isval[krw])
                                         refok = 1;
@@ -38443,7 +38481,12 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                             /* A binding that names a TYPE: the metadata says whether boxing is
                              * the identity here, not the shape of the token. */
                             uint32_t tr9 = (tx >> 24) == 0x02u ? (tx & 0xFFFFFFu) : 0;
-                            int ti9 = (int)vm->cur;
+                            /* A TypeDef token carries no image: the binding's paired image is
+                             * the authority (timg). vm->cur is the EXECUTING image -- in
+                             * Dictionary<OperatorKind,...>::Insert's `box !0` that read row 45
+                             * of mscorlib (a class) for OperatorKind row 45 of Microsoft.CSharp
+                             * (an enum), and identity-boxed the enum value into an I4 0. */
+                            int ti9 = timg >= 0 ? timg : (int)imx;
                             if ((tx >> 24) == 0x01u) type_row_any(vm, tx, &tr9, &ti9);
                             wet_rt *tr9rt = rt_for(vm, ti9);
                             if (tr9 && tr9rt && tr9 <= (uint32_t)tr9rt->ntypes &&
