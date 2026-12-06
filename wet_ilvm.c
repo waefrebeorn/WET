@@ -5726,6 +5726,8 @@ static wobj *mk_row_token(wet_ilvm *vm, wet_rt *rt, uint32_t row, int img, uint8
         for (int k = 0; k < vm->nimg; k++)
             if (k != img && method_row_in_img(vm, k, row)) { img = k; break; }
     }
+    if (getenv("WET_MDDBG") && ek == 0xFDu)
+        fprintf(stderr, "[mk] method handle row=%u img=%d cur=%d\n", row, img, (int)vm->cur);
     int32_t ns = handle_slots_for(vm, img, ek);
     wobj *m = obj_new(vm, rt, WOBJ_BOX, row, ns, ek);
     if (!m) return NULL;
@@ -33367,6 +33369,16 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                      * carries (an intrinsic target, ek=1, or a delegate reinterpreted as open
                      * instance) must keep the type's image. */
                     int vimg = (int)o->img;
+                    /* MEASURED NON-FIX, reverted: redirecting ek 0 rows to `eimg` moves dtest-005
+                     * past the `ldobj DateTime` wall (it now refuses much later, in a static ctor)
+                     * and costs test-async-21 and dtest-050 -- net 505 -> 504, no gain. The redirect
+                     * is semantically right (the row WAS minted in image 2: `[mk] row=1586 img=2`),
+                     * but mscorlib also has a method at 1586, so "valid in both images" cannot decide
+                     * it. The discriminator must be the declaring TYPE: the target object's type has
+                     * to be assignable to the method's declaring type, and for ek 0 the target was
+                     * measured NULL (tgt k=-1) -- a delegate with no target cannot be an instance
+                     * delegate at all, which is the next thing to measure at `Delegate.CreateDelegate`.
+                     */
                     /* MEASURED: even gated on "the row is a real method WITH A BODY in that image",
                      * preferring eimg still costs test-async-21 and dtest-050, so `eimg` as recorded
                      * today is not a trustworthy pairing -- the delegate that matters here (ek=0,
