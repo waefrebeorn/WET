@@ -1389,8 +1389,8 @@ static int i_str_length(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *ou
     (void)rt; (void)n;
     if (!is_str(&a[0])) {
         if (wet_tr())
-            fprintf(stderr, "[str.length] null: kind=%d n=%d obj=%p\n", (int)a[0].kind, n,
-                    (void *)obj_of(&a[0]));
+            fprintf(stderr, "[str.length] null: kind=%d n=%d obj=%p mrow=%u mimg=%d\n", (int)a[0].kind, n,
+                    (void *)obj_of(&a[0]), (unsigned)vm->mrow, (int)vm->mimg);
         fail(vm, "NullReferenceException (String.Length on a null string)");
         return 0;
     }
@@ -4239,6 +4239,24 @@ static int asm_img_from_args(wet_ilvm *vm, wet_ilv *a, int n);
  * `k1=4 o1=1`), so the slot is the object's own first cell. Both shapes are the same thing -- a place
  * a value can be written -- and a call that has neither still refuses rather than dropping the
  * answer. */
+/* A QCall out-object argument (`nativeEnumCultureNames(int, out string[])` reached through
+ * JitHelpers.GetObjectHandleOnStack): the caller wraps `ref loc` in an
+ * ObjectHandleOnStack struct whose `m_handle` slot holds the managed pointer to the local.
+ * The value to write is therefore TWO dereferences away: struct -> m_handle (an ADDR cell)
+ * -> the local's cell. Writing the struct's own slot destroys the pointer and leaves the
+ * local untouched (measured: Array.Sort received null). */
+static wet_ilv *qcall_out_slot(wet_ilvm *vm, wet_ilv *v) {
+    wet_ilv *c = cell_of(v);
+    if (c) return c;
+    wobj *o = obj_of(v);
+    if (!o || !o->type_row) return NULL;
+    int32_t smh = type_field_slot_named(vm, o->type_row, (int)o->img, "m_ptr");
+    if (smh < 0) smh = type_field_slot_named(vm, o->type_row, (int)o->img, "m_handle");
+    if (smh < 0 || smh >= o->n) return NULL;
+    wet_ilv *pc = cell_of(&o->v[smh]);
+    return pc ? pc : &o->v[smh];
+}
+
 static wet_ilv *arg_byref_slot(wet_ilv *v) {
     wet_ilv *c = cell_of(v);
     if (c) return c;
@@ -17034,11 +17052,272 @@ static int i_getlocaleinfoex_str(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, we
 #define LOCALE_ICALENDARTYPE 0x00000009          /* the locale's default calendar, as a CAL_* id */
 #endif
 
+/* `CalendarData.nativeGetCalendarData(data, localeName, calendarId)` (InternalCall): the EE
+ * fills the CalendarData object's fields from the OS calendar data (GetCalendarInfoEx per
+ * component, EnumCalendarInfo for the pattern/era lists). Field slots are found BY NAME;
+ * day-name arrays are Sunday-first in .NET while NLS enumerates Monday-first, so slot 0
+ * takes SDAYNAME7. Returning false (unknown calendar/locale) is the reference's own signal:
+ * the ctor then installs the invariant defaults. */
+typedef struct { wchar_t (*items)[512]; int n; } cal_enum_ctx;
+static BOOL CALLBACK cal_enum_proc(LPWSTR p, CALID cal, LPWSTR locale, LPARAM lp) {
+    (void)cal; (void)locale;
+    cal_enum_ctx *c = (cal_enum_ctx *)(intptr_t)lp;
+    if (c && c->n < 64) {
+        wchar_t *dst = c->items[c->n];
+        int q = 0;
+        while (p[q] && q < 511) { dst[q] = p[q]; q++; }
+        dst[q] = 0;
+        c->n++;
+    }
+    return TRUE;
+}
+static int i_caldata_nativeget(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)rt;
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_I4;
+    out->i = 0;
+    if (n < 3) { fail(vm, "nativeGetCalendarData without data, a locale name and a calendar id"); return 0; }
+    wobj *self = obj_of(&a[0]);
+    if (!self || !self->type_row) { fail(vm, "nativeGetCalendarData on a value that is not a CalendarData"); return 0; }
+    wchar_t lname[LOCALE_NAME_MAX_LENGTH + 1];
+    int nl = 0;
+    wobj *s = obj_of(&a[1]);
+    if (s && s->kind == WOBJ_STR)
+        for (int i = 0; i < s->n && i < LOCALE_NAME_MAX_LENGTH; i++) lname[nl++] = (wchar_t)as_i(&s->v[i]);
+    lname[nl] = 0;
+    const wchar_t *ln = nl ? lname : LOCALE_NAME_USER_DEFAULT;
+    uint32_t calid = (uint32_t)as_i(&a[2]);
+    wchar_t wb[512];
+    /* the native name is the success signal: without it this locale/calendar pair does not
+     * exist for the OS, and the reference answers false */
+    if (GetCalendarInfoEx(ln, calid, NULL, 0x00000002 /*CAL_SCALNAME*/, wb, 512, NULL) <= 0) return 1;
+    #define CALSET_STR(field, caltype) do { \
+        int32_t sf_ = type_field_slot_named(vm, self->type_row, (int)self->img, field); \
+        if (sf_ >= 0 && sf_ < self->n) { \
+            wet_ilv cv_; memset(&cv_, 0, sizeof cv_); \
+            if (GetCalendarInfoEx(ln, calid, NULL, (caltype), wb, 512, NULL) > 0) { \
+                int64_t uu_[512]; int un_ = 0; \
+                for (wchar_t *wp_ = wb; *wp_ && un_ < 512; wp_++) uu_[un_++] = (int64_t)(uint16_t)*wp_; \
+                cv_ = mk_str(vm, rt, uu_, un_); \
+            } else cv_ = mk_str(vm, rt, NULL, 0); \
+            self->v[sf_] = cv_; \
+        } \
+    } while (0)
+    #define CALSET_ARR(field, base_type, count, sunday_first, genitive) do { \
+        int32_t sf_ = type_field_slot_named(vm, self->type_row, (int)self->img, field); \
+        if (sf_ >= 0 && sf_ < self->n) { \
+            wobj *arr_ = obj_new(vm, rt, WOBJ_ARR, 0, (count), ILV_REF); \
+            if (!arr_) { fail(vm, "out of memory"); return 0; } \
+            arr_elem_marker(arr_, 0x0E); \
+            for (int qi_ = 0; qi_ < (count); qi_++) { \
+                int src_ = (sunday_first) ? (qi_ == 0 ? 6 : qi_ - 1) : qi_; \
+                uint32_t ct_ = (uint32_t)(base_type) + (uint32_t)src_ + ((genitive) ? 0x10000000u : 0u); \
+                int64_t uu_[256]; int un_ = 0; \
+                if (GetCalendarInfoEx(ln, calid, NULL, ct_, wb, 512, NULL) > 0) \
+                    for (wchar_t *wp_ = wb; *wp_ && un_ < 256; wp_++) uu_[un_++] = (int64_t)(uint16_t)*wp_; \
+                arr_->v[qi_] = mk_str(vm, rt, uu_, un_); \
+            } \
+            self->v[sf_] = ref_of(arr_); \
+        } \
+    } while (0)
+    CALSET_STR("sNativeName", 0x00000002u);
+    CALSET_STR("sMonthDay", 0x00000038u);
+    CALSET_ARR("saDayNames", 0x00000007u, 7, 1, 0);
+    CALSET_ARR("saAbbrevDayNames", 0x0000000Eu, 7, 1, 0);
+    CALSET_ARR("saSuperShortDayNames", 0x00000031u, 7, 1, 0);
+    CALSET_ARR("saMonthNames", 0x00000015u, 13, 0, 0);
+    CALSET_ARR("saAbbrevMonthNames", 0x00000022u, 13, 0, 0);
+    CALSET_ARR("saMonthGenitiveNames", 0x00000015u, 13, 0, 1);
+    CALSET_ARR("saAbbrevMonthGenitiveNames", 0x00000022u, 13, 0, 1);
+    /* leap-year month names: for non-lunisolar calendars the reference carries the regular
+     * month names there; lunisolar calendars get their leap names from the same CAL_SMONTH*
+     * query in the EE -- the month-name copy is the Gregorian-correct value either way here,
+     * and lunisolar calendars are refused by the OS query above when unsupported. */
+    {
+        int32_t sfm = type_field_slot_named(vm, self->type_row, (int)self->img, "saMonthNames");
+        int32_t sfl = type_field_slot_named(vm, self->type_row, (int)self->img, "saLeapYearMonthNames");
+        if (sfl >= 0 && sfl < self->n && sfm >= 0 && sfm < self->n)
+            self->v[sfl] = self->v[sfm];
+    }
+    #undef CALSET_STR
+    #undef CALSET_ARR
+    /* enumerated lists: short dates, year-months, long dates, eras */
+    {
+        static const struct { const char *field; uint32_t type; } lists[] = {
+            {"saShortDates", 0x00000005u},
+            {"saYearMonths", 0x0000002Fu},
+            {"saLongDates", 0x00000006u},
+            {"saEraNames", 0x00000004u},
+            {"saAbbrevEraNames", 0x00000039u},
+            {"saAbbrevEnglishEraNames", 0x0000003Cu},
+        };
+        for (size_t li = 0; li < sizeof lists / sizeof lists[0]; li++) {
+            int32_t sf_ = type_field_slot_named(vm, self->type_row, (int)self->img, lists[li].field);
+            if (sf_ < 0 || sf_ >= self->n) continue;
+            /* EnumCalendarInfoW with a collecting callback: the callback signature carries
+             * only the string, so the collection rides in file-static state (this runtime
+             * is single-threaded). */
+            static wchar_t collected[64][512];
+            cal_enum_ctx ec_;
+            ec_.items = collected;
+            ec_.n = 0;
+            EnumCalendarInfoExEx(cal_enum_proc, ln, calid, NULL, lists[li].type, (LPARAM)(intptr_t)&ec_);
+            int ncoll = ec_.n;
+            wobj *arr_ = obj_new(vm, rt, WOBJ_ARR, 0, (int32_t)(ncoll > 0 ? ncoll : 1), ILV_REF);
+            if (!arr_) { fail(vm, "out of memory"); return 0; }
+            arr_elem_marker(arr_, 0x0E);
+            arr_->n = ncoll;
+            for (int qi_ = 0; qi_ < ncoll; qi_++) {
+                int64_t uu_[512];
+                int un_ = 0;
+                for (wchar_t *wp_ = collected[qi_]; *wp_ && un_ < 512; wp_++) uu_[un_++] = (int64_t)(uint16_t)*wp_;
+                arr_->v[qi_] = mk_str(vm, rt, uu_, un_);
+            }
+            self->v[sf_] = ref_of(arr_);
+            if (!strcmp(lists[li].field, "saEraNames")) {
+                int32_t sie = type_field_slot_named(vm, self->type_row, (int)self->img, "iCurrentEra");
+                if (sie >= 0 && sie < self->n) {
+                    self->v[sie].kind = ILV_I4;
+                    self->v[sie].i = ncoll > 0 ? ncoll - 1 : 0;
+                    self->v[sie].d = 0;
+                }
+            }
+        }
+    }
+    {
+        DWORD dwv = 0;
+        if (GetCalendarInfoEx(ln, calid, NULL, 0x00000030u | 0x20000000u /*CAL_ITWODIGITYEARMAX|CAL_RETURN_NUMBER*/, NULL, 0, &dwv) > 0) {
+            int32_t sf_ = type_field_slot_named(vm, self->type_row, (int)self->img, "iTwoDigitYearMax");
+            if (sf_ >= 0 && sf_ < self->n) {
+                self->v[sf_].kind = ILV_I4;
+                self->v[sf_].i = (int64_t)dwv;
+                self->v[sf_].d = 0;
+            }
+        }
+    }
+    out->i = 1;
+    return 1;
+#undef CALSET_STR
+#undef CALSET_ARR
+}
+
 /* `CultureInfo.nativeGetCalendars(string localeName, CalendarId[] calendars)`: the host answers how
  * many calendars the locale has and writes their ids into the array. This runtime knows exactly one
  * -- the locale's default calendar, which is the id `GetLocaleInfoEx(LOCALE_ICALENDARTYPE)` reports
  * and the same CAL_* numbering `CalendarId` uses (GREGORIAN = 1, JAPAN = 3, HIJRI = 6, ...). The
  * count is what mscorlib loops over, so answering 1 means "one calendar, and it is this one". */
+/* `CultureData.LocaleNameToLCID(string)` (InternalCall): the OS's own name->LCID table. */
+static int i_culturedata_lcid(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)rt;
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_I4;
+    out->i = 0;
+    if (n < 1) { fail(vm, "LocaleNameToLCID without a name"); return 0; }
+    wchar_t name[LOCALE_NAME_MAX_LENGTH + 1];
+    int nl = 0;
+    wobj *s = obj_of(&a[0]);
+    if (s && s->kind == WOBJ_STR)
+        for (int i = 0; i < s->n && i < LOCALE_NAME_MAX_LENGTH; i++) name[nl++] = (wchar_t)as_i(&s->v[i]);
+    name[nl] = 0;
+    out->i = (int64_t)(int32_t)LocaleNameToLCID(name, 0);
+    return 1;
+}
+
+typedef struct { wchar_t (*items)[128]; int n; int cap; } loc_enum_ctx;
+static BOOL CALLBACK loc_enum_collect(LPWSTR p, DWORD flags, LPARAM lp) {
+    (void)flags;
+    loc_enum_ctx *c = (loc_enum_ctx *)(intptr_t)lp;
+    if (c && c->n < c->cap) {
+        wchar_t *dst = c->items[c->n];
+        int q = 0;
+        while (p[q] && q < 127) { dst[q] = p[q]; q++; }
+        dst[q] = 0;
+        c->n++;
+    }
+    return TRUE;
+}
+/* `CultureData.nativeEnumCultureNames(int sortBy, out string[] names)` (InternalCall): the
+ * OS's culture name list. Consumers here sort/IndexOf it themselves, so enumeration order
+ * is not observable; the set is. */
+static int i_culturedata_enum_names(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)rt;
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_I4;
+    out->i = 0;
+    if (n < 2) { fail(vm, "nativeEnumCultureNames without sort and out arguments"); return 0; }
+    wet_ilv *oc = qcall_out_slot(vm, &a[1]);
+    if (!oc) { fail(vm, "nativeEnumCultureNames: the names argument is not an address"); return 0; }
+    static wchar_t names_buf[1024][128];
+    loc_enum_ctx ec_;
+    ec_.items = names_buf;
+    ec_.n = 0;
+    ec_.cap = 1024;
+    if (!EnumSystemLocalesEx(loc_enum_collect, LOCALE_ALL, (LPARAM)(intptr_t)&ec_, NULL)) {
+        fail(vm, "nativeEnumCultureNames: the OS refused to enumerate system locales");
+        return 0;
+    }
+    wobj *arr = obj_new(vm, rt, WOBJ_ARR, 0, (int32_t)(ec_.n > 0 ? ec_.n : 1), ILV_REF);
+    if (!arr) { fail(vm, "out of memory"); return 0; }
+    arr_elem_marker(arr, 0x0E);
+    arr->n = ec_.n;
+    for (int qi = 0; qi < ec_.n; qi++) {
+        int64_t uu[128];
+        int un = 0;
+        for (wchar_t *wp = names_buf[qi]; *wp && un < 128; wp++) uu[un++] = (int64_t)(uint16_t)*wp;
+        arr->v[qi] = mk_str(vm, rt, uu, un);
+    }
+    *oc = ref_of(arr);
+    out->i = ec_.n;
+    return 1;
+}
+
+static BOOL CALLBACK timefmt_collect(LPWSTR p, LPARAM lp) {
+    loc_enum_ctx *c = (loc_enum_ctx *)(intptr_t)lp;
+    if (c && c->n < c->cap) {
+        wchar_t *dst = c->items[c->n];
+        int q = 0;
+        while (p[q] && q < 127) { dst[q] = p[q]; q++; }
+        dst[q] = 0;
+        c->n++;
+    }
+    return TRUE;
+}
+/* `CultureData.nativeEnumTimeFormats(string localeName, uint flags, bool useUserOverride)`
+ * (InternalCall): the OS's time-pattern list for the locale. An empty result is the
+ * reference's own failure signal (the managed wrapper falls back), so enumeration failure
+ * answers an empty array rather than refusing. */
+static int i_culturedata_enum_timeformats(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)rt;
+    if (n < 3) { fail(vm, "nativeEnumTimeFormats without name, flags and override arguments"); return 0; }
+    wchar_t lname[LOCALE_NAME_MAX_LENGTH + 1];
+    int nl = 0;
+    wobj *s = obj_of(&a[0]);
+    if (s && s->kind == WOBJ_STR)
+        for (int i = 0; i < s->n && i < LOCALE_NAME_MAX_LENGTH; i++) lname[nl++] = (wchar_t)as_i(&s->v[i]);
+    lname[nl] = 0;
+    const wchar_t *ln = nl ? lname : LOCALE_NAME_USER_DEFAULT;
+    DWORD dwflags = (DWORD)(uint32_t)a[1].i;
+    if (!a[2].i) dwflags |= LOCALE_NOUSEROVERRIDE;
+    static wchar_t tbuf[256][128];
+    loc_enum_ctx ec_;
+    ec_.items = tbuf;
+    ec_.n = 0;
+    ec_.cap = 256;
+    EnumTimeFormatsEx(timefmt_collect, ln, dwflags, (LPARAM)(intptr_t)&ec_);
+    wobj *arr = obj_new(vm, rt, WOBJ_ARR, 0, (int32_t)(ec_.n > 0 ? ec_.n : 1), ILV_REF);
+    if (!arr) { fail(vm, "out of memory"); return 0; }
+    arr_elem_marker(arr, 0x0E);
+    arr->n = ec_.n;
+    for (int qi = 0; qi < ec_.n; qi++) {
+        int64_t uu[128];
+        int un = 0;
+        for (wchar_t *wp = tbuf[qi]; *wp && un < 128; wp++) uu[un++] = (int64_t)(uint16_t)*wp;
+        arr->v[qi] = mk_str(vm, rt, uu, un);
+    }
+    *out = ref_of(arr);
+    return 1;
+}
+
 static int i_getcalendars(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     (void)rt;
     if (n < 3) { fail(vm, "nativeGetCalendars without a name, a calendar id and an array"); return 0; }
@@ -24248,7 +24527,7 @@ static int i_mdimport_enum(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv 
     }
     uint32_t kind = (uint32_t)a[1].i;
     uint32_t parent = (uint32_t)a[2].i;
-    wet_ilv *ocell = cell_of(&a[3]);
+    wet_ilv *ocell = arg_byref_slot(&a[3]);
     if (!ocell) { fail(vm, "MetadataImport._Enum: the result argument is not an address"); return 0; }
     int save = (int)vm->cur, sw = (simg != save);
     if (sw && !img_switch(vm, simg)) { fail(vm, "MetadataImport._Enum: cannot switch to the scope image"); return 0; }
@@ -24335,8 +24614,8 @@ static int i_mdimport_getparamdefprops(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int
         fail(vm, "MetadataImport._GetParamDefProps: the scope is not a metadata import this runtime issued");
         return 0;
     }
-    wet_ilv *op = cell_of(&a[2]);
-    wet_ilv *oa = cell_of(&a[3]);
+    wet_ilv *op = arg_byref_slot(&a[2]);
+    wet_ilv *oa = arg_byref_slot(&a[3]);
     if (!op || !oa) { fail(vm, "MetadataImport._GetParamDefProps: an out argument is not an address"); return 0; }
     uint32_t prow = (uint32_t)a[1].i & 0xFFFFFFu;
     int save = (int)vm->cur, sw = (simg != save);
@@ -25210,6 +25489,10 @@ static const wet_intrin g_intrin[] = {
     {"System.Globalization.CultureInfo", "nativeGetLocaleInfoExInt", 2, 0, i_getlocaleinfoex_int, 1},
     {"System.DateTime", "LegacyParseMode", 0, 0, i_dt_legacyparsemode, 1},
     {"System.Globalization.CalendarData", "nativeGetCalendars", 3, 0, i_getcalendars, 1},
+    {"System.Globalization.CalendarData", "nativeGetCalendarData", 3, 0, i_caldata_nativeget, 0},
+    {"System.Globalization.CultureData", "LocaleNameToLCID", 1, 0, i_culturedata_lcid, 0},
+    {"System.Globalization.CultureData", "nativeEnumCultureNames", 2, 0, i_culturedata_enum_names, 0},
+    {"System.Globalization.CultureData", "nativeEnumTimeFormats", 3, 0, i_culturedata_enum_timeformats, 0},
     {"System.Globalization.CultureInfo", "nativeGetLocaleInfoEx", 2, 0, i_getlocaleinfoex_str, 1},
     {"System.Globalization.CultureInfo", "InternalGetSystemDefaultUILanguage", 1, 0, i_get_system_ui_lang, 1},
     {"System.Globalization.CultureInfo", "InternalGetUserDefaultUILanguage", 0, 0, i_get_system_ui_lang, 1},

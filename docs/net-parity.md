@@ -9024,3 +9024,21 @@ verdict diff EMPTY. Next concrete build is Reflection.Emit (AssemblyBuilder/Type
 ILGenerator + runnable synthetic methods) for the expression-tree Compile path at
 nCreateDynamicAssembly (row 18720) -- a subsystem, not a wall: no synthetic-method
 machinery exists to build on yet.
+
+## MEASURED (neutral, kept for the next step): culture-data InternalCalls answered from the OS; QCall out-objects follow m_ptr
+
+CalendarData.nativeGetCalendarData fills the object's named fields from
+GetCalendarInfoEx/EnumCalendarInfoExEx (day arrays reordered Sunday-first as .NET
+expects, era enum count -> iCurrentEra, two-digit-year-max only on success so the ctor's
+2029 default survives unknowns); CultureData.LocaleNameToLCID,
+nativeEnumCultureNames (EnumSystemLocalesEx) and nativeEnumTimeFormats
+(EnumTimeFormatsEx) answer from the same OS tables. One mechanism worth naming:
+QCall out-object arguments arrive wrapped in an ObjectHandleOnStack whose m_ptr slot
+holds the managed pointer to the caller's local -- qcall_out_slot follows both
+dereferences (writing the struct slot itself destroyed the pointer and Sort received
+null, measured). Byref slots in the new intrinsics resolve through arg_byref_slot /
+qcall_out_slot rather than cell_of alone, covering the REF-to-slot-object shape too.
+
+Measured: corpus 546 = 508 same / 5 differ / 30 refused before and after; suite 92/92;
+verdict diff EMPTY. dtest-046's next wall is dynamic-binder Invoke dispatch: the
+CallSite<Func`4> callsite resolves to DateTime.Parse instead of the delegate target.
