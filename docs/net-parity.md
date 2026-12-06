@@ -8859,3 +8859,33 @@ TypeDef, which is the CLI rule (every array's base type is System.Array). Corpus
 resolution, now on NAME+ARITY matching inside the generic `Array.Sort<T>(T[], Comparison<T>)`
 overload (`type '?' declares 0 method(s) of that name and arity`). Kept because the rule is the
 standard's, not a guess, and the next failure is sharper.
+
+## MEASURED (accepted): generic-instantiation spellings resolve by name; dispatch takes the target image's rt
+
+Three measured defects chained inside `Array.Sort(string[], Comparison<string>)`
+(`gtest-lambda-31`), each invisible until the previous was fixed:
+
+1. The System.Array dispatch handed `dispatch_method` the CALLER image's `rt` (program,
+   `ntypes=2`) with an mscorlib type row (85), so `dispatch_once`'s chain guard exited before
+   looking at any candidate -- trace showed the `[dispatch]` header and no candidate lines.
+   Routed through `dispatch_in_image`, which switches image and takes that image's `rt_get`.
+2. A generic instantiation in a signature spelled `class#1233<!!0>` -- `wet_sig.c` dropped the
+   TypeDefOrRef table tag, and `sig_type_name` only resolved the tagged `ref#/type#/spec#`
+   forms, so def and call site compared per-image row spellings and never matched. The parser
+   now keeps the tag (`class type#1233<!!0>`), and `sig_type_name` resolves it by name,
+   preserving and recursively expanding `<args>` (and any `[]`/`&` suffix, which it used to
+   drop). `ret_ok`'s `#`-as-agreement rule is unchanged for spellings that do not resolve.
+3. Inside the generic METHOD `Sort<T>`, `Comparer<T>.Default` read only the type-argument
+   stack (`ntarg=0`) while `!!0` was bound in `ngbind`. It now falls back to the method
+   binding -- the same rule `decode_type_arg` already applies to VAR/MVAR.
+
+One regression measured and fixed in the same pass: the explicit-interface loose pass in
+`dispatch_once` compared raw def sigs to resolve-expanded site sigs, so its
+generic-instantiation parameters stopped matching (`gtest-linq-05`). It now expands def
+PARAMETERS the same way; expanding the RETURN instead was measured (488 same / 51 refused,
+19 iterator fixtures lost) and reverted -- an explicit iterator `GetEnumerator`'s declared
+return names the state-machine type, and `ret_ok`'s `#`-wildcard is what lets it answer an
+interface call.
+
+Measured: corpus 546 = 507 same / 5 differ / 31 refused; suite 92/92. Verdict diff against
+the pre-fix baseline is exactly `gtest-lambda-31` REFUSED -> SAME ("ok" = CLR "ok").

@@ -154,7 +154,12 @@ int wet_sig_type(wet_sig *r, char *dst, size_t cap, int depth) {
             return 0;
         }
         char acc[WET_SIG_NAME_MAX * 2];
-        snprintf(acc, sizeof acc, "%s#%u<", (kind == ET_CLASS) ? "class" : "valuetype", idx);
+        /* Keep the table tag, exactly as the plain CLASS/VALUETYPE spelling above does: without
+         * it the rendered row is a bare `class#1233<...>` and no reader can tell a TypeDef row
+         * from a TypeRef or TypeSpec row of the same number in the same image. */
+        static const char *tab9[4] = {"type", "ref", "spec", "?"};
+        snprintf(acc, sizeof acc, "%s %s#%u<", (kind == ET_CLASS) ? "class" : "valuetype",
+                 tab9[tag & 3], idx);
         for (uint32_t i = 0; i < nargs && i < 8; i++) {
             char one[WET_SIG_NAME_MAX];
             if (!wet_sig_type(r, one, sizeof one, depth + 1)) { dst[0] = 0; return 0; }

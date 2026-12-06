@@ -1,8 +1,8 @@
-# gtest-lambda-31 — REFUSED
+# gtest-lambda-31 — SAME
 
 **Module:** M-DELEGATE
-**Verdict (case runner):** `REFUSED`
-**Detail:** `REFUSED: call: the method could not be resolved and the receiver names no type`
+**Verdict (case runner):** `SAME`
+**Detail:** WET and CLR both print `ok`, exit 0.
 
 ## Reproduce
 
@@ -21,10 +21,10 @@ CLR side:
 
 ## Status
 
-- [ ] symptom named
-- [ ] first wrong value measured (print it, do not reason from its name)
-- [ ] fix site identified (file:line)
-- [ ] fixed and measured (gate delta recorded)
+- [x] symptom named
+- [x] first wrong value measured (print it, do not reason from its name)
+- [x] fix site identified (file:line)
+- [x] fixed and measured (gate delta recorded)
 
 ## Measured
 
@@ -36,6 +36,27 @@ CLR side:
   method(s) of that name and arity [owner=0 rtype=85 cur=1 mrow=2]`
   — i.e. the remaining gap is NAME+ARITY matching for the generic `Array.Sort<T>(T[], Comparison<T>)`
   overload, not resolution.
+- Trace after the System.Array fix: `[dispatch] rtype=85` prints NO candidate lines and the
+  refusal says `ntypes=2` — the caller handed dispatch the PROGRAM image's `rt` with an
+  mscorlib type row, so `dispatch_once`'s chain guard (`t <= rt->ntypes`) exited before
+  looking at type 85. Fixed by routing through `dispatch_in_image`, which takes the target
+  image's `rt`.
+- With `rt` correct the candidates exist but none match: the def spells `Comparison<T>` as
+  `class#1233<!!0>` (generic-instantiation spelling, table tag dropped by `wet_sig.c`) and
+  `sig_type_name` only resolved the tagged `ref#/type#/spec#` forms, so both sides stayed
+  per-image row spellings and compared unequal. `wet_sig.c` now keeps the tag
+  (`class type#1233<!!0>`) and `sig_type_name` resolves it by name preserving and recursively
+  expanding `<args>` — after which `MethodSpec 4 -> 'Sort' row=778` exact-matches.
+- Inside `Array.Sort<T>` the refusal moved to `Comparer<T>.Default`: `i_comparer_default`
+  read only the type-argument stack (`ntarg=0` inside a generic METHOD) while the binding
+  was in `ngbind`. It now falls back to the method binding, the same rule `decode_type_arg`
+  uses for VAR/MVAR.
+- Regression caught by the gate and fixed in the same commit: the explicit-interface loose
+  pass compared raw def sigs against resolve-expanded site sigs. It now expands parameters
+  (not the return — `ret_ok`'s `#`-wildcard is load-bearing there; expanding returns broke
+  19 iterator fixtures, measured and reverted).
+- Final verdict diff vs baseline: exactly this fixture REFUSED -> SAME. Corpus 507/5/31,
+  suite 92/92.
 
 
 REFUSED: call: the method could not be resolved and the receiver names no type

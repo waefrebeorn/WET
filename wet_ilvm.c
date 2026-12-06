@@ -20474,16 +20474,26 @@ static int comparer_enum_row(wet_ilvm *vm, const wobj *c, uint32_t *row) {
 static int i_comparer_default(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     (void)a;
     if (n != 0) { fail(vm, "Comparer<T>.Default takes no arguments"); return 0; }
-    if (vm->ntarg <= 0) {
+    uint32_t tok;
+    int tok_img;
+    if (vm->ntarg > 0) {
+        tok = vm->targ[vm->ntarg - 1].t[0];
+        /* The token indexes the image that SUPPLIED the instantiation, which is not necessarily the
+         * image running the getter: `Array.Sort(colors)` reaches Comparer<Color>.Default from inside
+         * mscorlib, where row 2 is an anonymous type. The argument's own image is recorded with it. */
+        tok_img = vm->targ[vm->ntarg - 1].img[0];
+    } else if (vm->ngbind > 0 && vm->gbind[vm->ngbind - 1].n > 0) {
+        /* Inside a generic METHOD no type argument is in flight, but the method's own binding is:
+         * `Array.Sort<T>` reaches Comparer<T>.Default with ntarg=0 and ngbind=3, its !!0 bound to
+         * the element type by the MethodSpec that entered it. That is the T this getter is asked
+         * for -- the same "other stack fills silence" rule decode_type_arg uses for VAR/MVAR. */
+        tok = vm->gbind[vm->ngbind - 1].t[0];
+        tok_img = vm->gbind[vm->ngbind - 1].img[0];
+    } else {
         fail(vm, "Comparer<T>.Default: this runtime needs the instantiation argument to know what to "
                  "compare, and none is in flight");
         return 0;
     }
-    uint32_t tok = vm->targ[vm->ntarg - 1].t[0];
-    /* The token indexes the image that SUPPLIED the instantiation, which is not necessarily the
-     * image running the getter: `Array.Sort(colors)` reaches Comparer<Color>.Default from inside
-     * mscorlib, where row 2 is an anonymous type. The argument's own image is recorded with it. */
-    int tok_img = vm->targ[vm->ntarg - 1].img[0];
     if (tok_img < 0) tok_img = vm->cur;
     int pri = 0;
     if ((tok >> 24) == 0xFFu) {
@@ -27824,6 +27834,7 @@ static void sig_type_name(wet_ilvm *vm, int img, const char *in, char *out, size
     else if (!strncmp(b, "type#", 5)) table = 0x02000000u;
     else if (!strncmp(b, "spec#", 5)) table = 0x1B000000u;
     else if (!strncmp(b, "mref#", 5)) table = 0x0A000000u;
+    else if (!strncmp(b, "class#", 6) || !strncmp(b, "valuetype#", 10)) table = 0;
     else { snprintf(out, cap, "%s", in); return; }
     int save = vm->cur;
     wet_rt *srt = vm->rt;
@@ -27855,7 +27866,24 @@ static void sig_type_name(wet_ilvm *vm, int img, const char *in, char *out, size
             ok = 1;
         }
     }
-    if (!ok) ok = wet_netmeta_token_name(vm->buf, vm->len, table | row, nm, sizeof nm);
+    if (!ok && !table) {
+        /* The bare generic-instantiation spelling (`class#1233<!!0>`): the parser used to drop
+         * the table tag. Probe TypeRef then TypeDef in this image -- the same order
+         * gen_param_type_name uses for the same spelling. */
+        char trns2[WET_NET_NAME_MAX], trnm2[WET_NET_NAME_MAX];
+        if (wet_netmeta_typeref_name(vm->buf, vm->len, row, trns2, sizeof trns2,
+                                     trnm2, sizeof trnm2)) {
+            snprintf(nm, sizeof nm, "%s%s%s", trns2, trns2[0] ? "." : "", trnm2);
+            ok = 1;
+        } else {
+            wet_netmeta_type ty2;
+            if (wet_netmeta_type_row(vm->buf, vm->len, row, &ty2)) {
+                snprintf(nm, sizeof nm, "%s%s%s", ty2.ns, ty2.ns[0] ? "." : "", ty2.name);
+                ok = 1;
+            }
+        }
+    }
+    if (!ok && table) ok = wet_netmeta_token_name(vm->buf, vm->len, table | row, nm, sizeof nm);
     if (img != save) {
         img_switch(vm, save);
         vm->rt = srt;
@@ -27870,6 +27898,57 @@ static void sig_type_name(wet_ilvm *vm, int img, const char *in, char *out, size
     }
     const char *kind = strncmp(in, "valuetype", 9) ? "class" : "valuetype";
     snprintf(out, cap, "%s %s", kind, nm);
+    /* Whatever followed the row number belongs to the type and must survive resolution:
+     * `<args>` for a generic instantiation, `[]`/`&`/`*` past it. Dropping `<!!0>` made mscorlib's
+     * `Comparison<!0>` and the call site's `Comparison<string>` expand to the same bare name --
+     * and, worse, left the bare `class#1233<!!0>` spelling unresolved on one side and named on
+     * the other, so `Array.Sort<T>(T[], Comparison<T>)` matched nothing while the two-generic-
+     * parameter `Sort<TKey,TValue>` matched by wildcard. Expand each argument by the same rule
+     * (arguments are strict substrings, so the recursion terminates) and keep any trailing
+     * suffix after the closing '>'. */
+    {
+        const char *suf = h + 1;
+        while (*suf >= '0' && *suf <= '9') suf++;
+        if (*suf == '<') {
+            const char *gt = NULL;
+            int dd0 = 0;
+            for (const char *q = suf + 1; *q; q++) {
+                if (*q == '<') dd0++;
+                else if (*q == '>') {
+                    if (!dd0) { gt = q; break; }
+                    dd0--;
+                }
+            }
+            if (gt) {
+                size_t used = strlen(out);
+                if (used + 1 < cap) { out[used++] = '<'; out[used] = 0; }
+                const char *st = suf + 1;
+                int dd = 0;
+                for (const char *q = suf + 1; q <= gt; q++) {
+                    if (*q == '<') dd++;
+                    else if (*q == '>' && dd > 0) dd--;
+                    if (q == gt || (*q == ',' && dd == 0)) {
+                        if (q > st) {
+                            char arg[WET_SIG_NAME_MAX * 2], ex[WET_SIG_NAME_MAX * 2];
+                            size_t l = (size_t)(q - st);
+                            if (l >= sizeof arg) l = sizeof arg - 1;
+                            memcpy(arg, st, l);
+                            arg[l] = 0;
+                            sig_type_name(vm, img, arg, ex, sizeof ex);
+                            snprintf(out + strlen(out), cap - strlen(out), "%s%s",
+                                     st == suf + 1 ? "" : ",", ex);
+                        }
+                        st = q + 1;
+                    }
+                }
+                snprintf(out + strlen(out), cap - strlen(out), ">%s", gt + 1);
+            } else {
+                snprintf(out + strlen(out), cap - strlen(out), "%s", suf);
+            }
+        } else if (*suf) {
+            snprintf(out + strlen(out), cap - strlen(out), "%s", suf);
+        }
+    }
 }
 
 static int ret_ok(const char *a, const char *b) {
@@ -28836,6 +28915,25 @@ static int dispatch_once(wet_ilvm *vm, wet_rt *rt, const call_t *c, uint32_t rty
             wet_sig_method sg;
             if (!wet_netmeta_blob(vm->buf, vm->len, ms[k].sig_idx, &blob, &blen) ||
                 !wet_sig_parse_method(blob, blen, &sg)) continue;
+            /* Spell the def side's PARAMETERS out by name, as the primary pass does: the call
+             * site's signature was expanded at resolve time, and a generic-instantiation
+             * parameter (`Func`2<...>`) spells `class#<row><...>` here against the site's full
+             * name there. Measured on gtest-linq-05: CreateOrderedEnumerable's explicit body
+             * stopped matching when sig_type_name learned to resolve that spelling.
+             * The RETURN is deliberately left raw: `ret_ok` treats a `#` spelling as agreement,
+             * and an explicit iterator GetEnumerator's declared return (the state-machine type
+             * itself) names nothing the interface call site names -- expanding it made
+             * sig_generic_ok refuse every iterator in the corpus (19 fixtures). */
+            {
+                char rz2[WET_NET_NAME_MAX * 2];
+                uint32_t nq2 = sg.nparams < 8 ? sg.nparams : 8;
+                for (uint32_t q2 = 0; q2 < nq2; q2++) {
+                    sig_type_name(vm, (int)vm->cur, sg.params[q2], rz2, sizeof rz2);
+                    memcpy(sg.params[q2], rz2, sizeof rz2 < sizeof sg.params[q2] ? sizeof rz2
+                                                                                : sizeof sg.params[q2]);
+                    sg.params[q2][sizeof sg.params[q2] - 1] = 0;
+                }
+            }
             /* Exact first; then the relaxation the primary pass already uses, because an
              * implementation of `IEnumerator<int>.get_Current` spells its result `!0` where the
              * call site spells it `int32`. */
@@ -31378,10 +31476,11 @@ static int do_call(wet_ilvm *vm, frame *f, uint32_t token, wet_ilv *out) {
             uint32_t arw = 0;
             int aim = 0;
             if (!row && type_row_by_fullname(vm, "System.Array", &arw, &aim)) {
-                int sv4 = (int)vm->cur;
-                int swapped = (aim == sv4) ? 1 : img_switch(vm, aim);
-                if (swapped) dispatch_method(vm, rt, &c, arw, &row, &dimg);
-                if (aim != sv4 && sv4 >= 0 && sv4 < vm->nimg) img_switch(vm, sv4);
+                /* dispatch_in_image takes that image's rt as well as switching to it: rtype=85
+                 * is an mscorlib row, and the caller's rt here (the program's, ntypes=2) made
+                 * dispatch_once's chain loop exit at its guard before ever looking at type 85
+                 * (measured on gtest-lambda-31: no candidate line, ntypes=2 in the refusal). */
+                dispatch_in_image(vm, &c, arw, aim, &row, &dimg);
             }
             if (row) { if (c.nta > 0) { /* the instantiation is carried below */ } goto have_row; }
         }
