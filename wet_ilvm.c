@@ -4134,6 +4134,8 @@ static uint32_t owner_type_of_method(wet_ilvm *vm, wet_rt *rt, uint32_t mrow) {
     return 0;
 }
 
+static int type_field_slot_named(wet_ilvm *vm, uint32_t trow, int timg, const char *nm);
+
 static int i_type_declaringtype(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     if (n < 1) { fail(vm, "Type.get_DeclaringType with no receiver"); return 0; }
     /* A GENERIC PARAMETER handle (!0 with a GenericParam row in etok): its DeclaringType is the
@@ -4156,7 +4158,23 @@ static int i_type_declaringtype(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet
             return 0;
         }
         if (gkind9 != 0) {
-            memset(out, 0, sizeof *out);
+            /* A METHOD parameter's DeclaringType is the method's declaring TYPE (measured on
+             * the CLR oracle: `M<T>`'s T answers DeclaringType == typeof(C), DeclaringMethod
+             * answers M -- the binder's BuildDeclarationChain walks exactly this edge). */
+            wet_rt *girt9 = rt_for(vm, gimg9);
+            uint32_t orow9 = 0;
+            if (girt9) {
+                int gsave9 = (int)vm->cur;
+                int gsw9 = (gimg9 != gsave9);
+                if (!gsw9 || img_switch(vm, (uint8_t)gimg9)) {
+                    orow9 = owner_type_of_method(vm, girt9, grow9);
+                    if (gsw9) { vm->img[gimg9].rt = vm->rt; img_switch(vm, (uint8_t)gsave9); }
+                }
+            }
+            if (!orow9) { fail(vm, "get_DeclaringType: method parameter has no declaring type"); return 0; }
+            wobj *mk = mk_type_token(vm, rt, orow9, gimg9);
+            if (!mk) { fail(vm, "out of memory"); return 0; }
+            *out = ref_of(mk);
             return 1;
         }
         wobj *mk = mk_type_token(vm, rt, grow9, gimg9);
@@ -4165,6 +4183,30 @@ static int i_type_declaringtype(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet
         return 1;
     }
   dt_not_gparam:
+    /* A PropertyInfo/EventInfo handle: mscorlib's own DeclaringType reads the m_declaringType
+     * field the mint filled (RuntimePropertyInfo/RuntimeEventInfo layout, found by name). */
+    {
+        wobj *ho9 = obj_of(&a[0]);
+        if (ho9 && ho9->kind == WOBJ_BOX && (ho9->ek == 0xFE || ho9->ek == 0xF0)) {
+            const char *cls9 = (ho9->ek == 0xFE) ? "RuntimePropertyInfo" : "RuntimeEventInfo";
+            uint32_t trow9 = 0;
+            int timg9 = -1;
+            for (int i9 = 0; i9 < vm->nimg && !trow9; i9++) {
+                int cand9 = i9;
+                if (type_row_of_name(vm, "System.Reflection", cls9, &trow9, &cand9, NULL, 0) && trow9)
+                    timg9 = cand9;
+            }
+            if (trow9) {
+                int32_t sl9 = type_field_slot_named(vm, trow9, timg9, "m_declaringType");
+                if (sl9 >= 0 && sl9 < ho9->n && ho9->v[sl9].kind == ILV_REF && ho9->v[sl9].i) {
+                    *out = ho9->v[sl9];
+                    return 1;
+                }
+            }
+            fail(vm, "get_DeclaringType: property/event handle carries no declaring type");
+            return 0;
+        }
+    }
     {
         wobj *mo = obj_of(&a[0]);
         if (mo && mo->kind == WOBJ_BOX && mo->ek == 0xFD && mo->type_row) {
@@ -6456,6 +6498,24 @@ static wobj *type_obj_of_sig(wet_ilvm *vm, wet_rt *rt, const uint8_t *b, size_t 
         }
         return NULL;                                     /* spec-in-sig: not in this grammar */
     }
+    if (e == 0x1D || e == 0x14) {                       /* SZARRAY / ARRAY */
+        wobj *el = type_obj_of_sig(vm, rt, b, n, o, img, depth + 1);
+        if (!el) return NULL;
+        if (e == 0x14) {
+            uint32_t rank2 = 0, nb2 = 0, nl2 = 0, z2 = 0;
+            if (!rd_cu(b, n, o, &rank2) || !rd_cu(b, n, o, &nb2)) return NULL;
+            for (uint32_t q2 = 0; q2 < nb2; q2++) if (!rd_cu(b, n, o, &z2)) return NULL;
+            if (!rd_cu(b, n, o, &nl2)) return NULL;
+            for (uint32_t q2 = 0; q2 < nl2; q2++) if (!rd_cu(b, n, o, &z2)) return NULL;
+        }
+        /* the array-of marker: the element token with pri 2 (the ldtoken SZARRAY precedent) */
+        wobj *at9 = mk_type_token(vm, rt, el->type_row, (int)el->img);
+        if (!at9) return NULL;
+        at9->pri = 2;
+        at9->etok = el->type_row ? (int32_t)(0x02000000u | el->type_row) : el->etok;
+        at9->eimg = el->img;
+        return at9;
+    }
     if (e == 0x15) {                                     /* GENERICINST */
         uint8_t form = 0;
         uint32_t krow = 0, argc = 0;
@@ -7805,8 +7865,30 @@ static int type_arity_declared(wet_ilvm *vm, uint32_t trow, int timg) {
  * Every metadata read goes through the CURRENT image's buffer, so the walk switches with img_switch
  * and restores on the way out, including when it recurses.
  */
+/* A method handle minted from a CLOSED type handle carries that type's arguments, or its
+ * signatures answer the OPEN parameters (`Func<CallSite>.Invoke`'s return type came back as an
+ * unnameable `!0`). The arguments live as (token, image) pairs in the closed handle's slots,
+ * arity-clamped to what the type DECLARES (see the GetMethod stamp). */
+static void stamp_method_gin(wet_ilvm *vm, const wobj *tt, wobj *m) {
+    if (!tt || !m || !tt->pri || tt->n < 2) return;
+    int ar = type_arity_declared(vm, tt->type_row, (int)tt->img);
+    uint32_t gt[4];
+    int8_t gi[4];
+    int gn = (int)tt->n / 2;
+    if (gn > ar) gn = ar;
+    if (gn > 4) gn = 4;
+    int all = gn > 0;
+    for (int j = 0; j < gn; j++) {
+        gt[j] = (uint32_t)tt->v[2 * j].i;
+        gi[j] = (int8_t)tt->v[2 * j + 1].i;
+        if (!gt[j]) all = 0;
+    }
+    if (all) m->gin = (int16_t)objgen_record_class(tt->type_row, (int8_t)tt->img, gt, gi, gn);
+}
+
 static int gm_collect(wet_ilvm *vm, wet_rt *rt, wobj *arr, int img, uint32_t trow,
-                      const char *want, uint32_t bf, int depth, int *kout, int *at) {
+                      const char *want, uint32_t bf, int depth, int *kout, int *at,
+                      const wobj *tt) {
     int want_pub = (bf & 0x10u) != 0 || bf == 0;       /* Public is the default */
     int allow_nonpub = (bf & 0x20u) != 0;              /* NonPublic */
     int only_static = (bf & 0x08u) != 0 && !(bf & 0x04u);
@@ -7838,6 +7920,7 @@ static int gm_collect(wet_ilvm *vm, wet_rt *rt, wobj *arr, int img, uint32_t tro
             if (arr && at) {
                 wobj *m = mk_row_token(vm, rt, ms[i2].row, img, 0xFD);
                 if (!m) { if (sw) img_switch(vm, save); fail(vm, "out of memory"); return 0; }
+                if (depth == 0) stamp_method_gin(vm, tt, m);
                 arr->v[(*at)++] = ref_of(m);
             }
             n++;
@@ -7865,7 +7948,7 @@ static int gm_collect(wet_ilvm *vm, wet_rt *rt, wobj *arr, int img, uint32_t tro
         }
         if (nrow) {
             int kb = 0;
-            if (!gm_collect(vm, rt, arr, nimg, nrow, want, bf, depth + 1, &kb, at)) {
+            if (!gm_collect(vm, rt, arr, nimg, nrow, want, bf, depth + 1, &kb, at, tt)) {
                 if (sw) img_switch(vm, save);
                 return 0;
             }
@@ -8519,7 +8602,7 @@ static int i_type_getmembers(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_il
     uint32_t trow = tt->type_row;
     int timg = (int)tt->img;
     int k = 0, at0 = 0;
-    if (!gm_collect(vm, rt, NULL, timg, trow, want, bf, 0, &k, &at0)) return 0;
+    if (!gm_collect(vm, rt, NULL, timg, trow, want, bf, 0, &k, &at0, tt)) return 0;
     int nf = gmem_fields(vm, rt, NULL, timg, trow, want, bf, NULL);
     if (nf < 0) return 0;
     int total = k + nf;
@@ -8527,7 +8610,7 @@ static int i_type_getmembers(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_il
     if (!arr) { fail(vm, "out of memory"); return 0; }
     arr_elem_type(vm, arr, "System.Reflection", "MemberInfo");
     int k2 = 0, at = 0;
-    if (!gm_collect(vm, rt, arr, timg, trow, want, bf, 0, &k2, &at)) return 0;
+    if (!gm_collect(vm, rt, arr, timg, trow, want, bf, 0, &k2, &at, tt)) return 0;
     int nf2 = gmem_fields(vm, rt, arr, timg, trow, want, bf, &at);
     if (nf2 < 0) return 0;
     if (k2 != k || nf2 != nf || at != total) {
@@ -8585,12 +8668,12 @@ static int i_type_getmethods(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_il
         return 0;
     }
     int k = 0, at0 = 0;
-    if (!gm_collect(vm, rt, NULL, timg, trow, want, bf, 0, &k, &at0)) return 0;
+    if (!gm_collect(vm, rt, NULL, timg, trow, want, bf, 0, &k, &at0, tt)) return 0;
     wobj *arr = obj_new(vm, rt, WOBJ_ARR, 0, k, ILV_REF);
     arr_elem_type(vm, arr, "System.Reflection", "MethodInfo");  /* GetMethods(): MethodInfo[] */
     if (!arr) { fail(vm, "out of memory"); return 0; }
     int k2 = 0, at = 0;
-    if (!gm_collect(vm, rt, arr, timg, trow, want, bf, 0, &k2, &at)) return 0;
+    if (!gm_collect(vm, rt, arr, timg, trow, want, bf, 0, &k2, &at, tt)) return 0;
     if (k2 != k || at != k) {
         fail(vm, "GetMethods: the walk counted %d member(s) and filled %d, which means the metadata "
                  "changed under it");
@@ -10639,6 +10722,104 @@ static int i_method_returntype(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_
                     if (ok4 && tr4) tt = mk_type_token(vm, rt, tr4, ti4);
                 }
             }
+            /* A CONSTRUCTED return (`Expression<T>.Lambda` returns `Expression\`1<!!0>`): the
+             * arguments substitute from the handle's own instantiation record -- the method
+             * record for `!!n`, the declaring-type record for `!n` -- which
+             * type_obj_of_sig cannot see (no frame is running). */
+            if (!tt && ret_at < bl && b[ret_at] == 0x15 && mbox) {
+                size_t oo9 = (size_t)(ret_at + 1);
+                uint8_t form9 = oo9 < bl ? b[oo9++] : 0;
+                uint32_t coded9 = 0;
+                if ((form9 == 0x11 || form9 == 0x12) && rd_cu(b, bl, &oo9, &coded9)) {
+                    uint32_t krow9 = coded9 >> 2;
+                    int kimg9 = mimg;
+                    int kok9 = 1;
+                    if ((coded9 & 3) == 1) {
+                        int i29 = mimg;
+                        char why9[96];
+                        kok9 = type_row_of_typeref(vm, krow9, &krow9, &i29, why9, sizeof why9) && krow9;
+                        kimg9 = i29;
+                    } else if ((coded9 & 3) != 0) kok9 = 0;
+                    uint32_t argc9 = 0;
+                    if (kok9 && rd_cu(b, bl, &oo9, &argc9) && argc9 > 0 && argc9 <= 4) {
+                        uint32_t ot9[4];
+                        int8_t oi9[4];
+                        int on9 = objgen_of(mbox, ot9, oi9);
+                        uint32_t gklass9 = objgen_klass_of(mbox);
+                        uint32_t ar9[4];
+                        int8_t ai9[4];
+                        int aok9 = 1;
+                        for (uint32_t a9 = 0; a9 < argc9 && aok9; a9++) {
+                            if (oo9 >= bl) { aok9 = 0; break; }
+                            uint8_t ae9 = b[oo9++];
+                            if (ae9 == 0x13 || ae9 == 0x1E) {
+                                uint32_t num9 = 0;
+                                if (!rd_cu(b, bl, &oo9, &num9)) { aok9 = 0; break; }
+                                /* method record (klass == mrow) binds !!n; type record binds !n */
+                                int bound9 = (ae9 == 0x1E) ? (gklass9 == mrow) : (gklass9 != mrow);
+                                if (bound9 && (int)num9 < on9 && ot9[num9]) {
+                                    ar9[a9] = ot9[num9];
+                                    ai9[a9] = oi9[num9];
+                                } else {
+                                    /* unbound (open enumeration): encode the parameter's own
+                                     * GenericParam ROW (0xFF01xxxx), which GetGenericArguments
+                                     * turns back into the parameter Type object -- an ELEMENT
+                                     * code pair minted an empty row-0 token whose Name then
+                                     * refused (measured: binder GetName on Lambda's arg). */
+                                    wet_rt *mrt8 = rt_for(vm, mimg);
+                                    uint32_t own8 = (ae9 == 0x1E) ? mrow
+                                        : (mrt8 && mrow && mrow <= (uint32_t)mrt8->nmethods ? mrt8->mtype[mrow] : 0);
+                                    int okind8 = (ae9 == 0x1E) ? 1 : 0;
+                                    uint32_t grow8 = 0;
+                                    if (own8 && mimg >= 0 && mimg < vm->nimg) {
+                                        wet_netmeta_gparam gps8[8];
+                                        int ng8 = wet_netmeta_generic_params(vm->img[mimg].buf, vm->img[mimg].len,
+                                                                             okind8, own8, gps8, 8);
+                                        for (int q8 = 0; q8 < ng8; q8++)
+                                            if (gps8[q8].number == (int)num9) { grow8 = gps8[q8].row; break; }
+                                    }
+                                    ar9[a9] = grow8 ? (0xFF010000u | grow8) : (0xFF000000u | (uint32_t)ae9);
+                                    ai9[a9] = (int8_t)mimg;
+                                }
+                            } else {
+                                oo9--;
+                                int8_t aim9 = (int8_t)mimg;
+                                uint32_t at9 = decode_type_arg(vm, b, bl, &oo9, &aim9);
+                                if (!at9 || (at9 >> 24) == 0xFFu) { aok9 = 0; break; }
+                                ar9[a9] = at9;
+                                ai9[a9] = aim9;
+                            }
+                        }
+                        if (aok9) tt = mk_type_token_inst(vm, rt, krow9, kimg9, ar9, ai9, (int)argc9);
+                    }
+                }
+            }
+            /* No instantiation on the handle (`typeof(Func<>).GetMethod("Invoke")`): the desktop
+             * answers the generic PARAMETER type itself -- a RuntimeType for `!0`, nameable and
+             * comparable -- where this refused (measured: the binder priming symbol tables from
+             * the open delegate definition). */
+            if (!tt && ret_at < bl && (b[ret_at] == 0x13 || b[ret_at] == 0x1E)) {
+                size_t ov3 = (size_t)(ret_at + 1);
+                uint32_t vnum = 0;
+                wet_rt *mrt9 = rt_for(vm, mimg);
+                uint32_t own9 = 0;
+                int okind9 = (b[ret_at] == 0x1E) ? 1 : 0;
+                if (okind9 == 0 && mrt9 && mrow && mrow <= (uint32_t)mrt9->nmethods)
+                    own9 = mrt9->mtype[mrow];
+                else if (okind9 == 1)
+                    own9 = mrow;
+                if (own9 && rd_cu(b, bl, &ov3, &vnum) &&
+                    mimg >= 0 && mimg < vm->nimg) {
+                    wet_netmeta_gparam gps9[8];
+                    int ng9 = wet_netmeta_generic_params(vm->img[mimg].buf, vm->img[mimg].len,
+                                                         okind9, own9, gps9, 8);
+                    for (int q9 = 0; q9 < ng9; q9++)
+                        if (gps9[q9].number == (int)vnum) {
+                            tt = mk_gparam_token(vm, rt, gps9[q9].row, mimg);
+                            break;
+                        }
+                }
+            }
         }
     }
     if (sw) img_switch(vm, save);
@@ -10956,7 +11137,10 @@ static int type_has_gvars(wet_ilvm *vm, wobj *tt, int depth) {
     if (tt->etok > 0 && !tt->type_row) return 1;         /* the parameter itself */
     uint32_t row = 0;
     int img = 0, np = 0;
-    if (tt->type_row && token_type_info(vm, tt, &row, &img, &np) && np > 0) return 1;
+    /* an OPEN definition contains its own parameters; a closed instantiation (pri) is judged
+     * by its ARGUMENTS below -- counting the declared `np` unconditionally answered true for
+     * every generic type however closed (measured: CallSite<Func<...>> refused at bind). */
+    if (tt->type_row && !tt->pri && token_type_info(vm, tt, &row, &img, &np) && np > 0) return 1;
     if (tt->pri == 1 && tt->n >= 2) {
         for (int i = 0; i + 1 < tt->n; i += 2) {
             uint32_t at = (uint32_t)as_i(&tt->v[i]);
@@ -11075,6 +11259,15 @@ static int i_type_getgenericargs(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, we
         fail(vm, "Type.GetGenericArguments on something that is not a type handle");
         return 0;
     }
+    if (tt->pri == 2) {
+        /* an ARRAY type (the pri-2 marker): arrays have no generic arguments of their own */
+        wobj *arr = obj_new(vm, rt, WOBJ_ARR, 0, 0, ILV_REF);
+        if (!arr) { fail(vm, "out of memory"); return 0; }
+        arr_elem_type(vm, arr, "System", "Type");
+        arr->n = 0;
+        *out = ref_of(arr);
+        return 1;
+    }
     if (!tt->pri) {
         /* AN OPEN DEFINITION'S ARGUMENTS ARE ITS OWN GENERIC PARAMETERS, and this runtime already
          * builds Type objects for those -- the same ones `MethodInfo.GetGenericArguments` answers
@@ -11096,6 +11289,10 @@ static int i_type_getgenericargs(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, we
         int8_t ai = (int8_t)tt->v[2 * i + 1].i;
         wobj *arg = NULL;
         if ((at >> 24) == 0x02) arg = mk_type_token(vm, rt, at & 0x00FFFFFFu, ai);
+        else if ((at >> 24) == 0xFF && ((at >> 16) & 0xFFu) == 0x01u) {
+            /* an open generic PARAMETER argument (0xFF01xxxx, xxxx = GenericParam row) */
+            arg = mk_gparam_token(vm, rt, at & 0xFFFFu, ai);
+        }
         else if ((at >> 24) == 0xFF) {
             /* `0xFFxxxxEE` is this runtime's encoding of a PRIMITIVE argument, EE being the
              * ELEMENT_TYPE code (measured: 0xFF000008 = ELEMENT_TYPE_I4 for `Func<T?,bool>`
@@ -21220,6 +21417,44 @@ static int enc_type_name(wet_ilvm *vm, uint32_t tk, int im, char *out, size_t ca
      * ARGUMENT written as a TypeDef failed to name itself while the open type (which the caller
      * resolved from tt->type_row) succeeded. */
     if ((tk >> 24) == 0x02u) return type_full_in(vm, im, tk & 0x00FFFFFFu, out, cap);
+    if ((tk >> 24) == 0xF0u) {
+        /* a generic RECORD argument: open name plus bracketed arguments, recursively */
+        uint32_t gi = tk & 0x00FFFFFFu;
+        if (gi >= (uint32_t)g_ngrec) return 0;
+        uint32_t krow = g_grec[gi].klass & 0x00FFFFFFu;
+        int kimg = (int)g_grec[gi].kimg;
+        if (!type_full_in(vm, kimg, krow, out, cap)) return 0;
+        if (g_grec[gi].klass == 0x1D000000u && g_grec[gi].n == 1) {
+            /* SZARRAY record: element name + [] */
+            char one[WET_NET_NAME_MAX * 2];
+            if (!enc_type_name(vm, g_grec[gi].a[0], (int)g_grec[gi].aimg[0], one, sizeof one)) return 0;
+            snprintf(out, cap, "%s[]", one);
+            return 1;
+        }
+        size_t used = strlen(out);
+        for (int i = 0; i < g_grec[gi].n && i < 4; i++) {
+            char one[WET_NET_NAME_MAX * 2];
+            if (!enc_type_name(vm, g_grec[gi].a[i], (int)g_grec[gi].aimg[i], one, sizeof one)) return 0;
+            snprintf(out + used, cap - used, "%s%s", i == 0 ? "[" : ",", one);
+            used = strlen(out);
+        }
+        snprintf(out + used, cap - used, "]");
+        return 1;
+    }
+    if ((tk >> 24) == 0xFFu && ((tk >> 16) & 0xFFu) == 0x01u) {
+        /* open generic parameter argument (0xFF01xxxx): its name */
+        uint32_t grow = tk & 0xFFFFu;
+        int save9 = vm->cur;
+        int sw9 = (im != save9);
+        if (sw9 && (im < 0 || im >= vm->nimg || !img_switch(vm, im))) return 0;
+        wet_netmeta_gparam gp;
+        memset(&gp, 0, sizeof gp);
+        int okg = wet_netmeta_gparam_row(vm->buf, vm->len, grow, &gp);
+        if (sw9) { vm->img[im].rt = vm->rt; img_switch(vm, save9); }
+        if (!okg || !gp.name[0]) return 0;
+        snprintf(out, cap, "%s", gp.name);
+        return 1;
+    }
     int save9 = vm->cur;
     int sw9 = (im != save9);
     if (sw9 && (im < 0 || im >= vm->nimg || !img_switch(vm, im))) sw9 = 0;
@@ -32604,6 +32839,15 @@ static int param_skip_elem(const uint8_t *b, size_t bn, size_t *at) {
         case 0x11: case 0x12:                           /* VALUETYPE / CLASS */
             return cmod_read_uint(b, bn, at, &v);
         case 0x15: {                                    /* GENERICINST */
+            /* <class> is a FULL encoding: the 0x11/0x12 form byte, THEN the compressed
+             * TypeDefOrRef. Reading the uint straight from the form byte consumed 0x12 as
+             * the coded index and then took the real coded value as an argc of thousands
+             * (measured: Expression.Lambda sig `15 12 89 14 01 1E 00` refused). */
+            if (*at >= bn) return 0;
+            {
+                uint8_t form2 = b[(*at)++];
+                if (form2 != 0x11 && form2 != 0x12) return 0;
+            }
             if (!cmod_read_uint(b, bn, at, &v)) return 0;
             uint32_t na2 = 0;
             if (!cmod_read_uint(b, bn, at, &na2)) return 0;
@@ -37676,7 +37920,8 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                          * Enumerable.Where needs when the source is a List. `castclass` keeps
                          * throwing, because a wrong castclass is a real program error. */
                         if (!bfit && bo->kind == WOBJ_BOX &&
-                            (bo->ek == 0xFBu || bo->ek == 0xFDu || bo->ek == 0xFCu || bo->ek == 0xFFu) && fq2[0]) {
+                            (bo->ek == 0xFBu || bo->ek == 0xFDu || bo->ek == 0xFCu || bo->ek == 0xFFu ||
+                             bo->ek == 0xFEu || bo->ek == 0xF0u) && fq2[0]) {
                             /* A member object IS the interface the framework gives it: a method
                              * box is a MethodInfo and a MethodBase, a parameter box is a
                              * ParameterInfo, a type token is a Type. `foreach (MethodInfo mi in
@@ -37704,6 +37949,14 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                             static const char *const ty_names[] = {
                                 "System.Object", "System.Reflection.MemberInfo", "System.Type",
                                 "System.RuntimeType", "System.Reflection.IReflect", 0 };
+                            static const char *const pr_names[] = {
+                                "System.Object", "System.Reflection.MemberInfo",
+                                "System.Reflection.PropertyInfo",
+                                "System.Reflection.RuntimePropertyInfo", 0 };
+                            static const char *const ev_names[] = {
+                                "System.Object", "System.Reflection.MemberInfo",
+                                "System.Reflection.EventInfo",
+                                "System.Reflection.RuntimeEventInfo", 0 };
                             int is_ctor = 0;
                             if (bo->ek == 0xFDu && bo->type_row) {
                                 wet_netmeta_method mm2;
@@ -37715,6 +37968,8 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                             }
                             const char *const *set = (bo->ek == 0xFDu) ? (is_ctor ? ctor_names : mi_names)
                                                     : (bo->ek == 0xFBu) ? fi_names
+                                                    : (bo->ek == 0xFEu) ? pr_names
+                                                    : (bo->ek == 0xF0u) ? ev_names
                                                     : (bo->ek == 0xFCu) ? pi_names : ty_names;
                             for (int q2 = 0; set[q2]; q2++)
                                 if (!strcmp(fq2, set[q2])) { bfit = 1; break; }

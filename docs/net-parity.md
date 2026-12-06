@@ -9266,3 +9266,20 @@ Measured effect: KeyPair`2.Equals cascade (1923 box !0 answering the whole KeyPa
 gone; probe/dtest-050 now reach `get_ReturnType` refusal on Func`1.Invoke (row 589, sig
 `20 00 13 00` ret !0, FD gin=0). Next wall: Invoke FD boxes minted without gin on the
 MakeUpdateDelegate path.
+
+## MEASURED (neutral, kept): reflection generic-parameter answers (dtest-050 progress)
+
+Gate-neutral (508/4/31, suite 92/92, verdict diff empty). Fixes: GetMethods stamps closed-type
+gin via stamp_method_gin (shared with GetMethod); get_ReturnType answers the generic PARAMETER
+type for unbound !n/!!n (CLR oracle: typeof(Func<>).Invoke.ReturnType is the parameter type);
+constructed returns (Expression<T> from Lambda<T>) substitute from the handle's instantiation
+record, with open parameters encoded as 0xFF01<GenericParamRow> pairs that GetGenericArguments
+turns back into parameter tokens; DeclaringType of a METHOD parameter is its method's declaring
+type (oracle-measured, was null); param_skip_elem GENERICINST now consumes the 0x11/0x12 form
+byte; type_obj_of_sig handles SZARRAY/ARRAY (pri-2 marker); GetGenericArguments on a pri-2 array
+token answers empty; enc_type_name handles grec records and 0xFF01 parameter pairs;
+type_has_gvars no longer answers true for every closed generic instantiation (pri gate);
+DeclaringType reads m_declaringType for PropertyInfo/EventInfo handles; castclass/isinst fits
+FE/F0 handles against PropertyInfo/EventInfo names. Probe now reaches binder Lambda compile:
+Expression.GetInvokeMethod sees a STRING "!0" as this.Type -- next wall (some getter returns a
+sig-name string where a Type belongs).
