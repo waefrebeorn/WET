@@ -6542,42 +6542,157 @@ static void append_stack(wet_ilvm *vm, wet_ilv exv) {
     }
 }
 
+static int md_scope_img(wet_ilvm *vm, wet_ilv self, int *img);
+
+/* ---- ParameterInfo receivers, both minting authorities --------------------------------
+ * A ParameterInfo reaches a getter in two shapes: this runtime's ek=0xFC handle (Param row
+ * in type_row), and a REAL System.Reflection.RuntimeParameterInfo object minted by
+ * framework IL itself (GetParameters builds them and caches them in the method's
+ * m_parameters field). The real object's truth lives in named fields over its base
+ * ParameterInfo layout: m_tkParamDef (the Param token), m_scope (the MetadataImport),
+ * MemberImpl (the method), PositionImpl (-1 = return value), AttrsImpl, and the
+ * ClassImpl/NameImpl caches the reference's overrides fill. One resolver answers
+ * (param row, param image, method row/image, sequence) from either shape, by name. */
+typedef struct {
+    wobj *obj;
+    wobj *gin_box;
+    uint32_t prow;
+    int pimg;
+    uint32_t mrow;
+    int mimg;
+    int seq;
+    int is_real;
+} param_ref;
+static int param_ref_resolve(wet_ilvm *vm, wet_ilv v, param_ref *pr) {
+    memset(pr, 0, sizeof *pr);
+    wet_ilv v2 = v;
+    wobj *o = NULL;
+    for (int i = 0; i < 4; i++) {
+        o = obj_of(&v2);
+        if (o) break;
+        wet_ilv *c = cell_of(&v2);
+        if (!c) return 0;
+        v2 = *c;
+    }
+    if (!o) return 0;
+    pr->obj = o;
+    if (o->ek == 0xFC && o->type_row) {
+        pr->prow = o->type_row;
+        pr->pimg = (int)o->img;
+        pr->gin_box = o;
+        int save = (int)vm->cur, sw = (pr->pimg != save);
+        if (sw && !img_switch(vm, pr->pimg)) return 0;
+        int okp = wet_netmeta_param_owner(vm->buf, vm->len, pr->prow, &pr->mrow, &pr->seq);
+        if (sw) { vm->img[pr->pimg].rt = vm->rt; img_switch(vm, save); }
+        if (!okp) return 0;
+        pr->mimg = pr->pimg;
+        return 1;
+    }
+    if (!o->type_row) return 0;
+    int32_t stk = type_field_slot_named(vm, o->type_row, (int)o->img, "m_tkParamDef");
+    if (stk < 0) return 0;
+    pr->is_real = 1;
+    pr->prow = (uint32_t)o->v[stk].i & 0x00FFFFFFu;
+    pr->pimg = (int)o->img;
+    int32_t ssc = type_field_slot_named(vm, o->type_row, (int)o->img, "m_scope");
+    if (ssc >= 0 && ssc < o->n) {
+        int simg = -1;
+        if (md_scope_img(vm, o->v[ssc], &simg)) pr->pimg = simg;
+    }
+    int32_t smb = type_field_slot_named(vm, o->type_row, (int)o->img, "MemberImpl");
+    if (smb < 0 || smb >= o->n ||
+        !method_handle_row_img(vm, o->v[smb], &pr->mrow, &pr->mimg, &pr->gin_box, 0)) return 0;
+    int32_t spo = type_field_slot_named(vm, o->type_row, (int)o->img, "PositionImpl");
+    int pos = (spo >= 0 && spo < o->n) ? (int)o->v[spo].i : 0;
+    pr->seq = pos + 1;
+    if (!pr->prow && pr->seq >= 1) {
+        int save = (int)vm->cur, sw = (pr->mimg != save);
+        if (sw && !img_switch(vm, pr->mimg)) return 0;
+        wet_netmeta_method md2;
+        if (wet_netmeta_method_at(vm->buf, vm->len, pr->mrow, &md2) &&
+            pr->seq >= 1 && md2.param_first &&
+            (uint32_t)pr->seq <= md2.param_last - md2.param_first + 1)
+            pr->prow = md2.param_first + (uint32_t)pr->seq - 1;
+        if (sw) { vm->img[pr->mimg].rt = vm->rt; img_switch(vm, save); }
+    }
+    return 1;
+}
+static int param_field_slot(wobj *o, wet_ilvm *vm, const char *name) {
+    if (!o || !o->type_row) return -1;
+    return type_field_slot_named(vm, o->type_row, (int)o->img, name);
+}
+
 static int i_param_ptype(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     if (n < 1) { fail(vm, "get_ParameterType with no receiver"); return 0; }
-    wobj *pp = obj_of(&a[0]);
-    if (!pp || pp->ek != 0xFC || !pp->type_row) {
-        if (wet_tr()) {
-        wobj *rr0 = obj_of(&a[0]);
-        fprintf(stderr, "[ptype] recv kind=%d ek=0x%02X row=%u img=%d\n", (int)a[0].kind,
-                rr0 ? (unsigned)rr0->ek : 0u, rr0 ? (unsigned)rr0->type_row : 0u,
-                rr0 ? (int)rr0->img : -1);
-    }
-    fail(vm, "get_ParameterType on something that is not a parameter handle");
+    param_ref pr;
+    if (!param_ref_resolve(vm, a[0], &pr)) {
+        fail(vm, "get_ParameterType on something that is not a parameter handle");
         return 0;
     }
-    int save = vm->cur, sw = ((int)pp->img != save);
+    wobj *pp = pr.gin_box;
+    int pgimg = pp ? (int)pp->img : pr.pimg;
+    if (pr.is_real) {
+        /* The reference override caches its answer in ClassImpl; honour the cache when
+         * framework IL (or an earlier call here) already filled it. */
+        int32_t sc = param_field_slot(pr.obj, vm, "ClassImpl");
+        if (sc >= 0 && sc < pr.obj->n) {
+            wobj *cw = obj_of(&pr.obj->v[sc]);
+            if (cw) { *out = ref_of(cw); return 1; }
+        }
+    }
+    if (pr.seq == 0) {
+        /* The return-value parameter (PositionImpl -1): the override answers the method
+         * signature's return type. */
+        int save0 = (int)vm->cur, sw0 = (pr.mimg != save0);
+        if (sw0 && !img_switch(vm, pr.mimg)) { fail(vm, "get_ParameterType: cannot switch image"); return 0; }
+        wet_netmeta_method md0;
+        const uint8_t *b0 = NULL;
+        size_t l0 = 0;
+        wet_sig_method sg0;
+        char nm0[WET_SIG_NAME_MAX * 2];
+        nm0[0] = 0;
+        int ok0 = method_by_row(vm, pr.mrow, &md0) &&
+                  wet_netmeta_blob(vm->buf, vm->len, md0.sig_idx, &b0, &l0) &&
+                  wet_sig_parse_method(b0, l0, &sg0);
+        if (ok0) sig_type_name(vm, pr.mimg, sg0.ret, nm0, sizeof nm0);
+        if (sw0) { vm->img[pr.mimg].rt = vm->rt; img_switch(vm, save0); }
+        if (!ok0 || !nm0[0]) { fail(vm, "get_ParameterType: the method signature does not name a return type"); return 0; }
+        const char *sp0 = nm0;
+        if (!strncmp(sp0, "valuetype ", 10)) sp0 += 10;
+        else if (!strncmp(sp0, "class ", 6)) sp0 += 6;
+        uint32_t tr0 = 0; int ti0 = pr.mimg;
+        if (!type_row_by_fullname(vm, sig_name_norm(sp0), &tr0, &ti0)) {
+            fail(vm, "get_ParameterType: the return type is not a type any loaded image declares");
+            return 0;
+        }
+        wobj *tt0 = mk_type_token(vm, rt, tr0, ti0);
+        if (!tt0) { fail(vm, "out of memory"); return 0; }
+        *out = ref_of(tt0);
+        return 1;
+    }
+    int save = (int)vm->cur, sw = (pgimg != save);
     if (sw) {
         vm->img[save].rt = vm->rt;
-        if (!img_switch(vm, (int)pp->img)) { fail(vm, "get_ParameterType: cannot switch image"); return 0; }
+        if (!img_switch(vm, pgimg)) { fail(vm, "get_ParameterType: cannot switch image"); return 0; }
     }
-    uint32_t mrow = 0;
-    int seq = 0;
-    int okp = wet_netmeta_param_owner(vm->buf, vm->len, pp->type_row, &mrow, &seq);
-    if (getenv("WET_PDBG"))
-        fprintf(stderr, "[pdbg] prow=%u pimg=%d okp=%d mrow=%u seq=%d cur=%d\n",
-                (unsigned)pp->type_row, (int)pp->img, okp, (unsigned)mrow, seq, (int)vm->cur);
+    uint32_t mrow = pr.mrow;
+    int seq = pr.seq;
     wet_netmeta_method md;
     const uint8_t *blob = NULL;
     size_t blen = 0;
     wet_sig_method sg;
     int oks = 0;
-    if (okp && method_by_row(vm, mrow, &md) &&
+    if (method_by_row(vm, mrow, &md) &&
         wet_netmeta_blob(vm->buf, vm->len, md.sig_idx, &blob, &blen) &&
         wet_sig_parse_method(blob, blen, &sg) && seq >= 1 && (uint32_t)seq <= sg.nparams)
         oks = 1;
+    if (wet_tr())
+        fprintf(stderr, "[ptype] real=%d prow=%u pimg=%d mrow=%u mimg=%d seq=%d oks=%d nparams=%u cur=%d pgimg=%d save=%d sw=%d\n",
+                pr.is_real, (unsigned)pr.prow, pr.pimg, (unsigned)mrow, pr.mimg, seq, oks,
+                oks ? (unsigned)sg.nparams : 0u, (int)vm->cur, pgimg, save, sw);
     char nm[WET_SIG_NAME_MAX * 2];
     nm[0] = 0;
-    if (oks) sig_type_name(vm, (int)pp->img, sg.params[seq - 1], nm, sizeof nm);
+    if (oks) sig_type_name(vm, pgimg, sg.params[seq - 1], nm, sizeof nm);
     /* A generic parameter in a signature is a Type in its own right: `!0` is an argument of the
      * declaring TYPE, `!!0` an argument of the METHOD (ECMA-335 II.23.2.12). Its GenericParam row
      * is in the image the signature came from, and the desktop answers the parameter itself (a Type
@@ -6593,14 +6708,14 @@ static int i_param_ptype(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *o
          * that argument, not the open parameter. Measured with gprobe.exe: `Func<int,string,bool>
          * .Invoke`'s first parameter printed "a type token whose type is not in any loaded image",
          * i.e. the open `!0`, where the desktop answers System.Int32. */
-        if (pp->gin > 0) {
+        if ((pp ? pp->gin : 0) > 0) {
             uint32_t ot[4];
             int8_t oi[4];
             int on2 = objgen_of(pp, ot, oi);
             if (getenv("WET_PDBG"))
                 fprintf(stderr, "[ptype-sub] num=%u on=%d ot0=0x%08X oi0=%d gin=%d\n", (unsigned)num,
                         on2, (unsigned)(on2 > 0 ? ot[0] : 0u), on2 > 0 ? (int)oi[0] : -1,
-                        (int)pp->gin);
+                        (int)(pp ? pp->gin : 0));
             if (on2 > 0 && (int)num < on2 && ot[num]) {
                 uint32_t tr3 = 0;
                 int ti3 = (int)oi[num];
@@ -6639,7 +6754,7 @@ static int i_param_ptype(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *o
                             wobj *ti4 = mk_type_token_inst(vm, rt, krow4, kimg4, g_grec[gi4].a,
                                                            g_grec[gi4].aimg, g_grec[gi4].n);
                             if (ti4) {
-                                if (sw) { vm->img[(int)pp->img].rt = vm->rt; img_switch(vm, save); }
+                                if (sw) { vm->img[pgimg].rt = vm->rt; img_switch(vm, save); }
                                 *out = ref_of(ti4);
                                 return 1;
                             }
@@ -6652,7 +6767,7 @@ static int i_param_ptype(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *o
                 if (ok3 && tr3) {
                     wobj *th3 = mk_type_token(vm, rt, tr3, ti3);
                     if (!th3) { fail(vm, "out of memory"); return 0; }
-                    if (sw) { vm->img[(int)pp->img].rt = vm->rt; img_switch(vm, save); }
+                    if (sw) { vm->img[pgimg].rt = vm->rt; img_switch(vm, save); }
                     *out = ref_of(th3);
                     return 1;
                 }
@@ -6663,15 +6778,15 @@ static int i_param_ptype(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *o
             int ng = wet_netmeta_generic_params(vm->buf, vm->len, ism ? 1 : 0, owner, g, 32);
             for (int gi = 0; gi < ng; gi++)
                 if (g[gi].number == num) {
-                    wobj *g1 = mk_gparam_token(vm, rt, g[gi].row, (int)pp->img);
+                    wobj *g1 = mk_gparam_token(vm, rt, g[gi].row, pgimg);
                     if (!g1) { fail(vm, "out of memory"); return 0; }
-                    if (sw) { vm->img[(int)pp->img].rt = vm->rt; img_switch(vm, save); }
+                    if (sw) { vm->img[pgimg].rt = vm->rt; img_switch(vm, save); }
                     *out = ref_of(g1);
                     return 1;
                 }
         }
     }
-    if (sw) { vm->img[(int)pp->img].rt = vm->rt; img_switch(vm, save); }
+    if (sw) { vm->img[pgimg].rt = vm->rt; img_switch(vm, save); }
     if (oks && nm[0]) {
         const char *full = nm;
         /* `sig_type_name` answers with the IL spelling, which keeps the element prefix
@@ -6681,7 +6796,7 @@ static int i_param_ptype(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *o
         else if (!strncmp(full, "valuetype ", 10)) full += 10;
         full = sig_name_norm(full);
         uint32_t row = 0;
-        int rimg = (int)pp->img;
+        int rimg = pgimg;
         if (type_row_by_fullname(vm, full, &row, &rimg)) {
             wobj *th = mk_type_token(vm, rt, row, rimg);
             if (!th) { fail(vm, "out of memory"); return 0; }
@@ -6707,12 +6822,12 @@ static int i_param_ptype(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *o
             int save2 = (int)vm->cur;
             int sw2 = 0;
             wobj *tt;
-            if ((int)pp->img != save2) {
+            if (pgimg != save2) {
                 vm->img[save2].rt = vm->rt;
-                if (img_switch(vm, (int)pp->img)) sw2 = 1;
+                if (img_switch(vm, pgimg)) sw2 = 1;
             }
-            tt = type_obj_of_sig(vm, rt, blob, blen, &so, (int)pp->img, 0);
-            if (sw2) { vm->img[(int)pp->img].rt = vm->rt; img_switch(vm, save2); }
+            tt = type_obj_of_sig(vm, rt, blob, blen, &so, pgimg, 0);
+            if (sw2) { vm->img[pgimg].rt = vm->rt; img_switch(vm, save2); }
             if (tt) { *out = ref_of(tt); return 1; }
         }
     }
@@ -7337,8 +7452,15 @@ static int i_type_getmethodimpl(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet
                 !wet_sig_parse_method(sb, sl, &sg)) name_ok = 0;
             else if ((int)sg.nparams != npnames) name_ok = 0;
             else {
+                /* The blob decoder spells a TypeDefOrRef operand `type#<row>` -- it has no
+                 * image to name the row in. Expand in the candidate's own image (switched
+                 * above) so `valuetype type#459` compares as the full name it denotes. */
+                sig_expand_sig(vm, timg, &sg);
                 for (int q = 0; q < npnames && name_ok; q++) {
-                    if (strcmp(sig_name_norm(sg.params[q]), pnames[q])) {
+                    const char *sp = sg.params[q];
+                    if (!strncmp(sp, "valuetype ", 10)) sp += 10;
+                    else if (!strncmp(sp, "class ", 6)) sp += 6;
+                    if (strcmp(sig_name_norm(sp), pnames[q])) {
                         if (wet_tr())
                             fprintf(stderr, "[getm] param %d: signature '%s' vs asked '%s'\n", q,
                                     sg.params[q], pnames[q]);
@@ -8583,54 +8705,52 @@ static wobj *deref_obj(wet_ilv v) {
  * attribute on the caller's own type has a token that is out of range in mscorlib -- measured as
  * "row 23960 is not a CustomAttribute" while running mscorlib IL. Falls back to the current image when
  * the scope names no module this runtime made. */
-static int md_buf(wet_ilvm *vm, wet_ilv self, const uint8_t **b, size_t *l) {
-    *b = vm->buf;
-    *l = vm->len;
-    /* TWO FORMS reach these methods. The public wrappers pass `this` = a MetadataImport STRUCT whose
-     * first slot is the native scope; the `_Xxx` natives take the scope DIRECTLY as their first
-     * argument, which is the module's address (measured: `_GetMemberRefProps(native int scope, ...)`).
-     * A native-int self is therefore the module itself, not a struct to unwrap. */
-    if (self.kind == ILV_I8 && self.i) {
-        wobj *m0 = (wobj *)(intptr_t)self.i;
-        if (getenv("WET_MDDBG"))
-            fprintf(stderr, "[mdbuf] direct scope -> pri=%d\n", (int)m0->pri);
-        int i0 = (int)m0->pri;
-        if (i0 >= 0 && i0 != (int)vm->cur) { *b = vm->img[i0].buf; *l = vm->img[i0].len; }
-        return 1;
+/* A scope IntPtr is the ADDRESS of a module object (ModuleHandle._GetMetadataImport and
+ * RuntimeTypeHandle._GetMetadataImport both answer that form). The address is only ever
+ * believed after it is found, by identity, in a loaded image's heap -- dereferencing an
+ * unchecked integer as an object pointer is how a packed handle value segfaulted this
+ * path when the two scope conventions were mixed. */
+static wobj *md_module_obj(wet_ilvm *vm, intptr_t ptr) {
+    for (int i = 0; i < vm->nimg; i++) {
+        wet_rt *r2 = rt_for(vm, i);
+        if (!r2) continue;
+        for (int32_t q = 0; q < r2->nheap; q++)
+            if (r2->heap[q] == (wobj *)ptr) return r2->heap[q];
     }
-    wobj *mi = deref_obj(self);
-    /* slot 0 is `native int m_metadataImport2`: the module's address, exactly as
-     * `_GetMetadataImport` answers it. `obj_of` cannot find it (it is an I8, measured vk=4). */
+    return NULL;
+}
+/* The one scope decoder every MetadataImport consumer uses. Shapes: a direct scope
+ * (native int = module address), or `this` = the MetadataImport struct whose
+ * `m_metadataImport2` field (found BY NAME over its own type) holds the module address
+ * or the module object. Answers the scope's image index (the module object's `pri`:
+ * module_obj_for_image stamps it), validated against the loaded images. */
+static int md_scope_img(wet_ilvm *vm, wet_ilv self, int *img) {
     wobj *mod = NULL;
-    if (mi && mi->v && mi->n) {
-        if (mi->v[0].kind == ILV_I8 && mi->v[0].i) mod = (wobj *)(intptr_t)mi->v[0].i;
-        else mod = obj_of(&mi->v[0]);
-    }
-    if (getenv("WET_MDDBG")) {
-        fprintf(stderr, "[mdbuf] cur=%d mi=%s mod=%s img=%d\n", (int)vm->cur, mi ? "y" : "n",
-                mod ? "y" : "n", mod ? (int)mod->img : -1);
-        static int once = 0;
-        if (!once) {
-            once = 1;
-            for (int i = 0; i < 8; i++) {
-                const uint8_t *ib = (i == (int)vm->cur) ? vm->buf : vm->img[i].buf;
-                size_t il = (i == (int)vm->cur) ? vm->len : vm->img[i].len;
-                if (!ib) continue;
-                char an[128] = "";
-                wet_netmeta_assembly_name(ib, il, an, sizeof an);
-                fprintf(stderr, "[mdbuf] img[%d] asm=%s len=%zu modptr=%p\n", i, an, il,
-                        (void *)(intptr_t)((i == (int)vm->cur) ? 0 : 0));
+    if (self.kind == ILV_I8 && self.i) {
+        mod = md_module_obj(vm, (intptr_t)self.i);
+    } else {
+        wobj *mi = deref_obj(self);
+        if (mi && mi->type_row) {
+            int32_t slot = type_field_slot_named(vm, mi->type_row, (int)mi->img, "m_metadataImport2");
+            if (slot >= 0 && slot < mi->n) {
+                wet_ilv c = mi->v[slot];
+                if (c.kind == ILV_I8 && c.i) mod = md_module_obj(vm, (intptr_t)c.i);
+                else mod = obj_of(&c);
             }
-            fprintf(stderr, "[mdbuf] modobj=%p\n", (void *)mod);
         }
     }
-    if (!mod) return 0;                       /* unknown scope: the caller must REFUSE, not guess */
-    /* A RuntimeModule OBJECT carries `img` = the image its TYPE (RuntimeModule) lives in -- i.e.
-     * mscorlib -- and `pri` = the image the module IS (module_obj_for_image sets both). Reading
-     * `img` here made every scope resolve to mscorlib. */
-    int img = (int)mod->pri;
-    if (img >= 0 && img != (int)vm->cur) { *b = vm->img[img].buf; *l = vm->img[img].len; }
+    if (!mod) return 0;
+    int i0 = (int)mod->pri;
+    if (i0 < 0 || i0 >= vm->nimg || !vm->img[i0].buf) return 0;
+    *img = i0;
     return 1;
+}
+static int md_buf(wet_ilvm *vm, wet_ilv self, const uint8_t **b, size_t *l) {
+    int img = -1;
+    if (!md_scope_img(vm, self, &img)) return 0;
+    if (img == (int)vm->cur) { *b = vm->buf; *l = vm->len; }
+    else { *b = vm->img[img].buf; *l = vm->img[img].len; }
+    return *b != NULL;
 }
 
 static int set_struct_field(wet_ilvm *vm, wobj *o, uint32_t trow, int timg, const char *name,
@@ -8683,8 +8803,8 @@ static int i_mdimport_enumparams(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, we
     out->kind = ILV_I4;
     out->i = 0;
     if (n < 3) { fail(vm, "MetadataImport.EnumParams with too few arguments"); return 0; }
-    uint32_t tok = (uint32_t)as_i(&a[2]);
-    wobj *res = mdresult_of(vm, rt, a[1]);
+    uint32_t tok = (uint32_t)as_i(&a[1]);
+    wobj *res = mdresult_of(vm, rt, a[2]);
     if (!res || !res->v) { fail(vm, "MetadataImport.EnumParams: the result struct is not writable"); return 0; }
     uint32_t mrow = tok & 0x00FFFFFFu;
     wet_netmeta_method md;
@@ -9447,18 +9567,31 @@ static int i_signature_getsignature(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n,
 }
 static int i_param_name(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     (void)n;
-    wobj *o = obj_of(&a[0]);
-    if (!o || o->ek != 0xFC) { fail(vm, "ParameterInfo.get_Name on something that is not a parameter"); return 0; }
+    param_ref pr;
+    if (!param_ref_resolve(vm, a[0], &pr)) { fail(vm, "ParameterInfo.get_Name on something that is not a parameter"); return 0; }
+    if (pr.is_real) {
+        int32_t sn = param_field_slot(pr.obj, vm, "NameImpl");
+        if (sn >= 0 && sn < pr.obj->n && pr.obj->v[sn].kind == ILV_REF) {
+            wobj *cw = obj_of(&pr.obj->v[sn]);
+            if (cw) { *out = ref_of(cw); return 1; }
+        }
+    }
     char pn[WET_NET_NAME_MAX];
     pn[0] = 0;
-    int save = vm->cur, sw = ((int)o->img != save);
-    if (sw && !img_switch(vm, (int)o->img)) { fail(vm, "get_Name: cannot switch image"); return 0; }
-    (void)wet_netmeta_param_at(vm->buf, vm->len, o->type_row, pn, sizeof pn, NULL, NULL);
-    if (sw) img_switch(vm, save);
+    if (pr.prow) {
+        int save = (int)vm->cur, sw = (pr.pimg != save);
+        if (sw && !img_switch(vm, pr.pimg)) { fail(vm, "get_Name: cannot switch image"); return 0; }
+        (void)wet_netmeta_param_at(vm->buf, vm->len, pr.prow, pn, sizeof pn, NULL, NULL);
+        if (sw) { vm->img[pr.pimg].rt = vm->rt; img_switch(vm, save); }
+    }
     int64_t u[WET_NET_NAME_MAX];
     int len = (int)strlen(pn);
     for (int i = 0; i < len; i++) u[i] = (unsigned char)pn[i];
     *out = mk_str(vm, rt, u, len);
+    if (pr.is_real && pn[0]) {
+        int32_t sn = param_field_slot(pr.obj, vm, "NameImpl");
+        if (sn >= 0 && sn < pr.obj->n) pr.obj->v[sn] = *out;
+    }
     return 1;
 }
 /* ---- properties: Type.GetProperties/GetProperty and the PropertyInfo handle (ek 0xFE) -------
@@ -9896,35 +10029,33 @@ static int i_type_getevents(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv
 /* ParameterInfo.Attributes: the Param row's Flags column is exactly ParameterAttributes (In 1,
  * Out 2, Optional 0x10, HasDefault 0x1000, ...), so no cache and no field walk is needed. */
 static int i_param_attributes(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
-    (void)rt;
+    (void)rt; (void)n;
+    param_ref pr;
+    if (!param_ref_resolve(vm, a[0], &pr)) { fail(vm, "ParameterInfo.get_Attributes on something that is not a parameter"); return 0; }
     memset(out, 0, sizeof *out);
     out->kind = ILV_I4;
-    wobj *o = (n >= 1) ? obj_of(&a[0]) : NULL;
-    if (!o || o->ek != 0xFC) {
-        fail(vm, "ParameterInfo.get_Attributes on something that is not a parameter");
-        return 0;
+    uint32_t fl;
+    if (pr.is_real) {
+        int32_t sa = param_field_slot(pr.obj, vm, "AttrsImpl");
+        fl = (sa >= 0 && sa < pr.obj->n) ? (uint32_t)pr.obj->v[sa].i : 0;
+    } else {
+        fl = 0;
+        int save = (int)vm->cur, sw = (pr.pimg != save);
+        if (sw && !img_switch(vm, pr.pimg)) { fail(vm, "ParameterInfo.get_Attributes: cannot switch image"); return 0; }
+        (void)wet_netmeta_param_at(vm->buf, vm->len, pr.prow, NULL, 0, &fl, NULL);
+        if (sw) { vm->img[pr.pimg].rt = vm->rt; img_switch(vm, save); }
     }
-    int save = vm->cur, sw = ((int)o->img != save);
-    if (sw && !img_switch(vm, (int)o->img)) { fail(vm, "get_Attributes: cannot switch image"); return 0; }
-    uint32_t fl = 0;
-    wet_netmeta_param_at(vm->buf, vm->len, o->type_row, NULL, 0, &fl, NULL);
-    if (sw) img_switch(vm, save);
-    out->i = fl;
+    out->i = (int64_t)fl;
     return 1;
 }
 
 static int i_param_position(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     (void)rt; (void)n;
-    wobj *o = obj_of(&a[0]);
-    if (!o || o->ek != 0xFC) { fail(vm, "ParameterInfo.get_Position on something that is not a parameter"); return 0; }
-    uint32_t sq = 0;
-    int save = vm->cur, sw = ((int)o->img != save);
-    if (sw && !img_switch(vm, (int)o->img)) { fail(vm, "get_Position: cannot switch image"); return 0; }
-    (void)wet_netmeta_param_at(vm->buf, vm->len, o->type_row, NULL, 0, NULL, &sq);
-    if (sw) img_switch(vm, save);
+    param_ref pr;
+    if (!param_ref_resolve(vm, a[0], &pr)) { fail(vm, "ParameterInfo.get_Position on something that is not a parameter"); return 0; }
     memset(out, 0, sizeof *out);
     out->kind = ILV_I4;
-    out->i = (int64_t)sq - 1;
+    out->i = (int64_t)pr.seq - 1;
     return 1;
 }
 static int i_method_attributes(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
@@ -10999,6 +11130,7 @@ static int i_type_name(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out
         return mk_str_u8(vm, rt, g.name, out);
     }
     if (mo0 && mo0->kind == WOBJ_BOX && mo0->ek == 0xFC) return i_param_name(vm, rt, a, n, out);
+    { param_ref prn; if (param_ref_resolve(vm, a[0], &prn) && prn.is_real) return i_param_name(vm, rt, a, n, out); }
     /* MemberInfo::get_Name is the declaration every member object inherits, and its intrinsic is the
      * one dispatch finds first for a PropertyInfo handle too -- so it must forward a property handle
      * to the Property table rather than answer "not a type token". */
@@ -23407,22 +23539,22 @@ static int i_string_getenumerator(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, w
  * both the shorter road and the correct one. */
 static int i_param_defaultvalue(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     (void)n;
-    wobj *p = obj_of(&a[0]);
-    if (!p || !p->type_row) {
-        fail(vm, "GetDefaultValue on a receiver that is not a parameter this runtime made");
+    param_ref pr;
+    if (!param_ref_resolve(vm, a[0], &pr)) {
+        fail(vm, "GetDefaultValue on a receiver that is not a parameter");
         return 0;
     }
-    int save = vm->cur, sw = ((int)p->img != save);
-    if (sw && !img_switch(vm, (int)p->img)) { fail(vm, "GetDefaultValue: cannot switch image"); return 0; }
+    int save = vm->cur, sw = (pr.pimg != save);
+    if (sw && !img_switch(vm, pr.pimg)) { fail(vm, "GetDefaultValue: cannot switch image"); return 0; }
     uint8_t et = 0;
     const uint8_t *bp = NULL;
     size_t bn = 0;
-    int okc = wet_netmeta_param_constant(vm->buf, vm->len, p->type_row, &et, &bp, &bn);
+    int okc = wet_netmeta_param_constant(vm->buf, vm->len, pr.prow, &et, &bp, &bn);
     uint8_t buf[16];
     memset(buf, 0, sizeof buf);
     if (wet_tr())
         fprintf(stderr, "[pdef] row=%u okc=%d et=0x%02X bn=%zu bytes=%02X %02X %02X %02X %02X %02X %02X %02X\n",
-                (unsigned)p->type_row, okc, (unsigned)et, bn,
+                (unsigned)pr.prow, okc, (unsigned)et, bn,
                 bp && bn > 0 ? bp[0] : 0, bp && bn > 1 ? bp[1] : 0, bp && bn > 2 ? bp[2] : 0,
                 bp && bn > 3 ? bp[3] : 0, bp && bn > 4 ? bp[4] : 0, bp && bn > 5 ? bp[5] : 0,
                 bp && bn > 6 ? bp[6] : 0, bp && bn > 7 ? bp[7] : 0);
@@ -23439,13 +23571,13 @@ static int i_param_defaultvalue(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet
         int gotca = 0;
         uint8_t cbytes[16];
         {
-            int sv4 = (int)vm->cur, sw4 = ((int)p->img != sv4);
-            if (sw4 && !img_switch(vm, (int)p->img)) {
+            int sv4 = (int)vm->cur, sw4 = (pr.pimg != sv4);
+            if (sw4 && !img_switch(vm, pr.pimg)) {
                 fail(vm, "GetDefaultValue: cannot switch image");
                 return 0;
             }
             if (wet_netmeta_parent_attr_blob(vm->buf, vm->len, 4 /* HasCustomAttribute: Param */,
-                                             p->type_row,
+                                             pr.prow,
                                              "System.Runtime.CompilerServices.DecimalConstantAttribute",
                                              &caidx)) {
                 const uint8_t *cp = NULL;
@@ -23502,8 +23634,8 @@ static int i_param_defaultvalue(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet
             /* DBNull lives in mscorlib, and the parameter's image is the one to ask: the caller has
              * already switched back, so switch again just for this lookup. */
             int sv3 = (int)vm->cur;
-            int sw3 = ((int)p->img != sv3);
-            if (sw3 && !img_switch(vm, (int)p->img)) { fail(vm, "GetDefaultValue: cannot switch image"); return 0; }
+            int sw3 = (pr.pimg != sv3);
+            if (sw3 && !img_switch(vm, pr.pimg)) { fail(vm, "GetDefaultValue: cannot switch image"); return 0; }
             uint32_t dbr = 0;
             int dbi = -1;
             char dbw[96];
@@ -23611,7 +23743,7 @@ static int i_param_defaultvalue(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet
         char why[200];
         snprintf(why, sizeof why,
                  "GetDefaultValue: a constant of element type 0x%02X is not decoded by this "
-                 "runtime (row %u)", (unsigned)et, (unsigned)p->type_row);
+                 "runtime (row %u)", (unsigned)et, (unsigned)pr.prow);
         fail(vm, why);
         return 0;
     }
@@ -23638,18 +23770,22 @@ static int i_param_defaultvalue(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet
 
 /* ParameterInfo.IsOptional: Param.Flags bit 0x0010 (II.22.13). */
 static int i_param_isoptional(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
-    (void)n;
-    wobj *p = obj_of(&a[0]);
-    if (!p || !p->type_row) { fail(vm, "IsOptional on a receiver that is not a parameter"); return 0; }
-    int save = vm->cur, sw = ((int)p->img != save);
-    if (sw && !img_switch(vm, (int)p->img)) { fail(vm, "IsOptional: cannot switch image"); return 0; }
-    uint32_t fl = 0;
-    int okp = wet_netmeta_param_at(vm->buf, vm->len, p->type_row, NULL, 0, &fl, NULL);
-    if (sw) img_switch(vm, save);
-    if (!okp) { fail(vm, "IsOptional: the parameter row is not in its own image"); return 0; }
-    (void)rt;
+    (void)rt; (void)n;
+    param_ref pr;
+    if (!param_ref_resolve(vm, a[0], &pr)) { fail(vm, "IsOptional on something that is not a parameter"); return 0; }
     memset(out, 0, sizeof *out);
     out->kind = ILV_I4;
+    uint32_t fl;
+    if (pr.is_real) {
+        int32_t sa = param_field_slot(pr.obj, vm, "AttrsImpl");
+        fl = (sa >= 0 && sa < pr.obj->n) ? (uint32_t)pr.obj->v[sa].i : 0;
+    } else {
+        fl = 0;
+        int save = (int)vm->cur, sw = (pr.pimg != save);
+        if (sw && !img_switch(vm, pr.pimg)) { fail(vm, "IsOptional: cannot switch image"); return 0; }
+        (void)wet_netmeta_param_at(vm->buf, vm->len, pr.prow, NULL, 0, &fl, NULL);
+        if (sw) { vm->img[pr.pimg].rt = vm->rt; img_switch(vm, save); }
+    }
     out->i = (fl & 0x0010u) ? 1 : 0;
     return 1;
 }
@@ -23776,6 +23912,154 @@ static int i_rmh_getdeclaringtype(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, w
     wobj *th = mk_type_token(vm, rt, trow, mimg);
     if (!th) { fail(vm, "out of memory"); return 0; }
     *out = ref_of(th);
+    return 1;
+}
+
+/* RuntimeTypeHandle._GetMetadataImport (InternalCall): the EE answers a pointer to the
+ * type's metadata import scope. This runtime's scope handle is the packed (TypeDef row,
+ * image) of the argument type -- the same packing the m_handle slots carry -- which is all
+ * the MetadataImport consumers below decode. */
+static int i_rth_getmetadataimport(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    wobj *th = n >= 1 ? obj_of(&a[0]) : NULL;
+    if (!th && n >= 1 && a[0].kind == ILV_ADDR) {
+        wet_ilv *cp = cell_of(&a[0]);
+        if (cp) th = obj_of(cp);
+    }
+    if (!th || th->ek != 0xFF || !th->type_row) {
+        fail(vm, "RuntimeTypeHandle._GetMetadataImport: the argument is not a RuntimeType");
+        return 0;
+    }
+    wobj *mod = module_obj_for_image(vm, rt, (int)th->img);
+    if (!mod) { fail(vm, "RuntimeTypeHandle._GetMetadataImport: the type's image has no module object"); return 0; }
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_I8;
+    out->i = (int64_t)(intptr_t)mod;
+    return 1;
+}
+
+/* MetadataImport._Enum (InternalCall): enumerate the child rows of `parentToken` in table
+ * `kind`, answered as a MetadataEnumResult{largeResult = int32[] of tokens, length}. The
+ * reference fills the struct's inline small buffer for short results; the consumer IL
+ * (MetadataEnumResult.get_Item) takes the largeResult branch whenever it is non-null, so a
+ * populated array is the same observable result for every count. Tables are walked through
+ * the metadata layer (Param block range, NestedClass enclosing links, CustomAttribute
+ * parents), never by assumed row layout. */
+static int i_mdimport_enum(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)rt; (void)out;
+    int simg = -1;
+    if (n < 4 || !md_scope_img(vm, a[0], &simg)) {
+        fail(vm, "MetadataImport._Enum: the scope is not a metadata import this runtime issued");
+        return 0;
+    }
+    uint32_t kind = (uint32_t)a[1].i;
+    uint32_t parent = (uint32_t)a[2].i;
+    wet_ilv *ocell = cell_of(&a[3]);
+    if (!ocell) { fail(vm, "MetadataImport._Enum: the result argument is not an address"); return 0; }
+    int save = (int)vm->cur, sw = (simg != save);
+    if (sw && !img_switch(vm, simg)) { fail(vm, "MetadataImport._Enum: cannot switch to the scope image"); return 0; }
+    uint32_t *toks = NULL;
+    int ntok = 0, cap = 0, bad = 0;
+    switch ((kind >> 24) & 0xFFu) {
+    case 0x08: { /* Param: children of a MethodDef token, in table order */
+        if ((parent >> 24) != 0x06u) { bad = 1; break; }
+        wet_netmeta_method mi;
+        if (!wet_netmeta_method_at(vm->buf, vm->len, parent & 0xFFFFFFu, &mi)) { bad = 1; break; }
+        cap = mi.param_last >= mi.param_first ? (int)(mi.param_last - mi.param_first + 1) : 0;
+        toks = (uint32_t *)malloc(sizeof(uint32_t) * (size_t)(cap > 0 ? cap : 1));
+        for (uint32_t r = mi.param_first; r && r <= mi.param_last; r++)
+            toks[ntok++] = 0x08000000u | r;
+        break; }
+    case 0x02: { /* TypeDef: nested types whose NestedClass enclosing link names the parent */
+        const wet_netmeta_type *ts = wet_netmeta_types_get(vm->buf, vm->len);
+        wet_netmeta nm;
+        if (!ts || !wet_netmeta_parse(vm->buf, vm->len, &nm)) { bad = 1; break; }
+        cap = (int)nm.nrows_typedef;
+        toks = (uint32_t *)malloc(sizeof(uint32_t) * (size_t)(cap > 0 ? cap : 1));
+        for (uint32_t r = 1; r <= nm.nrows_typedef; r++)
+            if (ts[r - 1].enclosing == (parent & 0xFFFFFFu)) toks[ntok++] = 0x02000000u | r;
+        break; }
+    case 0x0C: { /* CustomAttribute: rows whose decoded parent token is the parent */
+        uint32_t cnt = wet_netmeta_ca_rows(vm->buf, vm->len);
+        cap = (int)cnt;
+        toks = (uint32_t *)malloc(sizeof(uint32_t) * (size_t)(cap > 0 ? cap : 1));
+        for (uint32_t r = 1; r <= cnt; r++) {
+            uint32_t ptok = 0;
+            if (wet_netmeta_cattr_parent(vm->buf, vm->len, r, &ptok) && ptok == parent)
+                toks[ntok++] = 0x0C000000u | r;
+        }
+        break; }
+    default:
+        bad = 1;
+        break;
+    }
+    if (sw) img_switch(vm, save);
+    if (bad) {
+        free(toks);
+        char wz[200];
+        snprintf(wz, sizeof wz, "MetadataImport._Enum: table kind 0x%08X (parent 0x%08X) is not modelled", kind, parent);
+        fail(vm, wz);
+        return 0;
+    }
+    uint32_t erow = 0; int eimg = (int)vm->cur; char why[160]; why[0] = 0;
+    if (!type_row_of_name(vm, "System.Reflection", "MetadataEnumResult", &erow, &eimg, why, sizeof why)) {
+        free(toks);
+        fail(vm, "MetadataImport._Enum: System.Reflection.MetadataEnumResult not found in any loaded image");
+        return 0;
+    }
+    wet_rt *ert = rt_for(vm, eimg);
+    int32_t slots = base_slots(vm, ert, eimg, erow) + ert->ninst[erow];
+    wobj *val = obj_new(vm, ert, WOBJ_VAL, erow, slots, 0);
+    if (!val) { free(toks); fail(vm, "out of memory"); return 0; }
+    val->img = (uint8_t)eimg;
+    wobj *arr = obj_new(vm, ert, WOBJ_ARR, 0, (int32_t)ntok, ILV_I4);
+    if (!arr) { free(toks); fail(vm, "out of memory"); return 0; }
+    for (int q = 0; q < ntok; q++) {
+        arr->v[q].kind = ILV_I4;
+        arr->v[q].i = (int64_t)toks[q];
+        arr->v[q].d = 0;
+    }
+    free(toks);
+    int32_t sl = type_field_slot_named(vm, erow, eimg, "largeResult");
+    if (sl >= 0 && sl < val->n) val->v[sl] = ref_of(arr);
+    int32_t sn = type_field_slot_named(vm, erow, eimg, "length");
+    if (sn >= 0 && sn < val->n) {
+        val->v[sn].kind = ILV_I4;
+        val->v[sn].i = ntok;
+        val->v[sn].d = 0;
+    }
+    *ocell = ref_of(val);
+    return 1;
+}
+
+/* MetadataImport._GetParamDefProps (InternalCall): one Param row's Sequence (the
+ * position, 0 = return value) and Flags, through the two out addresses. */
+static int i_mdimport_getparamdefprops(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)rt; (void)out;
+    int simg = -1;
+    if (n < 4 || !md_scope_img(vm, a[0], &simg)) {
+        fail(vm, "MetadataImport._GetParamDefProps: the scope is not a metadata import this runtime issued");
+        return 0;
+    }
+    wet_ilv *op = cell_of(&a[2]);
+    wet_ilv *oa = cell_of(&a[3]);
+    if (!op || !oa) { fail(vm, "MetadataImport._GetParamDefProps: an out argument is not an address"); return 0; }
+    uint32_t prow = (uint32_t)a[1].i & 0xFFFFFFu;
+    int save = (int)vm->cur, sw = (simg != save);
+    if (sw && !img_switch(vm, simg)) { fail(vm, "MetadataImport._GetParamDefProps: cannot switch to the scope image"); return 0; }
+    char nm2[WET_NET_NAME_MAX];
+    uint32_t flags = 0, seq = 0;
+    int okp = wet_netmeta_param_at(vm->buf, vm->len, prow, nm2, sizeof nm2, &flags, &seq);
+    if (sw) img_switch(vm, save);
+    if (!okp) {
+        char wz[200];
+        snprintf(wz, sizeof wz, "MetadataImport._GetParamDefProps: Param row %u does not exist in the scope image", prow);
+        fail(vm, wz);
+        return 0;
+    }
+    memset(op, 0, sizeof *op);
+    op->kind = ILV_I4; op->i = (int64_t)seq;
+    memset(oa, 0, sizeof *oa);
+    oa->kind = ILV_I4; oa->i = (int64_t)flags;
     return 1;
 }
 
@@ -24478,6 +24762,9 @@ static const wet_intrin g_intrin[] = {
     {"System.RuntimeMethodHandle", "IsDynamicMethod", 0, 0, i_rmh_isdynamic, 0},
     {"System.RuntimeMethodHandle", "GetCallerType", 0, 0, i_rmh_getcallertype, 0},
     {"System.RuntimeMethodHandle", "GetDeclaringType", 0, 0, i_rmh_getdeclaringtype, 0},
+    {"System.RuntimeTypeHandle", "_GetMetadataImport", 1, 0, i_rth_getmetadataimport, 0},
+    {"System.Reflection.MetadataImport", "_Enum", 4, 0, i_mdimport_enum, 0},
+    {"System.Reflection.MetadataImport", "_GetParamDefProps", 4, 0, i_mdimport_getparamdefprops, 0},
     {"System.Reflection.MethodBase", "GetCurrentMethod", 0, 0, i_mb_getcurrentmethod, 1},
     {"System.Security.CodeAccessSecurityEngine", "Check", 0, 0, i_cas_check, 0},
     {"System.Runtime.CompilerServices.RuntimeHelpers", "EnsureSufficientExecutionStack", 0, 0,

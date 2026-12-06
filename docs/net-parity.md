@@ -8967,3 +8967,23 @@ decodes it. Walls moved, none closed: etree-03/05/08/20 now stop at `_GetMetadat
 (row 4651, InternalCall) from the same CallSite code; dtest-046 at `nativeGetCalendarData`
 (row 11754). Corpus 546 = 508 same / 5 differ / 30 refused before and after; suite 92/92;
 verdict diff EMPTY.
+
+## MEASURED (neutral, kept for the next step): MetadataImport scopes unified; ParameterInfo answers both minting authorities
+
+Two scope conventions for MetadataImport existed and mixing them segfaulted: the older
+md_buf expected a module-object host pointer in the struct's first slot (slot-0 read + raw
+cast + unvalidated pri deref), while the new _GetMetadataImport answered a packed
+(row,image) integer that md_buf dereferenced as an object. One convention now: scopes are
+module-object addresses (RuntimeTypeHandle._GetMetadataImport answers the same form as
+ModuleHandle._GetMetadataImport), decoded by ONE helper (md_scope_img: m_metadataImport2
+by NAME, heap-membership validation before any deref, pri range-checked). _Enum and
+_GetParamDefProps are intrinsicked over the metadata layer; the pre-existing EnumParams
+handler's swapped token/out arguments are fixed. GetConstructorImpl expands candidate
+signatures in their own image before comparing (the blob decoder's `type#<row>` spellings
+named nothing). ParameterInfo getters resolve through one param_ref core accepting WET's
+FC handles and framework-minted RuntimeParameterInfo objects alike (named fields:
+m_tkParamDef, m_scope, MemberImpl, PositionImpl, AttrsImpl, ClassImpl/NameImpl caches).
+
+Measured: corpus 546 = 508 same / 5 differ / 30 refused before and after; suite 92/92;
+verdict diff EMPTY. Next wall: Signature.nInit (row 17573) from Signature..ctor (17570),
+called by the expression-tree compiler's parameter-type reads.
