@@ -9226,3 +9226,16 @@ ICloneable, ISerializable, Object, Func`1. Suspect the done-guard inside 1721's 
 (1075/1077) or Dictionary<Type,int> key equality for fresh Type tokens (ContainsKey by
 (row,img) vs pointer). Next: name 1075/1077/1094, print InitializePredefinedType entries at
 depth with its guard outcome. Gate unchanged 508/4/31 (diagnostics removed).
+
+## MEASURED (not landed): KeyPair`2 Equals unbox path (dtest-050 next wall)
+
+After the gparam fixes the probe reaches TypeManager's Dictionary<KeyPair<CType,CType>,CType>:
+KeyPair`2::Equals (1923) reads m_pKey1 (field 1836) on the unboxed `other` and gets an I4 cell
+(i=3) instead of the struct: the ek=0x08 box (elem_of_kind default for a non-I4/I8/R8/REF source)
+reaching unbox.any at 1924 il_0012 was not created by a `box` instruction with a VAL source in
+the trace (no vkind=5/ADDR boxdbg lines); ObjectEqualityComparer.Equals (14984) arguments are
+correct REF-to-VAL row236 cells. Suspect the constrained. receiver boxing in 14984
+(ldarga.s 1 + constrained. !0 + callvirt Object::Equals): an ADDR cell boxed raw, or the
+box at 14984 il_0013 storing the ADDR instead of the struct copy. Next: print the constrained.
+box payload kind at creation vs the [ua] ek=0x08 box. Also open: gparam Name answers 'gBSTR'
+instead of 'TResult' (probe-gp) -- i_type_name on gparam handles.
