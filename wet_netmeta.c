@@ -1083,8 +1083,10 @@ int wet_netmeta_gparam_owner(const uint8_t *buf, size_t len, uint32_t row, int *
     if (o + 4 + (wown ? 4u : 2u) > img->tblsz) return 0;
     uint32_t coded = (uint32_t)img->tbl[o + 4] | ((uint32_t)img->tbl[o + 5] << 8);
     if (wown) coded |= ((uint32_t)img->tbl[o + 6] << 16) | ((uint32_t)img->tbl[o + 7] << 24);
-    *kind = (int)(coded & 3u);
-    *owner_row = coded >> 2;
+    /* TypeOrMethodDef carries ONE tag bit (0 = TypeDef, 1 = MethodDef): `own >> 1` is the row.
+     * Reading two bits here reported kind=2/owner=row/2 for every odd-rowed owner. */
+    *kind = (int)(coded & 1u);
+    *owner_row = coded >> 1;
     return *owner_row != 0;
 }
 

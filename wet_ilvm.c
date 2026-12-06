@@ -4130,6 +4130,35 @@ static uint32_t owner_type_of_method(wet_ilvm *vm, wet_rt *rt, uint32_t mrow) {
 
 static int i_type_declaringtype(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     if (n < 1) { fail(vm, "Type.get_DeclaringType with no receiver"); return 0; }
+    /* A GENERIC PARAMETER handle (!0 with a GenericParam row in etok): its DeclaringType is the
+     * TypeDef that owns the parameter (measured: the binder's GetAggregateTypeParameters compares
+     * `arg.DeclaringType == def` to decide LoadClassTypeParameter vs recursing into 236 on the
+     * parameter itself -- answering null here looped priming of every generic definition). A
+     * METHOD parameter's DeclaringType is null on the CLR (DeclaringMethod is the other answer). */
+    {
+        wobj *go9 = obj_of(&a[0]);
+        if (!(go9 && go9->kind == WOBJ_BOX && go9->ek == 0xFF && !go9->type_row && go9->etok > 0)) go9 = NULL;
+        if (!go9) goto dt_not_gparam;
+        (void)0;
+        int gimg9 = (int)go9->eimg;
+        int gkind9 = -1;
+        uint32_t grow9 = 0;
+        if (gimg9 < 0 || gimg9 >= vm->nimg ||
+            !wet_netmeta_gparam_owner(vm->img[gimg9].buf, vm->img[gimg9].len,
+                                      (uint32_t)go9->etok, &gkind9, &grow9)) {
+            fail(vm, "get_DeclaringType: generic parameter owner does not decode");
+            return 0;
+        }
+        if (gkind9 != 0) {
+            memset(out, 0, sizeof *out);
+            return 1;
+        }
+        wobj *mk = mk_type_token(vm, rt, grow9, gimg9);
+        if (!mk) { fail(vm, "out of memory"); return 0; }
+        *out = ref_of(mk);
+        return 1;
+    }
+  dt_not_gparam:
     {
         wobj *mo = obj_of(&a[0]);
         if (mo && mo->kind == WOBJ_BOX && mo->ek == 0xFD && mo->type_row) {
