@@ -23049,20 +23049,36 @@ static int i_delegate_createdelegate(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n
                  "the method a handle names, and a delegate built from a string name has no body");
         return 0;
     }
+    if (getenv("WET_MDDBG")) {
+        fprintf(stderr, "[cdargs] n=%d mi=%d:", n, mi);
+        for (int q = 0; q < n && q < 4; q++) {
+            wobj *qo = obj_of(&a[q]);
+            fprintf(stderr, " [%d]k=%d ok=%d tr=%u ti=%d ek=0x%02X", q, (int)a[q].kind,
+                    qo ? (int)qo->kind : -1, qo ? qo->type_row : 0, qo ? (int)qo->img : -1,
+                    qo ? (unsigned)qo->ek : 0);
+        }
+        fprintf(stderr, "\n");
+    }
     wobj *mh = obj_of(&a[mi]);
     wet_ilv target;
     memset(&target, 0, sizeof target);
     if (mi >= 2) target = a[1];             /* the (Type, object, MethodInfo) shape */
     int is_static = 0;
     {
-        int save = vm->cur, sw = ((int)mh->img != save);
-        if (sw && img_switch(vm, (int)mh->img)) {
-            wet_netmeta_method md;
-            memset(&md, 0, sizeof md);
-            if (wet_netmeta_method_at(vm->buf, vm->len, mh->type_row, &md))
-                is_static = (md.flags & 0x0010u) != 0;
-            img_switch(vm, save);
+        /* The switch must be CONDITIONAL but the READ must not be: `sw && img_switch(...)` skipped
+         * the flags lookup entirely whenever the handle's image was already current (measured here:
+         * `[cdargs] [1]tr=1586 ti=2` with `cur=2`), so a STATIC target was classified as an instance
+         * delegate -- ek 0, target empty, and the invoke then ran the row in the wrong image. */
+        int save = vm->cur;
+        if ((int)mh->img != save && !img_switch(vm, (int)mh->img)) {
+            fail(vm, "CreateDelegate: the method handle's image cannot be entered");
+            return 0;
         }
+        wet_netmeta_method md;
+        memset(&md, 0, sizeof md);
+        if (wet_netmeta_method_at(vm->buf, vm->len, mh->type_row, &md))
+            is_static = (md.flags & 0x0010u) != 0;
+        if ((int)mh->img != save) img_switch(vm, save);
     }
     if (getenv("WET_MDDBG")) {
         wet_netmeta_method md3;
