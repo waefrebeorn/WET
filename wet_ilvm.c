@@ -35825,28 +35825,6 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                         break;
                     }
                 }
-                int has_own_body3 = 0;
-                if (o->type_row) {
-                    /* Only when the call site resolves to that very bodied method: a base
-                     * intrinsic answering a DIFFERENT slot (Assembly.GetType(string)'s EE
-                     * internal is the measured case) must still answer. */
-                    uint32_t own3 = 0;
-                    int own3_found = own_method_in_image(vm, (int)o->img, o->type_row, c.name, np, &own3);
-                    if (own3_found && own3 && c.row && c.img == (int)o->img && c.row == own3) {
-                        int saveo = vm->cur;
-                        if ((int)o->img != saveo) { vm->img[saveo].rt = vm->rt; img_switch(vm, (int)o->img); }
-                        wet_netmeta_method omm3;
-                        if (wet_netmeta_method_at(vm->buf, vm->len, own3, &omm3) && omm3.rva)
-                            has_own_body3 = 1;
-                        if ((int)o->img != saveo) img_switch(vm, saveo);
-                    }
-                }
-                /* A bodied override on the receiver's own type wins over a base type's
-                 * intrinsic: LocalVariableSymbol::GetType (returns its CType field) was
-                 * preempted by Object::GetType found on the base walk, answering a Type
-                 * token where the binder then stored it as a CType (measured dtest-050).
-                 * A bodyless (InternalCall) declaration does not preempt: the intrinsic is
-                 * its model. */
                 if (o->type_row) {
                     char fq3[2 * WET_NET_NAME_MAX + 2];
                     int save3 = vm->cur;
@@ -35889,13 +35867,36 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                             img_switch(vm, saveb);
                         }
                     }
-                    /* The own-body gate yields only to a System.Object intrinsic: the measured
-                     * flaw is Object::GetType answering for LocalVariableSymbol::GetType.
-                     * Other bases' intrinsics (EE models such as Assembly's) must keep
-                     * answering cells dispatch would refuse or mis-run. */
-                    if (sid3 && has_own_body3 && g_intrin[sid3 - 2].type &&
-                        !strcmp(g_intrin[sid3 - 2].type, "System.Object"))
-                        sid3 = 0;
+                    /* The shortcut must not preempt a BODIED dispatch target: Object::GetType
+                     * answered for LocalVariableSymbol::GetType (returns its CType field) and
+                     * for SymWithType::GetType on MethPropWithInst, handing a Type token where
+                     * a CType belonged (measured dtest-050 x2). Probe with the same
+                     * dispatch_in_image the callvirt below uses; a hit counts only when the
+                     * row carries a body (a bodyless InternalCall match is exactly the EE
+                     * case the intrinsic models, e.g. Assembly::GetType). */
+                    /* Scoped to System.Object intrinsics: a strict bodied hit exists for
+                     * Assembly::GetType too (its bodied wrapper), and skipping there sends
+                     * the call into the wrapper whose internal call this runtime must
+                     * answer from the intrinsic table anyway (measured test-async-21). */
+                    if (sid3 && g_intrin[sid3 - 2].type &&
+                        !strcmp(g_intrin[sid3 - 2].type, "System.Object")) {
+                        uint32_t pvrow = o->type_row;
+                        int pvimg = (int)o->img;
+                        recv_runtime_type(vm, o, &pvrow, &pvimg);
+                        uint32_t prow2 = 0;
+                        int pimg2 = pvimg;
+                        int savep = vm->cur;
+                        if (pvimg != savep) {
+                            vm->img[savep].rt = vm->rt;
+                            img_switch(vm, pvimg);
+                        }
+                        if (dispatch_once(vm, rt_get(vm), &c, pvrow, &prow2, &pimg2, 0) && prow2) {
+                            wet_netmeta_method pmm;
+                            if (wet_netmeta_method_at(vm->buf, vm->len, prow2, &pmm) && pmm.rva)
+                                sid3 = 0;
+                        }
+                        if (pvimg != savep) img_switch(vm, savep);
+                    }
                     if (sid3) {
                     wet_ilv oargv[17];
                         for (int i = 0; i < np + 1; i++) oargv[i] = f.st[f.sp - np - 1 + i];
