@@ -5705,7 +5705,27 @@ static void field_handle_fill(wet_ilvm *vm, wet_rt *rt, wobj *h, uint32_t trow, 
     }
 }
 
+/* Is `row` a MethodDef in image `img`? A handle whose image cannot name its own row is a HALF-PAIRED
+ * handle: measured on dtest-005, the DLR's MethodInfo for `DateTime::get_Year` arrived with row 1586
+ * tagged image 2 (System.Core), where 1586 is not a method at all -- so the delegate built from it
+ * ran an unrelated body. An image that cannot name the row is not the row's image. */
+static int method_row_in_img(wet_ilvm *vm, int img, uint32_t row) {
+    if (!row || img < 0 || img >= vm->nimg) return 0;
+    int save = (int)vm->cur;
+    if (img != save && !img_switch(vm, img)) return 0;
+    wet_netmeta_method mm;
+    int okv = wet_netmeta_method_at(vm->buf, vm->len, row, &mm);
+    if (img != save) img_switch(vm, save);
+    return okv;
+}
+
 static wobj *mk_row_token(wet_ilvm *vm, wet_rt *rt, uint32_t row, int img, uint8_t ek) {
+    /* A METHOD handle: the row must be a MethodDef of the image it is paired with. If the caller's
+     * image cannot name it, the image follows the row (never the other way round). */
+    if (ek == 0xFDu && row && !method_row_in_img(vm, img, row)) {
+        for (int k = 0; k < vm->nimg; k++)
+            if (k != img && method_row_in_img(vm, k, row)) { img = k; break; }
+    }
     int32_t ns = handle_slots_for(vm, img, ek);
     wobj *m = obj_new(vm, rt, WOBJ_BOX, row, ns, ek);
     if (!m) return NULL;
