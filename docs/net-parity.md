@@ -9204,3 +9204,14 @@ loc1 branches (interface=3 etc.). If the created kind never has bit 8, LookupSym
 for primed aggregates and 236 re-enters 245 forever. Next: print created symbol kind in
 CreateAggregate (1254) vs mask 8 in FindCorrectKind for the cycling name. Gate unchanged
 508 same / 4 differ / 31 refused (diagnostics removed; depth-leak fix landed in 8800861).
+
+## MEASURED (not landed): priming recursion persists; every mechanism checks out (dtest-050)
+
+FindCorrectKind (1345): created AggregateSymbol kind=3, mask()=1<<(3&31)=8, LookupSym mask=8 --
+matches. Key.Equals (2327) always 1 with identical name+parent pointers; same SYMTBL and dict
+objects at insert (1344) and lookup (1342); IsNullableType (268) always 0 for the cycling types
+(MulticastDelegate/ICloneable/ISerializable/Object tokens). Yet 236<->245 nesting during priming
+grows depth ~1/level to CALLMAX, LookupSym alternating hit/null for the same Name at depth ~500.
+Next: print LookupSym's parent argument vs the inserted symbol's parent field for the cycling
+name (MulticastDelegate), and 245's il_0052/il_0208 branch results. Gate unchanged 508/4/31
+(diagnostics removed).
