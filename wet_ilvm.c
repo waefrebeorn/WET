@@ -36941,6 +36941,15 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                                 obj_fits_name(vm, b, nb9))
                                 okv = 1;
                         }
+                        if (!okv && !btok_v && b && b->kind == WOBJ_DELEGATE) {
+                            /* `unbox.any !0` where `!0` has NO binding: a DELEGATE is never a value
+                             * type, so the instruction can only be the reference-type form of
+                             * II.9.4 -- castclass -- which leaves the value alone. Measured on
+                             * dtest-005: `[ubx] tok=0x1B0000B7 bt=0x00000000 obj kind=6` inside
+                             * `CallSite`1::MakeUpdateDelegate`, where bt=0 meant no branch below
+                             * could accept anything and every dynamic call died with an ICE. */
+                            okv = 1;
+                        }
                         if (okv) break;
                         if (getenv("WET_UBX")) fprintf(stderr, "[ubx-ice] A at il=%u\n", (unsigned)pc);
                         int rzv = raise_bcl(vm, rt, &f, (b && as_i(&uv) != 0)
