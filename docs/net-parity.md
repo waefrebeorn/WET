@@ -9122,3 +9122,15 @@ Measured: corpus 546 = 508 same / 4 differ / 31 refused, verdict diff vs the pre
 baseline EMPTY; suite 92/92. test-async-21 batch passes repeatedly through the correct
 binder path. dtest-046 next wall: GetType on a typeless SZARRAY (kind=6 ek=0x02 type_row=0);
 dtest-050: Array.UnsafeSetArrayElement (row 24015, called from Microsoft.CSharp row 246).
+
+## MEASURED (neutral, kept for the next step): JitHelpers.UnsafeSetArrayElement
+
+`System.Runtime.CompilerServices.JitHelpers.UnsafeSetArrayElement(object[], int, object)`
+(InternalCall, referencesource: set without type or range checks) implemented as a checked
+store -- out-of-range refuses by name, a value element into a reference array boxes as
+stelem does. Gate: 508 same / 4 differ / 31 refused, verdict diff empty; suite 92/92.
+dtest-050 advances past it to a null CType element reaching TypeArrayKey..ctor's
+GetHashCode XOR (SymbolTable.LoadSymbolsFromType -> GetCTypeFromType returns null for an
+interface Type -- WET's Type identity for that interface does not match the SymbolTable
+cache key). Next: trace which Type GetInterfaces hands LoadSymbolsFromType and why its
+CType lookup misses.

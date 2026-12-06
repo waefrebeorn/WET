@@ -5969,6 +5969,42 @@ static int val_bytes_same(wobj *x, wobj *y) {
  * StringHandleOnStack / ObjectHandleOnStack wrappers that a QCall reads a reference out of, and the
  * pointer IS the argument: return the managed pointer unchanged rather than die in a stub. Anything
  * that then consults the QCall refuses by name, which is a reason and not a wrong value. */
+static int pri_of_elem(uint8_t e);
+
+/* JitHelpers.UnsafeSetArrayElement(object[], int, object) (InternalCall): "set the given
+ * element in the array without any type or range checks" (referencesource jithelpers.cs).
+ * The unchecked write is modelled as a checked store -- an out-of-range index is refused by
+ * name rather than corrupting memory the way the EE would; every real caller passes a valid
+ * index. A value element into a reference array boxes, as stelem does. */
+static int i_jit_unsafe_set_elem(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)out;
+    if (n < 3) { fail(vm, "JitHelpers.UnsafeSetArrayElement needs target, index and element"); return 0; }
+    wobj *arr = obj_of(&a[0]);
+    if (!arr || arr->kind != WOBJ_ARR) {
+        fail(vm, "JitHelpers.UnsafeSetArrayElement target is not an array");
+        return 0;
+    }
+    int64_t idx = as_i(&a[1]);
+    if (idx < 0 || idx >= arr->n) {
+        fail(vm, "JitHelpers.UnsafeSetArrayElement index is outside the array (the unchecked EE write cannot be modelled safely)");
+        return 0;
+    }
+    wet_ilv el = copy_val(vm, rt, a[2]);
+    if (arr->ek == ILV_REF && el.kind != ILV_REF && el.kind != ILV_ADDR && el.kind != ILV_RAW) {
+        uint8_t pt = (el.kind == ILV_I4) ? 0x08 : (el.kind == ILV_I8) ? 0x0A
+                   : (el.kind == ILV_R8) ? 0x0D : 0;
+        if (pt) {
+            wobj *bx = obj_new(vm, rt, WOBJ_BOX, 0, 1, pt);
+            if (!bx) { fail(vm, "out of memory"); return 0; }
+            bx->v[0] = el;
+            bx->pri = (uint8_t)pri_of_elem(pt);
+            el = ref_of(bx);
+        }
+    }
+    arr->v[idx] = el;
+    return 1;
+}
+
 static int i_jit_unsafe_cast_ptr(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     (void)rt;
     if (n < 1) { fail(vm, "JitHelpers.UnsafeCastToStackPointer needs a managed pointer"); return 0; }
@@ -25683,6 +25719,7 @@ static const wet_intrin g_intrin[] = {
      * which is why the first attempt at 2..5 matched nothing: GetMethod("Func") declares one. */
     {"System.Runtime.CompilerServices.RuntimeHelpers", "Equals", 2, 1, i_rt_equals, 0},
     {"System.Runtime.CompilerServices.JitHelpers", "UnsafeCastToStackPointer", 1, 1, i_jit_unsafe_cast_ptr, 1},
+    {"System.Runtime.CompilerServices.JitHelpers", "UnsafeSetArrayElement", 3, 0, i_jit_unsafe_set_elem, 0},
     {"System.Type", "GetMethod", 1, 1, i_type_getmethodimpl, 0},
     {"System.Type", "GetMethod", 2, 1, i_type_getmethodimpl, 0},
     {"System.Type", "GetMethod", 3, 1, i_type_getmethodimpl, 0},
