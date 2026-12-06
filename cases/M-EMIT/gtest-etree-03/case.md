@@ -2,7 +2,7 @@
 
 **Module:** M-EMIT
 **Verdict (case runner):** `REFUSED`
-**Detail:** `REFUSED: method row 17573 (nInit) has no body: abstract or native (InternalCall) [called from row=17570 img=1]`
+**Detail:** `REFUSED: method row 18720 (nCreateDynamicAssembly) has no body: abstract or native (InternalCall) [called from row=18721 img=1]`
 
 ## Reproduce
 
@@ -29,6 +29,8 @@ CLR side:
 ## Measured
 
 REFUSED: GetDeclaringType on something that is not a method handle this runtime made (kind=-1 ek=0x0
+- AssemblyName.nInit closed (neutral): display-name parser over named fields; the string ctor's parse now succeeds (Version/Culture/PublicKeyToken round-trip).
+- Next wall: Reflection.Emit dynamic assembly creation (nCreateDynamicAssembly row 18720 from AssemblyBuilder row 18721) on LambdaCompiler.Compile. Gate delta: none (508/5/30, verdict diff empty).
 - MetadataImport wall closed (neutral): RuntimeTypeHandle._GetMetadataImport answers the module-object scope form md_buf already understood; _Enum and _GetParamDefProps intrinsicked over the metadata layer (Param blocks, NestedClass enclosing links, CustomAttribute parents -> MetadataEnumResult by named fields). md_buf hardened: scope resolved by ONE decoder (m_metadataImport2 by name, heap-membership validation) replacing slot-0 + raw pointer casts. EnumParams handler arg order fixed (token/out were swapped).
 - GetConstructorImpl signature matching fixed: candidate signatures expanded in their own image (sig_expand_sig) before comparison, so `valuetype type#459` compares as System.Security.SecurityRuleSet; SecurityRulesAttribute's ctor now resolves.
 - ParameterInfo getters accept BOTH minting authorities via one param_ref resolver: WET FC handles and real RuntimeParameterInfo objects (m_tkParamDef/m_scope/MemberImpl/PositionImpl by name; ClassImpl/NameImpl caches honoured). etree-05/08/20 share the advance.

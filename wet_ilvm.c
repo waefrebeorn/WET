@@ -8795,6 +8795,235 @@ static int i_modhandle_getmdimport(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, 
     return 1;
 }
 
+static int i_culture_getbyname(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out);
+
+/* AssemblyName.nInit(out Assembly, bool, bool) (InternalCall): the EE parses the full
+ * display name in `_Name` ("Simple, Version=x.y.z.w, Culture=neutral, PublicKeyToken=hex")
+ * into the component fields. The reference parser (Fusion's ParseAssemblyName) accepts
+ * comma-separated key=value parts with case-insensitive keys; unspecified Version
+ * components are -1. The out-assembly + resolve-event form is Assembly.Load's path and is
+ * refused by name here: this intrinsic answers the parse-only form the (string) ctor and
+ * the parameterless wrapper use. */
+static int i_asmname_ninit(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)out;
+    wobj *self = n >= 1 ? obj_of(&a[0]) : NULL;
+    if (!self || !self->type_row) {
+        fail(vm, "AssemblyName.nInit on a receiver that is not an AssemblyName");
+        return 0;
+    }
+    if (n >= 4 && a[3].i) {
+        fail(vm, "AssemblyName.nInit with raiseResolveEvent: the parse-and-resolve form is not modelled");
+        return 0;
+    }
+    int32_t sname = type_field_slot_named(vm, self->type_row, (int)self->img, "_Name");
+    if (sname < 0 || sname >= self->n || self->v[sname].kind != ILV_REF) {
+        fail(vm, "AssemblyName.nInit: the _Name field does not hold a string");
+        return 0;
+    }
+    wobj *full = obj_of(&self->v[sname]);
+    if (!full || full->kind != WOBJ_STR) {
+        fail(vm, "AssemblyName.nInit: the _Name field does not hold a string");
+        return 0;
+    }
+    /* narrow the UTF-16 string to UTF-8 for parsing (display names are ASCII in practice;
+     * surrogate pairs are combined so nothing is silently mangled) */
+    char buf[1024];
+    size_t bl = 0;
+    for (int32_t i = 0; i < full->n; i++) {
+        uint32_t cu = (uint32_t)(full->v[i].i & 0xFFFF);
+        uint32_t cp = cu;
+        if (cu >= 0xD800 && cu <= 0xDBFF && i + 1 < full->n) {
+            uint32_t lo = (uint32_t)(full->v[i + 1].i & 0xFFFF);
+            if (lo >= 0xDC00 && lo <= 0xDFFF) { cp = 0x10000 + ((cu - 0xD800) << 10) + (lo - 0xDC00); i++; }
+        }
+        char tmp[4];
+        int tl = 0;
+        if (cp < 0x80) { tmp[tl++] = (char)cp; }
+        else if (cp < 0x800) { tmp[tl++] = (char)(0xC0 | (cp >> 6)); tmp[tl++] = (char)(0x80 | (cp & 0x3F)); }
+        else if (cp < 0x10000) { tmp[tl++] = (char)(0xE0 | (cp >> 12)); tmp[tl++] = (char)(0x80 | ((cp >> 6) & 0x3F)); tmp[tl++] = (char)(0x80 | (cp & 0x3F)); }
+        else { tmp[tl++] = (char)(0xF0 | (cp >> 18)); tmp[tl++] = (char)(0x80 | ((cp >> 12) & 0x3F)); tmp[tl++] = (char)(0x80 | ((cp >> 6) & 0x3F)); tmp[tl++] = (char)(0x80 | (cp & 0x3F)); }
+        if (bl + (size_t)tl >= sizeof buf) { fail(vm, "AssemblyName.nInit: the display name is too long to parse"); return 0; }
+        memcpy(buf + bl, tmp, (size_t)tl);
+        bl += (size_t)tl;
+    }
+    buf[bl] = 0;
+    /* field slots by name, resolved once */
+    int32_t f_name = sname;
+    int32_t f_pk = type_field_slot_named(vm, self->type_row, (int)self->img, "_PublicKey");
+    int32_t f_pkt = type_field_slot_named(vm, self->type_row, (int)self->img, "_PublicKeyToken");
+    int32_t f_cult = type_field_slot_named(vm, self->type_row, (int)self->img, "_CultureInfo");
+    int32_t f_ver = type_field_slot_named(vm, self->type_row, (int)self->img, "_Version");
+    int32_t f_flags = type_field_slot_named(vm, self->type_row, (int)self->img, "_Flags");
+    uint32_t flags = (f_flags >= 0 && f_flags < self->n) ? (uint32_t)self->v[f_flags].i : 0;
+    const char *p = buf;
+    char simple[512];
+    /* simple name: quoted ("..." with "" escapes) or up to the first comma */
+    {
+        size_t o2 = 0;
+        while (*p == ' ') p++;
+        if (*p == '"') {
+            p++;
+            while (*p && o2 < sizeof simple - 1) {
+                if (*p == '"') {
+                    if (p[1] == '"') { simple[o2++] = '"'; p += 2; continue; }
+                    p++;
+                    break;
+                }
+                simple[o2++] = *p++;
+            }
+        } else {
+            while (*p && *p != ',' && o2 < sizeof simple - 1) simple[o2++] = *p++;
+        }
+        while (o2 && simple[o2 - 1] == ' ') o2--;
+        simple[o2] = 0;
+        while (*p && *p != ',') p++;
+    }
+    /* write the simple name back (UTF-8 -> UTF-16 code units) */
+    {
+        int64_t u[512];
+        int un = 0;
+        const unsigned char *u8 = (const unsigned char *)simple;
+        while (*u8 && un < 512) {
+            uint32_t cp;
+            if (*u8 < 0x80) { cp = *u8++; }
+            else if ((*u8 & 0xE0) == 0xC0 && (u8[1] & 0xC0) == 0x80) { cp = ((*u8 & 0x1F) << 6) | (u8[1] & 0x3F); u8 += 2; }
+            else if ((*u8 & 0xF0) == 0xE0 && (u8[1] & 0xC0) == 0x80 && (u8[2] & 0xC0) == 0x80) { cp = ((*u8 & 0x0F) << 12) | ((u8[1] & 0x3F) << 6) | (u8[2] & 0x3F); u8 += 3; }
+            else if ((*u8 & 0xF8) == 0xF0 && (u8[1] & 0xC0) == 0x80 && (u8[2] & 0xC0) == 0x80 && (u8[3] & 0xC0) == 0x80) { cp = ((*u8 & 0x07) << 18) | ((u8[1] & 0x3F) << 12) | ((u8[2] & 0x3F) << 6) | (u8[3] & 0x3F); u8 += 4; }
+            else { cp = *u8++; }
+            if (cp >= 0x10000) {
+                uint32_t x = cp - 0x10000;
+                u[un++] = (int64_t)(0xD800 + (x >> 10));
+                if (un < 512) u[un++] = (int64_t)(0xDC00 + (x & 0x3FF));
+            } else u[un++] = (int64_t)cp;
+        }
+        self->v[f_name] = mk_str(vm, rt, u, un);
+    }
+    while (*p == ',') {
+        p++;
+        while (*p == ' ') p++;
+        if (!*p) break;
+        char key[64];
+        size_t ko = 0;
+        while (*p && *p != '=' && *p != ',' && ko < sizeof key - 1) key[ko++] = *p++;
+        key[ko] = 0;
+        while (ko && key[ko - 1] == ' ') key[--ko] = 0;
+        char val[512];
+        size_t vo = 0;
+        if (*p == '=') {
+            p++;
+            while (*p == ' ') p++;
+            if (*p == '"') {
+                p++;
+                while (*p && vo < sizeof val - 1) {
+                    if (*p == '"') {
+                        if (p[1] == '"') { val[vo++] = '"'; p += 2; continue; }
+                        p++;
+                        break;
+                    }
+                    val[vo++] = *p++;
+                }
+            } else {
+                while (*p && *p != ',' && vo < sizeof val - 1) val[vo++] = *p++;
+            }
+            while (vo && val[vo - 1] == ' ') vo--;
+            val[vo] = 0;
+            while (*p && *p != ',') p++;
+        } else {
+            val[0] = 0;
+            while (*p && *p != ',') p++;
+        }
+        if (!strcasecmp(key, "Version")) {
+            int parts[4] = {-1, -1, -1, -1};
+            const char *q = val;
+            for (int pi = 0; pi < 4 && *q; pi++) {
+                while (*q == ' ') q++;
+                if (*q == '.' || !*q) { parts[pi] = -1; }
+                else {
+                    char *e2 = NULL;
+                    long vv = strtol(q, &e2, 10);
+                    parts[pi] = (e2 == q) ? -1 : (int)vv;
+                    q = e2;
+                }
+                while (*q && *q != '.') q++;
+                if (*q == '.') q++;
+            }
+            uint32_t vrow = 0; int vimg = (int)vm->cur; char why[160]; why[0] = 0;
+            if (f_ver >= 0 && type_row_of_name(vm, "System", "Version", &vrow, &vimg, why, sizeof why)) {
+                wet_rt *vrt = rt_for(vm, vimg);
+                int32_t vslots = base_slots(vm, vrt, vimg, vrow) + vrt->ninst[vrow];
+                wobj *vobj = obj_new(vm, vrt, WOBJ_OBJ, vrow, vslots, 0);
+                if (vobj) {
+                    static const char *const vfn[4] = {"_Major", "_Minor", "_Build", "_Revision"};
+                    vobj->img = (uint8_t)vimg;
+                    for (int pi = 0; pi < 4; pi++) {
+                        int32_t sf = type_field_slot_named(vm, vrow, vimg, vfn[pi]);
+                        if (sf >= 0 && sf < vobj->n) {
+                            vobj->v[sf].kind = ILV_I4;
+                            vobj->v[sf].i = parts[pi];
+                            vobj->v[sf].d = 0;
+                        }
+                    }
+                    if (f_ver < self->n) self->v[f_ver] = ref_of(vobj);
+                }
+            }
+        } else if (!strcasecmp(key, "Culture")) {
+            if (f_cult >= 0 && f_cult < self->n) {
+                if (!strcasecmp(val, "neutral") || !val[0]) {
+                    self->v[f_cult] = ref_of(NULL);
+                } else {
+                    int64_t cu2[128];
+                    int cn = 0;
+                    for (const char *q = val; *q && cn < 128; q++) cu2[cn++] = (unsigned char)*q;
+                    wet_ilv carg = mk_str(vm, rt, cu2, cn);
+                    wet_ilv cout;
+                    memset(&cout, 0, sizeof cout);
+                    if (i_culture_getbyname(vm, rt, &carg, 1, &cout)) self->v[f_cult] = cout;
+                    else { fail(vm, "AssemblyName.nInit: no culture this runtime can mint for the parsed Culture value"); return 0; }
+                }
+            }
+        } else if (!strcasecmp(key, "PublicKeyToken") || !strcasecmp(key, "PublicKey")) {
+            int is_tok = key[6] == 'T';
+            int32_t fslot = is_tok ? f_pkt : f_pk;
+            if (fslot >= 0 && fslot < self->n) {
+                if (!strcasecmp(val, "null") || !val[0]) {
+                    self->v[fslot] = ref_of(NULL);
+                } else {
+                    size_t hl = strlen(val);
+                    if (hl % 2) { fail(vm, "AssemblyName.nInit: invalid display name (odd-length hex component)"); return 0; }
+                    size_t nb = hl / 2;
+                    wobj *arr = obj_new(vm, rt, WOBJ_ARR, 0, (int32_t)nb, 0x04);
+                    if (!arr) { fail(vm, "out of memory"); return 0; }
+                    arr_elem_marker(arr, 0x04);
+                    for (size_t bi = 0; bi < nb; bi++) {
+                        char hx[3] = {val[2 * bi], val[2 * bi + 1], 0};
+                        arr->v[bi].kind = ILV_I4;
+                        arr->v[bi].i = (int64_t)strtoul(hx, NULL, 16);
+                        arr->v[bi].d = 0;
+                    }
+                    self->v[fslot] = ref_of(arr);
+                    if (!is_tok) flags |= 0x0001u;   /* AssemblyNameFlags.PublicKey */
+                }
+            }
+        } else if (!strcasecmp(key, "Retargetable")) {
+            if (!strcasecmp(val, "Yes") || !strcasecmp(val, "True")) flags |= 0x0100u;  /* AssemblyNameFlags.Retargetable */
+            else flags &= ~0x0100u;
+        }
+        /* ProcessorArchitecture and unknown keys: the reference parser accepts and drops
+         * them (the property is computed from the PE, not stored); mirror that. */
+    }
+    if (f_flags >= 0 && f_flags < self->n) {
+        self->v[f_flags].kind = ILV_I4;
+        self->v[f_flags].i = (int64_t)flags;
+        self->v[f_flags].d = 0;
+    }
+    if (n >= 2) {
+        wet_ilv *oc = cell_of(&a[1]);
+        if (!oc) { fail(vm, "AssemblyName.nInit: the out Assembly argument is not an address"); return 0; }
+        *oc = ref_of(NULL);
+    }
+    return 1;
+}
+
 static int i_mdimport_enumparams(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     const uint8_t *b = NULL;
     size_t l = 0;
@@ -24996,6 +25225,7 @@ static const wet_intrin g_intrin[] = {
       * IRuntimeMethodInfo, RuntimeType). */
      {"System.RuntimeTypeHandle", "GetElementType", 1, 0, i_rth_getelementtype, 0},
      {"System.ModuleHandle", "_GetMetadataImport", 1, 0, i_modhandle_getmdimport, 0},
+     {"System.Reflection.AssemblyName", "nInit", 3, 1, i_asmname_ninit, 0},
      {"System.Reflection.MetadataImport", "EnumParams", 2, 0, i_mdimport_enumparams, 1},
      {"System.Reflection.MetadataImport", "GetDefaultValue", 2, 0, i_mdimport_getdefaultvalue, 1},
      {"System.Reflection.MetadataImport", "EnumCustomAttributes", 2, 0, i_mdimport_enumcattrs, 1},
@@ -31815,24 +32045,6 @@ static int do_call(wet_ilvm *vm, frame *f, uint32_t token, wet_ilv *out) {
     /* Which argument is empty? CheckName's second argument carries the parameter NAME, and the
      * message showed it as the literal `{0}` -- an unformatted resource -- so guessing which slot
      * was blank cost two wrong conclusions. Print both slots as they arrive. */
-    if (getenv("WET_CHK") && row == 14076 && dimg == 1) {
-        for (int q = 1; q <= 3; q++) {
-            int si = f->sp - q;
-            if (si < 0) break;
-            wet_ilv v2 = f->st[si];
-            wobj *so = obj_of(&v2);
-            char tb[160];
-            tb[0] = 0;
-            int slen = -1;
-            if (so && so->kind == WOBJ_STR) {
-                slen = so->n;
-                int k = 0;
-                for (; k < 120 && k < so->n; k++) tb[k] = (char)(so->v[k].i & 0xFF);
-                tb[k] = 0;
-            }
-            fprintf(stderr, "[chk] depth %d: kind=%d strlen=%d '%s'\n", q, v2.kind, slen, tb);
-        }
-    }
     /* An instance method pops its `this` as well: the HASTHIS bit (II.23.2.1) in the
      * calling convention is what says so. Counting only the declared parameters left the
      * receiver on the stack and shifted every argument -- inside a constructor that meant
@@ -32217,28 +32429,6 @@ static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_i
     int8_t save_img = vm->mimg;
     vm->mrow = row;
     vm->mimg = (int8_t)vm->cur;
-    if (row == 18044u && getenv("WET_MDDBG") && nargs > 0) {
-        wet_ilv *cc = cell_of(&args[0]);
-        wobj *ob = cc ? obj_of(cc) : NULL;
-        fprintf(stderr, "[gi] a0k=%d cell=%p cellk=%d obj=%p row=%u n=%d v0k=%d v0i=%lld v1k=%d "
-                "v1i=%llX\n", (int)args[0].kind, (void *)cc, cc ? (int)cc->kind : -1, (void *)ob,
-                ob ? ob->type_row : 0, ob ? (int)ob->n : -1, ob && ob->n > 0 ? (int)ob->v[0].kind : -9,
-                ob && ob->n > 0 ? (long long)ob->v[0].i : 0,
-                ob && ob->n > 1 ? (int)ob->v[1].kind : -9,
-                ob && ob->n > 1 ? (unsigned long long)(uint64_t)ob->v[1].i : 0);
-    }
-    if (row == 1608u && (int)vm->cur == 1 && getenv("WET_MDDBG")) {
-        fprintf(stderr, "[dt] DateTime::ToString nargs=%d:", nargs);
-        for (int k = 0; k < nargs && k < 6; k++) {
-            wobj *ao = obj_of(&args[k]);
-            wet_ilv *ac = (args[k].kind == ILV_ADDR) ? cell_of(&args[k]) : NULL;
-            if (ac && !ao) ao = obj_of(ac);
-            fprintf(stderr, " [%d]k=%d row=%u img=%d kind=%d n=%d", k, (int)args[k].kind,
-                    ao ? ao->type_row : 0, ao ? (int)ao->img : -1, ao ? (int)ao->kind : -1,
-                    ao ? (int)ao->n : -1);
-        }
-        fprintf(stderr, "\n");
-    }
     /* A body must take exactly the arguments the call supplied. Measured on dtest-005: a
      * two-parameter `DateTime::ToString(format, provider)` call ran the ONE-parameter body
      * `ToString(format)` -- `this` took the CallSite, `format` took the caller's object, and the real
@@ -32866,9 +33056,6 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                     }
                 }
                 if (uns) { fail(vm, "unsupported branch form"); ok = 0; break; }
-                if (getenv("WET_CMP") && vm->mrow == 14076)
-                    fprintf(stderr, "[cmp] k=0x%02X v1=%lld v2=%lld take=%d ka=%d kb=%d sp=%d\n",
-                            k, (long long)as_i(&a), (long long)as_i(&b), take, a.kind, b.kind, f.sp);
                 pc = take ? in.target : next;
                 continue;
             }

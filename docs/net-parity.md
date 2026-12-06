@@ -8987,3 +8987,18 @@ m_tkParamDef, m_scope, MemberImpl, PositionImpl, AttrsImpl, ClassImpl/NameImpl c
 Measured: corpus 546 = 508 same / 5 differ / 30 refused before and after; suite 92/92;
 verdict diff EMPTY. Next wall: Signature.nInit (row 17573) from Signature..ctor (17570),
 called by the expression-tree compiler's parameter-type reads.
+
+## MEASURED (neutral, kept for the next step): AssemblyName.nInit parses display names; row-keyed debug probes removed
+
+AssemblyName.nInit (InternalCall) is answered by a display-name parser over the named
+fields (_Name/_Version/_CultureInfo/_PublicKey/_PublicKeyToken/_Flags): comma-separated
+key=value parts, quoted segments, hex components to byte arrays, Version components with
+unspecified = -1, Culture through the existing CultureInfo mint. The parse-and-resolve
+(raiseResolveEvent) form refuses by name. Also removed: four env-gated debug probes keyed
+to specific mscorlib MethodDef rows (14076/1608/18044) -- row literals in behavior code,
+exactly the hardcoding class; generic WET_MDDBG/WET_PDBG instrumentation (name/token-keyed)
+remains.
+
+Measured: corpus 546 = 508 same / 5 differ / 30 refused before and after; suite 92/92;
+verdict diff EMPTY. Next wall: AssemblyBuilder nCreateDynamicAssembly (row 18720) on the
+expression-tree compile path.
