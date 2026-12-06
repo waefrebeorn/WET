@@ -8151,13 +8151,11 @@ static int i_type_getfields(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv
          * the probe then called GetCustomAttributes on the ARRAY (receiver kind=2, ek=0x04, n=1).
          * Exactly one match or a refusal -- a null would print as nothing rather than as the truth
          * that the field is absent. */
-        if (k != 1) {
-            snprintf(g_msg, sizeof g_msg,
-                     "GetField('%s') matched %d fields; the framework answers null for 0 and this "
-                     "runtime has no answer for more than one", want, k);
-            fail(vm, g_msg);
-            return 0;
-        }
+        /* `GetField(name)` is documented to answer NULL when nothing matches and
+         * AmbiguousMatchException when more than one does. Refusing here instead made
+         * `GetField("nosuchfield")` a refusal where the framework answers null (measured). */
+        if (k == 0) { memset(out, 0, sizeof *out); return 1; }   /* the framework's answer is null */
+        if (k != 1) return intrin_raise(vm, rt, "System.Reflection.AmbiguousMatchException");
         *out = arr->v[0];
         return 1;
     }
@@ -9546,13 +9544,12 @@ static int i_type_getproperties(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet
     for (int i2 = 0; i2 < np; i2++)
         if (!want || !strcmp(ps[i2].name, want)) k++;
     if (want_one) {
+        /* `GetProperty(name, ...)` answers NULL when nothing matches (documented) and
+         * AmbiguousMatchException when several do -- the same rule the field path now follows. */
+        if (k == 0) { if (sw) img_switch(vm, save_cur); memset(out, 0, sizeof *out); return 1; }
         if (k != 1) {
-            snprintf(g_msg, sizeof g_msg,
-                     "GetProperty('%s') matched %d properties; the framework answers null for 0 and "
-                     "this runtime has no answer for more than one", want, k);
             if (sw) img_switch(vm, save_cur);
-            fail(vm, g_msg);
-            return 0;
+            return intrin_raise(vm, rt, "System.Reflection.AmbiguousMatchException");
         }
         for (int i2 = 0; i2 < np; i2++)
             if (!strcmp(ps[i2].name, want)) {
