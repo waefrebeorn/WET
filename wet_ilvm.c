@@ -5884,6 +5884,66 @@ static int i_getmethodfromhandle(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, we
     return 1;
 }
 
+/* `FieldInfo.GetFieldFromHandle(RuntimeFieldHandle)` is `IsNullHandle` check, then
+ * `RuntimeType.GetFieldInfo(handle.GetRuntimeFieldInfo())` in the reference source -- and that
+ * IL interprets the handle's `m_ptr` as a NATIVE FieldDesc pointer (callvirt on an IntPtr through
+ * GetApproxDeclaringType), which this runtime cannot run. The handle already names (FieldDef row,
+ * image), so the conversion is answered here: build the FieldInfo handle the way GetFields does
+ * (ek 0xFB, slots filled by name). Expression trees are built from nothing else (`ldtoken field`,
+ * then this call). The one-argument form refuses a generic declaring type BY NAME, where the
+ * reference throws ArgumentException("Cannot resolve field ...") -- a refusal, not a wrong
+ * FieldInfo. */
+static int i_getfieldfromhandle(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    if (n < 1) { fail(vm, "GetFieldFromHandle with no handle"); return 0; }
+    wobj *h = obj_of(&a[0]);
+    if (!h || h->ek != 0xFB || !h->type_row) {
+        fail(vm, "GetFieldFromHandle on a value that is not a field handle");
+        return 0;
+    }
+    int himg = (int)h->img;
+    wet_rt *hrt = rt_for(vm, himg);
+    uint32_t drow = 0;
+    int dimg = himg;
+    uint16_t fl = 0;
+    if (n >= 2) {
+        /* The declaring type is named explicitly (the form expression trees bind with). */
+        wobj *dt = obj_of(&a[1]);
+        if (dt && dt->ek == 0xFF && dt->type_row) { drow = dt->type_row; dimg = (int)dt->img; }
+    }
+    if (hrt) {
+        uint32_t own = owner_type_of_field(vm, hrt, h->type_row);
+        if (!drow) { drow = own; dimg = himg; }
+        if (own && own <= (uint32_t)hrt->ntypes) {
+            int save9 = (int)vm->cur;
+            wet_netmeta_field fs9[256];
+            int nf9 = 0;
+            if (himg == save9 || img_switch(vm, himg)) {
+                nf9 = wet_netmeta_fields(vm->buf, vm->len, &hrt->types[own - 1], fs9, 256);
+                if (himg != save9) img_switch(vm, save9);
+            }
+            for (int f9 = 0; f9 < nf9; f9++)
+                if (fs9[f9].row == h->type_row) { fl = (uint16_t)fs9[f9].flags; break; }
+        }
+        if (n < 2 && own && own <= (uint32_t)hrt->ntypes && hrt->ninst[own - 1] > 0) {
+            char gn9[WET_NET_NAME_MAX * 2];
+            const wet_netmeta_type *td9 = &hrt->types[own - 1];
+            snprintf(gn9, sizeof gn9, "%s%s%s", td9->ns, td9->ns[0] ? "." : "", td9->name);
+            char msg9[512];
+            snprintf(msg9, sizeof msg9,
+                     "GetFieldFromHandle: Cannot resolve field (row %u) because the declaring "
+                     "type %s is generic; explicitly provide the declaring type",
+                     (unsigned)h->type_row, gn9);
+            fail(vm, msg9);
+            return 0;
+        }
+    }
+    wobj *b = mk_row_token(vm, rt, h->type_row, himg, 0xFB);
+    if (!b) { fail(vm, "out of memory"); return 0; }
+    if (drow) field_handle_fill(vm, rt, b, drow, dimg, fl);
+    *out = ref_of(b);
+    return 1;
+}
+
 /* ---- generic PARAMETERS as Type objects ------------------------------------------------
  * A parameter has no TypeDef row, so a Type object for one cannot be a row: `etok`/`eimg` carry
  * the GenericParam ROW and its image -- the two fields already used for exactly this job (a table
@@ -12485,7 +12545,14 @@ static wobj *enc_marker(wet_ilvm *vm, wet_rt *rt, int cp) {
     int eimg = (int)vm->cur;
     char why[160];
     why[0] = 0;
-    if (!type_row_of_name(vm, "System.Text", "Encoding", &erow, &eimg, why, sizeof why)) return NULL;
+    /* The marker is typed as the CONCRETE encoding class (`Encoding.UTF8.GetType()` is
+     * UTF8Encoding on the reference -- measured with a probe both sides): typed as the abstract
+     * Encoding, virtual dispatch on it cycles Encoding's own forwarders (GetByteCount(char*)
+     * copies to an array and calls the abstract char[] overload, which the base forwards back
+     * to char*) and never reaches UTF8Encoding's override. */
+    const char *ecn = (cp == WET_ENC_UTF8) ? "UTF8Encoding" : (cp == WET_ENC_ASCII) ? "ASCIIEncoding" : "UnicodeEncoding";
+    if (!type_row_of_name(vm, "System.Text", ecn, &erow, &eimg, why, sizeof why) &&
+        !type_row_of_name(vm, "System.Text", "Encoding", &erow, &eimg, why, sizeof why)) return NULL;
     wet_rt *ert = rt_for(vm, eimg);
     if (!ert) return NULL;
     int32_t slots = base_slots(vm, ert, eimg, erow) + ert->ninst[erow];
@@ -20195,7 +20262,22 @@ static int i_init_array(wet_ilvm *vm, wet_rt *rt, wet_ilv *argv, int nargs, wet_
         vm->error = "RuntimeHelpers.InitializeArray on a value that is not an array";
         return 0;
     }
-    uint32_t tok = (uint32_t)argv[1].i;
+    uint32_t tok;
+    {
+        /* `ldtoken field` now pushes a field handle object (ek 0xFB naming FieldDef row +
+         * image); keep accepting the old raw-token integer shape from any other producer. */
+        wobj *hh = obj_of(&argv[1]);
+        if (hh && hh->ek == 0xFB && hh->type_row) {
+            if ((int)hh->img != (int)vm->cur) {
+                vm->error = "RuntimeHelpers.InitializeArray: the field handle belongs to "
+                            "another image than the one running";
+                return 0;
+            }
+            tok = 0x04000000u | hh->type_row;
+        } else {
+            tok = (uint32_t)argv[1].i;
+        }
+    }
     if ((tok >> 24) != 0x04) {
         vm->error = "RuntimeHelpers.InitializeArray was given a handle that is not a Field token";
         return 0;
@@ -24834,6 +24916,9 @@ static const wet_intrin g_intrin[] = {
     {"System.Reflection.MethodBase", "GetMethodFromHandle", 1, 0, i_getmethodfromhandle, 1},
     /* The two-argument form names the declaring type explicitly; expression trees use THIS one. */
     {"System.Reflection.MethodBase", "GetMethodFromHandle", 2, 0, i_getmethodfromhandle, 1},
+    {"System.Reflection.FieldInfo", "GetFieldFromHandle", 1, 0, i_getfieldfromhandle, 1},
+    /* The two-argument form names the declaring type explicitly; expression trees use THIS one. */
+    {"System.Reflection.FieldInfo", "GetFieldFromHandle", 2, 0, i_getfieldfromhandle, 1},
     {"System.Reflection.MethodInfo", "GetGenericArguments", 0, 1, i_member_getgenericargs, 1},
     {"System.Reflection.MethodInfo", "get_ReturnType", 0, 1, i_method_returntype, 1},
     {"System.Reflection.MethodInfo", "MakeGenericMethod", 1, 1, i_method_makegeneric, 1},
@@ -35926,7 +36011,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                          * Enumerable.Where needs when the source is a List. `castclass` keeps
                          * throwing, because a wrong castclass is a real program error. */
                         if (!bfit && bo->kind == WOBJ_BOX &&
-                            (bo->ek == 0xFDu || bo->ek == 0xFCu || bo->ek == 0xFFu) && fq2[0]) {
+                            (bo->ek == 0xFBu || bo->ek == 0xFDu || bo->ek == 0xFCu || bo->ek == 0xFFu) && fq2[0]) {
                             /* A member object IS the interface the framework gives it: a method
                              * box is a MethodInfo and a MethodBase, a parameter box is a
                              * ParameterInfo, a type token is a Type. `foreach (MethodInfo mi in
@@ -35947,6 +36032,10 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                                 "System.Reflection.RuntimeConstructorInfo", 0 };
                             static const char *const pi_names[] = {
                                 "System.Object", "System.Reflection.ParameterInfo", 0 };
+                            static const char *const fi_names[] = {
+                                "System.Object", "System.Reflection.MemberInfo",
+                                "System.Reflection.FieldInfo", "System.Reflection.RuntimeFieldInfo",
+                                "System.Reflection.RtFieldInfo", 0 };
                             static const char *const ty_names[] = {
                                 "System.Object", "System.Reflection.MemberInfo", "System.Type",
                                 "System.RuntimeType", "System.Reflection.IReflect", 0 };
@@ -35960,6 +36049,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                                 if (sw2) { vm->img[(int)bo->img].rt = vm->rt; img_switch(vm, sv2); }
                             }
                             const char *const *set = (bo->ek == 0xFDu) ? (is_ctor ? ctor_names : mi_names)
+                                                    : (bo->ek == 0xFBu) ? fi_names
                                                     : (bo->ek == 0xFCu) ? pi_names : ty_names;
                             for (int q2 = 0; set[q2]; q2++)
                                 if (!strcmp(fq2, set[q2])) { bfit = 1; break; }
@@ -37503,12 +37593,36 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                 break;
             }
             case 0xD0: {                                                       /* ldtoken */
-                /* A Field token's handle is the token itself: the only consumer modelled is
-                 * RuntimeHelpers.InitializeArray, which reads the FieldRVA through it. A type or
-                 * method handle would need a handle object the VM does not have. */
+                /* A Field token's handle names (FieldDef row, image); its consumers are
+                 * FieldInfo.GetFieldFromHandle and RuntimeHelpers.InitializeArray, both
+                 * answered by intrinsics that unwrap that pair. */
                 {
                     uint32_t tk = (in.token >> 24) & 0xFF, tr = in.token & 0x00FFFFFFu;
-                    if (tk == 0x04) { push_i4(&f, (int64_t)in.token); break; }
+                    if (tk == 0x04) {
+                        /* ECMA-335 III.4.19: `ldtoken field` pushes a RuntimeFieldHandle. The
+                         * consumer that matters is `FieldInfo.GetFieldFromHandle` (expression
+                         * trees are built from nothing else), answered below by an intrinsic
+                         * on the same (row, image) pair -- exactly the method-token recipe.
+                         * The old shape, the raw token as an I4, only served InitializeArray,
+                         * and mscorlib's own IsNullHandle IL read the struct's m_ptr slot off
+                         * it as null and threw ArgumentException (gtest-etree-04/08). */
+                        wobj *fh = mk_row_token(vm, rt, tr, (int)vm->cur, 0xFB);
+                        if (!fh) { fail(vm, "out of memory"); ok = 0; break; }
+                        {
+                            uint32_t own4 = owner_type_of_field(vm, rt, tr);
+                            uint16_t fl4 = 0;
+                            if (own4 && own4 <= (uint32_t)rt->ntypes) {
+                                wet_netmeta_field fs4[256];
+                                int nf4 = wet_netmeta_fields(vm->buf, vm->len,
+                                                             &rt->types[own4 - 1], fs4, 256);
+                                for (int f4 = 0; f4 < nf4; f4++)
+                                    if (fs4[f4].row == tr) { fl4 = (uint16_t)fs4[f4].flags; break; }
+                            }
+                            field_handle_fill(vm, rt, fh, own4, (int)vm->cur, fl4);
+                        }
+                        f.st[f.sp++] = ref_of(fh);
+                        break;
+                    }
                     if (tk == 0x06) {
                         /* ECMA-335 III.4.19: `ldtoken method` pushes a RuntimeMethodHandle. What
                          * the handle has to be is decided by its CONSUMER -- here

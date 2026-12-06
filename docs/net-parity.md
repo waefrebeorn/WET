@@ -8907,3 +8907,29 @@ Measured: corpus 546 = 508 same / 5 differ / 30 refused; suite 92/92. Verdict di
 `gtest-linq-23` REFUSED -> SAME. Build trap measured the same day: `wet_ilvm.h` is not a
 listed dependency of `build/runmain.exe`, so a header-only change silently keeps the old
 binary until a listed source is touched.
+
+## MEASURED (neutral, kept for the next step): field handles are objects; encoding markers are their concrete classes
+
+`ldtoken field` pushed the raw FieldDef token as an I4 integer. mscorlib's own
+`FieldInfo.GetFieldFromHandle` IL then read the RuntimeFieldHandle struct's `m_ptr` field off
+that integer as null, `IsNullHandle` answered true, and the reference's ArgumentException
+surfaced as UNHANDLED on expression-tree programs (gtest-etree-04/08, row 17896 il_0018).
+The token now pushes an ek=0xFB handle object naming (FieldDef row, image) with slots filled
+by name, `GetFieldFromHandle` (both arities) is an intrinsic mirroring `GetMethodFromHandle`
+-- the reference IL interprets `m_ptr` as a native FieldDesc pointer, which cannot run here --
+the castclass handle set gained the FieldInfo names, and `RuntimeHelpers.InitializeArray`
+unwraps the handle (legacy integer shape still accepted).
+
+Same pass, second latent wrong value: encoding markers were typed as abstract `Encoding`.
+Measured by probe both sides, `Encoding.UTF8.GetType()` answered System.Text.Encoding where
+the CLR answers System.Text.UTF8Encoding; and virtual GetByteCount dispatch on an
+Encoding-typed receiver cycled Encoding's own forwarders (char* -> array -> abstract char[]
+-> char*) until the host stack died (test-567, depth 278). Markers are now typed
+UTF8Encoding/ASCIIEncoding/UnicodeEncoding. test-567 went REFUSED -> DIFFER mid-pass and
+back to REFUSED at the Encoding.GetBytes char* wall with this typing; the differ state was
+the crash-loop, never shipped.
+
+Measured: corpus 546 = 508 same / 5 differ / 30 refused; suite 92/92; verdict diff against
+the pre-change baseline is EMPTY. Next walls named in the case modules: Nullable<Foo>
+generic-parameter read (etree-04, row 1656), GetDeclaringType receiver shape (etree-08),
+Encoding.GetBytes char* overload (test-567).
