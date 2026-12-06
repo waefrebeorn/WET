@@ -31723,6 +31723,23 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                 if (rs9 == 0) { vm->depth--; return 0; }
             }
         }
+        /* A DELEGATE'S `Invoke` HAS NO IL BODY IN METADATA: the body is the target the delegate
+         * holds. Dispatching it to mscorlib's native row is what made test-26 refuse with
+         * "method row 8 (Invoke) has no body" while the desktop answers
+         * "Delegate invocation of one returned : 5". This is the ONLY place it can be answered:
+         * by here dispatch has already failed to find a body, so a delegate argument cannot shadow
+         * a real method -- a hook at the top of callvirt instead changed three fixtures for the
+         * worse (measured: corpus 505 -> 503, suite 92 -> 84) because it intercepted calls that
+         * dispatch resolves correctly. */
+        if (args && nargs >= 1 && !strcmp(m.name, "Invoke")) {
+            wobj *rd9 = obj_of(&args[0]);
+            if (rd9 && rd9->kind == WOBJ_DELEGATE) {
+                wet_ilv dv9;
+                int dr9 = dl_run_now(vm, rt, rd9, args + 1, nargs - 1, &dv9);
+                if (dr9 == 1) { *result = dv9; vm->depth--; return 1; }
+                if (dr9 == 0) return 0;
+            }
+        }
         /* Name it: "method has no body (abstract or native)" made the reader go back to the
          * caller to guess which call it was. */
         char why[320];

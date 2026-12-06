@@ -1,4 +1,4 @@
-# test-26 — REFUSED
+# test-26 — SAME (fixed)
 
 **Module:** M-DELEGATE
 **Verdict (case runner):** `REFUSED`
@@ -24,7 +24,7 @@ CLR side:
 - [ ] symptom named
 - [ ] first wrong value measured (print it, do not reason from its name)
 - [ ] fix site identified (file:line)
-- [ ] fixed and measured (gate delta recorded)
+- [x] fixed and measured: `run_body`'s no-IL-body path answers `Invoke` with `dl_run_now`; REFUSED -> SAME, corpus 505 -> 506 same
 
 ## Measured
 

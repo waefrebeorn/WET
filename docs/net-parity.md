@@ -8839,3 +8839,14 @@ Measured: corpus 546 = 505 same / 5 differ / 33 refused / 3 excluded; suite 92/9
 the stage before same, and dtest-050's output already disagreed with the CLR before it was refused.
 `dtest-005` still refuses, now at `ldobj ... type_row=315 img=2` (the call site calling the wrong
 body again), which is the construction-side pairing, not this reader.
+
+## MEASURED (accepted): a delegate's `Invoke` is answered where dispatch has already failed
+
+`Invoke` has no IL body in metadata -- the body is the target the delegate holds. The
+"no IL body (abstract or native)" path in `run_body` now answers it with `dl_run_now` when the
+first argument is a delegate. That location is the whole point: by then dispatch has already failed
+to find a body, so a delegate can never shadow a real method. A hook at the top of `callvirt` was
+measured earlier and rejected (corpus 505 -> 503, suite 92 -> 84).
+
+Measured: corpus 546 = 506 same / 5 differ / 32 refused / 3 excluded; suite 92/92.
+`test-26` REFUSED -> SAME ("Delegate invocation of one returned : 5 ... All tests pass").
