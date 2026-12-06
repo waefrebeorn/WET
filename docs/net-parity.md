@@ -9134,3 +9134,25 @@ GetHashCode XOR (SymbolTable.LoadSymbolsFromType -> GetCTypeFromType returns nul
 interface Type -- WET's Type identity for that interface does not match the SymbolTable
 cache key). Next: trace which Type GetInterfaces hands LoadSymbolsFromType and why its
 CType lookup misses.
+
+## MEASURED (neutral, kept for the next step): constructed Type handles are not boxed primitives
+
+isinst/castclass took the boxed-primitive path for any WOBJ_BOX with pri != 0 -- but a
+constructed Type handle carries pri=1 (its instantiation flag), colliding with prim id 1.
+Every `isinst Type` on IComparable<Boolean> answered false, so the binder's declaration-
+chain walk never matched the constructed interfaces and LoadSymbolsFromType returned null
+CType elements (NRE in TypeArrayKey..ctor). Handle markers (ek 0xFB..0xFF) are now excluded
+from the primitive path; a boxed primitive's ek is its element byte, never in that range.
+
+Also landed, measured against the CLR by probe: Type.get_IsGenericParameter answers from the
+handle's etok (was constant 0); get_GenericParameterPosition from the GenericParam Number;
+get_GenericParameterAttributes from the metadata flags; get_DeclaringMethod via a new
+wet_netmeta_gparam_owner (the Owner coded index); get_BaseType on a parameter answers its
+class constraint or System.Object; and get_FullName spells constructed types with
+assembly-qualified arguments (SHA1 public-key token via the existing netmeta helper) --
+byte-identical to the reference on System.IComparable`1[[System.Boolean, ...]].
+
+Gate: 508 same / 4 differ / 31 refused, verdict diff empty; suite 92/92. dtest-050's next
+wall: ImplicitConversion.typeSrc holds a Type token where a CType is expected (dispatch of
+CType::IsErrorType through RuntimeType misses); the isolated probe additionally hits
+RuntimeParameterInfo::GetOptionalCustomModifiers reading a null m_signature.

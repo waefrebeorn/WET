@@ -1067,6 +1067,27 @@ int wet_netmeta_gparam_row(const uint8_t *buf, size_t len, uint32_t row, wet_net
     return 1;
 }
 
+/* The owner of a GenericParam row: *kind 0 = TypeDef, 1 = MethodDef (the TypeOrMethodDef coded
+ * index in the row's Owner column), *owner_row its row in that table. What Type.DeclaringMethod
+ * and DeclaringType answer for a generic-parameter Type object. */
+int wet_netmeta_gparam_owner(const uint8_t *buf, size_t len, uint32_t row, int *kind,
+                             uint32_t *owner_row) {
+    const char *why = "ok";
+    const netimg *img = NULL;
+    if (!row || !kind || !owner_row || !(img = net_load(buf, len, &why))) return 0;
+    const deftables *d = &img->d;
+    if (row > d->nrows[T_GENERICPARAM] || !d->rowsize[T_GENERICPARAM]) return 0;
+    size_t rs = d->rowsize[T_GENERICPARAM];
+    size_t o = d->off[T_GENERICPARAM] + (size_t)(row - 1) * rs;
+    int wown = codedsz(d, &CODED_TYPEORMETHODDEF) == 4;
+    if (o + 4 + (wown ? 4u : 2u) > img->tblsz) return 0;
+    uint32_t coded = (uint32_t)img->tbl[o + 4] | ((uint32_t)img->tbl[o + 5] << 8);
+    if (wown) coded |= ((uint32_t)img->tbl[o + 6] << 16) | ((uint32_t)img->tbl[o + 7] << 24);
+    *kind = (int)(coded & 3u);
+    *owner_row = coded >> 2;
+    return *owner_row != 0;
+}
+
 int wet_netmeta_generic_constraints(const uint8_t *buf, size_t len, uint32_t gpr,
                                     uint32_t *toks, int cap) {
     const char *why = "ok";

@@ -5285,9 +5285,85 @@ static int i_type_isgenericparam(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, we
         fail(vm, "IsGenericParameter on something that is not a type handle");
         return 0;
     }
+    /* A generic-parameter handle (mk_gparam_token) is an ek=0xFF box with no TypeDef row and
+     * its GenericParam row in etok -- answering 0 for every handle, as this used to, made the
+     * binder treat `T` as an ordinary type (measured on dtest-050's && binding). */
     out->kind = ILV_I4;
-    out->i = 0;
+    out->i = (!tt->type_row && tt->etok > 0);
     out->d = 0;
+    return 1;
+}
+
+/* Type.get_GenericParameterPosition: the parameter's Number in its owner's parameter list --
+ * wet_netmeta_gparam_row reads exactly that off the GenericParam row the handle carries. */
+static int i_type_genparampos(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)rt;
+    if (n < 1) { fail(vm, "Type.get_GenericParameterPosition with no receiver"); return 0; }
+    wobj *tt = obj_of(&a[0]);
+    if (!tt || tt->ek != 0xFF || tt->type_row || tt->etok <= 0) {
+        fail(vm, "Type.get_GenericParameterPosition on something that is not a generic parameter handle");
+        return 0;
+    }
+    int gi = (int)tt->eimg;
+    if (gi < 0 || gi >= vm->nimg) { fail(vm, "generic parameter handle in an unloaded image"); return 0; }
+    wet_netmeta_gparam gp;
+    if (!wet_netmeta_gparam_row(vm->img[gi].buf, vm->img[gi].len, (uint32_t)tt->etok, &gp)) {
+        fail(vm, "generic parameter row does not read in its image");
+        return 0;
+    }
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_I4;
+    out->i = gp.number;
+    return 1;
+}
+
+static wobj *mk_row_token(wet_ilvm *vm, wet_rt *rt, uint32_t row, int img, uint8_t ek);
+
+/* Type.get_DeclaringMethod: for a generic-parameter Type, the MethodDef that owns the
+ * parameter as a method handle; null for a type-owned parameter and for every other Type
+ * (the documented answer). The binder asks this of `T` while loading symbols. */
+/* Type.get_GenericParameterAttributes: the parameter's metadata flags are already the
+ * GenericParameterAttributes bits (variance in the low two, special constraints above). */
+static int i_type_genparamattrs(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)rt;
+    if (n < 1) { fail(vm, "Type.get_GenericParameterAttributes with no receiver"); return 0; }
+    wobj *tt = obj_of(&a[0]);
+    if (!tt || tt->ek != 0xFF || tt->type_row || tt->etok <= 0) {
+        fail(vm, "Type.get_GenericParameterAttributes on something that is not a generic parameter handle");
+        return 0;
+    }
+    int gi = (int)tt->eimg;
+    if (gi < 0 || gi >= vm->nimg) { fail(vm, "generic parameter handle in an unloaded image"); return 0; }
+    wet_netmeta_gparam gp;
+    if (!wet_netmeta_gparam_row(vm->img[gi].buf, vm->img[gi].len, (uint32_t)tt->etok, &gp)) {
+        fail(vm, "generic parameter row does not read in its image");
+        return 0;
+    }
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_I4;
+    out->i = gp.flags;
+    return 1;
+}
+
+static int i_type_declaringmethod(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    if (n < 1) { fail(vm, "Type.get_DeclaringMethod with no receiver"); return 0; }
+    wobj *tt = obj_of(&a[0]);
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_REF;
+    if (!tt || tt->ek != 0xFF || tt->type_row || tt->etok <= 0) return 1;   /* not a parameter: null */
+    int gi = (int)tt->eimg;
+    if (gi < 0 || gi >= vm->nimg) { fail(vm, "generic parameter handle in an unloaded image"); return 0; }
+    int kind = 0;
+    uint32_t owner = 0;
+    if (!wet_netmeta_gparam_owner(vm->img[gi].buf, vm->img[gi].len, (uint32_t)tt->etok,
+                                  &kind, &owner)) {
+        fail(vm, "generic parameter owner does not read in its image");
+        return 0;
+    }
+    if (kind != 1) return 1;   /* type-owned parameter: DeclaringMethod is null */
+    wobj *mh = mk_row_token(vm, rt, owner, gi, 0xFD);
+    if (!mh) { fail(vm, "out of memory"); return 0; }
+    *out = ref_of(mh);
     return 1;
 }
 
@@ -5524,6 +5600,45 @@ static int genericinst_args(wet_ilvm *vm, const uint8_t *tb, size_t tn, uint32_t
 static int i_type_basetype(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     (void)rt;
     if (n < 1) { fail(vm, "Type.get_BaseType with no receiver"); return 0; }
+    {
+        /* A generic parameter's BaseType is its class constraint, or System.Object when it has
+         * none (interface constraints do not count). The declaration-chain walk in the binder
+         * needs the parameter itself followed by that base; answering null here (the zero cell
+         * a row-0 handle produced) truncated the chain at the parameter. */
+        wobj *tt = obj_of(&a[0]);
+        if (tt && tt->ek == 0xFF && !tt->type_row && tt->etok > 0) {
+            int gi = (int)tt->eimg;
+            if (gi < 0 || gi >= vm->nimg) { fail(vm, "generic parameter handle in an unloaded image"); return 0; }
+            uint32_t ctoks[8];
+            int nc = wet_netmeta_generic_constraints(vm->img[gi].buf, vm->img[gi].len,
+                                                     (uint32_t)tt->etok, ctoks, 8);
+            for (int ci = 0; ci < nc; ci++) {
+                uint32_t crow = 0;
+                int cimg = gi;
+                if (!open_type_of_token(vm, ctoks[ci], &crow, &cimg) || !crow) continue;
+                if (cimg < 0 || cimg >= vm->nimg) continue;
+                wet_netmeta_type ct;
+                if (!wet_netmeta_type_row(vm->img[cimg].buf, vm->img[cimg].len, crow, &ct)) continue;
+                if (ct.flags & 0x0020u) continue;   /* interface constraint: not the base */
+                wobj *bt = mk_type_token(vm, rt, crow, cimg);
+                if (!bt) { fail(vm, "out of memory"); return 0; }
+                *out = ref_of(bt);
+                return 1;
+            }
+            uint32_t orow = 0;
+            int oimg = -1;
+            char why9[160];
+            why9[0] = 0;
+            if (!type_row_of_name(vm, "System", "Object", &orow, &oimg, why9, sizeof why9)) {
+                fail(vm, "System.Object does not resolve for a generic parameter's base");
+                return 0;
+            }
+            wobj *bt = mk_type_token(vm, rt, orow, oimg);
+            if (!bt) { fail(vm, "out of memory"); return 0; }
+            *out = ref_of(bt);
+            return 1;
+        }
+    }
     uint32_t row = 0;
     wet_rt *r2 = NULL;
     int save = 0, sw = 0;
@@ -11449,17 +11564,115 @@ static int i_type_name(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out
     return 1;
 }
 
+/* The assembly-qualified name of a type token pair (token, image), as Type.FullName spells
+ * instantiation arguments: `System.Boolean, mscorlib, Version=4.0.0.0, Culture=neutral,
+ * PublicKeyToken=b77a5c561934e089`. A constructed argument spells its own arguments the same
+ * way, nested. Returns 0 (with the buffer unspecified) when a part cannot be named -- the
+ * caller refuses rather than printing a truncated lie. */
+static int aq_name_of_object(wet_ilvm *vm, wet_rt *rt, wobj *tt, char *out, size_t cap);
+static int aq_name_of_token(wet_ilvm *vm, wet_rt *rt, uint32_t tok, int img, char *out, size_t cap) {
+    if (!out || !cap) return 0;
+    out[0] = 0;
+    uint32_t hi = tok >> 24;
+    if (hi == 0xFFu) {
+        const char *pn = elem_full_name(tok & 0xFFu);
+        if (!pn || !pn[0]) return 0;
+        /* A primitive's assembly is mscorlib's: find the loaded image that declares it. */
+        int mi = img;
+        for (int k = 0; k < vm->nimg; k++) {
+            char an[128];
+            an[0] = 0;
+            if (wet_netmeta_assembly_name(vm->img[k].buf, vm->img[k].len, an, sizeof an) &&
+                !strcmp(an, "mscorlib")) { mi = k; break; }
+        }
+        if (mi < 0 || mi >= vm->nimg) return 0;
+        char af[512];
+        if (!wet_netmeta_assembly_fullname(vm->img[mi].buf, vm->img[mi].len, af, sizeof af))
+            return 0;
+        return snprintf(out, cap, "%s, %s", pn, af) < (int)cap;
+    }
+    wobj *sub = NULL;
+    char tmp[1024];
+    if (hi == 0xF0u) {
+        uint32_t gi = tok & 0x00FFFFFFu;
+        if (gi >= (uint32_t)g_ngrec) return 0;
+        uint32_t krow = 0;
+        int kimg = (int)g_grec[gi].kimg;
+        if (!open_type_of_token(vm, g_grec[gi].klass, &krow, &kimg) || !krow) return 0;
+        sub = mk_type_token_inst(vm, rt, krow, kimg, g_grec[gi].a, g_grec[gi].aimg,
+                                 g_grec[gi].n);
+        if (!sub) return 0;
+    } else {
+        uint32_t row2 = 0;
+        int img2 = img;
+        if (!open_type_of_token(vm, tok, &row2, &img2) || !row2) return 0;
+        sub = mk_type_token(vm, rt, row2, img2);
+        if (!sub) return 0;
+    }
+    (void)tmp;
+    return aq_name_of_object(vm, rt, sub, out, cap);
+}
+
+static int aq_name_of_object(wet_ilvm *vm, wet_rt *rt, wobj *tt, char *out, size_t cap) {
+    if (!out || !cap) return 0;
+    out[0] = 0;
+    char base[WET_NET_NAME_MAX * 2];
+    if (!type_full_in(vm, (int)tt->img, tt->type_row, base, sizeof base)) return 0;
+    if (tt->pri != 1) {
+        char af[512];
+        if (!wet_netmeta_assembly_fullname(vm->img[(int)tt->img].buf, vm->img[(int)tt->img].len,
+                                           af, sizeof af))
+            return 0;
+        return snprintf(out, cap, "%s, %s", base, af) < (int)cap;
+    }
+    int na = (int)tt->n / 2;
+    size_t used = (size_t)snprintf(out, cap, "%s[[", base);
+    if (used >= cap) return 0;
+    for (int j = 0; j < na; j++) {
+        char arg[1024];
+        uint32_t at = (uint32_t)tt->v[2 * j].i;
+        int ai = (int)tt->v[2 * j + 1].i;
+        if (!aq_name_of_token(vm, rt, at, ai, arg, sizeof arg)) return 0;
+        int w = snprintf(out + used, cap - used, "%s%s", j ? "," : "", arg);
+        if (w < 0 || (size_t)w >= cap - used) return 0;
+        used += (size_t)w;
+    }
+    if (used + 2 >= cap) return 0;
+    out[used++] = ']';
+    out[used++] = ']';
+    out[used] = 0;
+    return 1;
+}
+
 static int i_type_fullname(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     (void)n;
     wobj *tt = type_token(a[0], 0xFF);
     if (!tt) { fail(vm, "get_FullName on a receiver that is not a type token from GetType"); return 0; }
     if (tt->pri == 1) {
         /* The CLR spells an instantiation's full name as
-         * "System.Collections.Generic.List`1[[System.Int32, ...]]". This runtime stores one row
-         * per OPEN type, so printing that row's name would be a plausible lie. */
-        fail(vm, "get_FullName of a generic instantiation: this runtime stores the open type, so "
-                 "the assembly-qualified form of the arguments is not available");
-        return 0;
+         * "System.Collections.Generic.List`1[[System.Int32, ...]]": open name plus each
+         * argument assembly-qualified. The pairs an instantiated token carries are exactly
+         * those arguments (mk_type_token_inst), so the spelling is built, not guessed --
+         * and a part that cannot be named refuses below rather than truncating. */
+        char full2[4096];
+        if (!aq_name_of_object(vm, rt, tt, full2, sizeof full2)) {
+            /* aq_name_of_object appends the assembly for non-instantiated types; FullName of
+             * the instantiation itself carries none -- strip back to the [[ form. */
+            fail(vm, "get_FullName of a generic instantiation whose arguments cannot be "
+                     "assembly-qualified here");
+            return 0;
+        }
+        /* Rebuild without the outer assembly suffix: aq_name_of_object on a pri==1 token
+         * already returns "[[" form (no suffix appended). */
+        int len2 = (int)strlen(full2);
+        int64_t u2[WET_NET_NAME_MAX * 2];
+        if (len2 >= (int)(sizeof u2 / sizeof u2[0])) {
+            fail(vm, "get_FullName: constructed name too long to materialise");
+            return 0;
+        }
+        for (int i = 0; i < len2; i++) u2[i] = (unsigned char)full2[i];
+        *out = mk_str(vm, rt, u2, len2);
+        return 1;
     }
     char full[WET_NET_NAME_MAX * 2];
     if (!type_full_in(vm, (int)tt->img, tt->type_row, full, sizeof full)) {
@@ -25887,6 +26100,11 @@ static const wet_intrin g_intrin[] = {
     {"System.RuntimeType", "GetEnumUnderlyingType", 0, 1, i_type_getenumunderlying, 1},
     {"System.RuntimeType", "get_HasElementType", 0, 1, i_type_haselement, 1},
     {"System.Type", "get_IsGenericParameter", 0, 1, i_type_isgenericparam, 1},
+    {"System.Type", "get_GenericParameterPosition", 0, 1, i_type_genparampos, 0},
+    {"System.Type", "get_DeclaringMethod", 0, 1, i_type_declaringmethod, 0},
+    {"System.Type", "get_GenericParameterAttributes", 0, 1, i_type_genparamattrs, 0},
+    {"System.RuntimeType", "get_GenericParameterAttributes", 0, 1, i_type_genparamattrs, 0},
+    {"System.RuntimeType", "get_DeclaringMethod", 0, 1, i_type_declaringmethod, 0},
     {"System.Array", "Clone", 0, 1, i_arr_clone, 1},
     {"<delegate>", "BeginInvoke", 0, 1, i_deleg_begininvoke, 1},
     {"<delegate>", "EndInvoke", 0, 1, i_deleg_endinvoke, 1},
@@ -36835,7 +37053,13 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                     wet_ilv bv = f.st[f.sp - 1];
                     wobj *bo = obj_of(&bv);
                     int bfit = 0;
-                    if (bo && bo->kind == WOBJ_BOX && bo->pri) {
+                    /* Handle boxes (ek 0xFB..0xFF) carry `pri` as their INSTANTIATION flag --
+                     * 1 for a constructed type -- which collides with prim id 1 here and sent
+                     * every `isinst`/`castclass` on a constructed Type into the primitive
+                     * comparison, answering false (measured: the binder's declaration-chain
+                     * `isinst Type` on IComparable<bool>). A boxed primitive's ek is its
+                     * ELEMENT byte, never in the handle-marker range. */
+                    if (bo && bo->kind == WOBJ_BOX && bo->pri && bo->ek < 0xFAu) {
                         /* The token may be a TypeSpec or a Var (`o is T`): wet_netmeta_token_name
                          * reads tables, and a chain of tables is not a name. type_name_of_token
                          * follows the generic binding to the type in flight, which is what the

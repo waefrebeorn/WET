@@ -249,6 +249,10 @@ int wet_netmeta_param_owner(const uint8_t *buf, size_t len, uint32_t param_row, 
  * parameter carries, because a parameter has no TypeDef row to be named by. */
 int wet_netmeta_gparam_row(const uint8_t *buf, size_t len, uint32_t row, wet_netmeta_gparam *out);
 
+/* The owner of a GenericParam row: *kind 0 = TypeDef, 1 = MethodDef; *owner_row its row. */
+int wet_netmeta_gparam_owner(const uint8_t *buf, size_t len, uint32_t row, int *kind,
+                             uint32_t *owner_row);
+
 /* The interfaces a TypeDef row (0x09 InterfaceImpl) declares, as raw metadata tokens
  * (0x02 TypeDef / 0x01 TypeRef / 0x1B TypeSpec -- an interface instantiation). Returns the count
  * and fills up to `cap` tokens; a count larger than `cap` means only `cap` were stored. */
