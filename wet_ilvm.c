@@ -32530,6 +32530,151 @@ static int i_field_getattrs(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv
  * no marker of that kind, and the program then gets the real Type[] rather than an empty one that
  * happens to look right.
  */
+/* ParameterInfo.GetOptionalCustomModifiers / GetRequiredCustomModifiers on the FC surrogate
+ * this runtime mints from MethodInfo.GetParameters: the modifiers live in the OWNING METHOD's
+ * signature blob at this parameter's position (the surrogate carries the Param row, from which
+ * the owner and sequence come). A real RuntimeParameterInfo answers through mscorlib's own IL
+ * over its Signature object and never reaches here. */
+/* Skip ONE element type in a METHOD SIGNATURE blob with the II.23.2 grammar (0x11 VALUETYPE
+ * and 0x12 CLASS each carry one coded index; 0x15 GENERICINST carries the generic type, an
+ * arity, and that many argument types; 0x10/0x1B/0x1D recurse into one element; 0x14 ARRAY
+ * adds rank/sizes/bounds; 0x1C FNPTR carries a whole method signature). sig_skip_elem above
+ * predates this need and reads 0x11 as GENERICINST -- a shape the CA walker depends on -- so
+ * the parameter walk keeps its own honest skipper rather than disturbing that one. */
+static int param_skip_elem(const uint8_t *b, size_t bn, size_t *at) {
+    for (int guard = 0; guard < 16; guard++) {
+        if (*at >= bn) return 0;
+        uint8_t k = b[(*at)++];
+        uint32_t v = 0;
+        if (k == 0x1Fu || k == 0x20u) {                 /* CMOD_REQD / CMOD_OPT */
+            if (!cmod_read_uint(b, bn, at, &v)) return 0;
+            continue;
+        }
+        switch (k) {
+        case 0x11: case 0x12:                           /* VALUETYPE / CLASS */
+            return cmod_read_uint(b, bn, at, &v);
+        case 0x15: {                                    /* GENERICINST */
+            if (!cmod_read_uint(b, bn, at, &v)) return 0;
+            uint32_t na2 = 0;
+            if (!cmod_read_uint(b, bn, at, &na2)) return 0;
+            for (uint32_t q = 0; q < na2; q++)
+                if (!param_skip_elem(b, bn, at)) return 0;
+            return 1;
+        }
+        case 0x13: case 0x1E:                           /* VAR / MVAR */
+            return cmod_read_uint(b, bn, at, &v);
+        case 0x10: case 0x1B: case 0x1D:                /* BYREF / PTR / SZARRAY */
+            return param_skip_elem(b, bn, at);
+        case 0x14: {                                    /* ARRAY */
+            if (!param_skip_elem(b, bn, at)) return 0;
+            uint32_t rank = 0, nb = 0, ns = 0;
+            if (!cmod_read_uint(b, bn, at, &rank)) return 0;
+            if (!cmod_read_uint(b, bn, at, &nb)) return 0;
+            for (uint32_t q = 0; q < nb; q++) { uint32_t z = 0; if (!cmod_read_uint(b, bn, at, &z)) return 0; }
+            if (!cmod_read_uint(b, bn, at, &ns)) return 0;
+            for (uint32_t q = 0; q < ns; q++) { uint32_t z = 0; if (!cmod_read_uint(b, bn, at, &z)) return 0; }
+            return 1;
+        }
+        case 0x1C: {                                    /* FNPTR */
+            if (*at >= bn) return 0;
+            uint8_t fcc = b[(*at)++];
+            uint32_t fv = 0;
+            if (fcc & 0x10u) { if (!cmod_read_uint(b, bn, at, &fv)) return 0; }
+            uint32_t fnp = 0;
+            if (!cmod_read_uint(b, bn, at, &fnp)) return 0;
+            if (!param_skip_elem(b, bn, at)) return 0;
+            for (uint32_t q = 0; q < fnp; q++)
+                if (!param_skip_elem(b, bn, at)) return 0;
+            return 1;
+        }
+        default:                                        /* primitives carry nothing */
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int i_param_getmods(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out, int want_opt) {
+    if (n < 1) { fail(vm, "GetModifiers with no receiver"); return 0; }
+    wobj *b = obj_of(&a[0]);
+    if (!b || b->kind != WOBJ_BOX || b->ek != 0xFC || !b->type_row) {
+        fail(vm, "GetModifiers on a receiver this runtime did not produce as a parameter handle");
+        return 0;
+    }
+    int timg = (int)b->img;
+    if (timg < 0 || timg >= vm->nimg) { fail(vm, "GetModifiers: parameter handle in an unloaded image"); return 0; }
+    const uint8_t *buf = vm->img[timg].buf;
+    size_t len = vm->img[timg].len;
+    uint32_t mrow = 0;
+    int seq = 0;
+    if (!wet_netmeta_param_owner(buf, len, b->type_row, &mrow, &seq) || !mrow || seq < 1) {
+        fail(vm, "GetModifiers: the parameter's owning method does not read");
+        return 0;
+    }
+    wet_netmeta_method md;
+    if (!wet_netmeta_method_at(buf, len, mrow, &md)) {
+        fail(vm, "GetModifiers: the owning method does not read");
+        return 0;
+    }
+    const uint8_t *sb = NULL;
+    size_t sn = 0;
+    if (!wet_netmeta_blob(buf, len, md.sig_idx, &sb, &sn) || sn < 2) {
+        fail(vm, "GetModifiers: the owning method has no readable signature blob");
+        return 0;
+    }
+    size_t at = 0;
+    uint8_t cc = sb[at++];
+    uint32_t v = 0;
+    if (cc & 0x10u) { if (!cmod_read_uint(sb, sn, &at, &v)) { fail(vm, "GetModifiers: generic arity does not decode"); return 0; } }
+    uint32_t np = 0;
+    if (!cmod_read_uint(sb, sn, &at, &np)) { fail(vm, "GetModifiers: parameter count does not decode"); return 0; }
+    if (!param_skip_elem(sb, sn, &at)) { fail(vm, "GetModifiers: return type does not decode"); return 0; }
+    uint32_t toks[16];
+    int nt = 0;
+    for (uint32_t pi = 1; pi <= np; pi++) {
+        if ((int)pi == seq) {
+            while (at < sn && (sb[at] == 0x1F || sb[at] == 0x20)) {
+                uint8_t kind = sb[at++];
+                uint32_t mv = 0;
+                if (!cmod_read_uint(sb, sn, &at, &mv)) { fail(vm, "GetModifiers: a modifier does not decode"); return 0; }
+                uint32_t tag = mv & 3u, row = mv >> 2;
+                uint32_t tok = (tag == 0u ? 0x02000000u : tag == 1u ? 0x01000000u : 0x1B000000u) | row;
+                if ((kind == 0x1F) == (want_opt == 0) && nt < 16) toks[nt++] = tok;
+            }
+        }
+        if (!param_skip_elem(sb, sn, &at)) { fail(vm, "GetModifiers: a parameter type does not decode"); return 0; }
+    }
+    wobj *arr = obj_new(vm, rt, WOBJ_ARR, 0, nt, 0x1C);
+    if (!arr) { fail(vm, "out of memory"); return 0; }
+    for (int i2 = 0; i2 < nt; i2++) {
+        uint32_t trow2 = toks[i2] & 0x00FFFFFFu;
+        int timg2 = timg;
+        if ((toks[i2] >> 24) == 0x01) {
+            uint32_t rr2 = 0;
+            int ri2 = timg;
+            char why3[256];
+            why3[0] = 0;
+            int save_cur = (int)vm->cur;
+            int sw9 = (timg != save_cur);
+            if (sw9 && !img_switch(vm, timg)) { fail(vm, "GetModifiers: cannot switch image"); return 0; }
+            int ok9 = type_row_of_typeref(vm, trow2, &rr2, &ri2, why3, sizeof why3) && rr2;
+            if (sw9) img_switch(vm, save_cur);
+            if (!ok9) {
+                fail(vm, "GetModifiers: a modifier's TypeRef does not resolve to a type in any loaded image");
+                return 0;
+            }
+            trow2 = rr2;
+            timg2 = ri2;
+        }
+        wobj *tb = obj_new(vm, rt, WOBJ_BOX, trow2, 1, 0xFF);
+        if (!tb) { fail(vm, "out of memory"); return 0; }
+        tb->img = (uint8_t)timg2;
+        arr->v[i2] = ref_of(tb);
+    }
+    *out = ref_of(arr);
+    return 1;
+}
+
 static int i_field_getmods(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out, int want_opt) {
     if (n < 1) { fail(vm, "GetModifiers with no receiver"); return 0; }
     wobj *b = obj_of(&a[0]);
@@ -35174,7 +35319,8 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                     push_i4(&f, (int32_t)(((intptr_t)o >> 4) & 0x7FFFFFFF));
                     break;
                 }
-                if (o && o->kind == WOBJ_BOX && (o->ek == 0xFB || o->ek == 0xFD) &&
+                if (o && o->kind == WOBJ_BOX && (o->ek == 0xFB || o->ek == 0xFD ||
+                    (o->ek == 0xFC && strcmp(c.name, "GetCustomAttributes"))) &&
                     (!strcmp(c.name, "GetCustomAttributes") ||
                      !strcmp(c.name, "GetRequiredCustomModifiers") ||
                      !strcmp(c.name, "GetOptionalCustomModifiers"))) {
@@ -35185,8 +35331,11 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                     memset(&rv5, 0, sizeof rv5);
                     int ir5 = !strcmp(c.name, "GetCustomAttributes")
                             ? i_field_getattrs(vm, rt, aargv, an, &rv5)
-                            : i_field_getmods(vm, rt, aargv, an, &rv5,
-                                              !strcmp(c.name, "GetOptionalCustomModifiers"));
+                            : (o->ek == 0xFC
+                                   ? i_param_getmods(vm, rt, aargv, an, &rv5,
+                                                     !strcmp(c.name, "GetOptionalCustomModifiers"))
+                                   : i_field_getmods(vm, rt, aargv, an, &rv5,
+                                                     !strcmp(c.name, "GetOptionalCustomModifiers")));
                     if (ir5 != 1) { ok = 0; break; }
                     f.sp -= np + 1;
                     if (strcmp(c.sig.ret, "void")) f.st[f.sp++] = rv5;
