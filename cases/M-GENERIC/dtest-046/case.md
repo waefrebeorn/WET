@@ -2,7 +2,7 @@
 
 **Module:** M-GENERIC
 **Verdict (case runner):** `REFUSED`
-**Detail:** `REFUSED: MakeGenericMethod with a nested generic argument: not modelled`
+**Detail:** `REFUSED: method row 11754 (nativeGetCalendarData) has no body: abstract or native (InternalCall) [called from row=12973 img=1]`
 
 ## Reproduce
 
@@ -29,6 +29,9 @@ CLR side:
 ## Measured
 
 REFUSED: MakeGenericMethod with a nested generic argument: not modelled
+
+- MakeGenericMethod nested-argument wall closed (neutral on the gate): a constructed generic Type argument (`Func<...>` minted by mk_type_token_inst as (token,image) slot pairs) is now encoded as a generic record via grec_token_for instead of refused. ECMA-335 II.23.2.1 generic instantiation: the argument is a TypeSpec, and the record is this runtime's encoding of a tokenless TypeSpec.
+- Next wall: `nativeGetCalendarData` (row 11754, InternalCall) reached through culture/calendar setup. Gate delta: none (508/5/30, verdict diff empty).
 
 ## Notes
 

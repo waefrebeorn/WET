@@ -8933,3 +8933,37 @@ Measured: corpus 546 = 508 same / 5 differ / 30 refused; suite 92/92; verdict di
 the pre-change baseline is EMPTY. Next walls named in the case modules: Nullable<Foo>
 generic-parameter read (etree-04, row 1656), GetDeclaringType receiver shape (etree-08),
 Encoding.GetBytes char* overload (test-567).
+
+## MEASURED (neutral, kept for the next step): handle unwrapping is metadata-driven everywhere in the handle paths
+
+Measured defect class, found by audit rather than by one fixture: framework handle structs
+were unwrapped by reading slot 0, FD handle boxes never filled the `m_handle` IntPtr slot
+framework IL reads by name, one ldtoken site minted a 0-slot FD box bypassing the central
+mint, and five mint sites clamped slot counts at an arbitrary 63 (`wobj.n` is int32 over a
+flexible array -- there is no 63 bound in the representation). All replaced centrally:
+
+- One unwrap core per handle kind (`method_handle_row_img`, `field_handle_row_img`,
+  `type_handle_unwrap`) resolves every shape -- handle box, managed pointer, framework
+  handle struct (slot found BY NAME via type_field_slot_named: m_handle/m_value/m_ptr/
+  m_type), and the packed IntPtr -- with decode validated against the target image's own
+  tables. `method_row_of_token` (slot-0) is deleted; its 8 callers and GetDeclaringType,
+  GetFieldFromHandle, GetTypeFromHandle, GetRuntimeModule all run on the cores. A raw
+  `(wobj*)v.i` guess in GetRuntimeModule is gone.
+- Mint-time fills by name: FD boxes fill `m_handle` in BOTH the RuntimeMethodInfo and
+  RuntimeConstructorInfo layouts (which layout a read uses is the field token's declaring
+  class); field boxes fill `m_fieldHandle`. Packing: row low half, image+1 high half, zero
+  the null handle -- the same answer the reference's IntPtr.Zero gives IsNullHandle.
+- All five `slots > 63` clamps removed; slot counts come from the type's own layout and
+  obj_new's checked calloc is the only bound.
+- MakeGenericMethod with a constructed generic argument encodes the argument as a generic
+  record (grec_token_for) instead of refusing: mk_type_token_inst already stored arguments
+  as (token,image) slot pairs, which are read back as-is.
+
+Measured chain for the struct shape (etree-03): CallSite row18481 -> GetMethodDef ->
+IsNullToken -> RuntimeMethodHandle.GetDeclaringType IL 4691 -> IRuntimeMethodInfo.Value
+17663 (`new RuntimeMethodHandleInternal(m_handle)` ldfld of the FD box slot) -> intrinsic
+4690. With m_handle filled at mint, the struct carries the packed pointer and the intrinsic
+decodes it. Walls moved, none closed: etree-03/05/08/20 now stop at `_GetMetadataImport`
+(row 4651, InternalCall) from the same CallSite code; dtest-046 at `nativeGetCalendarData`
+(row 11754). Corpus 546 = 508 same / 5 differ / 30 refused before and after; suite 92/92;
+verdict diff EMPTY.

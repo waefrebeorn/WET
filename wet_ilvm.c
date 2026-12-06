@@ -1025,6 +1025,7 @@ static int resolve_obj(wet_ilvm *vm, wet_rt *rt, wet_ilv *v, uint32_t owner, wob
 
 static int sig_same(const wet_sig_method *a, const wet_sig_method *b);
 static void sig_expand_sig(wet_ilvm *vm, int img, wet_sig_method *sg);
+static uint32_t grec_token_for(uint32_t klass, int8_t kimg, const uint32_t *a, const int8_t *aimg, int n);
 static int ret_ok(const char *a, const char *b);
 static int img_switch(wet_ilvm *vm, int idx);
 /* WET_TRACE read ONCE. getenv scans the environment on every call, and a method entry is the
@@ -5683,6 +5684,7 @@ static int32_t handle_slots_for(wet_ilvm *vm, int img, uint8_t ek) {
  * where the two `ldfld` tokens are 0x04001CBC (m_declaringType) and 0x04001CBF (m_fieldAttributes),
  * read out of the binary with ildump '#field' rather than guessed. Slots are found by NAME over the
  * handle class's whole base chain, so no slot number is assumed. */
+static int64_t handle_ptr_pack(uint32_t row, int img);
 static void field_handle_fill(wet_ilvm *vm, wet_rt *rt, wobj *h, uint32_t trow, int timg,
                               uint16_t flags) {
     uint32_t rti = 0;
@@ -5702,6 +5704,14 @@ static void field_handle_fill(wet_ilvm *vm, wet_rt *rt, wobj *h, uint32_t trow, 
     if (sd >= 0 && sd < h->n && trow) {
         wobj *tk = mk_type_token(vm, rt, trow, timg);
         if (tk) h->v[sd] = ref_of(tk);
+    }
+    /* The IntPtr slot framework IL reads (`RtFieldInfo` keeps the field token there):
+     * packed (FieldDef row, image), filled by name like the two slots above. */
+    int32_t sh = type_field_slot_named(vm, rti, rimg, "m_fieldHandle");
+    if (sh >= 0 && sh < h->n && h->type_row) {
+        h->v[sh].kind = ILV_I8;
+        h->v[sh].i = handle_ptr_pack(h->type_row, (int)h->img);
+        h->v[sh].d = 0;
     }
 }
 
@@ -5733,6 +5743,23 @@ static wobj *mk_row_token(wet_ilvm *vm, wet_rt *rt, uint32_t row, int img, uint8
     if (!m) return NULL;
     m->img = (uint8_t)img;
     m->pri = 0;
+    if (ek == 0xFD) {
+        /* Framework IL reads this box's `m_handle` IntPtr slot by name over the
+         * RuntimeMethodInfo/RuntimeConstructorInfo layouts (IRuntimeMethodInfo.Value
+         * returns new RuntimeMethodHandleInternal(m_handle)). Fill it in BOTH layouts:
+         * which one a given read uses is the field token's declaring class, not ours. */
+        static const char *const mcls[] = {"RuntimeMethodInfo", "RuntimeConstructorInfo", 0};
+        for (int ci = 0; mcls[ci]; ci++) {
+            uint32_t crow = 0; int cimg = -1; char why4[160];
+            if (!type_row_of_name(vm, "System.Reflection", mcls[ci], &crow, &cimg, why4, sizeof why4)) continue;
+            int32_t slot = type_field_slot_named(vm, crow, cimg, "m_handle");
+            if (slot >= 0 && slot < m->n) {
+                m->v[slot].kind = ILV_I8;
+                m->v[slot].i = handle_ptr_pack(row, img);
+                m->v[slot].d = 0;
+            }
+        }
+    }
     /* MEASURED NON-FIX, KEPT AS A NOTE: setting the handle's `m_handle` slot to a one-slot struct
      * that points back at this object changed nothing -- mscorlib's `ldfld m_handle` still arrived
      * at RuntimeMethodHandle.GetDeclaringType as ILV_VOID (kind=-1), i.e. the argument was never
@@ -5758,26 +5785,120 @@ static int str_ascii_of(wet_ilv v, char *buf, size_t cap) {
     buf[k] = 0;
     return 1;
 }
-static int method_row_of_token(wet_ilv v, wobj **out) {
-    /* A struct receiver arrives by ADDRESS: `ldarga.s rmh; call instance native int
-     * RuntimeMethodHandle::get_Value()` passes ILV_ADDR, and `obj_of` on an address answers NULL.
-     * Dereference first -- measured on the LambdaCompiler path, where GetDeclaringType refused with
-     * `h == NULL` while the stack slot held the struct. */
+/* ---- handle unwrapping, by metadata --------------------------------------------
+ * A handle reaches a consumer in four shapes, and every one of them is resolved here from
+ * the METADATA, never from an assumed slot: the handle object itself (ek 0xFB/0xFD/0xFF box
+ * naming its row), a managed pointer to any of those, a framework HANDLE STRUCT whose named
+ * field (`m_handle`/`m_value`/`m_ptr`/`m_type`) holds the handle object or its packed
+ * IntPtr, and the packed IntPtr itself. The packing is this runtime's encoding of
+ * (row, image) into the IntPtr slot framework IL reads (`RuntimeMethodInfo.m_handle`,
+ * `RuntimeMethodHandleInternal.m_handle`): row in the low half, image+1 in the high half,
+ * zero being the null handle exactly as the reference's IntPtr.Zero is. The slot is found
+ * BY NAME over the struct type's own field chain (type_field_slot_named), so a struct whose
+ * handle field is not its first field unwraps correctly. */
+static int64_t handle_ptr_pack(uint32_t row, int img) {
+    return (int64_t)(((uint64_t)(uint32_t)(img + 1) << 32) | (uint64_t)row);
+}
+static int handle_ptr_unpack(int64_t v, uint32_t *row, int *img) {
+    if (!v) return 0;
+    uint64_t u = (uint64_t)v;
+    *row = (uint32_t)u;
+    *img = (int)(u >> 32) - 1;
+    return *row != 0;
+}
+static int method_handle_row_img(wet_ilvm *vm, wet_ilv v, uint32_t *row, int *img, wobj **boxout, int depth);
+static int field_handle_row_img(wet_ilvm *vm, wet_ilv v, uint32_t *row, int *img, int depth);
+static int type_handle_unwrap(wet_ilvm *vm, wet_ilv v, wobj **out, uint32_t *row, int *img, int depth);
+
+static int method_handle_row_img(wet_ilvm *vm, wet_ilv v, uint32_t *row, int *img, wobj **boxout, int depth) {
+    if (boxout) *boxout = NULL;
+    if (depth > 4) return 0;
     if (v.kind == ILV_ADDR) {
         wet_ilv *cp = cell_of(&v);
-        if (cp) v = *cp;
+        if (!cp) return 0;
+        v = *cp;
+    }
+    if (v.kind == ILV_I4 || v.kind == ILV_I8) {
+        if (!handle_ptr_unpack(v.i, row, img)) return 0;
+        return *img >= 0 && *img < vm->nimg && method_row_in_img(vm, *img, *row);
     }
     wobj *o = obj_of(&v);
     if (!o) return 0;
-    if (o->kind == WOBJ_BOX && o->ek == 0xFD) { *out = o; return 1; }
-    /* A RuntimeMethodHandle is a STRUCT with one field (`m_value`), and `ldtoken method` fills it
-     * with the runtime's handle object -- so from a struct receiver the handle is one
-     * indirection away. Measured on gtest-349, whose `RuntimeMethodHandle.GetDeclaringType`
-     * receiver arrived as kind=5 (a value) type_row=306 (the struct itself). */
-    if ((o->kind == WOBJ_VAL || o->kind == WOBJ_BOX) && o->n >= 1 && !o->xb) {
-        wet_ilv cv = o->v[0];
-        wobj *h = obj_of(&cv);
-        if (h && h->kind == WOBJ_BOX && h->ek == 0xFD) { *out = h; return 1; }
+    if (o->kind == WOBJ_BOX && o->ek == 0xFD && o->type_row) {
+        *row = o->type_row; *img = (int)o->img;
+        if (boxout) *boxout = o;
+        return 1;
+    }
+    if ((o->kind == WOBJ_VAL || o->kind == WOBJ_BOX) && o->type_row) {
+        static const char *const fnames[] = {"m_handle", "m_value", 0};
+        for (int f = 0; fnames[f]; f++) {
+            int32_t slot = type_field_slot_named(vm, o->type_row, (int)o->img, fnames[f]);
+            if (slot >= 0 && slot < o->n)
+                return method_handle_row_img(vm, o->v[slot], row, img, boxout, depth + 1);
+        }
+    }
+    return 0;
+}
+static int field_handle_row_img(wet_ilvm *vm, wet_ilv v, uint32_t *row, int *img, int depth) {
+    if (depth > 4) return 0;
+    if (v.kind == ILV_ADDR) {
+        wet_ilv *cp = cell_of(&v);
+        if (!cp) return 0;
+        v = *cp;
+    }
+    if (v.kind == ILV_I4 || v.kind == ILV_I8) {
+        if (!handle_ptr_unpack(v.i, row, img)) return 0;
+        if (*img < 0 || *img >= vm->nimg) return 0;
+        int save = (int)vm->cur;
+        if (*img != save && !img_switch(vm, *img)) return 0;
+        char fnb[WET_NET_NAME_MAX];
+        int okf = wet_netmeta_field_name(vm->buf, vm->len, *row, fnb, sizeof fnb);
+        if (*img != save) img_switch(vm, save);
+        return okf;
+    }
+    wobj *o = obj_of(&v);
+    if (!o) return 0;
+    if (o->kind == WOBJ_BOX && o->ek == 0xFB && o->type_row) {
+        *row = o->type_row; *img = (int)o->img; return 1;
+    }
+    if ((o->kind == WOBJ_VAL || o->kind == WOBJ_BOX) && o->type_row) {
+        static const char *const fnames[] = {"m_ptr", "m_fieldHandle", "m_value", 0};
+        for (int f = 0; fnames[f]; f++) {
+            int32_t slot = type_field_slot_named(vm, o->type_row, (int)o->img, fnames[f]);
+            if (slot >= 0 && slot < o->n)
+                return field_handle_row_img(vm, o->v[slot], row, img, depth + 1);
+        }
+    }
+    return 0;
+}
+/* A type handle: answers the FF box itself when the shape carries one (identity matters to
+ * GetTypeFromHandle's callers), else the (row, image) a packed IntPtr or a struct's named
+ * field decoded to. */
+static int type_handle_unwrap(wet_ilvm *vm, wet_ilv v, wobj **out, uint32_t *row, int *img, int depth) {
+    if (depth > 4) return 0;
+    *out = NULL;
+    if (v.kind == ILV_ADDR) {
+        wet_ilv *cp = cell_of(&v);
+        if (!cp) return 0;
+        v = *cp;
+    }
+    if (v.kind == ILV_I4 || v.kind == ILV_I8) {
+        if (!handle_ptr_unpack(v.i, row, img)) return 0;
+        wet_rt *trt = (*img >= 0 && *img < vm->nimg) ? rt_for(vm, *img) : NULL;
+        return trt && *row >= 1 && *row <= (uint32_t)trt->ntypes;
+    }
+    wobj *o = obj_of(&v);
+    if (!o) return 0;
+    if (o->kind == WOBJ_BOX && o->ek == 0xFF && o->type_row) {
+        *out = o; *row = o->type_row; *img = (int)o->img; return 1;
+    }
+    if ((o->kind == WOBJ_VAL || o->kind == WOBJ_BOX) && o->type_row) {
+        static const char *const fnames[] = {"m_value", "m_type", "m_handle", 0};
+        for (int f = 0; fnames[f]; f++) {
+            int32_t slot = type_field_slot_named(vm, o->type_row, (int)o->img, fnames[f]);
+            if (slot >= 0 && slot < o->n)
+                return type_handle_unwrap(vm, o->v[slot], out, row, img, depth + 1);
+        }
     }
     return 0;
 }
@@ -5894,13 +6015,12 @@ static int i_getmethodfromhandle(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, we
  * reference throws ArgumentException("Cannot resolve field ...") -- a refusal, not a wrong
  * FieldInfo. */
 static int i_getfieldfromhandle(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
-    if (n < 1) { fail(vm, "GetFieldFromHandle with no handle"); return 0; }
-    wobj *h = obj_of(&a[0]);
-    if (!h || h->ek != 0xFB || !h->type_row) {
-        fail(vm, "GetFieldFromHandle on a value that is not a field handle");
+    uint32_t frow = 0; int fhimg = -1;
+    if (n < 1 || !field_handle_row_img(vm, a[0], &frow, &fhimg, 0)) {
+        fail(vm, "GetFieldFromHandle on a value that is not a field handle this runtime made");
         return 0;
     }
-    int himg = (int)h->img;
+    int himg = fhimg;
     wet_rt *hrt = rt_for(vm, himg);
     uint32_t drow = 0;
     int dimg = himg;
@@ -5911,7 +6031,7 @@ static int i_getfieldfromhandle(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet
         if (dt && dt->ek == 0xFF && dt->type_row) { drow = dt->type_row; dimg = (int)dt->img; }
     }
     if (hrt) {
-        uint32_t own = owner_type_of_field(vm, hrt, h->type_row);
+        uint32_t own = owner_type_of_field(vm, hrt, frow);
         if (!drow) { drow = own; dimg = himg; }
         if (own && own <= (uint32_t)hrt->ntypes) {
             int save9 = (int)vm->cur;
@@ -5922,7 +6042,7 @@ static int i_getfieldfromhandle(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet
                 if (himg != save9) img_switch(vm, save9);
             }
             for (int f9 = 0; f9 < nf9; f9++)
-                if (fs9[f9].row == h->type_row) { fl = (uint16_t)fs9[f9].flags; break; }
+                if (fs9[f9].row == frow) { fl = (uint16_t)fs9[f9].flags; break; }
         }
         if (n < 2 && own && own <= (uint32_t)hrt->ntypes && hrt->ninst[own - 1] > 0) {
             char gn9[WET_NET_NAME_MAX * 2];
@@ -5932,12 +6052,12 @@ static int i_getfieldfromhandle(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet
             snprintf(msg9, sizeof msg9,
                      "GetFieldFromHandle: Cannot resolve field (row %u) because the declaring "
                      "type %s is generic; explicitly provide the declaring type",
-                     (unsigned)h->type_row, gn9);
+                     (unsigned)frow, gn9);
             fail(vm, msg9);
             return 0;
         }
     }
-    wobj *b = mk_row_token(vm, rt, h->type_row, himg, 0xFB);
+    wobj *b = mk_row_token(vm, rt, frow, himg, 0xFB);
     if (!b) { fail(vm, "out of memory"); return 0; }
     if (drow) field_handle_fill(vm, rt, b, drow, dimg, fl);
     *out = ref_of(b);
@@ -8278,17 +8398,17 @@ static int wrap_target_invocation(wet_ilvm *vm, wet_rt *rt, wet_ilv inner, wet_i
 }
 
 static int i_method_invoke(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
-    wobj *m = NULL;
-    if (!method_row_of_token(a[0], &m)) {
+    uint32_t mrow = 0; int mimg = -1; wobj *mbox = NULL;
+    if (!method_handle_row_img(vm, a[0], &mrow, &mimg, &mbox, 0)) {
         fail(vm, "Invoke on a receiver this runtime did not produce as a method handle");
         return 0;
     }
     int is_static = 1;
     {
         wet_netmeta_method md;
-        int save0 = vm->cur, sw0 = ((int)m->img != save0);
-        if (sw0 && !img_switch(vm, (int)m->img)) { fail(vm, "Invoke: cannot switch image"); return 0; }
-        is_static = wet_netmeta_method_at(vm->buf, vm->len, m->type_row, &md) &&
+        int save0 = vm->cur, sw0 = (mimg != save0);
+        if (sw0 && !img_switch(vm, mimg)) { fail(vm, "Invoke: cannot switch image"); return 0; }
+        is_static = wet_netmeta_method_at(vm->buf, vm->len, mrow, &md) &&
                     (md.flags & 0x0010u) != 0;
         if (sw0) img_switch(vm, save0);
     }
@@ -8321,7 +8441,7 @@ static int i_method_invoke(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv 
     }
     wet_ilv rv;
     memset(&rv, 0, sizeof rv);
-    int rc = run_in_image(vm, (int)m->img, m->type_row, av, np, &rv);
+    int rc = run_in_image(vm, mimg, mrow, av, np, &rv);
 
     if (rc < 0) { fail(vm, "Invoke: the called method did not finish"); return 0; }
     if (rc == 2) {
@@ -8365,28 +8485,28 @@ static int i_method_invoke(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv 
 }
 static int i_method_getparameters(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     (void)n;
-    wobj *m = NULL;
-    if (!method_row_of_token(a[0], &m)) {
+    uint32_t mrow = 0; int mimg = -1; wobj *mbox = NULL;
+    if (!method_handle_row_img(vm, a[0], &mrow, &mimg, &mbox, 0)) {
         fail(vm, "GetParameters on a receiver that is not a method this runtime produced");
         return 0;
     }
     /* type_row holds a MethodDef row here, NOT a TypeDef row: comparing it against ntypes asked
      * a method row of 5 to be a type of an image that declares 3. `wet_netmeta_method_at` below
      * is the check that matters. */
-    wet_rt *mrt = rt_for(vm, (int)m->img);
-    if (!mrt || !m->type_row) {
+    wet_rt *mrt = rt_for(vm, mimg);
+    if (!mrt || !mrow) {
         fail(vm, "GetParameters: the method row is not in a loaded image");
         return 0;
     }
     wet_netmeta_method md;
-    int save = vm->cur, sw = ((int)m->img != save);
-    if (sw && !img_switch(vm, (int)m->img)) { fail(vm, "GetParameters: cannot switch image"); return 0; }
-    int okm = wet_netmeta_method_at(vm->buf, vm->len, m->type_row, &md);
+    int save = vm->cur, sw = (mimg != save);
+    if (sw && !img_switch(vm, mimg)) { fail(vm, "GetParameters: cannot switch image"); return 0; }
+    int okm = wet_netmeta_method_at(vm->buf, vm->len, mrow, &md);
     if (getenv("WET_PDBG"))
         fprintf(stderr, "[gpdbg] mrow=%u mimg=%d okm=%d name='%s' params=%u..%u sig=%u gin=%d\n",
-                (unsigned)m->type_row, (int)m->img, okm, okm ? md.name : "-",
+                (unsigned)mrow, mimg, okm, okm ? md.name : "-",
                 okm ? (unsigned)md.param_first : 0u, okm ? (unsigned)md.param_last : 0u,
-                okm ? (unsigned)md.sig_idx : 0u, (int)m->gin);
+                okm ? (unsigned)md.sig_idx : 0u, (int)(mbox ? mbox->gin : 0));
     if (!okm) { if (sw) img_switch(vm, save); fail(vm, "GetParameters: method row missing"); return 0; }
     uint32_t first = md.param_first, last = md.param_last;
     int cnt = 0;
@@ -8404,7 +8524,7 @@ static int i_method_getparameters(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, w
     if (!arr) { fail(vm, "out of memory"); return 0; }
     arr->n = (uint32_t)cnt;
     for (int i = 0; i < cnt; i++) {
-        wobj *p = mk_row_token(vm, rt, rows[i], (int)m->img, 0xFC);
+        wobj *p = mk_row_token(vm, rt, rows[i], mimg, 0xFC);
         if (!p) { fail(vm, "out of memory"); return 0; }
         /* The parameter belongs to THIS method handle, and a handle taken from a CLOSED generic type
          * (`typeof(Func<int,string,bool>).GetMethod("Invoke")`) carries that instantiation. Without
@@ -8412,7 +8532,7 @@ static int i_method_getparameters(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, w
          * and the DLR's `pis[0].ParameterType == typeof(CallSite)` was false, which made
          * ContractUtils.Requires throw ArgumentException("Invalid argument value") in every
          * dynamic program. */
-        p->gin = m->gin;
+        p->gin = mbox ? mbox->gin : 0;
         arr->v[i] = ref_of(p);
     }
     *out = ref_of(arr);
@@ -8751,15 +8871,8 @@ static int i_method_getruntimemodule(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n
     memset(out, 0, sizeof *out);
     int img = (int)vm->cur;
     if (n >= 1) {
-        wet_ilv v = a[0];
-        if (v.kind == ILV_ADDR) { wet_ilv *c = cell_of(&v); if (c) v = *c; }
-        wobj *o = obj_of(&v);
-        if (!o && v.kind == ILV_I8) o = (wobj *)(intptr_t)v.i;
-        if (o && o->ek) img = (int)o->img;
-        else if (o && o->v && o->n >= 1) {
-            wobj *h = obj_of(&o->v[0]);
-            if (h) img = (int)h->img;
-        }
+        uint32_t mrow = 0; int mimg = -1;
+        if (method_handle_row_img(vm, a[0], &mrow, &mimg, NULL, 0)) img = mimg;
     }
     wobj *mod = module_obj_for_image(vm, rt, img);
     if (!mod) { fail(vm, "GetRuntimeModule: the method's image has no module object"); return 0; }
@@ -9522,7 +9635,7 @@ static wobj *mk_prop_handle(wet_ilvm *vm, wet_rt *rt, uint32_t prow, int pimg,
     wet_rt *prt = timg >= 0 ? rt_for(vm, timg) : NULL;
     if (prt && trow && (int)trow <= prt->ntypes) {
         slots = (int)(base_slots(vm, prt, timg, trow) + prt->ninst[trow]);
-        if (slots > 63) slots = 63;
+        /* no slot-count clamp: `n` is int32 with flexible-array storage; the count comes from the type's own layout (base_slots + ninst), and a huge count fails in obj_new's calloc, which every caller here checks. */
         if (slots < 1) slots = 1;
     }
     wobj *b = obj_new(vm, rt, WOBJ_BOX, prow, slots, 0xFE);
@@ -9816,15 +9929,15 @@ static int i_param_position(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv
 }
 static int i_method_attributes(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     (void)rt; (void)n;
-    wobj *m = NULL;
-    if (!method_row_of_token(a[0], &m)) {
+    uint32_t mrow = 0; int mimg = -1; wobj *mbox = NULL;
+    if (!method_handle_row_img(vm, a[0], &mrow, &mimg, &mbox, 0)) {
         fail(vm, "get_Attributes on a receiver that is not a method this runtime produced");
         return 0;
     }
     wet_netmeta_method md;
-    int save = vm->cur, sw = ((int)m->img != save);
-    if (sw && !img_switch(vm, (int)m->img)) { fail(vm, "get_Attributes: cannot switch image"); return 0; }
-    int okm = wet_netmeta_method_at(vm->buf, vm->len, m->type_row, &md);
+    int save = vm->cur, sw = (mimg != save);
+    if (sw && !img_switch(vm, mimg)) { fail(vm, "get_Attributes: cannot switch image"); return 0; }
+    int okm = wet_netmeta_method_at(vm->buf, vm->len, mrow, &md);
     if (sw) img_switch(vm, save);
     if (!okm) { fail(vm, "get_Attributes: method row missing"); return 0; }
     memset(out, 0, sizeof *out);
@@ -9841,8 +9954,8 @@ static int i_method_attributes(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_
  * signature's `!!N` will be substituted with. */
 static int i_method_makegeneric(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     if (n < 2) { fail(vm, "MakeGenericMethod with no argument array"); return 0; }
-    wobj *m = NULL;
-    if (!method_row_of_token(a[0], &m) || !m->type_row) {
+    uint32_t mrow = 0; int mimg = -1; wobj *mbox = NULL;
+    if (!method_handle_row_img(vm, a[0], &mrow, &mimg, &mbox, 0)) {
         fail(vm, "MakeGenericMethod on a receiver that is not a method this runtime produced");
         return 0;
     }
@@ -9859,38 +9972,61 @@ static int i_method_makegeneric(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet
         wobj *th = obj_of(&arr->v[j]);
         if (!th || th->ek != 0xFF) { fail(vm, "MakeGenericMethod was given a value that is not a Type"); return 0; }
         if (th->pri && th->n >= 2) {
-            fail(vm, "MakeGenericMethod with a nested generic argument: not modelled");
-            return 0;
+            /* A constructed generic argument (`Func<int,int>` as a Type object): its
+             * arguments ride in slot pairs (token, image) -- read them back and record the
+             * constructed type as a generic record, the encoding every other tokenless
+             * constructed type here uses. Refusing this stopped every dynamic call site
+             * whose binder instantiates over a constructed type (dtest-046). */
+            uint32_t ga[4]; int8_t gimg[4];
+            int gn = (int)th->n / 2;
+            if (!th->type_row || gn < 1 || gn > 4) {
+                fail(vm, "MakeGenericMethod with a constructed generic argument this runtime "
+                         "cannot record (no open type row, or arity outside 1..4)");
+                return 0;
+            }
+            for (int q = 0; q < gn; q++) {
+                ga[q] = (uint32_t)th->v[2 * q].i;
+                gimg[q] = (int8_t)th->v[2 * q + 1].i;
+            }
+            uint32_t gtok = grec_token_for(0x02000000u | th->type_row, (int8_t)th->img, ga, gimg, gn);
+            if (!gtok) {
+                fail(vm, "MakeGenericMethod with a constructed generic argument: the "
+                         "generic-record table is full");
+                return 0;
+            }
+            ot[j] = gtok;
+            oi[j] = (int8_t)th->img;
+            continue;
         }
         ot[j] = th->type_row ? (0x02000000u | th->type_row) : 0xFF000000u;
         oi[j] = (int8_t)th->img;
     }
-    wobj *nm = mk_row_token(vm, rt, m->type_row, (int)m->img, 0xFD);
+    wobj *nm = mk_row_token(vm, rt, mrow, mimg, 0xFD);
     if (!nm) { fail(vm, "out of memory"); return 0; }
-    nm->gin = (int16_t)objgen_record_class(m->type_row, (int8_t)m->img, ot, oi, k);
+    nm->gin = (int16_t)objgen_record_class(mrow, (int8_t)mimg, ot, oi, k);
     *out = ref_of(nm);
     return 1;
 }
 
 static int i_method_returntype(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     (void)n;
-    wobj *m = NULL;
-    if (!method_row_of_token(a[0], &m) || !m->type_row) {
+    uint32_t mrow = 0; int mimg = -1; wobj *mbox = NULL;
+    if (!method_handle_row_img(vm, a[0], &mrow, &mimg, &mbox, 0)) {
         fail(vm, "get_ReturnType on a receiver that is not a method this runtime produced");
         return 0;
     }
-    int save = vm->cur, sw = ((int)m->img != save);
-    if (sw && !img_switch(vm, (int)m->img)) { fail(vm, "get_ReturnType: cannot switch image"); return 0; }
+    int save = vm->cur, sw = (mimg != save);
+    if (sw && !img_switch(vm, mimg)) { fail(vm, "get_ReturnType: cannot switch image"); return 0; }
     const uint8_t *b = NULL;
     size_t bl = 0;
     wobj *tt = NULL;
-    if (wet_netmeta_method_sig_blob(vm->buf, vm->len, 0x06000000u | m->type_row, &b, &bl) && bl > 1) {
+    if (wet_netmeta_method_sig_blob(vm->buf, vm->len, 0x06000000u | mrow, &b, &bl) && bl > 1) {
         size_t so = 1;
         uint32_t g = 0, np = 0;
         if (b[0] & 0x10) rd_cu(b, bl, &so, &g);
         if (rd_cu(b, bl, &so, &np)) {
             size_t ret_at = so;
-            tt = type_obj_of_sig(vm, rt, b, bl, &so, (int)m->img, 0);
+            tt = type_obj_of_sig(vm, rt, b, bl, &so, mimg, 0);
             /* `void` is a real Type in the reflection model -- `MethodInfo.ReturnType` of any void
              * method is `typeof(void)`, and the expression-tree binder compares against it. Our
              * signature reader answers "no type" for VOID (there is no object to pass), so the
@@ -9906,11 +10042,11 @@ static int i_method_returntype(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_
              * `!2`): the answer is the handle's own instantiation argument, which type_obj_of_sig
              * cannot see because no frame is running. Measured: this is the step right after
              * parameter substitution in CallSite<T>.IsSimpleSignature. */
-            if (!tt && ret_at < bl && (b[ret_at] == 0x13 || b[ret_at] == 0x1E) && m->gin > 0) {
+            if (!tt && ret_at < bl && (b[ret_at] == 0x13 || b[ret_at] == 0x1E) && mbox && mbox->gin > 0) {
                 uint32_t ot[4];
                 int8_t oi[4];
                 uint32_t num = (ret_at + 1 < bl) ? b[ret_at + 1] : 0;
-                int on = objgen_of(m, ot, oi);
+                int on = objgen_of(mbox, ot, oi);
                 if (on > 0 && (int)num < on && ot[num]) {
                     uint32_t tr4 = 0;
                     int ti4 = (int)oi[num];
@@ -9937,13 +10073,13 @@ static int i_method_returntype(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_
         snprintf(why, sizeof why,
                  "get_ReturnType: the method's return type is not a type this runtime can name "
                  "[method row=%u img=%d gin=%d siglen=%zu head=%02X %02X %02X %02X]",
-                 (unsigned)m->type_row, (int)m->img, (int)m->gin, bl,
+                 (unsigned)mrow, mimg, (int)(mbox ? mbox->gin : 0), bl,
                  bl > 0 && b ? b[0] : 0, bl > 1 && b ? b[1] : 0, bl > 2 && b ? b[2] : 0,
                  bl > 3 && b ? b[3] : 0);
         {
             uint32_t ot9[4];
             int8_t oi9[4];
-            int on9 = objgen_of(m, ot9, oi9);
+            int on9 = objgen_of(mbox, ot9, oi9);
             char more[200];
             snprintf(more, sizeof more, " [on=%d ot=0x%08X,0x%08X,0x%08X oi=%d,%d,%d]", on9,
                      on9 > 0 ? (unsigned)ot9[0] : 0u, on9 > 1 ? (unsigned)ot9[1] : 0u,
@@ -9960,12 +10096,12 @@ static int i_method_returntype(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_
 
 static int i_method_name(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     (void)n;
-    wobj *m = NULL;
-    if (!method_row_of_token(a[0], &m)) return 0;
+    uint32_t mrow = 0; int mimg = -1; wobj *mbox = NULL;
+    if (!method_handle_row_img(vm, a[0], &mrow, &mimg, &mbox, 0)) return 0;
     wet_netmeta_method md;
-    int save = vm->cur, sw = ((int)m->img != save);
-    if (sw && !img_switch(vm, (int)m->img)) return 0;
-    int okm = wet_netmeta_method_at(vm->buf, vm->len, m->type_row, &md);
+    int save = vm->cur, sw = (mimg != save);
+    if (sw && !img_switch(vm, mimg)) return 0;
+    int okm = wet_netmeta_method_at(vm->buf, vm->len, mrow, &md);
     if (sw) img_switch(vm, save);
     if (!okm) { fail(vm, "MemberInfo.get_Name: method row missing"); return 0; }
     int64_t u[WET_NET_NAME_MAX];
@@ -9976,20 +10112,17 @@ static int i_method_name(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *o
 }
 
 static int i_type_fromhandle(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
-    (void)rt;
     if (n < 1) { fail(vm, "Type.GetTypeFromHandle with no handle"); return 0; }
-    wet_ilv v = a[0];
-    wet_ilv *cell = cell_of(&v);
-    if (cell) v = *cell;
-    wobj *o = obj_of(&v);
-    if (o && o->kind == WOBJ_VAL && o->n >= 1) {
-        wobj *inner = obj_of(&o->v[0]);
-        if (inner) o = inner;
-    }
-    if (!o || o->ek != 0xFF) {
+    wobj *o = NULL;
+    uint32_t trow = 0; int timg = -1;
+    if (!type_handle_unwrap(vm, a[0], &o, &trow, &timg, 0)) {
         fail(vm, "Type.GetTypeFromHandle on a value that is not a type handle this runtime made "
                  "from ldtoken");
         return 0;
+    }
+    if (!o) {
+        o = mk_type_token(vm, rt, trow, timg);
+        if (!o) { fail(vm, "out of memory"); return 0; }
     }
     *out = ref_of(o);
     return 1;
@@ -12420,7 +12553,7 @@ static int i_thread_current(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv
     wet_rt *trt = rt_for(vm, timg);
     if (!trt) { fail(vm, "Thread.CurrentThread: no metadata runtime for mscorlib"); return 0; }
     int32_t slots = base_slots(vm, trt, timg, trow) + trt->ninst[trow];
-    if (slots > 63) slots = 63;
+    /* no slot-count clamp: `n` is int32 with flexible-array storage; the count comes from the type's own layout (base_slots + ninst), and a huge count fails in obj_new's calloc, which every caller here checks. */
     wobj *th = obj_new(vm, trt, WOBJ_OBJ, trow, slots, 0);
     if (!th) { fail(vm, "out of memory"); return 0; }
     th->img = (uint8_t)timg;
@@ -12556,7 +12689,7 @@ static wobj *enc_marker(wet_ilvm *vm, wet_rt *rt, int cp) {
     wet_rt *ert = rt_for(vm, eimg);
     if (!ert) return NULL;
     int32_t slots = base_slots(vm, ert, eimg, erow) + ert->ninst[erow];
-    if (slots > 63) slots = 63;
+    /* no slot-count clamp: `n` is int32 with flexible-array storage; the count comes from the type's own layout (base_slots + ninst), and a huge count fails in obj_new's calloc, which every caller here checks. */
     wobj *o = obj_new(vm, ert, WOBJ_OBJ, erow, slots, 0);
     if (!o) return NULL;
     o->img = (uint8_t)eimg;
@@ -15490,16 +15623,16 @@ static int i_math_pow(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out)
  * as `impl_flags` -- so the answer is a read, not a guess. */
 static int i_method_implattrs(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     (void)n;
-    wobj *m = NULL;
-    if (!method_row_of_token(a[0], &m) || !m->type_row) {
+    uint32_t mrow = 0; int mimg = -1; wobj *mbox = NULL;
+    if (!method_handle_row_img(vm, a[0], &mrow, &mimg, &mbox, 0)) {
         fail(vm, "GetImplAttributes on a receiver that is not a method this runtime produced");
         return 0;
     }
-    int save = vm->cur, sw = ((int)m->img != save);
-    if (sw && !img_switch(vm, (int)m->img)) { fail(vm, "GetImplAttributes: cannot switch image"); return 0; }
+    int save = vm->cur, sw = (mimg != save);
+    if (sw && !img_switch(vm, mimg)) { fail(vm, "GetImplAttributes: cannot switch image"); return 0; }
     wet_netmeta_method md;
     memset(&md, 0, sizeof md);
-    int okm = wet_netmeta_method_at(vm->buf, vm->len, m->type_row, &md);
+    int okm = wet_netmeta_method_at(vm->buf, vm->len, mrow, &md);
     if (sw) img_switch(vm, save);
     if (!okm) { fail(vm, "GetImplAttributes: the method row is not in its own image"); return 0; }
     memset(out, 0, sizeof *out);
@@ -16986,7 +17119,7 @@ static int i_win32_createevent(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_
     wet_rt *srt = rt_for(vm, shimg);
     if (!srt) { fail(vm, "CreateEvent: no metadata runtime for SafeWaitHandle's image"); return 0; }
     int32_t slots = base_slots(vm, srt, shimg, shrow) + srt->ninst[shrow];
-    if (slots > 63) slots = 63;
+    /* no slot-count clamp: `n` is int32 with flexible-array storage; the count comes from the type's own layout (base_slots + ninst), and a huge count fails in obj_new's calloc, which every caller here checks. */
     wobj *sh = obj_new(vm, srt, WOBJ_OBJ, shrow, slots, 0);
     if (!sh) { fail(vm, "out of memory"); return 0; }
     sh->img = (uint8_t)shimg;
@@ -20428,6 +20561,22 @@ static int grec_find(uint32_t klass, int8_t kimg, const uint32_t *a, const int8_
     return -1;
 }
 
+/* Find-or-append a generic record and answer its 0xF0 token -- the one encoding every
+ * constructed type without a metadata row of its own uses (decode_type_arg's GENERICINST and
+ * array cases above). Returns -1 when the table is full. */
+static uint32_t grec_token_for(uint32_t klass, int8_t kimg, const uint32_t *a, const int8_t *aimg, int n) {
+    if (n < 0 || n > 4) return 0;
+    int gi = grec_find(klass, kimg, a, aimg, n);
+    if (gi >= 0) return gi;
+    if (g_ngrec >= GRECMAX) return 0;
+    gi = g_ngrec++;
+    g_grec[gi].klass = klass;
+    g_grec[gi].kimg = kimg;
+    g_grec[gi].n = n;
+    for (int q = 0; q < n; q++) { g_grec[gi].a[q] = a[q]; g_grec[gi].aimg[q] = aimg[q]; }
+    return 0xF0000000u | (uint32_t)gi;
+}
+
 static int grec_index(uint32_t tok) {
     return ((tok >> 28) == 0xFu) ? (int)(tok & 0x0FFFFFFFu) : -1;
 }
@@ -21695,7 +21844,6 @@ static int i_async_waithandle(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_i
     wet_rt *srt = rt_for(vm, shimg);
     if (!srt) { fail(vm, "AsyncWaitHandle: no runtime for SafeWaitHandle's image"); return 0; }
     int32_t sslots = base_slots(vm, srt, shimg, shrow) + srt->ninst[shrow];
-    if (sslots > 63) sslots = 63;
     wobj *sh = obj_new(vm, srt, WOBJ_OBJ, shrow, sslots, 0);
     if (!sh) { fail(vm, "out of memory"); return 0; }
     sh->img = (uint8_t)shimg;
@@ -21716,7 +21864,6 @@ static int i_async_waithandle(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_i
     wet_rt *wrt = rt_for(vm, wimg);
     if (!wrt) { fail(vm, "AsyncWaitHandle: no runtime for the wait handle's image"); return 0; }
     int32_t wslots = base_slots(vm, wrt, wimg, wrow) + wrt->ninst[wrow];
-    if (wslots > 63) wslots = 63;
     wobj *w = obj_new(vm, wrt, WOBJ_OBJ, wrow, wslots, 0);
     if (!w) { fail(vm, "out of memory"); return 0; }
     w->img = (uint8_t)wimg;
@@ -23606,38 +23753,27 @@ static int i_mb_getcurrentmethod(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, we
  * delegate slots read), so the answer needs no lookup beyond the row's own TypeDef link
  * (ECMA-335 II.22, the MethodDef's TypeDef column). */
 static int i_rmh_getdeclaringtype(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
-    /* The receiver is a RuntimeMethodHandle STRUCT, not a reference: `method_row_of_token`
-     * unwraps it the same way GetImplAttributes does (measured here: kind=5 ek=0x00
-     * type_row=306 img=1, i.e. the struct itself). */
-    wobj *h = NULL;
-    if (n < 1 || !method_row_of_token(a[0], &h) || !h->type_row) {
+    /* The receiver is a RuntimeMethodHandle STRUCT, not a reference: the core unwrap
+     * resolves every shape (handle box, struct by named field, packed IntPtr) by metadata. */
+    uint32_t mrow = 0; int mimg = -1;
+    if (n < 1 || !method_handle_row_img(vm, a[0], &mrow, &mimg, NULL, 0)) {
         char wz[200];
-        wobj *a0 = obj_of(&a[0]);
         snprintf(wz, sizeof wz, "GetDeclaringType on something that is not a method handle this "
-                 "runtime made (kind=%d ek=0x%02X type_row=%u img=%d n=%d nargs=%d ak=%d ai=%lld)",
-                 h ? (int)h->kind : -1, h ? (unsigned)h->ek : 0, h ? (unsigned)h->type_row : 0,
-                 h ? (int)h->img : -1, a0 ? (int)a0->n : -1, n, (int)a[0].kind,
-                 (long long)a[0].i);
-        if (a0) {
-            wobj *s0 = (a0->n >= 1) ? obj_of(&a0->v[0]) : NULL;
-            fprintf(stderr, "[gdt-arg] okind=%d oek=0x%02X orow=%u oimg=%d s0=%s kind=%d ek=0x%02X row=%u img=%d\n",
-                    (int)a0->kind, (unsigned)a0->ek, (unsigned)a0->type_row, (int)a0->img,
-                    s0 ? "obj" : "val", s0 ? (int)s0->kind : (int)a0->v[0].kind,
-                    s0 ? (unsigned)s0->ek : 0, s0 ? (unsigned)s0->type_row : 0, s0 ? (int)s0->img : -1);
-        }
+                 "runtime made (nargs=%d ak=%d ai=%lld)", n, n >= 1 ? (int)a[0].kind : -1,
+                 n >= 1 ? (long long)a[0].i : 0LL);
         fail(vm, wz);
         return 0;
     }
-    int save = (int)vm->cur, sw = ((int)h->img != save);
-    if (sw && !img_switch(vm, (int)h->img)) { fail(vm, "GetDeclaringType: cannot switch image"); return 0; }
+    int save = (int)vm->cur, sw = (mimg != save);
+    if (sw && !img_switch(vm, mimg)) { fail(vm, "GetDeclaringType: cannot switch image"); return 0; }
     uint32_t trow = 0;
-    int okd = type_of_method(vm->buf, vm->len, h->type_row, &trow);
+    int okd = type_of_method(vm->buf, vm->len, mrow, &trow);
     if (sw) img_switch(vm, save);
     if (!okd || !trow) {
         fail(vm, "GetDeclaringType: the method row does not name a TypeDef in its own image");
         return 0;
     }
-    wobj *th = mk_type_token(vm, rt, trow, h->img);
+    wobj *th = mk_type_token(vm, rt, trow, mimg);
     if (!th) { fail(vm, "out of memory"); return 0; }
     *out = ref_of(th);
     return 1;
@@ -37656,9 +37792,8 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                             ok = 0;
                             break;
                         }
-                        wobj *mh = obj_new(vm, rt, WOBJ_BOX, mc.row, 0, 0xFD);
+                        wobj *mh = mk_row_token(vm, rt, mc.row, mc.img >= 0 ? mc.img : (int)vm->cur, 0xFD);
                         if (!mh) { fail(vm, "out of memory"); ok = 0; break; }
-                        mh->img = (uint8_t)(mc.img >= 0 ? mc.img : vm->cur);
                         f.st[f.sp++] = ref_of(mh);
                         break;
                     }
