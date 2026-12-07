@@ -9593,3 +9593,14 @@ resolves its binding in the recording image, unbox_val walks nested boxes and
 address cells, obj_fits_name compares full names (leaf spellings still accepted),
 generic-name truncation only at an arity digit, Exception.GetStackTracesDeepCopy
 no-op. test-async-01/02/07/23 refused-or-differ->same.
+MEASURED (this commit, 526/3/14 suite 92/0/0): enum/nullable value semantics --
+Type.GetType unwraps managed pointers to structs; Enum.GetValue instance intrinsic
+(underlying primitive boxed from slot 0, inline or through the pointer);
+Enum.ToString computed from the Constant table (0x0B) member values for unboxed
+receivers (existing boxed path kept), with Nullable<Enum> unwrapped (empty string
+when null); struct_obj_of finds a VAL by field-cell containment; callvirt resolves
+ADDR receivers for dispatch naming; obj_fits_name compares both leaf and full
+names (nested targets spelled either way); generic-name truncation only at an
+arity digit. gtest-453 refused->same. NOTE: inst-token RuntimeType sizing and
+full-name-only fits were tried and reverted same-day (measured regressions:
+485/2/56 suite 78, then restored).

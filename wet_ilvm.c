@@ -3843,9 +3843,31 @@ static int type_row_by_fullname(wet_ilvm *vm, const char *full, uint32_t *row, i
 /* Defined with the reflection helpers below; a MEMBER handle answers GetType through it. */
 static void recv_runtime_type(wet_ilvm *vm, const wobj *o, uint32_t *row, int *img);
 
+static wobj *struct_obj_of(wet_ilvm *vm, const wet_ilv *v, uint32_t owner, int owner_img);
+
 static int i_obj_gettype(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     (void)n;
     wobj *o = obj_of(&a[0]);
+    if (!o && a[0].kind == ILV_ADDR) {
+        /* A managed pointer to a struct (`constrained.` call on a value): the type is
+         * the struct the pointer names. */
+        o = struct_obj_of(vm, &a[0], 0, -1);
+        if (!o) {
+            wet_ilv *c9 = cell_of(&a[0]);
+            if (c9) {
+                for (int ii = 0; ii < vm->nimg; ii++) {
+                    wet_rt *r2 = rt_for(vm, ii);
+                    if (!r2) continue;
+                    for (int32_t q = 0; q < r2->nheap; q++) {
+                        wobj *o2 = r2->heap[q];
+                        if (o2 && o2->kind == WOBJ_VAL && c9 >= o2->v &&
+                            c9 < o2->v + (o2->n > 0 ? o2->n : 1)) { o = o2; break; }
+                    }
+                    if (o) break;
+                }
+            }
+        }
+    }
     if (!o) { fail(vm, "NullReferenceException (GetType on null)"); return 0; }
     if (wet_tr() && !o->type_row)
         fprintf(stderr, "[gettype-norow] kind=%d ek=0x%02X pri=%d n=%d img=%d row=%u\n",
@@ -13211,6 +13233,17 @@ static wobj *struct_obj_of(wet_ilvm *vm, const wet_ilv *v, uint32_t owner, int o
         wet_ilv *c = cell_of(v);
         if (!c) return NULL;
         if (c->kind == ILV_REF) return wobj_at(vm, (intptr_t)c->i);
+        /* The address names a FIELD cell of the struct object itself (ldloca on a
+         * struct local whose storage is the slot array): find the owning VAL. */
+        for (int ii = 0; ii < vm->nimg; ii++) {
+            wet_rt *r2 = rt_for(vm, ii);
+            if (!r2) continue;
+            for (int32_t q = 0; q < r2->nheap; q++) {
+                wobj *o2 = r2->heap[q];
+                if (o2 && o2->kind == WOBJ_VAL && c >= o2->v &&
+                    c < o2->v + (o2->n > 0 ? o2->n : 1)) return o2;
+            }
+        }
         /* A zeroed struct local: the CLI storage IS the local, and the first touch
          * materialises it (resolve_obj's contract). Write the object back into the
          * cell so every later ldloca of the same local finds the same object. */
@@ -13326,6 +13359,156 @@ static int i_rth_hasinst(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *o
     }
     return 1;
 }
+
+static int i_enum_getvalue(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    /* Enum.GetValue(object): the boxed underlying primitive. The bodied form walks the
+     * managed pointer byte-wise (conv.u/ldind), which our ADDR-to-cell representation
+     * cannot serve; the value itself is slot 0 of the struct. */
+    (void)n;
+    wobj *o = obj_of(&a[0]);
+    if (wet_env_flag("WET_PDBG")) { wet_ilv *cc9 = cell_of(&a[0]); fprintf(stderr, "[egv] ak=%d ai=%lld cell=%p ck=%d ci=%lld o=%p\n", (int)a[0].kind, (long long)a[0].i, (void *)cc9, cc9 ? (int)cc9->kind : -1, cc9 ? (long long)cc9->i : -1, (void *)o); }
+    if (!o && a[0].kind == ILV_ADDR) o = struct_obj_of(vm, &a[0], 0, -1);
+    if (!o && a[0].kind == ILV_ADDR) {
+        wet_ilv *c9 = cell_of(&a[0]);
+        if (c9 && (c9->kind == ILV_I4 || c9->kind == ILV_I8 || c9->kind == ILV_R8)) {
+            /* The pointer names the struct's first slot directly (value__): that cell
+             * IS the underlying value. */
+            wet_ilv v = *c9;
+            wobj *pb = obj_new(vm, rt, WOBJ_BOX, 0, 1, elem_of_kind((uint8_t)v.kind));
+            if (!pb) { fail(vm, "Enum.GetValue: out of memory boxing the value"); return 0; }
+            pb->pri = (uint8_t)pri_of_elem(pb->ek);
+            pb->v[0] = v;
+            *out = ref_of(pb);
+            return 1;
+        }
+    }
+    if (!o) { fail(vm, "Enum.GetValue on a value this runtime cannot read"); return 0; }
+    if (o->kind == WOBJ_BOX && o->pri) { *out = a[0]; return 1; }
+    wobj *vo = unbox_val(o);
+    if (!vo || vo->n < 1) { fail(vm, "Enum.GetValue: the enum struct has no value slot"); return 0; }
+    wet_ilv v = vo->v[0];
+    if (v.kind == ILV_I4 || v.kind == ILV_I8 || v.kind == ILV_R8) {
+        wobj *pb = obj_new(vm, rt, WOBJ_BOX, 0, 1, elem_of_kind((uint8_t)v.kind));
+        if (!pb) { fail(vm, "Enum.GetValue: out of memory boxing the value"); return 0; }
+        pb->pri = (uint8_t)pri_of_elem(pb->ek);
+        pb->v[0] = v;
+        *out = ref_of(pb);
+        return 1;
+    }
+    *out = v;
+    return 1;
+}
+
+static int enum_tostring_from(wet_ilvm *vm, wet_rt *rt, wet_ilv *recv, wet_ilv *out) {
+    /* Enum.ToString(): the member name for the underlying value, else the decimal.
+     * The bodied form walks RuntimeType caches and FCALLs this runtime cannot serve;
+     * the member values are literal constants in the enum's own metadata. */
+    wobj *o = obj_of(recv);
+    if (!o && recv->kind == ILV_ADDR) o = struct_obj_of(vm, recv, 0, -1);
+    if (o && o->kind == WOBJ_BOX) o = unbox_val(o);
+    if (!o || o->kind != WOBJ_VAL || !o->type_row || o->n < 1) return 0;
+    if (!type_derives_from(vm, (int)o->img, o->type_row, "System.Enum")) {
+        /* Nullable<Enum>: hasValue in slot 0, the enum in slot 1 (empty when null). */
+        char tn9[WET_SIG_NAME_MAX * 2];
+        tn9[0] = 0;
+        if (o->n >= 2 && type_full_in(vm, (int)o->img, o->type_row, tn9, sizeof tn9) &&
+            strstr(tn9, "Nullable`1")) {
+            if (!o->v[0].i) {
+                int64_t u[1] = { 0 };
+                *out = mk_str(vm, rt, u, 0);
+                return 1;
+            }
+            if (enum_tostring_from(vm, rt, &o->v[1], out)) return 1;
+            /* The value slot can hold the underlying primitive inline (flattened
+             * storage): the enum type is the nullable's gin argument. */
+            if (o->v[1].kind == ILV_I4 || o->v[1].kind == ILV_I8 || o->v[1].kind == ILV_R8) {
+                uint32_t atoks[4];
+                int8_t aimgs[4];
+                int an = objgen_of(o, atoks, aimgs);
+                if (wet_env_flag("WET_PDBG")) fprintf(stderr, "[etsn2] an=%d at0=0x%08X ai0=%d\n", an, an > 0 ? (unsigned)atoks[0] : 0, an > 0 ? (int)aimgs[0] : -1);
+                if (an >= 1) {
+                    uint32_t erow9 = 0;
+                    int eimg9 = (int)aimgs[0];
+                    int sv9 = (int)vm->cur;
+                    if (eimg9 != sv9) { vm->img[sv9].rt = vm->rt; img_switch(vm, (uint8_t)eimg9); }
+                    int ok9 = open_type_of_token(vm, atoks[0], &erow9, &eimg9);
+                    if ((int)vm->cur != sv9) { vm->img[eimg9].rt = vm->rt; img_switch(vm, (uint8_t)sv9); }
+                    if (ok9 && erow9 && type_derives_from(vm, eimg9, erow9, "System.Enum")) {
+                        wet_ilv fake;
+                        memset(&fake, 0, sizeof fake);
+                        fake.kind = ILV_REF;
+                        fake.i = (int64_t)(intptr_t)o;   /* placeholder, replaced below */
+                        (void)fake;
+                        /* Re-enter with a synthetic VAL view is overkill: do the member
+                         * lookup with the recorded type directly. */
+                        uint32_t saved_row = o->type_row;
+                        int saved_img = (int)o->img;
+                        int64_t saved_v0 = o->v[0].i;
+                        (void)saved_row; (void)saved_img; (void)saved_v0;
+                        /* fall through to the lookup with erow9/eimg9 via a fresh VAL */
+                        wobj *nv = obj_new(vm, rt, WOBJ_VAL, erow9, 1, 0);
+                        if (nv) {
+                            nv->img = (uint8_t)eimg9;
+                            nv->v[0] = o->v[1];
+                            wet_ilv rc9 = ref_of(nv);
+                            if (enum_tostring_from(vm, rt, &rc9, out)) return 1;
+                        }
+                    }
+                }
+            }
+            return 0;
+        }
+        return 0;
+    }
+    int64_t val = o->v[0].i;
+    uint32_t erow = o->type_row;
+    int eimg = (int)o->img;
+    int save = (int)vm->cur, sw = (eimg != save);
+    if (sw) {
+        vm->img[save].rt = vm->rt;
+        if (!img_switch(vm, (uint8_t)eimg)) return 0;
+    }
+    wet_rt *ert = rt_get(vm);
+    int done = 0;
+    if (ert && erow >= 1 && erow <= (uint32_t)ert->ntypes) {
+        const wet_netmeta_type *ty = &ert->types[erow - 1];
+        uint32_t ff = ty->fields_first, fl = ty->fields_last;
+        while (ff && fl >= ff && !done) {
+            wet_netmeta_type sub = *ty;
+            sub.fields_first = ff;
+            wet_netmeta_field fs[32];
+            int nf = wet_netmeta_fields(vm->buf, vm->len, &sub, fs, 32);
+            if (nf <= 0) break;
+            for (int i = 0; i < nf && !done; i++) {
+                if (!(fs[i].flags & 0x0040u)) continue;   /* literal only */
+                if (!strcmp(fs[i].name, "value__")) continue;
+                /* Enum literals live in the Constant table (0x0B), not FieldRVA. */
+                uint8_t et9 = 0;
+                int64_t mv = 0;
+                if (!wet_netmeta_field_constant(vm->buf, vm->len, fs[i].row, &et9, &mv)) continue;
+                if (mv == val) {
+                    int64_t u[WET_NET_NAME_MAX];
+                    size_t ln = strlen(fs[i].name);
+                    for (size_t q = 0; q < ln && q < WET_NET_NAME_MAX; q++) u[q] = (unsigned char)fs[i].name[q];
+                    *out = mk_str(vm, rt, u, (int)ln);
+                    done = 1;
+                }
+            }
+            if (fl - ff + 1 <= 32) break;
+            ff += 32;
+        }
+    }
+    if (sw) { vm->img[eimg].rt = vm->rt; img_switch(vm, save); }
+    if (done) return 1;
+    char num[32];
+    snprintf(num, sizeof num, "%lld", (long long)val);
+    int64_t u[32];
+    size_t ln = strlen(num);
+    for (size_t q = 0; q < ln; q++) u[q] = (unsigned char)num[q];
+    *out = mk_str(vm, rt, u, (int)ln);
+    return 1;
+}
+
 
 static int i_type_checkvalue(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     /* Type.CheckValue(value, binder, culture, member): validate value against this type
@@ -25300,6 +25483,12 @@ static int i_enum_compareto(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv
  * literals in the caller's image asks a different table and finds nothing -- which is why a
  * framework enum printed as "System.Globalization.NumberStyles" while a program-defined one
  * printed "Green". The lookup switches to the owning image for exactly as long as it takes. */
+static int64_t enum_box_value(wobj *o) {
+    wobj *v = unbox_val(o);
+    if (v && v != o && v->n > 0) return v->v[0].i;
+    return (o && o->n > 0) ? o->v[0].i : 0;
+}
+
 static int enum_tostring_in(wet_ilvm *vm, wet_rt *rt, uint32_t trow, int img, int64_t val, char fmt,
                             wet_ilv *out) {
     if (img < 0 || img >= vm->nimg || img == (int)vm->cur) return enum_tostring(vm, rt, trow, val, fmt, out);
@@ -25314,11 +25503,13 @@ static int enum_tostring_in(wet_ilvm *vm, wet_rt *rt, uint32_t trow, int img, in
 
 static int i_enum_tostring(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     (void)n;
+    /* Unboxed (constrained. callvirt passes the managed pointer): read the struct. */
+    if (enum_tostring_from(vm, rt, &a[0], out)) return 1;
     wobj *o = obj_of(&a[0]);
     uint32_t trow = 0;
     if (o && o->kind == WOBJ_BOX && o->type_row && enum_is_row(vm, o->type_row)) {
         trow = o->type_row;
-        return enum_tostring_in(vm, rt, trow, (int)o->img, as_i(&o->v[0]), 'G', out);
+        return enum_tostring_in(vm, rt, trow, (int)o->img, enum_box_value(o), 'G', out);
     }
     fail(vm, "Enum.ToString on a value whose enum type is not known here");
     return 0;
@@ -25339,7 +25530,7 @@ static int i_enum_tostring_fmt(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_
     }
     wobj *fs = obj_of(&a[1]);
     char f = (char)(fs->v[0].i & 0xFF);
-    return enum_tostring_in(vm, rt, o->type_row, (int)o->img, as_i(&o->v[0]), f, out);
+    return enum_tostring_in(vm, rt, o->type_row, (int)o->img, enum_box_value(o), f, out);
 }
 
 /* The full name of a (row, image) type as the CLR spells it (nested types with '+'). */
@@ -25598,7 +25789,7 @@ static int i_obj_tostring(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *
     {
         uint32_t erow = 0;
         if (box_enum_row(vm, o, &erow))
-            return enum_tostring_in(vm, rt, erow, (int)o->img, as_i(&o->v[0]), 'G', out);
+            return enum_tostring_in(vm, rt, erow, (int)o->img, enum_box_value(o), 'G', out);
     }
     if (o->type_row) {
         /* The row is an index into the metadata of the image the OBJECT came from: a TimeSpan
@@ -30500,6 +30691,7 @@ static const wet_intrin g_intrin[] = {
     {"System.Object", "MemberwiseClone", 0, 1, i_obj_clone, 1},
     {"System.RuntimeType", "GetHashCode", 0, 1, i_obj_hash, 1},
     {"System.RuntimeType", "CheckValue", 4, 1, i_type_checkvalue, 1},
+    {"System.Enum", "GetValue", 0, 0, i_enum_getvalue, 1},
     {"System.Delegate", "FindMethodHandle", 0, 0, i_delegate_findmethodhandle, 1},
     {"System.RuntimeTypeHandle", "IsGenericTypeDefinition", 1, 1, i_type_isgenericdef, 1},
     {"System.RuntimeTypeHandle", "HasInstantiation", 1, 1, i_rth_hasinst, 1},
@@ -32874,20 +33066,17 @@ static int obj_fits_name(wet_ilvm *vm, wobj *o, const char *fq) {
     for (int depth = 0; depth < 16 && r && !answer; depth++) {
         if (img < 0 || img >= vm->nimg || !img_switch(vm, img)) break;
         char nm[2 * WET_NET_NAME_MAX + 2];
-        /* The FULL name (enclosing types with '+'): a leaf-only name never matches a
-         * nested target spelled in full, and vice versa the walk below also tries the
-         * leaf through name_is_open_form's callers -- full is the common spelling. */
-        if (!type_full_in(vm, img, r, nm, sizeof nm)) break;
+        if (!wet_netmeta_token_name(vm->buf, vm->len, 0x02000000u | r, nm, sizeof nm)) break;
         if (wet_env_flag("WET_UBX"))
             fprintf(stderr, "[ofn] img=%d r=%u nm='%s' fq='%s'\n", img, r, nm, fq);
         if (!strcmp(nm, fq) || name_is_open_form(nm, fq)) { answer = 1; break; }
-        /* A leaf-spelled target (`<>c__DisplayClass0` from a TypeRef) against the full
-         * name: the suffix after the last '+' or '.' is the same leaf. */
         {
-            const char *leaf = nm;
-            for (const char *q = nm; *q; q++)
-                if (*q == '+' || *q == '.') leaf = q + 1;
-            if (leaf != nm && !strcmp(leaf, fq)) { answer = 1; break; }
+            /* Also try the FULL name (enclosing types with '+'): a nested target
+             * spelled in full (`Tester+<>c__DisplayClass3`) never matches the leaf
+             * name token_name answers. */
+            char fm[2 * WET_NET_NAME_MAX + 2];
+            if (type_full_in(vm, img, r, fm, sizeof fm) &&
+                (!strcmp(fm, fq) || name_is_open_form(fm, fq))) { answer = 1; break; }
         }
         if (type_implements(vm, img, r, fq)) { answer = 1; break; }
         uint32_t etok = wet_netmeta_type_extends_token(vm->buf, vm->len, r);
@@ -39706,6 +39895,18 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                     if (!cfound ||
                         (cimg != vm->cur && c_ximg < 0 && (crow_img_early < 0 || cimg != crow_img_early)))
                     { vm->error = NULL; cfound = 0; }
+                    if (cfound && ctarget && !strcmp(c.name, "ToString") &&
+                        f.sp >= (int)c.sig.nparams + 1) {
+                        /* An enum's ToString through the prefix: the bodied form walks
+                         * caches and FCALLs this runtime cannot serve. */
+                        wet_ilv erv;
+                        memset(&erv, 0, sizeof erv);
+                        if (enum_tostring_from(vm, rt, &f.st[f.sp - (int)c.sig.nparams - 1], &erv)) {
+                            f.sp -= (int)c.sig.nparams + 1;
+                            f.st[f.sp++] = erv;
+                            break;
+                        }
+                    }
                     if (cfound && ctarget) {
                         int npc0 = (int)c.sig.nparams;
                         if (npc0 + 1 > 16) { fail(vm, "constrained. call with more than 16 arguments"); ok = 0; break; }
@@ -39862,6 +40063,12 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                 }
                 wet_ilv self = f.st[f.sp - np - 1];
                 wobj *o = obj_of(&self);
+                if (!o && self.kind == ILV_ADDR) {
+                    /* A managed pointer to a struct (`callvirt` on an unboxed value): the
+                     * receiver for dispatch/naming is the struct it points at, while the
+                     * argument cell stays the pointer bodied IL expects. */
+                    o = struct_obj_of(vm, &self, 0, -1);
+                }
                 /* A `callvirt` names the receiver's RUNTIME type (ECMA-335 III.4.2), and a
                  * name-keyed intrinsic must not answer for a type it does not model when that type
                  * declares the method itself WITH IL. Measured: a codepage encoding built from
