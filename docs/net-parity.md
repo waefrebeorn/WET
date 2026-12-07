@@ -9560,3 +9560,12 @@ bodyless delegate Invoke dispatches through dl_run_now and prim results box;
 Type.CheckValue intrinsic judges values against a generic parameter's constraint;
 bare-row handle packs resolve their image, and CGP answers from the declaring
 type's instantiation when no handle box survives. gtest-349 refused->same.
+MEASURED (this commit, 520/4/19 suite 92/0/0): module reflection path --
+Assembly.GetModules arity fixed (1 param was registered 0, so the bodied path
+answered null); RuntimeModule objects mint with their OWN image's field layout
+(was the caller image's, giving 0 slots); ModuleHandle.GetToken returns the
+module token 0; SecurityContextFrame.Push/Pop (System.Reflection.*) full-trust
+no-ops; type tokens carry RuntimeTypeHandle.m_handle again (retried after the
+earlier revert: gate-neutral this time, dtest-035/050 unchanged);
+Module.GetCustomAttributes answered from the Module row's custom attributes
+(HasCustomAttribute tag 7) with (Type,bool) filtering. test-230 refused->same.

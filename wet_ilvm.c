@@ -1116,6 +1116,8 @@ enum { PRI_NONE = 0, PRI_BOOL, PRI_CHAR, PRI_I1, PRI_U1, PRI_I2, PRI_U2, PRI_I4,
 /* Defined with the boxed-primitive helpers below; the string intrinsics need it first. */
 static int intrin_raise(wet_ilvm *vm, wet_rt *rt, const char *name);
 static int obj_fits_name(wet_ilvm *vm, wobj *o, const char *fq);
+static int type_field_slot_named(wet_ilvm *vm, uint32_t trow, int timg, const char *nm);
+static int64_t handle_ptr_pack(uint32_t row, int img);
 static int mname_in_image(wet_ilvm *vm, uint32_t row, int img, char *out, size_t cap);
 /* Defined with the object intrinsics below; Format needs it for each argument. */
 /* A MONITOR HERE CANNOT CONTEND. This runtime runs one thread, so `lock (o) { }` never blocks and
@@ -3586,12 +3588,37 @@ static tokcache_ent g_tokcache[TOKCACHE_N];
  * token itself -- framework IL reads it (RuntimeTypeHandle.get_Value in Array.CreateInstance's
  * path) and an unfilled slot answered the empty handle there, minting arrays of nothing
  * (measured on test-397). Filled by field NAME on both layouts. */
+static void fill_type_token_handle(wet_ilvm *vm, wet_rt *rt, wobj *tt) {
+    /* RuntimeType.m_handle (a RuntimeTypeHandle struct whose m_value is the packed
+     * MethodTable): framework IL reads it off our token boxes (Array.InternalCreate's
+     * element handle, RuntimeTypeHandle.Value). Fill it by NAME on both layouts. */
+    if (!tt || !tt->type_row) return;
+    uint32_t rrow = 0, hrow = 0;
+    int rimg = -1, himg = -1;
+    if (!type_row_of_name(vm, "System", "RuntimeType", &rrow, &rimg, NULL, 0) || !rrow) return;
+    if (!type_row_of_name(vm, "System", "RuntimeTypeHandle", &hrow, &himg, NULL, 0) || !hrow) return;
+    int32_t hsl = type_field_slot_named(vm, rrow, rimg, "m_handle");
+    if (hsl < 0 || hsl >= tt->n) return;
+    wet_rt *hrt = rt_for(vm, himg);
+    if (!hrt) return;
+    wobj *hv = obj_new(vm, hrt, WOBJ_VAL, hrow, 1, 0);
+    if (!hv) return;
+    hv->img = (uint8_t)himg;
+    int32_t vsl = type_field_slot_named(vm, hrow, himg, "m_value");
+    if (vsl < 0 || vsl >= hv->n) vsl = 0;
+    hv->v[vsl].kind = ILV_I8;
+    hv->v[vsl].i = handle_ptr_pack(tt->type_row, (int)tt->img);
+    hv->v[vsl].d = 0;
+    tt->v[hsl] = ref_of(hv);
+}
+
 static wobj *mk_type_token_fresh(wet_ilvm *vm, wet_rt *rt, uint32_t row, int img) {
     /* ek 0xFF marks a type token; the slots are the ones every RuntimeType member touches. */
     wobj *tt = obj_new(vm, rt, WOBJ_BOX, row, (uint16_t)rtype_slots(vm), 0xFF);
     if (!tt) return NULL;
     tt->img = (uint8_t)img;
     tt->pri = 0;
+    fill_type_token_handle(vm, rt, tt);
     return tt;
 }
 static wobj *mk_type_token(wet_ilvm *vm, wet_rt *rt, uint32_t row, int img) {
@@ -4994,7 +5021,8 @@ static wobj *module_obj_for_image(wet_ilvm *vm, wet_rt *rt, int img) {
         if (wet_tr()) fprintf(stderr, "[modobj] RuntimeModule unresolved: '%s'\n", why);
         return NULL;
     }
-    wet_rt *mrt = rt_get(vm);
+    wet_rt *mrt = rt_for(vm, rimg);
+    if (!mrt) mrt = rt_get(vm);
     int32_t nsl = base_slots(vm, mrt, rimg, row);
     if (row <= (uint32_t)mrt->ntypes) nsl += mrt->ninst[row];
     wobj *o = obj_new(vm, mrt, WOBJ_OBJ, row, (uint16_t)(nsl > 0 ? nsl : 0), 0);
@@ -13099,6 +13127,54 @@ static wobj *struct_obj_of(wet_ilvm *vm, const wet_ilv *v, uint32_t owner, int o
 static void argiter_owner(wet_ilvm *vm, uint32_t *row, int *img) {
     *row = 0; *img = -1;
     type_row_of_name(vm, "System", "ArgIterator", row, img, NULL, 0);
+}
+
+static int i_module_getattrs(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    /* Module.GetCustomAttributes([Type,] bool): module-level attributes live on the
+     * single Module row (HasCustomAttribute tag 7) of the module's own image. */
+    wobj *mo = obj_of(&a[0]);
+    if (!mo) { fail(vm, "Module.GetCustomAttributes on a null module"); return 0; }
+    int img = (int)mo->pri;
+    if (img < 0 || img >= vm->nimg) img = (int)vm->cur;
+    wet_ilv arrv;
+    memset(&arrv, 0, sizeof arrv);
+    int save = (int)vm->cur, sw = 0;
+    if (img != save) {
+        vm->img[save].rt = vm->rt;
+        if (!img_switch(vm, img)) { fail(vm, "Module.GetCustomAttributes: cannot switch image"); return 0; }
+        sw = 1;
+    }
+    int ok = attrs_build(vm, rt, 7u, 1u, img, &arrv);
+    if (sw) { vm->img[img].rt = vm->rt; img_switch(vm, save); }
+    if (!ok) return 0;
+    if (n >= 3) {
+        /* (Type, inherit): keep only instances of the named type. */
+        wobj *tt = type_token(a[1], WET_EK_TYPEBOX);
+        wobj *arr = obj_of(&arrv);
+        if (tt && arr && arr->kind == WOBJ_ARR) {
+            char want[WET_SIG_NAME_MAX * 2];
+            want[0] = 0;
+            if (!type_full_in(vm, (int)tt->img, tt->type_row, want, sizeof want)) want[0] = 0;
+            int32_t kept = 0;
+            for (int32_t q = 0; q < arr->n; q++) {
+                wobj *el = obj_of(&arr->v[q]);
+                if (el && obj_fits_name(vm, el, want)) arr->v[kept++] = arr->v[q];
+            }
+            arr->n = kept;
+        }
+    }
+    *out = arrv;
+    return 1;
+}
+
+static int i_modhandle_gettoken(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)vm; (void)rt; (void)a; (void)n;
+    /* ModuleHandle.GetToken(module): a module's own metadata token is 0 (there is no
+     * ModuleDef table; every other token is resolved through the module handle). */
+    out->kind = ILV_I4;
+    out->i = 0;
+    out->d = 0;
+    return 1;
 }
 
 static int i_type_checkvalue(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
@@ -29868,6 +29944,8 @@ static const wet_intrin g_intrin[] = {
     {"System.Reflection.MethodBase", "GetCurrentMethod", 0, 0, i_mb_getcurrentmethod, 1},
     {"System.Security.CodeAccessSecurityEngine", "Check", 0, 0, i_cas_check, 0},
     {"System.RuntimeMethodHandle", "CheckLinktimeDemands", 3, 0, i_cas_check, 1},
+    {"System.Reflection.SecurityContextFrame", "Push", 1, 0, i_cas_check, 1},
+    {"System.Reflection.SecurityContextFrame", "Pop", 0, 0, i_cas_check, 1},
     {"System.Security.CodeAccessSecurityEngine", "SpecialDemand", 2, 0, i_cas_specialdemand, 1},
     {"System.Security.CodeAccessSecurityEngine", "Assert", 2, 0, i_cas_specialdemand, 1},
     {"System.Security.CodeAccessSecurityEngine", "Deny", 2, 0, i_cas_specialdemand, 1},
@@ -30187,6 +30265,11 @@ static const wet_intrin g_intrin[] = {
     {"System.Object", "MemberwiseClone", 0, 1, i_obj_clone, 1},
     {"System.RuntimeType", "GetHashCode", 0, 1, i_obj_hash, 1},
     {"System.RuntimeType", "CheckValue", 4, 1, i_type_checkvalue, 1},
+    {"System.ModuleHandle", "GetToken", 1, 1, i_modhandle_gettoken, 1},
+    {"System.Reflection.Module", "GetCustomAttributes", 1, 0, i_module_getattrs, 1},
+    {"System.Reflection.Module", "GetCustomAttributes", 2, 0, i_module_getattrs, 1},
+    {"System.Reflection.RuntimeModule", "GetCustomAttributes", 1, 0, i_module_getattrs, 1},
+    {"System.Reflection.RuntimeModule", "GetCustomAttributes", 2, 0, i_module_getattrs, 1},
     {"System.ArgIterator", ".ctor", 1, 1, i_argiter_ctor, 1},
     {"System.ArgIterator", "GetRemainingCount", 0, 1, i_argiter_count, 1},
     {"System.ArgIterator", "GetNextArg", 0, 1, i_argiter_next, 1},
@@ -30342,8 +30425,8 @@ static const wet_intrin g_intrin[] = {
     {"System.IAsyncResult", "get_AsyncWaitHandle", 0, 1, i_async_waithandle, 1},
     {"System.Reflection.Assembly", "IsReflectionOnly", 0, 0, i_asm_isreflectiononly, 0},
     {"System.Reflection.RuntimeAssembly", "IsReflectionOnly", 0, 0, i_asm_isreflectiononly, 0},
-    {"System.Reflection.Assembly", "GetModules", 0, 0, i_asm_getmodules, 0},
-    {"System.Reflection.RuntimeAssembly", "GetModules", 0, 0, i_asm_getmodules, 0},
+    {"System.Reflection.Assembly", "GetModules", 1, 0, i_asm_getmodules, 0},
+    {"System.Reflection.RuntimeAssembly", "GetModules", 1, 0, i_asm_getmodules, 0},
     /* MEASURED on the desktop: `RuntimeAssembly.IsAllSecurityTransparent()` answers False for a
      * plain csc-built assembly AND for mscorlib (probe-sec2.exe invoked the internal method by
      * reflection). This runtime has no security system, which is the same "nothing is marked
