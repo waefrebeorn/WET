@@ -5926,6 +5926,62 @@ static int i_type_basetype(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv 
             return 1;
         }
     }
+    {
+        /* The RuntimeTypeHandle form arrives as the handle STRUCT: unwrap it and answer
+         * with a handle struct for the base (empty when there is none). */
+        wobj *hin = NULL;
+        uint32_t hrow2 = 0;
+        int himg2 = -1;
+        wobj *hchk = obj_of(&a[0]);
+        if (hchk && hchk->kind == WOBJ_VAL &&
+            type_handle_unwrap(vm, a[0], &hin, &hrow2, &himg2, 0)) {
+            uint32_t et2 = (himg2 >= 0 && himg2 < vm->nimg)
+                ? wet_netmeta_type_extends_token(vm->img[himg2].buf, vm->img[himg2].len, hrow2) : 0;
+            uint32_t grow = 0;
+            int gimg = himg2;
+            if (et2) {
+                grow = et2 & 0x00FFFFFFu;
+                if ((et2 >> 24) == 0x01u) {
+                    int sv2 = (int)vm->cur;
+                    if (himg2 != sv2) { vm->img[sv2].rt = vm->rt; img_switch(vm, himg2); }
+                    char wy2[96];
+                    wy2[0] = 0;
+                    uint32_t rr2 = 0;
+                    int ri2 = himg2;
+                    int okr2 = type_row_of_typeref(vm, grow, &rr2, &ri2, wy2, sizeof wy2) && rr2;
+                    if (himg2 != (int)vm->cur) { vm->img[(int)vm->cur].rt = vm->rt; img_switch(vm, sv2); }
+                    if (!okr2) { fail(vm, "GetBaseType: the base TypeRef does not resolve"); return 0; }
+                    grow = rr2;
+                    gimg = ri2;
+                } else if ((et2 >> 24) != 0x02u) {
+                    fail(vm, "GetBaseType: the extends token is not a typedef/typeref");
+                    return 0;
+                }
+            }
+            uint32_t trow3 = 0;
+            int timg3 = gimg;
+            char why3[96];
+            why3[0] = 0;
+            if (!type_row_of_name(vm, "System", "RuntimeTypeHandle", &trow3, &timg3, why3, sizeof why3)) {
+                fail(vm, "GetBaseType: RuntimeTypeHandle is not in any loaded image");
+                return 0;
+            }
+            wet_rt *trt3 = rt_for(vm, timg3);
+            if (!trt3) { fail(vm, "GetBaseType: no runtime for the handle image"); return 0; }
+            int32_t hn3 = base_slots(vm, trt3, timg3, trow3) + trt3->ninst[trow3];
+            wobj *hv3 = obj_new(vm, trt3, WOBJ_VAL, trow3, hn3, 0);
+            if (!hv3) { fail(vm, "out of memory"); return 0; }
+            hv3->img = (uint8_t)timg3;
+            if (grow) {
+                wobj *bt3 = mk_type_token(vm, rt, grow, gimg);
+                if (!bt3) { fail(vm, "out of memory"); return 0; }
+                int32_t vs3 = type_field_slot_named(vm, trow3, timg3, "m_type");
+                if (vs3 >= 0 && vs3 < hv3->n) hv3->v[vs3] = ref_of(bt3);
+            }
+            *out = ref_of(hv3);
+            return 1;
+        }
+    }
     uint32_t row = 0;
     wet_rt *r2 = NULL;
     int save = 0, sw = 0;
@@ -5937,7 +5993,10 @@ static int i_type_basetype(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv 
     int img_here = vm->cur;
     type_marker_done(vm, save, sw);
     if (!etok) {
-        memset(out, 0, sizeof *out);              /* object itself has no base */
+        /* object itself has no base: a null REF, not a void zero -- a void-shaped
+         * result is not pushed by the caller and stloc underflows (measured). */
+        memset(out, 0, sizeof *out);
+        out->kind = ILV_REF;
         return 1;
     }
     uint32_t brow2 = 0;
@@ -12549,6 +12608,102 @@ static int i_type_getevents(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv
     return 1;
 }
 
+/* Type.GetEvent(name[, ignoreCase]): the declared and inherited events are searched by
+ * name (the bodied IL went through GetMember, whose collector this runtime never taught
+ * events, so the answer was always null). */
+static int i_type_getevent(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_REF;
+    if (n < 2) { fail(vm, "GetEvent with no name"); return 0; }
+    wobj *tt = type_token(a[0], WET_EK_TYPEBOX);
+    if (!tt) { fail(vm, "GetEvent on a receiver that is not a type handle"); return 0; }
+    if (!is_str(&a[1])) { fail(vm, "GetEvent: the name argument is not a string"); return 0; }
+    char want[WET_NET_NAME_MAX * 2];
+    str_ascii_of(a[1], want, sizeof want);
+    int icase = (n >= 3) ? (int)as_i(&a[2]) : 0;
+    uint32_t trow = tt->type_row;
+    int timg = (int)tt->img;
+    for (int hop = 0; hop < 64 && trow; hop++) {
+        wet_rt *trt = rt_for(vm, timg);
+        if (!trt || trow > (uint32_t)trt->ntypes) break;
+        int save = (int)vm->cur;
+        if (timg != save) { vm->img[save].rt = vm->rt; if (!img_switch(vm, timg)) break; }
+        wet_netmeta_event es[128];
+        int ne = 0;
+        int okp = wet_netmeta_events_of_type(vm->buf, vm->len, trow, es, 128, &ne);
+        uint32_t et = okp ? wet_netmeta_type_extends_token(vm->buf, vm->len, trow) : 0;
+        if (timg != (int)vm->cur) { vm->img[(int)vm->cur].rt = vm->rt; img_switch(vm, save); }
+        if (okp) {
+            for (int i2 = 0; i2 < ne; i2++) {
+                int eq = icase ? !strcasecmp(es[i2].name, want) : !strcmp(es[i2].name, want);
+                if (!eq) continue;
+                wobj *b = mk_event_handle(vm, rt, es[i2].row, timg);
+                if (!b) { fail(vm, "out of memory"); return 0; }
+                stamp_method_gin(vm, tt, b);
+                *out = ref_of(b);
+                return 1;
+            }
+        }
+        if (!et) break;
+        uint32_t nrow = et & 0x00FFFFFFu;
+        int nimg = timg;
+        if ((et >> 24) == 0x01u) {
+            int save2 = (int)vm->cur;
+            if (timg != save2) { vm->img[save2].rt = vm->rt; img_switch(vm, timg); }
+            char why[96];
+            why[0] = 0;
+            uint32_t rr = 0;
+            int ri = timg;
+            int okr = type_row_of_typeref(vm, nrow, &rr, &ri, why, sizeof why) && rr;
+            if (timg != (int)vm->cur) { vm->img[(int)vm->cur].rt = vm->rt; img_switch(vm, save2); }
+            if (!okr) break;
+            nrow = rr;
+            nimg = ri;
+        } else if ((et >> 24) != 0x02u) break;
+        trow = nrow;
+        timg = nimg;
+    }
+    return 1;   /* not found: null */
+}
+
+/* EventInfo.GetAddMethod/GetRemoveMethod: the MethodSemantics rows of the event, as
+ * MethodInfo handles; a private accessor is hidden unless nonPublic was passed. */
+static int i_evt_accessor(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out, int which) {
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_REF;
+    wobj *b = obj_of(&a[0]);
+    if (!b || b->kind != WOBJ_BOX || b->ek != WET_EK_EVTHANDLE || !b->type_row) {
+        fail(vm, "event accessor on a receiver that is not an event handle");
+        return 0;
+    }
+    int nonpub = (n >= 2) ? (int)as_i(&a[1]) : 0;
+    int eimg = (int)b->img;
+    if (eimg < 0 || eimg >= vm->nimg) { fail(vm, "event handle in an unloaded image"); return 0; }
+    wet_netmeta_event ev;
+    if (!wet_netmeta_event_at(vm->img[eimg].buf, vm->img[eimg].len, b->type_row, &ev)) {
+        fail(vm, "the event row does not parse in its image");
+        return 0;
+    }
+    uint32_t mrow = (which == 0) ? ev.add : (which == 1) ? ev.rem : ev.fire;
+    if (!mrow) return 1;   /* null */
+    if (!nonpub) {
+        wet_netmeta_method mm;
+        if (wet_netmeta_method_at(vm->img[eimg].buf, vm->img[eimg].len, mrow, &mm) &&
+            (mm.flags & 0x0007u) == 0x0001u) return 1;   /* private accessor: hidden */
+    }
+    wobj *mb = mk_row_token(vm, rt, mrow, eimg, WET_EK_METHHANDLE);
+    if (!mb) { fail(vm, "out of memory"); return 0; }
+    if (b->gin > 0) mb->gin = b->gin;
+    *out = ref_of(mb);
+    return 1;
+}
+static int i_evt_getadd(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    return i_evt_accessor(vm, rt, a, n, out, 0);
+}
+static int i_evt_getremove(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    return i_evt_accessor(vm, rt, a, n, out, 1);
+}
+
 /* ParameterInfo.Attributes: the Param row's Flags column is exactly ParameterAttributes (In 1,
  * Out 2, Optional 0x10, HasDefault 0x1000, ...), so no cache and no field walk is needed. */
 static int i_param_attributes(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
@@ -16007,6 +16162,85 @@ static int i_utf8_hash_ci(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *
     }
     out->i = (int32_t)h;
     return 1;
+}
+
+/* String.GetLegacyNonRandomizedHashCode: the pre-randomization DJB variant the desktop
+ * still uses for string-interning buckets (hash = 5381; hash = (hash<<5)+hash ^ c). */
+static int i_str_legacy_hash(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)rt; (void)n;
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_I4;
+    wobj *so = obj_of(&a[0]);
+    if (!so || so->kind != WOBJ_STR) {
+        fail(vm, "GetLegacyNonRandomizedHashCode on a receiver that is not a string");
+        return 0;
+    }
+    int32_t h = 5381;
+    if (so->n > 0) {
+        for (int32_t i2 = 0; i2 < so->n; i2++) {
+            h = ((h << 5) + h) ^ (int32_t)so->v[i2].i;
+        }
+    }
+    out->i = h;
+    return 1;
+}
+
+/* Utf8String.EqualsCaseSensitive/EqualsCaseInsensitive(void* a, void* b, int length):
+ * byte equality over the first `length` bytes (case-folded for the insensitive form). */
+static int utf8_read_at(wet_ilv v, unsigned char *dst, int count) {
+    if (v.kind == ILV_RAW || v.kind == ILV_I8) {
+        const unsigned char *q = (const unsigned char *)(uintptr_t)v.i;
+        if (!q) return 0;
+        memcpy(dst, q, (size_t)count);
+        return 1;
+    }
+    if (v.kind == ILV_ADDR) {
+        wet_ilv *cell = cell_of(&v);
+        if (!cell) return 0;
+        int boff = (int)v.d;
+        if (boff) {
+            memcpy(dst, (const unsigned char *)&cell->i + boff, (size_t)count);
+        } else {
+            for (int i2 = 0; i2 < count; i2++) dst[i2] = (unsigned char)(cell[i2].i & 0xFF);
+        }
+        return 1;
+    }
+    return 0;
+}
+
+static int utf8_equals_ci(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out, int fold) {
+    (void)rt;
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_I4;
+    if (n < 3) { fail(vm, "Utf8String.Equals needs (a, b, length)"); return 0; }
+    int count = (int)a[2].i;
+    if (count < 0) { fail(vm, "Utf8String.Equals: negative length"); return 0; }
+    unsigned char *ba = (unsigned char *)malloc((size_t)count + 1);
+    unsigned char *bb = (unsigned char *)malloc((size_t)count + 1);
+    if (!ba || !bb) { free(ba); free(bb); fail(vm, "out of memory"); return 0; }
+    int eq = 0;
+    if (utf8_read_at(a[0], ba, count) && utf8_read_at(a[1], bb, count)) {
+        eq = 1;
+        for (int i2 = 0; i2 < count; i2++) {
+            unsigned char x = ba[i2], y = bb[i2];
+            if (fold) {
+                if (x >= 'A' && x <= 'Z') x = (unsigned char)(x - 'A' + 'a');
+                if (y >= 'A' && y <= 'Z') y = (unsigned char)(y - 'A' + 'a');
+            }
+            if (x != y) { eq = 0; break; }
+        }
+    }
+    free(ba);
+    free(bb);
+    out->i = eq;
+    return 1;
+}
+
+static int i_utf8_equals_cs(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    return utf8_equals_ci(vm, rt, a, n, out, 0);
+}
+static int i_utf8_equals_ci2(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    return utf8_equals_ci(vm, rt, a, n, out, 1);
 }
 
 static int i_enc_getchars(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
@@ -27745,6 +27979,70 @@ static int i_mdimport_getsigofmethoddef(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, in
     return 1;
 }
 
+/* MetadataImport._GetName(scope, token, out void** name): the EE writes a pointer to the
+ * token's name in the #Strings heap. TypeDef/TypeRef answer their RAW name (no namespace --
+ * that is what the heap holds); members answer their name. The pointer names a small ring
+ * of static buffers: the consumer (GetName's `new string(ptr)`) copies immediately. */
+static int i_mdimport_getname(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)rt; (void)out;
+    int simg = -1;
+    if (n < 3 || !md_scope_img(vm, a[0], &simg)) {
+        fail(vm, "MetadataImport._GetName: the scope is not a metadata import this runtime issued");
+        return 0;
+    }
+    uint32_t tok = (uint32_t)a[1].i;
+    wet_ilv *ocell = arg_byref_slot(&a[2]);
+    if (!ocell) { fail(vm, "MetadataImport._GetName: the result argument is not an address"); return 0; }
+    const uint8_t *b = vm->img[simg].buf;
+    size_t l = vm->img[simg].len;
+    char nm[WET_NET_NAME_MAX * 2];
+    nm[0] = 0;
+    uint32_t tbl = (tok >> 24) & 0xFFu, row = tok & 0x00FFFFFFu;
+    int ok = 0;
+    if (tbl == 0x02u) {
+        wet_netmeta_type ty;
+        if (wet_netmeta_type_row(b, l, row, &ty) && ty.name) { snprintf(nm, sizeof nm, "%s", ty.name); ok = 1; }
+    } else if (tbl == 0x01u) {
+        char ns[WET_NET_NAME_MAX], name2[WET_NET_NAME_MAX];
+        if (wet_netmeta_typeref_name(b, l, row, ns, sizeof ns, name2, sizeof name2)) {
+            snprintf(nm, sizeof nm, "%s", name2);
+            ok = 1;
+        }
+    } else if (tbl == 0x14u) {
+        wet_netmeta_event ev;
+        if (wet_netmeta_event_at(b, l, row, &ev)) { snprintf(nm, sizeof nm, "%s", ev.name); ok = 1; }
+    } else if (tbl == 0x17u) {
+        wet_netmeta_prop pr;
+        if (wet_netmeta_prop_at(b, l, row, &pr)) { snprintf(nm, sizeof nm, "%s", pr.name); ok = 1; }
+    } else if (tbl == 0x2Bu) {
+        uint32_t mt = 0;
+        if (wet_netmeta_methodspec(b, l, row, &mt, NULL, NULL) && mt) {
+            wet_netmeta_method mm;
+            uint32_t mrow2 = mt & 0x00FFFFFFu;
+            if ((mt >> 24) == 0x0Au) {
+                ok = wet_netmeta_memberref(b, l, mrow2, NULL, nm, sizeof nm, NULL);
+            } else if (wet_netmeta_method_at(b, l, mrow2, &mm) && mm.name) {
+                snprintf(nm, sizeof nm, "%s", mm.name);
+                ok = 1;
+            }
+        }
+    } else {
+        ok = wet_netmeta_token_name(b, l, tok, nm, sizeof nm);
+    }
+    if (!ok || !nm[0]) {
+        fail(vm, "MetadataImport._GetName: the token names no row in the scope image");
+        return 0;
+    }
+    static char ring[8][WET_NET_NAME_MAX * 2];
+    static int ridx = 0;
+    char *dst = ring[ridx++ & 7];
+    snprintf(dst, sizeof ring[0], "%s", nm);
+    ocell->kind = ILV_I8;
+    ocell->i = (int64_t)(uintptr_t)dst;
+    ocell->d = 0;
+    return 1;
+}
+
 /* MetadataImport._Enum (InternalCall): enumerate the child rows of `parentToken` in table
  * `kind`, answered as a MetadataEnumResult{largeResult = int32[] of tokens, length}. The
  * reference fills the struct's inline small buffer for short results; the consumer IL
@@ -28598,6 +28896,7 @@ static const wet_intrin g_intrin[] = {
     {"System.RuntimeTypeHandle", "_GetMetadataImport", 1, 0, i_rth_getmetadataimport, 0},
     {"System.Reflection.MetadataImport", "_Enum", 4, 0, i_mdimport_enum, 0},
     {"System.Reflection.MetadataImport", "_GetSigOfMethodDef", 3, 1, i_mdimport_getsigofmethoddef, 1},
+    {"System.Reflection.MetadataImport", "_GetName", 3, 0, i_mdimport_getname, 1},
     {"System.Reflection.MetadataImport", "_GetParamDefProps", 4, 0, i_mdimport_getparamdefprops, 0},
     {"System.Reflection.MethodBase", "GetCurrentMethod", 0, 0, i_mb_getcurrentmethod, 1},
     {"System.Security.CodeAccessSecurityEngine", "Check", 0, 0, i_cas_check, 0},
@@ -28900,6 +29199,14 @@ static const wet_intrin g_intrin[] = {
     {"System.Type", "GetNestedTypes", 0, 1, i_type_getnestedtypes, 1},
     {"System.Type", "GetNestedTypes", 1, 1, i_type_getnestedtypes, 1},
     {"System.Type", "GetEvents", 0, 1, i_type_getevents, 1},
+    {"System.Type", "GetEvent", 1, 1, i_type_getevent, 1},
+    {"System.RuntimeType", "GetEvent", 1, 1, i_type_getevent, 1},
+    {"System.Type", "GetEvent", 2, 1, i_type_getevent, 1},
+    {"System.RuntimeType", "GetEvent", 2, 1, i_type_getevent, 1},
+    {"System.Reflection.EventInfo", "GetAddMethod", 1, 1, i_evt_getadd, 1},
+    {"System.Reflection.EventInfo", "GetRemoveMethod", 1, 1, i_evt_getremove, 1},
+    {"System.Reflection.RuntimeEventInfo", "GetAddMethod", 1, 1, i_evt_getadd, 1},
+    {"System.Reflection.RuntimeEventInfo", "GetRemoveMethod", 1, 1, i_evt_getremove, 1},
     {"System.Type", "GetEvents", 1, 1, i_type_getevents, 1},
     {"System.Type", "GetProperties", 0, 1, i_type_getproperties, 1},
     {"System.Type", "GetProperties", 1, 1, i_type_getproperties, 1},
@@ -29181,6 +29488,9 @@ static const wet_intrin g_intrin[] = {
     {"System.Text.Encoding", "GetBytes", 5, 1, i_enc_getbytes5, 1},
     {"System.Text.Encoding", "GetChars", 5, 1, i_enc_getchars, 1},
     {"System.Utf8String", "HashCaseInsensitive", 2, 0, i_utf8_hash_ci, 1},
+    {"System.Utf8String", "EqualsCaseSensitive", 3, 0, i_utf8_equals_cs, 1},
+    {"System.String", "GetLegacyNonRandomizedHashCode", 0, 1, i_str_legacy_hash, 1},
+    {"System.Utf8String", "EqualsCaseInsensitive", 3, 0, i_utf8_equals_ci2, 1},
     {"System.Text.Encoding", "GetString", 3, 1, i_enc_getstring3, 1},
     {"System.Text.Encoding", "GetString", 1, 1, i_enc_getstring, 1},
     /* The concrete encodings' GetString overrides decode through raw pointer loops whose

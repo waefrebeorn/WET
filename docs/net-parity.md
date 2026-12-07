@@ -9482,3 +9482,11 @@ fill was tried and REVERTED same-day: it tips dtest-035/050 from timeout-refused
 differ (binder priming completes into the pre-existing &&-conversion semantics bug);
 restore it together with that fix. Push/Pop SecurityContextFrame registrations removed
 (unneeded since the MemberInfo intercept; measured neutral).
+MEASURED (this commit, 515/4/24 suite 92/0/0): test-567 refused->same. MetadataImport.
+_GetName answers the token's #Strings name (raw for TypeDef/TypeRef, Event/Property/
+MethodSpec shapes included). Utf8String.EqualsCaseSensitive/EqualsCaseInsensitive read
+bytes from raw or cell pointers. RuntimeTypeHandle.GetBaseType shared implementation:
+the no-base answer is now a null REF (a void-shaped zero was not pushed and stloc
+underflowed), and handle-struct receivers unwrap. String.GetLegacyNonRandomizedHashCode
+(DJB 5381). Type.GetEvent walks the extends chain; EventInfo.GetAddMethod/GetRemoveMethod
+answer the MethodSemantics rows hidden only when private and nonPublic is false.
