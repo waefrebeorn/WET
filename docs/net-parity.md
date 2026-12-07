@@ -9490,3 +9490,12 @@ the no-base answer is now a null REF (a void-shaped zero was not pushed and stlo
 underflowed), and handle-struct receivers unwrap. String.GetLegacyNonRandomizedHashCode
 (DJB 5381). Type.GetEvent walks the extends chain; EventInfo.GetAddMethod/GetRemoveMethod
 answer the MethodSemantics rows hidden only when private and nonPublic is false.
+MEASURED (this commit, gate-neutral 515/4/24 suite 92/0/0): RuntimeMethodHandle gains
+GetStubIfNeeded (identity: no stubs here), IsConstructor, HasMethodInstantiation (gin),
+GetAttributes. MethodBase.ContainsGenericParameters gets its OWN intrinsic (closed
+instantiation answers false; it was aliased to IsGenericMethodDefinition). Type CGP
+registrations restored (bodied RuntimeType.CGP reads handle fields we leave zero).
+DeclaringType unwraps framework-shaped copies (RuntimeMethodInfo instances: stored
+m_declaringType, else handle walk); handle unwraps accept class instances, not only
+VAL/BOX. gtest-349 advances to the CGP-on-Invoke wall (MemberInfoCache reflected token
+is the open definition; closed instantiation does not survive the packed-handle path).

@@ -4294,6 +4294,8 @@ static uint32_t owner_type_of_method(wet_ilvm *vm, wet_rt *rt, uint32_t mrow) {
 
 static int type_field_slot_named(wet_ilvm *vm, uint32_t trow, int timg, const char *nm);
 
+static int method_handle_row_img(wet_ilvm *vm, wet_ilv v, uint32_t *row, int *img, wobj **boxout, int depth);
+
 static int i_type_declaringtype(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     if (n < 1) { fail(vm, "Type.get_DeclaringType with no receiver"); return 0; }
     /* A GENERIC PARAMETER handle (!0 with a GenericParam row in etok): its DeclaringType is the
@@ -4367,7 +4369,7 @@ static int i_type_declaringtype(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet
     }
     {
         wobj *mo = obj_of(&a[0]);
-        if (mo && mo->kind == WOBJ_BOX && mo->ek == WET_EK_METHHANDLE && mo->type_row) {
+        if (mo && mo->ek == WET_EK_METHHANDLE && mo->type_row) {
             int here = (int)mo->img;
             int save = vm->cur;
             wet_rt *mrt = rt_for(vm, here);
@@ -4381,6 +4383,7 @@ static int i_type_declaringtype(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet
                 }
                 wobj *mk = mk_type_token(vm, rt, orow, here);
                 if (!mk) { fail(vm, "out of memory"); return 0; }
+                if (mo->gin > 0) mk->gin = mo->gin;   /* a closed method's declaring type is closed */
                 *out = ref_of(mk);
                 return 1;
             }
@@ -4390,7 +4393,7 @@ static int i_type_declaringtype(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet
          * used to answer only for TYPE handles (test-382: "Type.get_DeclaringType on something
          * that is not a type handle [kind=4 ek=0xFB ...]"). A member handle carries a row of ITS
          * table, so the answer is the type whose field span holds that row. */
-        if (mo && mo->kind == WOBJ_BOX && mo->ek == WET_EK_FLDHANDLE && mo->type_row) {
+        if (mo && mo->ek == WET_EK_FLDHANDLE && mo->type_row) {
             int fhere = (int)mo->img;
             int fsave = vm->cur;
             wet_rt *frt = rt_for(vm, fhere);
@@ -4405,6 +4408,66 @@ static int i_type_declaringtype(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet
                 wobj *mk = mk_type_token(vm, rt, orow, fhere);
                 if (!mk) { fail(vm, "out of memory"); return 0; }
                 *out = ref_of(mk);
+                return 1;
+            }
+        }
+        /* A method handle in VALUE form (a VAL copy of a MethodInfo lost its ek): unwrap
+         * by the handle walk and answer the method's declaring type. */
+        {
+            uint32_t mrow9 = 0;
+            int mimg9 = -1;
+            wobj *mbox9 = NULL;
+            {
+                /* A framework RuntimeMethodInfo carries its own m_declaringType (the
+                 * closed reflected type the cache built it for): that IS the answer,
+                 * instantiation included, where a bare handle walk would answer the
+                 * open definition (measured: DynamicInvoke on a closed delegate). */
+                wobj *o9 = obj_of(&a[0]);
+                if (o9 && o9->type_row) {
+                    int32_t dsl9 = type_field_slot_named(vm, o9->type_row, (int)o9->img, "m_declaringType");
+                    if (dsl9 >= 0 && dsl9 < o9->n && o9->v[dsl9].kind == ILV_REF && o9->v[dsl9].i) {
+                        *out = o9->v[dsl9];
+                        return 1;
+                    }
+                }
+            }
+            int unw9 = method_handle_row_img(vm, a[0], &mrow9, &mimg9, &mbox9, 0);
+            if (unw9 && mrow9 && mimg9 >= 0) {
+                wet_rt *mrt9 = rt_for(vm, mimg9);
+                if (mrt9) {
+                    int ssave9 = (int)vm->cur;
+                    if (ssave9 != mimg9) img_switch(vm, (uint8_t)mimg9);
+                    uint32_t orow9 = owner_type_of_method(vm, mrt9, mrow9);
+                    if (ssave9 != mimg9) { vm->img[mimg9].rt = vm->rt; img_switch(vm, (uint8_t)ssave9); }
+                    if (!orow9) { fail(vm, "get_DeclaringType: the method row belongs to no type in its image"); return 0; }
+                    wobj *mk9 = mk_type_token(vm, rt, orow9, mimg9);
+                    if (!mk9) { fail(vm, "out of memory"); return 0; }
+                    if (mbox9 && mbox9->gin > 0) mk9->gin = mbox9->gin;
+                    *out = ref_of(mk9);
+                    return 1;
+                }
+            }
+        }
+        /* A RuntimeTypeHandle STRUCT (from TypeHandle): unwrap to the type token it
+         * names, then the answer is that type's enclosing type (or null). */
+        {
+            wobj *hin9 = NULL;
+            uint32_t hrow9 = 0;
+            int himg9 = -1;
+            wobj *hchk9 = obj_of(&a[0]);
+            if (hchk9 && hchk9->kind == WOBJ_VAL &&
+                type_handle_unwrap(vm, a[0], &hin9, &hrow9, &himg9, 0) && hrow9 &&
+                himg9 >= 0 && himg9 < vm->nimg) {
+                memset(out, 0, sizeof *out);
+                out->kind = ILV_REF;
+                uint32_t par9 = 0;
+                if (wet_netmeta_parent_of_token(vm->img[himg9].buf, vm->img[himg9].len,
+                                                0x02000000u | hrow9, &par9) &&
+                    (par9 >> 24) == 0x02u && (par9 & 0x00FFFFFFu)) {
+                    wobj *mk9 = mk_type_token(vm, rt, par9 & 0x00FFFFFFu, himg9);
+                    if (!mk9) { fail(vm, "out of memory"); return 0; }
+                    *out = ref_of(mk9);
+                }
                 return 1;
             }
         }
@@ -6355,7 +6418,7 @@ static int method_handle_row_img(wet_ilvm *vm, wet_ilv v, uint32_t *row, int *im
         if (boxout) *boxout = o;
         return 1;
     }
-    if ((o->kind == WOBJ_VAL || o->kind == WOBJ_BOX) && o->type_row) {
+    if ((o->kind == WOBJ_VAL || o->kind == WOBJ_BOX || o->kind == WOBJ_OBJ) && o->type_row) {
         static const char *const fnames[] = {"m_handle", "m_value", 0};
         for (int f = 0; fnames[f]; f++) {
             int32_t slot = type_field_slot_named(vm, o->type_row, (int)o->img, fnames[f]);
@@ -6387,7 +6450,7 @@ static int field_handle_row_img(wet_ilvm *vm, wet_ilv v, uint32_t *row, int *img
     if (o->kind == WOBJ_BOX && o->ek == WET_EK_FLDHANDLE && o->type_row) {
         *row = o->type_row; *img = (int)o->img; return 1;
     }
-    if ((o->kind == WOBJ_VAL || o->kind == WOBJ_BOX) && o->type_row) {
+    if ((o->kind == WOBJ_VAL || o->kind == WOBJ_BOX || o->kind == WOBJ_OBJ) && o->type_row) {
         static const char *const fnames[] = {"m_ptr", "m_fieldHandle", "m_value", 0};
         for (int f = 0; fnames[f]; f++) {
             int32_t slot = type_field_slot_named(vm, o->type_row, (int)o->img, fnames[f]);
@@ -6418,7 +6481,7 @@ static int type_handle_unwrap(wet_ilvm *vm, wet_ilv v, wobj **out, uint32_t *row
     if (o->kind == WOBJ_BOX && o->ek == WET_EK_TYPEBOX && o->type_row) {
         *out = o; *row = o->type_row; *img = (int)o->img; return 1;
     }
-    if ((o->kind == WOBJ_VAL || o->kind == WOBJ_BOX) && o->type_row) {
+    if ((o->kind == WOBJ_VAL || o->kind == WOBJ_BOX || o->kind == WOBJ_OBJ) && o->type_row) {
         static const char *const fnames[] = {"m_value", "m_type", "m_handle", 0};
         for (int f = 0; fnames[f]; f++) {
             int32_t slot = type_field_slot_named(vm, o->type_row, (int)o->img, fnames[f]);
@@ -9063,8 +9126,15 @@ static int i_method_isgenericdef(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, we
     if (n < 1) { fail(vm, "IsGenericMethodDefinition with no receiver"); return 0; }
     wobj *m = obj_of(&a[0]);
     if (!m || m->ek != WET_EK_METHHANDLE) {
-        fail(vm, "IsGenericMethodDefinition on something that is not a method handle");
-        return 0;
+        /* A framework-shaped copy (RuntimeMethodInfo instance) lost the ek: unwrap it. */
+        uint32_t mrow9 = 0;
+        int mimg9 = -1;
+        wobj *mbox9 = NULL;
+        if (!method_handle_row_img(vm, a[0], &mrow9, &mimg9, &mbox9, 0) || !mbox9) {
+            fail(vm, "IsGenericMethodDefinition on something that is not a method handle");
+            return 0;
+        }
+        m = mbox9;
     }
     memset(out, 0, sizeof *out);
     out->kind = ILV_I4;
@@ -9072,10 +9142,48 @@ static int i_method_isgenericdef(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, we
     return 1;
 }
 
+/* MethodBase.ContainsGenericParameters: NOT the same question as IsGenericMethodDefinition.
+ * A closed instantiation of a generic method answers FALSE here (measured: reflection Invoke
+ * on one), while the definition answers TRUE. The gin record's arguments decide; without an
+ * instantiation the declared parameters decide. */
+static int i_method_cgp(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)rt; (void)n;
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_I4;
+    wobj *m = obj_of(&a[0]);
+    if (!m || m->ek != WET_EK_METHHANDLE) {
+        uint32_t mrow9 = 0;
+        int mimg9 = -1;
+        wobj *mbox9 = NULL;
+        if (!method_handle_row_img(vm, a[0], &mrow9, &mimg9, &mbox9, 0) || !mbox9) {
+            fail(vm, "ContainsGenericParameters on something that is not a method handle");
+            return 0;
+        }
+        m = mbox9;
+    }
+    if (m->gin > 0 && m->gin <= g_nobjgen) {
+        objgen *gr = &g_objgen[m->gin - 1];
+        for (int q = 0; q < gr->n; q++) {
+            uint32_t at = gr->t[q];
+            if ((at >> 24) == 0x13u || (at >> 24) == 0x1Eu) { out->i = 1; return 1; }
+        }
+        out->i = 0;
+        return 1;
+    }
+    out->i = method_gparam_count(vm, m);
+    return 1;
+}
+
 static int i_member_getgenericargs(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     if (n < 1) { fail(vm, "GetGenericArguments with no receiver"); return 0; }
     wobj *m = obj_of(&a[0]);
-    if (m && m->kind == WOBJ_BOX && m->ek == WET_EK_METHHANDLE && m->type_row)
+    if (m && m->ek != WET_EK_METHHANDLE) {
+        uint32_t mrow9 = 0;
+        int mimg9 = -1;
+        wobj *mbox9 = NULL;
+        if (method_handle_row_img(vm, a[0], &mrow9, &mimg9, &mbox9, 0) && mbox9) m = mbox9;
+    }
+    if (m && m->ek == WET_EK_METHHANDLE && m->type_row)
         return gparams_to_array(vm, rt, 1, m->type_row, (int)m->img, out);   /* a method's !!T */
     if (m && m->ek == WET_EK_TYPEBOX && m->type_row)
         return gparams_to_array(vm, rt, 0, m->type_row, (int)m->img, out);   /* an open type's !T */
@@ -12608,6 +12716,71 @@ static int i_type_getevents(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv
     return 1;
 }
 
+/* RuntimeMethodHandle.IsConstructor(method): the method's name is .ctor or .cctor. */
+static int i_rth_isctor(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)rt; (void)n;
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_I4;
+    wobj *in9 = NULL;
+    uint32_t row = 0;
+    int img = -1;
+    if (!method_handle_row_img(vm, a[0], &row, &img, &in9, 0) || !row || img < 0 || img >= vm->nimg) {
+        fail(vm, "IsConstructor on a value that is not a method handle");
+        return 0;
+    }
+    wet_netmeta_method mm;
+    if (!wet_netmeta_method_at(vm->img[img].buf, vm->img[img].len, row, &mm) || !mm.name) {
+        fail(vm, "IsConstructor: the method row does not parse");
+        return 0;
+    }
+    out->i = (!strcmp(mm.name, ".ctor") || !strcmp(mm.name, ".cctor")) ? 1 : 0;
+    return 1;
+}
+
+/* RuntimeMethodHandle.HasMethodInstantiation(method): the handle carries a generic
+ * instantiation (a gin record), which is how this runtime spells a MethodSpec. */
+static int i_rth_hasmethinst(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)vm; (void)rt; (void)n;
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_I4;
+    wobj *b = obj_of(&a[0]);
+    out->i = (b && b->gin > 0) ? 1 : 0;
+    return 1;
+}
+
+/* RuntimeMethodHandle.GetAttributes(method): the MethodDef Flags column, masked to the
+ * MethodAttributes bits (the high MethodImplAttributes live in the ImplFlags column,
+ * answered by GetImplAttributes). */
+static int i_rth_getattrs(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)rt; (void)n;
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_I4;
+    wobj *in9 = NULL;
+    uint32_t row = 0;
+    int img = -1;
+    if (!method_handle_row_img(vm, a[0], &row, &img, &in9, 0) || !row || img < 0 || img >= vm->nimg) {
+        fail(vm, "GetAttributes on a value that is not a method handle");
+        return 0;
+    }
+    wet_netmeta_method mm;
+    if (!wet_netmeta_method_at(vm->img[img].buf, vm->img[img].len, row, &mm)) {
+        fail(vm, "GetAttributes: the method row does not parse");
+        return 0;
+    }
+    out->i = (int64_t)(mm.flags & 0x0001FFFFu);
+    return 1;
+}
+
+/* RuntimeMethodHandle.GetStubIfNeeded(handle, method, methodArray): the EE returns a
+ * prestub handle when the method needs one (reverse P/Invoke thunks and the like). This
+ * runtime has no stubs -- every method is directly callable -- so the identity handle is
+ * the honest answer: the caller binds the method itself. */
+static int i_rth_getstub(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)vm; (void)rt; (void)n;
+    *out = a[0];
+    return 1;
+}
+
 /* Type.GetEvent(name[, ignoreCase]): the declared and inherited events are searched by
  * name (the bodied IL went through GetMember, whose collector this runtime never taught
  * events, so the answer was always null). */
@@ -13292,7 +13465,7 @@ static int type_has_gvars(wet_ilvm *vm, wobj *tt, int depth) {
     /* an OPEN definition contains its own parameters; a closed instantiation (pri) is judged
      * by its ARGUMENTS below -- counting the declared `np` unconditionally answered true for
      * every generic type however closed (measured: CallSite<Func<...>> refused at bind). */
-    if (tt->type_row && !tt->pri && token_type_info(vm, tt, &row, &img, &np) && np > 0) return 1;
+    if (tt->type_row && !tt->pri && !tt->gin && token_type_info(vm, tt, &row, &img, &np) && np > 0) return 1;
     if (tt->pri == 1 && tt->n >= 2) {
         for (int i = 0; i + 1 < tt->n; i += 2) {
             uint32_t at = (uint32_t)as_i(&tt->v[i]);
@@ -13306,6 +13479,24 @@ static int type_has_gvars(wet_ilvm *vm, wobj *tt, int depth) {
                     }
             }
         }
+    }
+    if (!tt->pri && tt->gin > 0 && tt->gin <= g_nobjgen) {
+        /* A closed instantiation carried by a gin record (a method's declaring type, say):
+         * judged by the recorded arguments, exactly like the pri==1 inline form. */
+        objgen *gr = &g_objgen[tt->gin - 1];
+        for (int q = 0; q < gr->n; q++) {
+            uint32_t at = gr->t[q];
+            if ((at >> 24) == 0x13u || (at >> 24) == 0x1Eu) return 1;
+            if ((at >> 24) == 0xF0u) {
+                int gi = (int)(at & 0x00FFFFFFu);
+                if (gi >= 0 && gi < g_ngrec)
+                    for (int q2 = 0; q2 < g_grec[gi].n; q2++) {
+                        uint32_t at2 = g_grec[gi].a[q2];
+                        if ((at2 >> 24) == 0x13u || (at2 >> 24) == 0x1Eu) return 1;
+                    }
+            }
+        }
+        return 0;
     }
     if (tt->pri == 2 && tt->type_row) {                   /* `ldtoken int32[]`: the ELEMENT */
         wobj *el = mk_type_token(vm, rt_get(vm), tt->type_row, (int)tt->img);
@@ -29203,6 +29394,10 @@ static const wet_intrin g_intrin[] = {
     {"System.RuntimeType", "GetEvent", 1, 1, i_type_getevent, 1},
     {"System.Type", "GetEvent", 2, 1, i_type_getevent, 1},
     {"System.RuntimeType", "GetEvent", 2, 1, i_type_getevent, 1},
+    {"System.RuntimeMethodHandle", "GetStubIfNeeded", 3, 0, i_rth_getstub, 1},
+    {"System.RuntimeMethodHandle", "IsConstructor", 1, 0, i_rth_isctor, 1},
+    {"System.RuntimeMethodHandle", "HasMethodInstantiation", 1, 0, i_rth_hasmethinst, 1},
+    {"System.RuntimeMethodHandle", "GetAttributes", 1, 0, i_rth_getattrs, 1},
     {"System.Reflection.EventInfo", "GetAddMethod", 1, 1, i_evt_getadd, 1},
     {"System.Reflection.EventInfo", "GetRemoveMethod", 1, 1, i_evt_getremove, 1},
     {"System.Reflection.RuntimeEventInfo", "GetAddMethod", 1, 1, i_evt_getadd, 1},
@@ -29525,6 +29720,8 @@ static const wet_intrin g_intrin[] = {
     {"System.Type", "get_IsGenericTypeDefinition", 0, 1, i_type_isgenericdef, 1},
     {"System.RuntimeType", "get_IsGenericTypeDefinition", 0, 1, i_type_isgenericdef, 1},
     {"System.RuntimeType", "ContainsGenericVariables", 0, 1, i_type_containsgvars, 1},
+    {"System.RuntimeType", "get_ContainsGenericParameters", 0, 1, i_type_containsgvars, 1},
+    {"System.Type", "get_ContainsGenericParameters", 0, 1, i_type_containsgvars, 1},
     {"System.Type", "ContainsGenericVariables", 0, 1, i_type_containsgvars, 1},
     {"System.RuntimeTypeHandle", "ContainsGenericVariables", 1, 0, i_rth_containsgvars, 1},
     {"System.RuntimeTypeHandle", "ContainsGenericVariables", 0, 1, i_rth_containsgvars, 1},
@@ -29577,8 +29774,8 @@ static const wet_intrin g_intrin[] = {
     {"System.Reflection.MethodBase", "get_IsGenericMethodDefinition", 0, 1, i_method_isgenericdef, 1},
     /* `ContainsGenericParameters` on a METHOD asks the same question of the same table: the
      * MethodDef declares parameters, so the method still contains variables. */
-    {"System.Reflection.MethodInfo", "get_ContainsGenericParameters", 0, 1, i_method_isgenericdef, 1},
-    {"System.Reflection.MethodBase", "get_ContainsGenericParameters", 0, 1, i_method_isgenericdef, 1},
+    {"System.Reflection.MethodInfo", "get_ContainsGenericParameters", 0, 1, i_method_cgp, 1},
+    {"System.Reflection.MethodBase", "get_ContainsGenericParameters", 0, 1, i_method_cgp, 1},
     {"System.Reflection.MethodBase", "GetGenericArguments", 0, 1, i_member_getgenericargs, 1},
     {"System.Type", "GetGenericParameterConstraints", 0, 1, i_gparam_constraints, 1},
     {"System.RuntimeType", "GetGenericParameterConstraints", 0, 1, i_gparam_constraints, 1},
