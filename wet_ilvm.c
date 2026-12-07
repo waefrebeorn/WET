@@ -41653,8 +41653,26 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                      * TypeDef row and raised InvalidCastException on a delegate of exactly that
                      * type -- measured on test-27, nine programs in the Mono corpus. */
                     d->type_row = (uint32_t)c.owner;
-                    if (c.nta > 0)
-                        d->gin = (int16_t)objgen_record_class(c.owner, (int8_t)c.img, c.ta, c.taimg, c.nta);
+                    {
+                        /* The instantiation record also carries the enclosing METHOD's
+                         * binding (when this delegate is minted inside a generic method):
+                         * the invoke path re-pushes it (record+1) so a `typeof(T)` in the
+                         * body still answers after the minting frame has returned. */
+                        uint32_t ca9[4];
+                        int8_t ci9[4];
+                        int cn9 = 0;
+                        for (int i9 = 0; i9 < c.nta && cn9 < 4; i9++) { ca9[cn9] = c.ta[i9]; ci9[cn9] = c.taimg[i9]; cn9++; }
+                        if (vm->ngbind > 0) {
+                            if (cn9 == 0 && cn9 < 4) { ca9[cn9] = 0; ci9[cn9] = 0; cn9++; }
+                            for (int j9 = 0; j9 < vm->gbind[vm->ngbind - 1].n && cn9 < 4; j9++) {
+                                ca9[cn9] = vm->gbind[vm->ngbind - 1].t[j9];
+                                ci9[cn9] = vm->gbind[vm->ngbind - 1].img[j9];
+                                cn9++;
+                            }
+                        }
+                        if (cn9 > 0)
+                            d->gin = (int16_t)objgen_record_class(c.owner, (int8_t)c.img, ca9, ci9, cn9);
+                    }
                     d->v[0] = f.st[f.sp - 2];        /* target; null for a static method */
                     d->img = (uint8_t)(c.img ? c.img : vm->cur);   /* the TYPE's image */
                     d->eimg = (uint8_t)fimg;                       /* the METHOD's image */

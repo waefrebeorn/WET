@@ -9614,3 +9614,7 @@ the task itself when the cell names its first slot; queued work and continuation
 run on pool thread ids (3, 4, ... allocated per item, restored after), so
 ManagedThreadId and Thread.CurrentThread observations match the pool schedule;
 TplEtwProvider.RunningContinuation no-op. test-async-55 refused->same.
+MEASURED (this commit, 529/3/11 suite 92/0/0): a delegate minted inside a generic
+method captures the method's instantiation in its gin record (after the delegate
+type's own arguments), re-pushed at invoke, so typeof(T) in the body still answers
+after the minting frame returned. test-anon-143 refused->same.
