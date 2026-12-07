@@ -1355,7 +1355,7 @@ int wet_netmeta_props_of_type(const uint8_t *buf, size_t len, uint32_t typedef_r
         end = d->nrows[T_PROPERTY] + 1;             /* the run ends at the next map row... */
         if (r < d->nrows[T_PROPERTYMAP]) {
             int ok2 = 1;
-            uint32_t pl2 = rd_idx(img->tbl, img->tblsz, o + d->rowsize[T_PROPERTYMAP], wpl == 4,
+            uint32_t pl2 = rd_idx(img->tbl, img->tblsz, o + d->rowsize[T_PROPERTYMAP] + wpar, wpl == 4,
                                   &ok2);
             if (ok2 && pl2 > pl) end = pl2;
         }

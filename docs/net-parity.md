@@ -9283,3 +9283,17 @@ DeclaringType reads m_declaringType for PropertyInfo/EventInfo handles; castclas
 FE/F0 handles against PropertyInfo/EventInfo names. Probe now reaches binder Lambda compile:
 Expression.GetInvokeMethod sees a STRING "!0" as this.Type -- next wall (some getter returns a
 sig-name string where a Type belongs).
+
+## MEASURED (neutral, kept): PropertyMap run end; type-token identity (dtest-050 progress)
+
+Gate-neutral (508/4/31, suite 92/92, verdict diff empty). wet_netmeta_props_of_type read the
+next run's PropertyList start at the next row's Parent column (missing +wpar), so every type's
+property run extended to the table end: GetProperties returned supersets whose later entries
+belonged to other types (measured: CallSite`1.Update minted correctly but the binder's
+PropertyExpression for CallSite.Update read a neighbouring type's property). handle_same_type
+(IsEquivalentTo) compared RuntimeType cache slots, so two Object tokens compared unequal and
+LoadSymbolsFromType reset-looped into RuntimeBinderInternalCompilerException; identity is now
+(row, image, pri, argument pairs). Property handles minted from closed receivers now carry the
+instantiation (gin), and PropertyType substitutes !n from it. Binder now reaches DynamicMethod
+compilation: dtest-050 joins the Reflection.Emit cluster at nCreateDynamicAssembly (18720).
+Open: GetProperties(CallSite<>) enumerates Update but not the inherited Binder (probe-cs).

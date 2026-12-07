@@ -7152,13 +7152,23 @@ static int i_asm_nrlang(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *ou
  * This runtime models no COM identities at all, so the only equivalence it can honestly report is
  * identity of the type itself -- row, image, and the instantiation's arguments. Anything else is
  * "not equivalent", which is what the desktop runtime says for two different managed types. */
-static int handle_same_type(wobj *a, wobj *b) {
+static int type_arity_declared(wet_ilvm *vm, uint32_t trow, int timg);
+
+static int handle_same_type(wet_ilvm *vm, wobj *a, wobj *b) {
     if (!a || !b) return 0;
     if (a == b) return 1;
-    if (a->ek != b->ek || a->type_row != b->type_row || a->img != b->img) return 0;
-    if (a->n != b->n) return 0;
-    for (int i = 0; i < a->n; i++)
-        if (as_i(&a->v[i]) != as_i(&b->v[i])) return 0;
+    if (a->ek != b->ek || a->type_row != b->type_row || a->img != b->img || a->pri != b->pri) return 0;
+    if (a->pri == 1) {
+        /* compare the ARGUMENT pairs only: the remaining slots are RuntimeType cache fields
+         * framework IL fills in on one handle and not the other (measured: two Object tokens
+         * compared unequal over slot garbage and the binder reset-looped). */
+        int ar = type_arity_declared(vm, a->type_row, (int)a->img);
+        int np = ar > 0 ? ar : (int)a->n / 2;
+        if (np > 4) np = 4;
+        if (2 * np > a->n || 2 * np > b->n) return 0;
+        for (int i = 0; i < 2 * np; i++)
+            if (as_i(&a->v[i]) != as_i(&b->v[i])) return 0;
+    }
     return 1;
 }
 
@@ -7176,7 +7186,7 @@ static int i_type_isequiv(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *
     if (l && l->kind == WOBJ_VAL && l->n == 1) l = obj_of(&l->v[0]);
     if (r && r->kind == WOBJ_VAL && r->n == 1) r = obj_of(&r->v[0]);
     if (!l || !r) { fail(vm, "IsEquivalentTo on a value that is not a type handle"); return 0; }
-    out->i = handle_same_type(l, r);
+    out->i = handle_same_type(vm, l, r);
     return 1;
 }
 
@@ -10256,6 +10266,38 @@ static int i_prop_type(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out
         uint32_t pcnt9 = 0;
         if (!rd_cu(sb, sn, &so, &pcnt9)) { if (sw) img_switch(vm, save); fail(vm, "get_PropertyType: signature count does not decode"); return 0; }
         tt = type_obj_of_sig(vm, rt, sb, sn, &so, pimg, 0);
+        if (!tt && so >= 1 && so <= sn && (sb[so - 1] == 0x13 || sb[so - 1] == 0x1E) && o && o->gin > 0) {
+            size_t ov9 = so;
+            uint32_t vnum9 = 0;
+            uint32_t ot9[4];
+            int8_t oi9[4];
+            int on9 = objgen_of(o, ot9, oi9);
+            if (rd_cu(sb, sn, &ov9, &vnum9) && (int)vnum9 < on9 && ot9[vnum9]) {
+                uint32_t at9 = ot9[vnum9];
+                int ai9 = (int)oi9[vnum9];
+                if ((at9 >> 24) == 0x02u || (at9 >> 24) == 0x01u) {
+                    uint32_t tr9 = 0;
+                    int ti9 = ai9;
+                    if (open_type_of_token(vm, at9, &tr9, &ti9) && tr9)
+                        tt = mk_type_token(vm, rt, tr9, ti9);
+                } else if ((at9 >> 24) == 0xFFu) {
+                    const char *pf9 = prim_full_name_e((uint8_t)(at9 & 0xFFu));
+                    uint32_t tr9 = 0;
+                    int ti9 = ai9;
+                    if (pf9 && type_row_by_fullname(vm, pf9, &tr9, &ti9) && tr9)
+                        tt = mk_type_token(vm, rt, tr9, ti9);
+                } else if ((at9 >> 24) == 0xF0u) {
+                    uint32_t gi9 = at9 & 0x00FFFFFFu;
+                    if (gi9 < (uint32_t)g_ngrec) {
+                        uint32_t kr9 = 0;
+                        int ki9 = (int)g_grec[gi9].kimg;
+                        if (open_type_of_token(vm, g_grec[gi9].klass, &kr9, &ki9) && kr9)
+                            tt = mk_type_token_inst(vm, rt, kr9, ki9, g_grec[gi9].a,
+                                                    g_grec[gi9].aimg, g_grec[gi9].n);
+                    }
+                }
+            }
+        }
         if (!tt && so >= 1 && so <= sn && (sb[so - 1] == 0x13 || sb[so - 1] == 0x1E)) {
             /* a parameter-typed property on an open receiver: answer the parameter itself,
              * read through the handle's own declaring-type slot (filled at mint). */
@@ -10314,7 +10356,8 @@ static int prop_field_slot(wet_ilvm *vm, int timg, uint32_t trow, const char *fn
 }
 
 static wobj *mk_prop_handle(wet_ilvm *vm, wet_rt *rt, uint32_t prow, int pimg,
-                            uint32_t owner_trow, const wet_netmeta_prop *pp) {
+                            uint32_t owner_trow, const wet_netmeta_prop *pp,
+                            const wobj *tt) {
     /* RuntimePropertyInfo is declared in mscorlib, NOT in the image that owns the Property row: the
      * FIRST attempt looked it up in the type's own image (the program's) and read a program type's
      * field count as 0 -- one slot, and `ldfld slot 8` refused. Search every loaded image. */
@@ -10340,6 +10383,23 @@ static wobj *mk_prop_handle(wet_ilvm *vm, wet_rt *rt, uint32_t prow, int pimg,
     wobj *b = obj_new(vm, rt, WOBJ_BOX, prow, slots, 0xFE);
     if (!b) return NULL;
     b->img = (uint8_t)pimg;
+    /* a handle minted from a CLOSED receiver carries its arguments (the GetMethod stamp):
+     * without it CallSite<Func<...>>.Update's PropertyType answers the open !0 */
+    if (tt && tt->pri == 1 && tt->n >= 2) {
+        int ar9 = type_arity_declared(vm, tt->type_row, (int)tt->img);
+        uint32_t gt9[4];
+        int8_t gi9[4];
+        int gn9 = (int)tt->n / 2;
+        if (gn9 > ar9) gn9 = ar9;
+        if (gn9 > 4) gn9 = 4;
+        int all9 = gn9 > 0;
+        for (int j9 = 0; j9 < gn9; j9++) {
+            gt9[j9] = (uint32_t)tt->v[2 * j9].i;
+            gi9[j9] = (int8_t)tt->v[2 * j9 + 1].i;
+            if (!gt9[j9]) all9 = 0;
+        }
+        if (all9) b->gin = (int16_t)objgen_record_class(owner_trow, (int8_t)pimg, gt9, gi9, gn9);
+    }
     /* mscorlib's OWN PropertyInfo members read these fields (GetRuntimeModule, DeclaringType,
      * Equals, ToString). The intrinsics above answer from metadata, but a handle whose fields are
      * all null sends any other member into a NullReferenceException -- a wrong answer, not a
@@ -10425,7 +10485,7 @@ static int i_type_getproperties(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet
         }
         for (int i2 = 0; i2 < np; i2++)
             if (!strcmp(ps[i2].name, want)) {
-                wobj *b = mk_prop_handle(vm, rt, ps[i2].row, timg, tt->type_row, &ps[i2]);
+                wobj *b = mk_prop_handle(vm, rt, ps[i2].row, timg, tt->type_row, &ps[i2], tt);
                 if (!b) { if (sw) img_switch(vm, save_cur); fail(vm, "out of memory"); return 0; }
                 if (sw) img_switch(vm, save_cur);
                 *out = ref_of(b);
@@ -10441,7 +10501,7 @@ static int i_type_getproperties(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet
     int at = 0;
     for (int i2 = 0; i2 < np; i2++) {
         if (want && strcmp(ps[i2].name, want)) continue;
-        wobj *b = mk_prop_handle(vm, rt, ps[i2].row, timg, tt->type_row, &ps[i2]);
+        wobj *b = mk_prop_handle(vm, rt, ps[i2].row, timg, tt->type_row, &ps[i2], tt);
         if (!b) { if (sw) img_switch(vm, save_cur); fail(vm, "out of memory"); return 0; }
         arr->v[at++] = ref_of(b);
     }
