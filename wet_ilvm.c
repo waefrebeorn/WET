@@ -10237,16 +10237,56 @@ static int i_prop_setmethod(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv
 
 static int i_prop_type(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     wet_netmeta_prop p;
+    int pimg = -1;
     (void)n;
-    if (!prop_handle(vm, &a[0], &p, NULL)) return 0;
-    char tn[WET_NET_NAME_MAX];
-    tn[0] = 0;
+    if (!prop_handle(vm, &a[0], &p, &pimg)) return 0;
+    /* PropertyType answers a TYPE, not its name: this used to mint the decoded name as a
+     * string, so a property typed `!0` handed the binder the string "!0" where a Type
+     * belonged (measured inside Expression.PropertyExpression::get_Type during Lambda
+     * compile for dtest-050). Decode the PropertySig's type element into a token. */
     wobj *o = obj_of(&a[0]);
     int save = vm->cur, sw = (o && (int)o->img != save);
     if (sw && !img_switch(vm, (int)o->img)) { fail(vm, "get_PropertyType: cannot switch image"); return 0; }
-    (void)wet_netmeta_prop_type_name(vm->buf, vm->len, p.blob, tn, sizeof tn);
+    const uint8_t *sb = NULL;
+    size_t sn = 0;
+    wobj *tt = NULL;
+    if (wet_netmeta_blob(vm->buf, vm->len, p.blob, &sb, &sn) && sn >= 2) {
+        /* PropertySig is [conv][ParamCount][TYPE][index params...] (II.23.2.5) */
+        size_t so = 1;
+        uint32_t pcnt9 = 0;
+        if (!rd_cu(sb, sn, &so, &pcnt9)) { if (sw) img_switch(vm, save); fail(vm, "get_PropertyType: signature count does not decode"); return 0; }
+        tt = type_obj_of_sig(vm, rt, sb, sn, &so, pimg, 0);
+        if (!tt && so >= 1 && so <= sn && (sb[so - 1] == 0x13 || sb[so - 1] == 0x1E)) {
+            /* a parameter-typed property on an open receiver: answer the parameter itself,
+             * read through the handle's own declaring-type slot (filled at mint). */
+            size_t ov = so;
+            uint32_t vnum = 0;
+            uint32_t trow9 = 0;
+            int timg9 = -1;
+            for (int i9 = 0; i9 < vm->nimg && !trow9; i9++) {
+                int cand9 = i9;
+                if (type_row_of_name(vm, "System.Reflection", "RuntimePropertyInfo", &trow9, &cand9, NULL, 0) && trow9)
+                    timg9 = cand9;
+            }
+            int32_t sl9 = trow9 ? type_field_slot_named(vm, trow9, timg9, "m_declaringType") : -1;
+            wobj *own9 = (sl9 >= 0 && o && sl9 < o->n) ? obj_of(&o->v[sl9]) : NULL;
+            if (own9 && rd_cu(sb, sn, &ov, &vnum)) {
+                wet_netmeta_gparam gps9[8];
+                int ng9 = wet_netmeta_generic_params(vm->img[pimg].buf, vm->img[pimg].len,
+                                                     sb[so - 1] == 0x1E ? 1 : 0, own9->type_row, gps9, 8);
+                for (int q9 = 0; q9 < ng9; q9++)
+                    if (gps9[q9].number == (int)vnum) {
+                        tt = mk_gparam_token(vm, rt, gps9[q9].row, pimg);
+                        break;
+                    }
+                (void)0;
+            }
+        }
+    }
     if (sw) img_switch(vm, save);
-    return mk_str_u8(vm, rt, tn, out);
+    if (!tt) { fail(vm, "get_PropertyType: the property's type does not decode"); return 0; }
+    *out = ref_of(tt);
+    return 1;
 }
 
 /* A property handle must carry the field slots RuntimePropertyInfo has, because once dispatch maps
@@ -11654,6 +11694,92 @@ static int i_type_isinstance(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_il
  * EqualityComparer.CreateComparer asks -- `typeof(IEquatable<TKey>).IsAssignableFrom(typeof(TKey))`
  * -- and answering it wrongly would pick the wrong comparer, so an edge this runtime cannot name
  * refuses instead of answering false. */
+/* `Type.IsSubclassOf`: answered here only where mscorlib's IL cannot run on our token shape --
+ * a generic PARAMETER receiver (row 0 internally), whose subclass relation is its constraint
+ * class (or ValueType under a struct constraint, else Object). Normal tokens keep the IL answer
+ * (row 4430), which this intrinsic must not pre-empt for them. */
+static int i_type_issubclassof(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)rt;
+    if (n < 2) { fail(vm, "Type.IsSubclassOf with fewer than two arguments"); return 0; }
+    wobj *me = obj_of(&a[0]), *arg = obj_of(&a[1]);
+    if (!me || !arg || me->ek != 0xFF || arg->ek != 0xFF) {
+        fail(vm, "Type.IsSubclassOf on something that is not a type handle");
+        return 0;
+    }
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_I4;
+    if (!is_gparam_token(me)) {
+        /* a normal receiver: IsSubclassOf(T) is T.IsAssignableFrom(this) minus identity,
+         * the same walk IsAssignableFrom answers with */
+        if (me->type_row == arg->type_row && me->img == arg->img && !me->pri && !arg->pri) {
+            out->i = 0;
+            return 1;
+        }
+        uint32_t fargs[4];
+        int8_t faimgs[4];
+        int fna = 0;
+        if (me->pri == 1) {
+            fna = (int)me->n / 2;
+            if (fna > 4) fna = 4;
+            for (int i = 0; i < fna; i++) {
+                fargs[i] = (uint32_t)me->v[2 * i].i;
+                faimgs[i] = (int8_t)me->v[2 * i + 1].i;
+            }
+        }
+        int rc = assignable_walk(vm, arg, me->type_row, (int)me->img, 0, fargs, faimgs,
+                                 me->pri == 1 ? fna : 0);
+        if (rc < 0) {
+            fail(vm, "Type.IsSubclassOf: this type's graph names a type this runtime cannot compare");
+            return 0;
+        }
+        out->i = rc;
+        return 1;
+    }
+    char aname[WET_NET_NAME_MAX * 2];
+    aname[0] = 0;
+    if (arg->type_row) type_full_in(vm, (int)arg->img, arg->type_row, aname, sizeof aname);
+    int ans = 0;
+    int eimg = (int)me->eimg;
+    wet_netmeta_gparam gp;
+    memset(&gp, 0, sizeof gp);
+    if (eimg >= 0 && eimg < vm->nimg &&
+        wet_netmeta_gparam_row(vm->img[eimg].buf, vm->img[eimg].len, (uint32_t)me->etok, &gp)) {
+        if (gp.flags & 0x08u) {
+            /* struct constraint: the base type is System.ValueType */
+            ans = !strcmp(aname, "System.ValueType") || !strcmp(aname, "System.Object");
+        } else {
+            uint32_t ctoks[8];
+            int nc = wet_netmeta_generic_constraints(vm->img[eimg].buf, vm->img[eimg].len,
+                                                     (uint32_t)me->etok, ctoks, 8);
+            uint32_t crow = 0;
+            int cimg = eimg;
+            for (int i = 0; i < nc && !crow; i++) {
+                uint32_t ct = ctoks[i];
+                uint32_t r2 = 0;
+                int i2 = eimg;
+                int ok2 = 0;
+                if ((ct >> 24) == 0x02u) { r2 = ct & 0x00FFFFFFu; ok2 = 1; }
+                else if ((ct >> 24) == 0x01u) {
+                    char why9[96];
+                    ok2 = type_row_of_typeref(vm, ct & 0x00FFFFFFu, &r2, &i2, why9, sizeof why9) && r2;
+                }
+                if (!ok2 || !r2) continue;
+                wet_rt *crt = rt_for(vm, i2);
+                if (!crt || r2 > (uint32_t)crt->ntypes) continue;
+                /* the class constraint is the first non-interface token */
+                if ((crt->types[r2 - 1].flags & 0x20u) == 0) { crow = r2; cimg = i2; }
+            }
+            if (crow) {
+                if (crow == arg->type_row && cimg == (int)arg->img) ans = 1;
+                else if (aname[0]) ans = type_derives_from(vm, cimg, crow, aname);
+                if (!ans && !strcmp(aname, "System.Object")) ans = 1;
+            } else if (!strcmp(aname, "System.Object")) ans = 1;
+        }
+    }
+    out->i = ans;
+    return 1;
+}
+
 static int i_type_isassignable(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     (void)rt;
     if (n < 2) { fail(vm, "Type.IsAssignableFrom with fewer than two arguments"); return 0; }
@@ -26357,6 +26483,7 @@ static const wet_intrin g_intrin[] = {
     {"System.RuntimeType", "Equals", 1, 1, i_type_equals, 0},
     {"System.Type", "op_Inequality", 2, 0, i_type_op_ne, 0},
     {"System.Type", "IsAssignableFrom", 1, 1, i_type_isassignable, 1},
+    {"System.Type", "IsSubclassOf", 1, 1, i_type_issubclassof, 1},
     {"System.String", "InternalUseRandomizedHashing", 0, 0, i_string_randhash, 1},
     {"System.Array", "TrySZSort", 4, 0, i_array_tryszsort, 0},
     {"System.Array", "TrySZReverse", 3, 0, i_array_tryszreverse, 0},
@@ -26624,6 +26751,7 @@ static const wet_intrin g_intrin[] = {
     {"System.Type", "GetGenericArguments", 0, 1, i_type_getgenericargs, 1},
     {"System.RuntimeType", "GetGenericArguments", 0, 1, i_type_getgenericargs, 1},
     {"System.RuntimeType", "IsAssignableFrom", 1, 1, i_type_isassignable, 1},
+    {"System.RuntimeType", "IsSubclassOf", 1, 1, i_type_issubclassof, 1},
     {"System.Object", "GetType", 0, 1, i_obj_gettype, 0},
     /* `Name` and `FullName` are declared on MemberInfo, not on Type, so a callvirt to them
      * names MemberInfo as its parent -- a table keyed only on System.Type missed every one. */
@@ -36158,6 +36286,14 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                         img_switch(vm, save3);
                     }
                     int sid3 = named3 ? intrin_find(fq3, c.name, np) : 0;
+                    if (!sid3 && o->ek == 0xFF) {
+                        /* a TYPE TOKEN is a RuntimeType instance here: Type/RuntimeType
+                         * intrinsics are its members however the token's own chain is spelled
+                         * (Func`3's chain never names System.Type, so without this the cache IL
+                         * in RuntimeType ran on pair slots and answered garbage). */
+                        sid3 = intrin_find("System.RuntimeType", c.name, np);
+                        if (!sid3) sid3 = intrin_find("System.Type", c.name, np);
+                    }
                     if (!sid3 && named3) {
                         /* An intrinsic declared on a BASE type covers its derived instances --
                          * that is what "this runtime implements this method for this type" means.
