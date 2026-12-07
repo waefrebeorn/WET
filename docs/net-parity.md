@@ -9635,3 +9635,12 @@ mints a TypedReference (Value = the target cell, TypeHandle = the operand's type
 token), refanyval (0xC2) yields the value cell's address for the following ldind,
 refanytype is the FE-prefixed 0x1D (not single-byte 0xC3: measured from the emitted
 bytes). test-811 refused->same.
+MEASURED (this commit, 533/2/8 suite 92/0/0): enum name resolution matches the EE
+cache order -- members sorted by the value zero-extended from the underlying width
+with a Bentley-McIlroy qsort (the CRT family's partition artifact decides duplicate
+values), then binary-searched: this reproduces both duplicate shapes measured on
+the desktop CLR (probe {a=-3,b,c=-3,...} and test-437). Enum.GetName and
+InternalGetNames/InternalGetValues answered from the same collected table;
+Enum.InternalBoxEnum boxes by the underlying element kind. test-437 differ->same.
+NOTE: one 254-tie order in the hand probe (GetEnumNames listing) still differs from
+the desktop ([d,b] vs [b,d]); no gated fixture depends on it.

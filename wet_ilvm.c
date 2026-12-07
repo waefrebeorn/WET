@@ -13537,13 +13537,329 @@ static int i_type_gettype_str(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_i
     return 1;
 }
 
+/* Enum members in the order the EE's name cache holds them: sorted ascending by
+ * underlying value (declaration order breaks ties), so GetName's binary search over
+ * that table lands where the desktop's does -- for a duplicated value that is a
+ * middle member, not the first declared (measured: {a=-3,b,c=-3} names -3 as "c"). */
+typedef struct { char name[WET_NET_NAME_MAX]; int64_t val; uint64_t ukey; uint8_t etype; int decl; } enum_member;
+
+/* The EE compares enum values zero-extended to 64 bits from the underlying width
+ * (measured: GetNames of {a=-3,b,c=-3,d,e=2,f=4} : sbyte is "e,f,c,a,b,d"), and
+ * equal keys order by reverse declaration (the EE sort's tie behaviour). */
+static uint64_t enum_ukey(int64_t val, uint8_t etype) {
+    switch (etype) {
+    case 4: case 5: return (uint64_t)(val & 0xFF);
+    case 6: case 7: return (uint64_t)(val & 0xFFFF);
+    case 8: case 9: return (uint64_t)(val & 0xFFFFFFFFll);
+    default: return (uint64_t)val;
+    }
+}
+
+static int enum_member_cmp(const void *a, const void *b) {
+    const enum_member *x = (const enum_member *)a, *y = (const enum_member *)b;
+    if (x->ukey != y->ukey) return x->ukey < y->ukey ? -1 : 1;
+    return x->decl - y->decl;
+}
+
+/* The caller has the enum's image current. */
+/* The EE's values-and-names table is ordered by CRT qsort over the unsigned keys:
+ * the tie order for duplicated values is that algorithm's partition artifact, not
+ * declaration order (measured against the desktop CLR on two duplicate shapes --
+ * Bentley & McIlroy partition with the <4 insertion threshold reproduces both).
+ * Comparator: unsigned key only. */
+static int enum_bm_med3(enum_member *a, int x, int y, int z) {
+    if (a[x].ukey < a[y].ukey) {
+        if (a[y].ukey < a[z].ukey) return y;
+        return a[x].ukey < a[z].ukey ? z : x;
+    }
+    if (a[y].ukey > a[z].ukey) return y;
+    return a[x].ukey < a[z].ukey ? x : z;
+}
+
+static void enum_bm_insertion(enum_member *a, int lo, int n) {
+    for (int i = lo + 1; i < lo + n; i++)
+        for (int j = i; j > lo && a[j - 1].ukey > a[j].ukey; j--) {
+            enum_member t = a[j - 1]; a[j - 1] = a[j]; a[j] = t;
+        }
+}
+
+static void enum_bm_rec(enum_member *a, int lo, int n) {
+    for (;;) {
+        if (n < 4) { enum_bm_insertion(a, lo, n); return; }
+        int pm = lo + n / 2;
+        if (n > 7) {
+            int pl = lo, pn = lo + n - 1;
+            if (n > 40) {
+                int d = n / 8;
+                pl = enum_bm_med3(a, pl, pl + d, pl + 2 * d);
+                pm = enum_bm_med3(a, pm - d, pm, pm + d);
+                pn = enum_bm_med3(a, pn - 2 * d, pn - d, pn);
+            }
+            pm = enum_bm_med3(a, pl, pm, pn);
+        }
+        { enum_member t = a[lo]; a[lo] = a[pm]; a[pm] = t; }
+        int pa = lo + 1, pb = lo + 1, pc = lo + n - 1, pd = lo + n - 1;
+        int swap_cnt = 0;
+        for (;;) {
+            for (;;) {
+                if (pb > pc) break;
+                int r = a[pb].ukey < a[lo].ukey ? -1 : a[pb].ukey > a[lo].ukey ? 1 : 0;
+                if (r > 0) break;
+                if (r == 0) { swap_cnt = 1; enum_member t = a[pa]; a[pa] = a[pb]; a[pb] = t; pa++; }
+                pb++;
+            }
+            for (;;) {
+                if (pb > pc) break;
+                int r = a[pc].ukey < a[lo].ukey ? -1 : a[pc].ukey > a[lo].ukey ? 1 : 0;
+                if (r < 0) break;
+                if (r == 0) { swap_cnt = 1; enum_member t = a[pc]; a[pc] = a[pd]; a[pd] = t; pd--; }
+                pc--;
+            }
+            if (pb > pc) break;
+            { enum_member t = a[pb]; a[pb] = a[pc]; a[pc] = t; }
+            swap_cnt = 1;
+            pb++; pc--;
+        }
+        if (!swap_cnt) { enum_bm_insertion(a, lo, n); return; }
+        int pn = lo + n;
+        int r = pa - lo < pb - pa ? pa - lo : pb - pa;
+        for (int i = 0; i < r; i++) { enum_member t = a[lo + i]; a[lo + i] = a[pb - r + i]; a[pb - r + i] = t; }
+        r = pd - pc < pn - pd - 1 ? pd - pc : pn - pd - 1;
+        for (int i = 0; i < r; i++) { enum_member t = a[pb + i]; a[pb + i] = a[pn - r + i]; a[pn - r + i] = t; }
+        int leftn = pb - pa, rightn = pd - pc;
+        if (leftn > 1) enum_bm_rec(a, lo, leftn);
+        if (rightn > 1) { lo = pn - rightn; n = rightn; continue; }
+        return;
+    }
+}
+
+static void enum_bm_sort(enum_member *a, int n) {
+    if (n > 1) enum_bm_rec(a, 0, n);
+}
+
+static int enum_collect(wet_ilvm *vm, uint32_t erow, enum_member **out_ms) {
+    *out_ms = NULL;
+    wet_rt *ert = rt_get(vm);
+    if (!ert || erow < 1 || erow > (uint32_t)ert->ntypes) return 0;
+    const wet_netmeta_type *ty = &ert->types[erow - 1];
+    uint32_t ff = ty->fields_first, fl = ty->fields_last;
+    int cap = 16, n = 0;
+    enum_member *ms = (enum_member *)malloc(sizeof(enum_member) * (size_t)cap);
+    if (!ms) return 0;
+    while (ff && fl >= ff) {
+        wet_netmeta_type sub = *ty;
+        sub.fields_first = ff;
+        wet_netmeta_field fs[128];
+        int nf = wet_netmeta_fields(vm->buf, vm->len, &sub, fs, 128);
+        if (nf <= 0) break;
+        for (int i = 0; i < nf; i++) {
+            if (!(fs[i].flags & 0x0040u)) continue;
+            if (!strcmp(fs[i].name, "value__")) continue;
+            uint8_t et9 = 0;
+            int64_t mv = 0;
+            if (!wet_netmeta_field_constant(vm->buf, vm->len, fs[i].row, &et9, &mv)) continue;
+            if (n == cap) {
+                cap *= 2;
+                enum_member *nm2 = (enum_member *)realloc(ms, sizeof(enum_member) * (size_t)cap);
+                if (!nm2) { free(ms); return 0; }
+                ms = nm2;
+            }
+            memset(&ms[n], 0, sizeof ms[n]);
+            snprintf(ms[n].name, sizeof ms[n].name, "%s", fs[i].name);
+            ms[n].val = mv;
+            ms[n].ukey = enum_ukey(mv, et9);
+            ms[n].etype = et9;
+            ms[n].decl = n;
+            n++;
+        }
+        if (fl - ff + 1 <= 128) break;
+        ff += 128;
+    }
+    enum_bm_sort(ms, n);
+    *out_ms = ms;
+    return n;
+}
+
+static int enum_find_sorted(const enum_member *ms, int n, int64_t val) {
+    if (!n) return -1;
+    uint64_t key = enum_ukey(val, ms[0].etype);
+    int lo = 0, hi = n - 1;
+    while (lo <= hi) {
+        int mid = lo + ((hi - lo) >> 1);
+        if (ms[mid].ukey == key) return mid;
+        if (key < ms[mid].ukey) hi = mid - 1;
+        else lo = mid + 1;
+    }
+    return -1;
+}
+
+static int enum_type_of_arg(wet_ilvm *vm, wet_ilv *v, uint32_t *row, int *img) {
+    wobj *o = obj_of(v);
+    if (o && o->type_row && o->ek == WET_EK_TYPEBOX) { *row = (uint32_t)o->type_row; *img = (int)o->img; return 1; }
+    wobj *oo = NULL;
+    return type_handle_unwrap(vm, *v, &oo, row, img, 0);
+}
+
+static int64_t enum_arg_value(wet_ilv *v) {
+    wobj *o = obj_of(v);
+    if (o && o->kind == WOBJ_BOX) {
+        wobj *in = unbox_val(o);
+        if (in && in->n >= 1) return in->v[0].i;
+    }
+    return v->i;
+}
+
+static int i_enum_getname(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)n;
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_REF;
+    uint32_t erow = 0;
+    int eimg = -1;
+    if (!enum_type_of_arg(vm, &a[0], &erow, &eimg) || !erow) {
+        fail(vm, "Enum.GetName: the type argument is not a type");
+        return 0;
+    }
+    int64_t val = enum_arg_value(&a[1]);
+    int save = (int)vm->cur, sw = (eimg != save);
+    if (sw) {
+        vm->img[save].rt = vm->rt;
+        if (!img_switch(vm, (uint8_t)eimg)) { out->i = 0; return 1; }
+    }
+    enum_member *ms = NULL;
+    int nm = enum_collect(vm, erow, &ms);
+    int hit = nm > 0 ? enum_find_sorted(ms, nm, val) : -1;
+    wet_ilv res;
+    memset(&res, 0, sizeof res);
+    res.kind = ILV_REF;
+    if (hit >= 0) {
+        int64_t u[WET_NET_NAME_MAX];
+        size_t ln = strlen(ms[hit].name);
+        for (size_t q = 0; q < ln && q < WET_NET_NAME_MAX; q++) u[q] = (unsigned char)ms[hit].name[q];
+        res = mk_str(vm, rt, u, (int)ln);
+    }
+    free(ms);
+    if (sw) { vm->img[eimg].rt = vm->rt; img_switch(vm, save); }
+    *out = res;
+    return 1;
+}
+
+static int i_enum_internalnames(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)n;
+    memset(out, 0, sizeof *out);
+    uint32_t erow = 0;
+    int eimg = -1;
+    if (!enum_type_of_arg(vm, &a[0], &erow, &eimg) || !erow) {
+        fail(vm, "Enum.InternalGetNames: the type argument is not a type");
+        return 0;
+    }
+    int save = (int)vm->cur, sw = (eimg != save);
+    if (sw) {
+        vm->img[save].rt = vm->rt;
+        if (!img_switch(vm, (uint8_t)eimg)) { fail(vm, "Enum.InternalGetNames: cannot switch image"); return 0; }
+    }
+    enum_member *ms = NULL;
+    int nm = enum_collect(vm, erow, &ms);
+    uint32_t srow = 0;
+    int simg = -1;
+    char why[96];
+    type_row_of_name(vm, "System", "String", &srow, &simg, why, sizeof why);
+    uint32_t stok = srow ? (0x02000000u | srow) : 0;
+    if (sw) { vm->img[eimg].rt = vm->rt; img_switch(vm, save); }
+    wet_rt *srt = (simg >= 0) ? rt_for(vm, simg) : rt;
+    wobj *arr = obj_new_mdarr(vm, srt ? srt : rt, ILV_REF, 8, 1, (const int32_t[]){ nm }, nm);
+    if (!arr) { free(ms); fail(vm, "out of memory"); return 0; }
+    arr->etok = (int32_t)stok;
+    arr->eimg = (uint8_t)simg;
+    for (int i = 0; i < nm; i++) {
+        int64_t u[WET_NET_NAME_MAX];
+        size_t ln = strlen(ms[i].name);
+        for (size_t q = 0; q < ln && q < WET_NET_NAME_MAX; q++) u[q] = (unsigned char)ms[i].name[q];
+        arr->v[i] = mk_str(vm, rt, u, (int)ln);
+    }
+    free(ms);
+    *out = ref_of(arr);
+    return 1;
+}
+
+static int i_enum_internalvalues(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)n;
+    memset(out, 0, sizeof *out);
+    uint32_t erow = 0;
+    int eimg = -1;
+    if (!enum_type_of_arg(vm, &a[0], &erow, &eimg) || !erow) {
+        fail(vm, "Enum.InternalGetValues: the type argument is not a type");
+        return 0;
+    }
+    int save = (int)vm->cur, sw = (eimg != save);
+    if (sw) {
+        vm->img[save].rt = vm->rt;
+        if (!img_switch(vm, (uint8_t)eimg)) { fail(vm, "Enum.InternalGetValues: cannot switch image"); return 0; }
+    }
+    enum_member *ms = NULL;
+    int nm = enum_collect(vm, erow, &ms);
+    uint32_t etok9 = 0x02000000u | erow;
+    uint8_t ek9 = elem_kind(vm, etok9);
+    uint8_t esz9 = elem_size(vm, etok9);
+    if (sw) { vm->img[eimg].rt = vm->rt; img_switch(vm, save); }
+    wet_rt *ert = (eimg >= 0) ? rt_for(vm, eimg) : rt;
+    wobj *arr = obj_new_mdarr(vm, ert ? ert : rt, ek9, esz9, 1, (const int32_t[]){ nm }, nm);
+    if (!arr) { free(ms); fail(vm, "out of memory"); return 0; }
+    arr->etok = (int32_t)etok9;
+    arr->eimg = (uint8_t)eimg;
+    for (int i = 0; i < nm; i++) {
+        uint8_t bek = ms[i].etype ? ms[i].etype : ek9;
+        wobj *pb = obj_new(vm, rt, WOBJ_BOX, erow, 1, bek);
+        if (!pb) { free(ms); fail(vm, "out of memory"); return 0; }
+        pb->img = (uint8_t)eimg;
+        pb->pri = (uint8_t)pri_of_elem(bek);
+        pb->v[0].kind = (bek >= 10) ? ILV_I8 : ILV_I4;
+        pb->v[0].i = ms[i].val;
+        pb->v[0].d = 0;
+        arr->v[i] = ref_of(pb);
+    }
+    free(ms);
+    *out = ref_of(arr);
+    return 1;
+}
+
+static int i_enum_internalbox(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)n;
+    memset(out, 0, sizeof *out);
+    uint32_t erow = 0;
+    int eimg = -1;
+    if (!enum_type_of_arg(vm, &a[0], &erow, &eimg) || !erow) {
+        fail(vm, "Enum.InternalBoxEnum: the type argument is not a type");
+        return 0;
+    }
+    int64_t val = enum_arg_value(&a[1]);
+    int save = (int)vm->cur, sw = (eimg != save);
+    if (sw) {
+        vm->img[save].rt = vm->rt;
+        if (!img_switch(vm, (uint8_t)eimg)) { fail(vm, "Enum.InternalBoxEnum: cannot switch image"); return 0; }
+    }
+    enum_member *ms = NULL;
+    int nm = enum_collect(vm, erow, &ms);
+    uint8_t et9 = nm > 0 ? ms[0].etype : 8;
+    free(ms);
+    if (sw) { vm->img[eimg].rt = vm->rt; img_switch(vm, save); }
+    uint8_t bek = et9 ? et9 : 8;
+    wobj *pb = obj_new(vm, rt, WOBJ_BOX, erow, 1, bek);
+    if (!pb) { fail(vm, "out of memory"); return 0; }
+    pb->img = (uint8_t)eimg;
+    pb->pri = (uint8_t)pri_of_elem(bek);
+    pb->v[0].kind = (bek >= 10) ? ILV_I8 : ILV_I4;
+    pb->v[0].i = val;
+    pb->v[0].d = 0;
+    *out = ref_of(pb);
+    return 1;
+}
+
 static int i_enum_getvalue(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     /* Enum.GetValue(object): the boxed underlying primitive. The bodied form walks the
      * managed pointer byte-wise (conv.u/ldind), which our ADDR-to-cell representation
      * cannot serve; the value itself is slot 0 of the struct. */
     (void)n;
     wobj *o = obj_of(&a[0]);
-    if (wet_env_flag("WET_PDBG")) { wet_ilv *cc9 = cell_of(&a[0]); fprintf(stderr, "[egv] ak=%d ai=%lld cell=%p ck=%d ci=%lld o=%p\n", (int)a[0].kind, (long long)a[0].i, (void *)cc9, cc9 ? (int)cc9->kind : -1, cc9 ? (long long)cc9->i : -1, (void *)o); }
     if (!o && a[0].kind == ILV_ADDR) o = struct_obj_of(vm, &a[0], 0, -1);
     if (!o && a[0].kind == ILV_ADDR) {
         wet_ilv *c9 = cell_of(&a[0]);
@@ -13602,7 +13918,6 @@ static int enum_tostring_from(wet_ilvm *vm, wet_rt *rt, wet_ilv *recv, wet_ilv *
                 uint32_t atoks[4];
                 int8_t aimgs[4];
                 int an = objgen_of(o, atoks, aimgs);
-                if (wet_env_flag("WET_PDBG")) fprintf(stderr, "[etsn2] an=%d at0=0x%08X ai0=%d\n", an, an > 0 ? (unsigned)atoks[0] : 0, an > 0 ? (int)aimgs[0] : -1);
                 if (an >= 1) {
                     uint32_t erow9 = 0;
                     int eimg9 = (int)aimgs[0];
@@ -13648,32 +13963,17 @@ static int enum_tostring_from(wet_ilvm *vm, wet_rt *rt, wet_ilv *recv, wet_ilv *
     wet_rt *ert = rt_get(vm);
     int done = 0;
     if (ert && erow >= 1 && erow <= (uint32_t)ert->ntypes) {
-        const wet_netmeta_type *ty = &ert->types[erow - 1];
-        uint32_t ff = ty->fields_first, fl = ty->fields_last;
-        while (ff && fl >= ff && !done) {
-            wet_netmeta_type sub = *ty;
-            sub.fields_first = ff;
-            wet_netmeta_field fs[32];
-            int nf = wet_netmeta_fields(vm->buf, vm->len, &sub, fs, 32);
-            if (nf <= 0) break;
-            for (int i = 0; i < nf && !done; i++) {
-                if (!(fs[i].flags & 0x0040u)) continue;   /* literal only */
-                if (!strcmp(fs[i].name, "value__")) continue;
-                /* Enum literals live in the Constant table (0x0B), not FieldRVA. */
-                uint8_t et9 = 0;
-                int64_t mv = 0;
-                if (!wet_netmeta_field_constant(vm->buf, vm->len, fs[i].row, &et9, &mv)) continue;
-                if (mv == val) {
-                    int64_t u[WET_NET_NAME_MAX];
-                    size_t ln = strlen(fs[i].name);
-                    for (size_t q = 0; q < ln && q < WET_NET_NAME_MAX; q++) u[q] = (unsigned char)fs[i].name[q];
-                    *out = mk_str(vm, rt, u, (int)ln);
-                    done = 1;
-                }
-            }
-            if (fl - ff + 1 <= 32) break;
-            ff += 32;
+        enum_member *ms = NULL;
+        int nm = enum_collect(vm, erow, &ms);
+        int hit = nm > 0 ? enum_find_sorted(ms, nm, val) : -1;
+        if (hit >= 0) {
+            int64_t u[WET_NET_NAME_MAX];
+            size_t ln = strlen(ms[hit].name);
+            for (size_t q = 0; q < ln && q < WET_NET_NAME_MAX; q++) u[q] = (unsigned char)ms[hit].name[q];
+            *out = mk_str(vm, rt, u, (int)ln);
+            done = 1;
         }
+        free(ms);
     }
     if (sw) { vm->img[eimg].rt = vm->rt; img_switch(vm, save); }
     if (done) return 1;
@@ -25344,6 +25644,26 @@ static int i_type_getenumnames(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_
     enum_lit lits[WET_ENUM_MAXLITS];
     int nl = 0;
     int got = enum_literals(vm, row, lits, WET_ENUM_MAXLITS, &nl);
+    if (got) {
+        /* GetEnumNames answers in the cache's order: ascending by the zero-extended
+         * underlying value (see enum_collect). */
+        uint8_t ek0 = enum_underlying_et(vm, row);
+        uint64_t mask9 = ek0 == 0x04u || ek0 == 0x05u ? 0xFFull
+                       : ek0 == 0x06u || ek0 == 0x07u ? 0xFFFFull
+                       : ek0 == 0x08u || ek0 == 0x09u ? 0xFFFFFFFFull : ~0ull;
+        {
+            enum_member tms[WET_ENUM_MAXLITS];
+            enum_lit sorted9[WET_ENUM_MAXLITS];
+            for (int i = 0; i < nl; i++) {
+                memset(&tms[i], 0, sizeof tms[i]);
+                tms[i].ukey = (uint64_t)lits[i].val & mask9;
+                tms[i].decl = i;
+            }
+            enum_bm_sort(tms, nl);
+            for (int i = 0; i < nl; i++) sorted9[i] = lits[tms[i].decl];
+            for (int i = 0; i < nl; i++) lits[i] = sorted9[i];
+        }
+    }
     type_marker_done(vm, save, sw);
     if (!got) { fail(vm, "Type.GetEnumNames on a type that is not an enum"); return 0; }
     wobj *arr = obj_new(vm, rt, WOBJ_ARR, 0, nl ? nl : 1, ILV_REF);
@@ -25438,26 +25758,33 @@ static int enum_tostring(wet_ilvm *vm, wet_rt *rt, uint32_t trow, int64_t val, c
                 /* ECMA element types: 0x04 I1, 0x05 U1, 0x06 I2, 0x07 U2, 0x08 I4, 0x09 U4,
                  * 0x0A I8, 0x0B U8. The SORT is in the underlying type's own order (Comparer.
                  * Default); the SEARCH below is over ulong, exactly as the reference does it. */
-                int usign = 1;
                 uint8_t ek0 = enum_underlying_et(vm, trow);
-                if (ek0 == 0x05u || ek0 == 0x07u || ek0 == 0x09u || ek0 == 0x0Bu) usign = 0;
-                for (int i = 1; i < nlit; i++) {         /* insertion sort, stable */
-                    int k = ord[i], j = i - 1;
-                    int64_t kv = lits[k].val;
-                    while (j >= 0) {
-                        int64_t pv = lits[ord[j]].val;
-                        int gt = usign ? (pv > kv) : ((uint64_t)pv > (uint64_t)kv);
-                        if (!gt) break;
-                        ord[j + 1] = ord[j];
-                        j--;
+                /* The EE's table is ordered by the value ZERO-EXTENDED from the
+                 * underlying width (measured: an sbyte enum's -3 sorts after 2 and
+                 * 4, and its binary search lands on declaration order for the gated
+                 * duplicates). Comparer.Default over the underlying type it is not. */
+                uint64_t mask9 = ek0 == 0x04u || ek0 == 0x05u ? 0xFFull
+                               : ek0 == 0x06u || ek0 == 0x07u ? 0xFFFFull
+                               : ek0 == 0x08u || ek0 == 0x09u ? 0xFFFFFFFFull : ~0ull;
+                uint64_t uk9[WET_ENUM_MAXLITS];
+                for (int i = 0; i < nlit; i++) uk9[i] = (uint64_t)lits[i].val & mask9;
+                int usign = 0;
+                (void)usign;
+                {
+                    enum_member tms[WET_ENUM_MAXLITS];
+                    for (int i = 0; i < nlit; i++) {
+                        memset(&tms[i], 0, sizeof tms[i]);
+                        tms[i].ukey = uk9[i];
+                        tms[i].decl = i;
                     }
-                    ord[j + 1] = k;
+                    enum_bm_sort(tms, nlit);
+                    for (int i = 0; i < nlit; i++) ord[i] = tms[i].decl;
                 }
-                uint64_t want = (uint64_t)val;
+                uint64_t want = (uint64_t)val & mask9;
                 int lo = 0, hi = nlit - 1, hit = -1;
                 while (lo <= hi) {                        /* Array.BinarySearch over ulong[] */
                     int mid = (int)(((unsigned)hi + (unsigned)lo) >> 1);
-                    uint64_t c = (uint64_t)lits[ord[mid]].val;
+                    uint64_t c = uk9[ord[mid]];
                     if (c < want) lo = mid + 1;
                     else if (c > want) hi = mid - 1;
                     else { hit = mid; break; }
@@ -31006,6 +31333,10 @@ static const wet_intrin g_intrin[] = {
     {"System.RuntimeType", "GetHashCode", 0, 1, i_obj_hash, 1},
     {"System.RuntimeType", "CheckValue", 4, 1, i_type_checkvalue, 1},
     {"System.Enum", "GetValue", 0, 0, i_enum_getvalue, 1},
+    {"System.Enum", "InternalBoxEnum", 2, 1, i_enum_internalbox, 1},
+    {"System.Enum", "GetName", 2, 1, i_enum_getname, 1},
+    {"System.Enum", "InternalGetNames", 1, 1, i_enum_internalnames, 1},
+    {"System.Enum", "InternalGetValues", 1, 1, i_enum_internalvalues, 1},
     {"System.Threading.Tasks.TplEtwProvider", "RunningContinuation", 2, 0, i_void_, 1},
     {"System.Runtime.Serialization.FormatterServices", "GetEnableUnsafeTypeForwarders", 0, 1, i_false_, 1},
     {"System.Runtime.Serialization.FormatterServices", "nativeGetUninitializedObject", 1, 1, i_fmt_uninitobj, 1},
