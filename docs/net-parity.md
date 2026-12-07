@@ -9618,3 +9618,15 @@ MEASURED (this commit, 529/3/11 suite 92/0/0): a delegate minted inside a generi
 method captures the method's instantiation in its gin record (after the delegate
 type's own arguments), re-pushed at invoke, so typeof(T) in the body still answers
 after the minting frame returned. test-anon-143 refused->same.
+MEASURED (this commit, 531/3/9 suite 92/0/0): serialization + fixture cwd batch --
+gate runs each fixture with cwd = its corpus directory (test-74 opens its own .cs);
+Encoding.GetChars returns the decoded count (it returned void) and reads the pointer
+overload's maxChars argument as capacity, not charIndex; StringBuilder.Append's
+(value,int,int) slice forms no longer read startIndex as a repeat count;
+Type.GetType(string,...) answered by parsing assembly-qualified names directly
+(generic [[args]], bracketed arguments, SZARRAY, program-image leaf preference);
+FormatterServices.GetEnableUnsafeTypeForwarders (false) and
+nativeGetUninitializedObject (zeroed, correctly sized slots);
+RuntimeFieldHandle.SetValue (unboxing field store). gtest-186 and test-74
+refused->same. NOTE: a stale CLR reference cache masked the cwd fix for one run
+(test-74 differ) until build/cache/ref/test-74.txt was regenerated.

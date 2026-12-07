@@ -13360,6 +13360,183 @@ static int i_rth_hasinst(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *o
     return 1;
 }
 
+/* Type.GetType(string, ...) by hand: the bodied path runs the EE's TypeNameParser
+ * (native _CreateTypeNameParser + SafeHandle machinery), which this runtime cannot
+ * enter. The names the formatter and friends hand over are assembly-qualified full
+ * names with [[generic args]]; parse those directly against the loaded images. */
+static int lookup_type_full(wet_ilvm *vm, const char *name, int len, uint32_t *row, int *img) {
+    char buf[1024];
+    if (len <= 0 || len >= (int)sizeof buf) return 0;
+    memcpy(buf, name, (size_t)len);
+    buf[len] = 0;
+    const char *dot = strrchr(buf, '.');
+    const char *plus = strchr(buf, '+');
+    if (!plus && dot) {
+        char ns[512], nm[512];
+        size_t nl = (size_t)(dot - buf), ml = strlen(dot + 1);
+        if (nl < sizeof ns && ml < sizeof nm) {
+            memcpy(ns, buf, nl); ns[nl] = 0;
+            memcpy(nm, dot + 1, ml + 1);
+            char why[128];
+        }
+    }
+    /* Nested types (and any spelling type_row_of_name missed): compare full names.
+     * A bare leaf name skips this scan: the uniqueness-checked leaf pass below is the
+     * only safe reader of those (a full-name spelling always carries '.' or '+'). */
+    for (int k = 0; (dot || plus) && k < vm->nimg; k++) {
+        if (vm->img[k].binder == 2) continue;
+        uint32_t nt = wet_netmeta_types_cached(vm->img[k].buf, vm->img[k].len, NULL);
+        for (uint32_t r = 1; r <= nt; r++) {
+            char fm[1024];
+            if (type_full_in(vm, k, r, fm, sizeof fm) && !strcmp(fm, buf)) {
+                *row = r; *img = k;
+                return 1;
+            }
+        }
+    }
+    /* A bare leaf name ("Tuple`2" as the formatter's binder hands it over, namespace
+     * stripped): accept it only when exactly one loaded type carries that leaf. */
+    int hits9 = 0;
+    uint32_t hrow9 = 0;
+    int himg9 = -1;
+    int hits0 = 0;
+    uint32_t hrow0 = 0;
+    for (int k = 0; k < vm->nimg; k++) {
+        if (vm->img[k].binder == 2) continue;
+        uint32_t nt = wet_netmeta_types_cached(vm->img[k].buf, vm->img[k].len, NULL);
+        for (uint32_t r = 1; r <= nt; r++) {
+            char fm[1024];
+            if (!type_full_in(vm, k, r, fm, sizeof fm)) continue;
+            const char *leaf = fm;
+            for (const char *q = fm; *q; q++)
+                if (*q == '.' || *q == '+') leaf = q + 1;
+            if (!strcmp(leaf, buf)) { hits9++; hrow9 = r; himg9 = k; if (k == 0) { hits0++; hrow0 = r; } }
+        }
+    }
+    /* The program's own image wins a leaf tie (its Tuple`2 shadows the framework's,
+     * exactly as the binder's assembly-scoped GetType resolves it). */
+    if (hits0 == 1) { *row = hrow0; *img = 0; return 1; }
+    if (hits9 == 1) { *row = hrow9; *img = himg9; return 1; }
+    return 0;
+}
+
+static wobj *parse_type_name_tok(wet_ilvm *vm, wet_rt *rt, const char *s, int len, int depth);
+
+static uint32_t arg_token_of(wet_ilvm *vm, wobj *arg, int *aimg) {
+    if (!arg || !arg->type_row) return 0;
+    *aimg = arg->img;
+    if (arg->pri == 1) {
+        uint32_t at9[4]; int8_t ai9[4];
+        int an9 = arg->n / 2;
+        if (an9 > 4) return 0;
+        for (int i = 0; i < an9; i++) { at9[i] = (uint32_t)arg->v[2 * i].i; ai9[i] = (int8_t)arg->v[2 * i + 1].i; }
+        return grec_token_for(0x02000000u | (uint32_t)arg->type_row, (int8_t)arg->img, at9, ai9, an9);
+    }
+    if (arg->gin > 0) {
+        uint32_t at9[4]; int8_t ai9[4];
+        int an9 = objgen_of(arg, at9, ai9);
+        if (!an9) return 0;
+        return grec_token_for(0x02000000u | (uint32_t)arg->type_row, (int8_t)arg->img, at9, ai9, an9);
+    }
+    if (arg->pri == 2) return 0;   /* an array inside generic arguments: not spelled here */
+    return 0x02000000u | (uint32_t)arg->type_row;
+}
+
+static wobj *parse_type_name_tok(wet_ilvm *vm, wet_rt *rt, const char *s, int len, int depth) {
+    if (depth > 8) return NULL;
+    while (len > 0 && (*s == ' ' || *s == '\t')) { s++; len--; }
+    while (len > 0 && (s[len - 1] == ' ' || s[len - 1] == '\t')) len--;
+    if (len <= 0) return NULL;
+    /* Strip the assembly qualifier: the first comma outside any [[...]]. */
+    int d9 = 0, e2 = len;
+    for (int i = 0; i < len; i++) {
+        if (s[i] == '[') d9++;
+        else if (s[i] == ']') d9--;
+        else if (s[i] == ',' && d9 == 0) { e2 = i; break; }
+    }
+    while (e2 > 0 && (s[e2 - 1] == ' ' || s[e2 - 1] == '\t')) e2--;
+    /* A generic argument arrives bracketed on its own: [[System.String, mscorlib, ...]]. */
+    if (e2 >= 2 && s[0] == '[' && s[e2 - 1] == ']') {
+        int dd9 = 0, wraps = 1;
+        for (int i = 0; i < e2; i++) {
+            if (s[i] == '[') dd9++;
+            else if (s[i] == ']') dd9--;
+            if (dd9 == 0 && i < e2 - 1) { wraps = 0; break; }
+        }
+        if (wraps) return parse_type_name_tok(vm, rt, s + 1, e2 - 2, depth + 1);
+    }
+    /* SZARRAY suffix. */
+    if (e2 >= 2 && s[e2 - 2] == '[' && s[e2 - 1] == ']') {
+        wobj *el = parse_type_name_tok(vm, rt, s, e2 - 2, depth + 1);
+        if (!el) return NULL;
+        wobj *t9 = obj_new(vm, rt, WOBJ_BOX, (uint32_t)el->type_row, 0, 0xFF);
+        if (!t9) return NULL;
+        t9->img = el->img;
+        t9->pri = 2;
+        t9->gin = el->gin;
+        t9->etok = el->etok;
+        return t9;
+    }
+    /* Generic arguments: base[[arg, arg]] -- the bracket pair at depth 0. */
+    int gidx = -1;
+    d9 = 0;
+    for (int i = 0; i + 1 < e2; i++) {
+        if (s[i] == '[' && d9 == 0) { gidx = i; break; }
+        if (s[i] == '[') d9++;
+        else if (s[i] == ']') d9--;
+    }
+    uint32_t row = 0;
+    int img = -1;
+    if (gidx >= 0 && e2 >= 2 && s[e2 - 2] == ']' && s[e2 - 1] == ']') {
+        if (!lookup_type_full(vm, s, gidx, &row, &img)) return NULL;
+        uint32_t atoks[4];
+        int8_t aimgs[4];
+        int na = 0;
+        /* The region keeps each argument's own brackets (they shield its assembly
+         * qualifier commas from the split); the recursive call strips them. */
+        int astart = gidx + 1, aend = e2 - 1, dd = 0, last = astart;
+        for (int i = astart; i <= aend; i++) {
+            int cut = (i == aend);
+            if (i < aend) {
+                if (s[i] == '[') dd++;
+                else if (s[i] == ']') dd--;
+                else if (s[i] == ',' && dd == 0) cut = 1;
+            }
+            if (cut && dd == 0) {
+                if (na >= 4) return NULL;
+                wobj *aw = parse_type_name_tok(vm, rt, s + last, i - last, depth + 1);
+                int ai9 = 0;
+                uint32_t at9 = arg_token_of(vm, aw, &ai9);
+                if (!at9) return NULL;
+                atoks[na] = at9; aimgs[na] = (int8_t)ai9; na++;
+                last = i + 1;
+            }
+        }
+        if (!na) return NULL;
+        wobj *t9 = mk_type_token_inst(vm, rt, row, img, atoks, aimgs, na);
+        if (t9) t9->gin = (int16_t)objgen_record_class(row, (int8_t)img, atoks, aimgs, na);
+        return t9;
+    }
+    if (!lookup_type_full(vm, s, e2, &row, &img)) return NULL;
+    return mk_type_token(vm, rt, row, img);
+}
+
+static int i_type_gettype_str(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)n;
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_REF;
+    wet_ilv *namec = NULL;
+    wobj *o0 = obj_of(&a[0]);
+    if (o0 && o0->kind == WOBJ_STR) namec = &a[0];
+    else if (n > 1) namec = &a[1];
+    if (!namec) { fail(vm, "Type.GetType: the type name argument is not a string"); return 0; }
+    char name[4096];
+    if (!str_ascii_of(*namec, name, sizeof name)) { fail(vm, "Type.GetType: the type name does not fit"); return 0; }
+    wobj *t9 = parse_type_name_tok(vm, rt, name, (int)strlen(name), 0);
+    out->i = (int64_t)(intptr_t)t9;   /* null when the name names nothing loaded */
+    return 1;
+}
+
 static int i_enum_getvalue(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     /* Enum.GetValue(object): the boxed underlying primitive. The bodied form walks the
      * managed pointer byte-wise (conv.u/ldind), which our ADDR-to-cell representation
@@ -17646,7 +17823,10 @@ static int i_enc_getchars(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *
         }
         index = (int)sidx;
         count = (int)a[2].i;
-        cidx = (int)didx + (int)a[4].i;
+        /* The internal pointer overload (byte*, count, char*, maxChars, flush) arrives
+         * with the destination pointer already advanced by charIndex, and a[4] is the
+         * remaining capacity; the 4-parameter unsafe form carries charIndex in a[4]. */
+        cidx = (int)didx + (n >= 6 ? 0 : (n > 4 ? (int)a[4].i : 0));
     } else {
         index = (int)a[2].i; count = (int)a[3].i; cidx = (int)a[5].i;
     }
@@ -17672,6 +17852,9 @@ static int i_enc_getchars(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *
         chars->v[cidx + i].d = 0;
     }
     free(units);
+    out->kind = ILV_I4;
+    out->i = got;
+    out->d = 0;
     return 1;
 }
 
@@ -24310,18 +24493,34 @@ static int i_sb_append(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out
     *out = a[0];
     if (n == 1) return 1;
     wet_ilv v = a[1];
-    int reps = n >= 3 ? (int)as_i(&a[2]) : 1;
+    /* The repeat count is the second argument ONLY of Append(char|string, int): the
+     * three-argument forms carry (startIndex, count) instead -- DecoderNLS.Convert
+     * appends its decoded chunks that way, and reading the start index as a repeat
+     * count of 0 silently appended nothing. */
+    int slice_off = 0, slice_cnt = -1;
+    if (n >= 4) { slice_off = (int)as_i(&a[2]); slice_cnt = (int)as_i(&a[3]); }
+    int reps = (n == 3) ? (int)as_i(&a[2]) : 1;
     if (v.kind == ILV_REF) {
         wobj *o = obj_of(&v);
         if (o && o->kind == WOBJ_STR) {
-            for (int r = 0; r < reps; r++)
-                if (!sb_append_str(vm, rt, sb, o)) return 0;
+            for (int r = 0; r < reps; r++) {
+                if (slice_cnt >= 0) {
+                    int64_t u9[1024];
+                    int32_t tn9 = slice_cnt < 1024 ? slice_cnt : 1024;
+                    if (slice_off < 0 || slice_off + tn9 > o->n) { fail(vm, "StringBuilder.Append: the segment is outside the string"); return 0; }
+                    for (int32_t i9 = 0; i9 < tn9; i9++) u9[i9] = o->v[slice_off + i9].i;
+                    if (!sb_append_chars(vm, rt, sb, u9, tn9)) return 0;
+                } else if (!sb_append_str(vm, rt, sb, o)) return 0;
+            }
             return 1;
         }
         if (o && o->kind == WOBJ_ARR) {
             int64_t u[1024];
-            int32_t total = o->n < 1024 ? o->n : 1024;
-            for (int32_t i = 0; i < total; i++) u[i] = as_i(&o->v[i]);
+            int32_t off9 = slice_cnt >= 0 ? slice_off : 0;
+            int32_t total = slice_cnt >= 0 ? slice_cnt : o->n;
+            if (total > 1024) total = 1024;
+            if (off9 < 0 || off9 + total > o->n) { fail(vm, "StringBuilder.Append: the segment is outside the array"); return 0; }
+            for (int32_t i = 0; i < total; i++) u[i] = as_i(&o->v[off9 + i]);
             for (int r = 0; r < reps; r++)
                 if (!sb_append_chars(vm, rt, sb, u, total)) return 0;
             return 1;
@@ -26999,6 +27198,68 @@ static int i_task_yield(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *ou
 static int i_same_recv(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     (void)vm; (void)rt; (void)n;
     *out = a[0];
+    return 1;
+}
+
+/* RuntimeFieldHandle.SetValue(IRuntimeFieldInfo, target, value, ...): the EE field
+ * store behind FieldInfo.SetValue -- one field cell of the target takes the value
+ * (unboxed when the field is a value type). */
+static int i_rfh_setvalue(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)n;
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_VOID;
+    uint32_t frow = 0;
+    int fimg = -1;
+    if (!field_handle_row_img(vm, a[0], &frow, &fimg, 0) || !frow) {
+        fail(vm, "RuntimeFieldHandle.SetValue: the field argument names no field");
+        return 0;
+    }
+    wet_rt *frt = rt_for(vm, fimg);
+    if (!frt || frow > (uint32_t)frt->nfields) { fail(vm, "RuntimeFieldHandle.SetValue: the field row is outside its image"); return 0; }
+    if (frt->fstatic[frow]) { fail(vm, "RuntimeFieldHandle.SetValue: static fields are not modelled here"); return 0; }
+    int32_t slot = frt->fslot[frow];
+    wobj *tgt = obj_of(&a[1]);
+    if (!tgt || slot < 0) { fail(vm, "RuntimeFieldHandle.SetValue: no target object"); return 0; }
+    if (slot >= tgt->n) { fail(vm, "RuntimeFieldHandle.SetValue: the target has no slot for the field"); return 0; }
+    wobj *val = obj_of(&a[2]);
+    if (!val) {
+        memset(&tgt->v[slot], 0, sizeof tgt->v[slot]);
+        tgt->v[slot].kind = ILV_REF;
+        return 1;
+    }
+    if (val->kind == WOBJ_BOX) {
+        wobj *inner = unbox_val(val);
+        if (!inner) { fail(vm, "RuntimeFieldHandle.SetValue: the boxed value cannot be unboxed"); return 0; }
+        if (inner == val) {
+            tgt->v[slot] = a[2];
+            return 1;
+        }
+        for (int i = 0; i < inner->n && slot + i < tgt->n; i++)
+            tgt->v[slot + i] = inner->v[i];
+        return 1;
+    }
+    tgt->v[slot] = a[2];
+    return 1;
+}
+
+/* FormatterServices.nativeGetUninitializedObject(Type) (InternalCall): an object of
+ * the type with every field at its default -- the binary formatter's allocation step. */
+static int i_fmt_uninitobj(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)n;
+    memset(out, 0, sizeof *out);
+    wobj *tok = obj_of(&a[0]);
+    if (!tok || !tok->type_row) { fail(vm, "nativeGetUninitializedObject: the argument is not a type token"); return 0; }
+    uint32_t srow = (uint32_t)tok->type_row;
+    int simg = tok->img;
+    wet_rt *trt = rt_for(vm, simg);
+    int32_t inslots9 = 0;
+    if (trt && srow >= 1 && srow <= (uint32_t)trt->ntypes)
+        inslots9 = base_slots(vm, trt, simg, srow) + trt->ninst[srow];
+    wobj *o = obj_new(vm, trt ? trt : rt, WOBJ_OBJ, srow, inslots9, 0x00);
+    o->img = (uint8_t)simg;
+    o->gin = tok->gin;
+    out->kind = ILV_REF;
+    out->i = (int64_t)(intptr_t)o;
     return 1;
 }
 
@@ -30746,6 +31007,9 @@ static const wet_intrin g_intrin[] = {
     {"System.RuntimeType", "CheckValue", 4, 1, i_type_checkvalue, 1},
     {"System.Enum", "GetValue", 0, 0, i_enum_getvalue, 1},
     {"System.Threading.Tasks.TplEtwProvider", "RunningContinuation", 2, 0, i_void_, 1},
+    {"System.Runtime.Serialization.FormatterServices", "GetEnableUnsafeTypeForwarders", 0, 1, i_false_, 1},
+    {"System.Runtime.Serialization.FormatterServices", "nativeGetUninitializedObject", 1, 1, i_fmt_uninitobj, 1},
+    {"System.RuntimeFieldHandle", "SetValue", 7, 1, i_rfh_setvalue, 1},
     {"System.Delegate", "FindMethodHandle", 0, 0, i_delegate_findmethodhandle, 1},
     {"System.RuntimeTypeHandle", "IsGenericTypeDefinition", 1, 1, i_type_isgenericdef, 1},
     {"System.RuntimeTypeHandle", "HasInstantiation", 1, 1, i_rth_hasinst, 1},
@@ -31158,6 +31422,11 @@ static const wet_intrin g_intrin[] = {
     {"System.RuntimeType", "IsAssignableFrom", 1, 1, i_type_isassignable, 1},
     {"System.RuntimeType", "IsSubclassOf", 1, 1, i_type_issubclassof, 1},
     {"System.Object", "GetType", 0, 1, i_obj_gettype, 0},
+    {"System.Type", "GetType", 1, 1, i_type_gettype_str, 1},
+    {"System.Type", "GetType", 2, 1, i_type_gettype_str, 1},
+    {"System.Type", "GetType", 3, 1, i_type_gettype_str, 1},
+    {"System.RuntimeType", "GetType", 1, 0, i_type_gettype_str, 1},
+    {"System.Type", "GetType", 4, 1, i_type_gettype_str, 1},
     /* `Name` and `FullName` are declared on MemberInfo, not on Type, so a callvirt to them
      * names MemberInfo as its parent -- a table keyed only on System.Type missed every one. */
     /* Every arity of the lookup, because the extra parameters are a culture and a "look in

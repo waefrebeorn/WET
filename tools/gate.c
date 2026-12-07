@@ -44,6 +44,10 @@
 #define MAXLINE 8192
 
 static char REPO[MAXNAME] = ".";
+/* The corpus directory, used as each fixture's working directory: fixtures read
+ * sibling files by relative name (test-74 opens "test-74.cs"), which only works
+ * when run from the directory the Mono harness runs them in. */
+static char g_fixture_cwd[MAXNAME];
 static const char *CSC = "C:/Windows/Microsoft.NET/Framework64/v4.0.30319/csc.exe";
 static const char *MSLIB = "C:/Windows/Microsoft.NET/Framework64/v4.0.30319/mscorlib.dll";
 static int verbose = 0;
@@ -103,7 +107,8 @@ static int run_capture(const char *cmd, char **out) {
     si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
     memset(&pi, 0, sizeof pi);
     char *cline = strdup(cmd);
-    int ok = CreateProcessA(NULL, cline, NULL, NULL, TRUE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi);
+    int ok = CreateProcessA(NULL, cline, NULL, NULL, TRUE, CREATE_NO_WINDOW, NULL,
+                            g_fixture_cwd[0] ? g_fixture_cwd : NULL, &si, &pi);
     free(cline);
     if (!ok) { CloseHandle(hf); return -1; }
     WaitForSingleObject(pi.hProcess, INFINITE);
@@ -164,7 +169,8 @@ static int start_async(const char *cmd, const char *outfile, job *j) {
     si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
     memset(&pi, 0, sizeof pi);
     char *cline = strdup(cmd);
-    int ok = CreateProcessA(NULL, cline, NULL, NULL, TRUE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi);
+    int ok = CreateProcessA(NULL, cline, NULL, NULL, TRUE, CREATE_NO_WINDOW, NULL,
+                            g_fixture_cwd[0] ? g_fixture_cwd : NULL, &si, &pi);
     free(cline);
     CloseHandle(hf);
     if (!ok) return 0;
@@ -287,6 +293,7 @@ static int gate_programs(int keep) {
     const char *corpus = getenv("WET_CORPUS");
     if (!corpus || !*corpus) corpus = "hosted/progs";
     snprintf(dir, sizeof dir, "%s/%s", REPO, corpus);
+    snprintf(g_fixture_cwd, sizeof g_fixture_cwd, "%s", dir);
     snprintf(progs, sizeof progs, "%s/build/runmain.exe", REPO);
     if (!file_exists(progs)) {
         fprintf(stderr, "no interpreter runner at %s (run `make build/runmain.exe`)\n", progs);
