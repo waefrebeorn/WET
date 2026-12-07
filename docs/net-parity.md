@@ -9399,3 +9399,14 @@ replaced with named constants (WET_EK_TYPEBOX 0xFF, METHHANDLE 0xFD, FLDHANDLE 0
 PARAMHANDLE 0xFC, PROPHANDLE 0xFE, EVTHANDLE 0xF0, DOMAIN 0xE2, ILGEN 0xE5; TASK_EK already
 named). Remaining census: #define MAX caps audit (silent truncation?), slot-0 framework reads,
 76 getenv debug switches.
+
+## MEASURED (neutral cleanup): frame caps fixed (stack/locals/EH/grec/intern/enum)
+
+Hardcoding pass 2 (gate-neutral 512/4/27, suite 92/0/0, empty verdict diff): STACKMAX 64->256
+with entry refusal when a body declares maxstack > STACKMAX-4, plus a loop-top overflow guard
+(was: NO guard -- pushes wrote past st[64] into adjacent frame fields). LOCALMAX 32->128;
+locals beyond the cap now REFUSE (was: silently truncated to 32, corrupting ldloc layout).
+EHMAX 16->64. GRECMAX 512->4096, INTERNMAX 512->32768 (both reset per VM; both previously
+degraded silently -- gin0 tokens and non-canonical interned strings). enum_literals now walks
+fields in 128-chunks (same pattern as field_row_of_token) and REFUSES on literal-buffer
+overflow instead of returning a truncated name list. WET_EV_MAX/FINMAX already fail honestly.

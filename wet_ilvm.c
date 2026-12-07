@@ -24,8 +24,8 @@
 #include <string.h>
 #include <ctype.h>
 
-#define STACKMAX 64
-#define LOCALMAX 32
+#define STACKMAX 256   /* operand slots per frame; entry refuses a body declaring more (was 64 with no guard: pushes wrote past the array) */
+#define LOCALMAX 128   /* locals/args per frame; entry refuses beyond (was 32 with locals silently truncated) */
 /* A guard against a body that calls itself forever, not a budget: the binder's resource-string path
  * is 30+ calls deep and every one of them is legitimate. The number is bounded by the STACK, so the
  * link line asks for 16 MB (Makefile) and this is what fits in it. */
@@ -37,7 +37,7 @@
  * endfinally, so nested finallys chain in the right order. Clauses already considered are
  * marked, which is what makes "continue outward" terminate.
  */
-#define EHMAX 16
+#define EHMAX 64
 #define FINMAX 8
 
 typedef struct {
@@ -218,7 +218,7 @@ typedef struct {
  * across methods and across repeated executions of the same ldstr. The pool is process-wide,
  * like the CLR's, rather than per-VM: two VMs in one process share literals there too.
  */
-#define INTERNMAX 512
+#define INTERNMAX 32768
 static wobj *g_intern[INTERNMAX];
 static int g_nintern;
 
@@ -1074,7 +1074,7 @@ static int type_row_any(wet_ilvm *vm, uint32_t token, uint32_t *row, int *img);
 /* The generic-record table (defined far below, next to decode_type_arg): a constructed generic's
  * argument list for a type that has no metadata row. Declared here because the parameter-type
  * substitution for a method of a CLOSED generic type has to read a record's own arguments. */
-#define GRECMAX 512
+#define GRECMAX 4096
 typedef struct { uint32_t klass; int8_t kimg; uint32_t a[4]; int8_t aimg[4]; int n; } grec_ent;
 static grec_ent g_grec[GRECMAX];
 static int g_ngrec;
@@ -22702,17 +22702,31 @@ static uint8_t enum_underlying_kind(wet_ilvm *vm, uint32_t trow);
 static int enum_literals(wet_ilvm *vm, uint32_t trow, enum_lit *lits, int cap, int *n) {
     wet_netmeta_type t;
     if (!wet_netmeta_type_row(vm->buf, vm->len, trow, &t)) return 0;
-    wet_netmeta_field flds[WET_ENUM_MAXLITS];
-    int nf = wet_netmeta_fields(vm->buf, vm->len, &t, flds, cap);
-    if (nf < 0) return 0;
+    /* Chunked walk (the 128-field search cap applies per call, and types with more fields
+     * than the caller's literal buffer exist). Overflow is a refusal, not a truncation:
+     * silently dropping literal names made Enum.GetNames answer a prefix as if complete. */
     int k = 0;
-    for (int i = 0; i < nf; i++) {
-        if (!(flds[i].flags & 0x0040)) continue;          /* not a literal */
-        int64_t v = 0;
-        if (!wet_netmeta_field_constant(vm->buf, vm->len, flds[i].row, NULL, &v)) continue;
-        snprintf(lits[k].name, sizeof lits[k].name, "%s", flds[i].name);
-        lits[k].val = v;
-        k++;
+    uint32_t ffirst = t.fields_first, flast = t.fields_last;
+    while (ffirst <= flast && ffirst != 0) {
+        wet_netmeta_type sub;
+        wet_netmeta_field flds[128];
+        sub = t;
+        sub.fields_first = ffirst;
+        uint32_t remain = flast - ffirst + 1;
+        sub.fields_last = ffirst + (remain > 128 ? 127 : remain - 1);
+        int nf = wet_netmeta_fields(vm->buf, vm->len, &sub, flds, 128);
+        if (nf < 0) return 0;
+        for (int i = 0; i < nf; i++) {
+            if (!(flds[i].flags & 0x0040)) continue;      /* not a literal */
+            int64_t v = 0;
+            if (!wet_netmeta_field_constant(vm->buf, vm->len, flds[i].row, NULL, &v)) continue;
+            if (k >= cap) return 0;
+            snprintf(lits[k].name, sizeof lits[k].name, "%s", flds[i].name);
+            lits[k].val = v;
+            k++;
+        }
+        if (nf == 0) break;
+        ffirst = sub.fields_last + 1;
     }
     *n = k;
     return 1;
@@ -35626,6 +35640,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
     f.buf = vm->buf;
     f.len = vm->len;
     f.neh = wet_cil_eh_parse(vm->buf, vm->len, &body, f.eh, EHMAX);
+    if ((int)body.maxstack > STACKMAX - 4) { fail(vm, "operand stack deeper than this interpreter's frame"); vm->depth--; return 0; }
     if (f.neh < 0) f.neh = 0;
     f.nargs = nargs;
     if (nargs > LOCALMAX) { fail(vm, "too many arguments"); vm->depth--; return 0; }
@@ -35640,8 +35655,8 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
         if (wet_netmeta_standalonesig_blob(vm->buf, vm->len, srow, &blob, &blen)) {
             wet_sig_locals lv;
             int n = wet_sig_parse_locals(blob, blen, &lv);
+            if (n > LOCALMAX) { fail(vm, "too many locals"); vm->depth--; return 0; }
             if (n > f.nloc) {
-                if (n > LOCALMAX) n = LOCALMAX;
                 for (int i = f.nloc; i < n; i++) {
                     f.loc[i].kind = ILV_I4;
                     f.loc[i].i = 0;
@@ -35682,6 +35697,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
     while (pc < body.code_size && ok == 1) {
         wet_g_nins++;
         if (--vm->budget <= 0) { fail(vm, "instruction budget exhausted"); ok = 0; break; }
+        if (f.sp < 0 || f.sp >= STACKMAX) { fail(vm, "operand stack overflow"); ok = 0; break; }
         wet_cil_ins in;
         int sz = wet_cil_decode(vm->buf, vm->len, &body, pc, &in);
         if (sz <= 0) { fail(vm, "decode failure"); ok = 0; break; }
