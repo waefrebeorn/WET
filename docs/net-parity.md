@@ -9690,3 +9690,18 @@ Expression.Compile wall; probe-dyn (minimal `dynamic d = 40; d + 2`) still stops
 in the binder's mustCast with the argument EXPRLOCAL typed as System.Type --
 the LocalVariableSymbol for the argument carries the wrong CType, source not yet
 isolated (PopulateLocalScope's SetType never fires during the bind).
+
+- MEASURED (this commit, gate-neutral 534/1/8 suite 92/0/0): binder MemberInfoCache thread.
+  Fixes, each measured in isolation: (1) resolve_obj seeds slot0 from a flattened primitive
+  struct cell (MoveNext read IntPtr.Zero for real handles); (2) Encoding.GetBytes(char*,...)
+  RAW branch wrote at dp+byteCount instead of dp -- the search name landed 12 bytes into
+  MemberInfoCache's localloc buffer behind a zero prefix, so every name hash missed;
+  (3) GetGenericParameterConstraints resolved tokens after restoring the caller's image
+  (ValueType minted in image 3); (4) method_handle_row_img learns the <<24 pack form;
+  (5) RuntimeMethodHandle.GetSlot implemented (newslot counting, decoded-signature override
+  matching); _GetUtf8Name/MatchesNameHash FCALLs; MakeSZArray (wrapper replacement, out-slot
+  writeback is a by-value copy through MethodSpec dispatch); IsEquivalentTo; ldtoken of an
+  SZARRAY grec record mints the pri2 element token; MethodBase.ToString answers the name;
+  targ-owner-filtered ldtoken !T. dtest-005 advances from priming through TryGetMember
+  override detection into Expression.Compile (ParameterExpression type resolution); dtest-035
+  to the Nullable..ctor predefined-member lookup. Neither flips yet.

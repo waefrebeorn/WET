@@ -80,6 +80,8 @@ int wet_netmeta_methods(const uint8_t *buf, size_t len, const wet_netmeta_type *
  * override walk holds a base type's row). */
 int wet_netmeta_type_at(const uint8_t *buf, size_t len, uint32_t row, wet_netmeta_type *out);
 int wet_netmeta_method_at(const uint8_t *buf, size_t len, uint32_t row, wet_netmeta_method *out);
+/* The method name's bytes inside the image buffer (NUL-terminated), or NULL. */
+const char *wet_netmeta_method_name_ptr(const uint8_t *buf, size_t len, uint32_t row);
 
 /* The type's full name as the CLR spells it, which differs from token_name for a NESTED type:
  * "App+MyClass", not "MyClass" -- NestedClass (0x29) is the only place that says which type

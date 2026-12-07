@@ -2799,6 +2799,22 @@ int wet_netmeta_method_at(const uint8_t *buf, size_t len, uint32_t row, wet_netm
     return wet_netmeta_methods(buf, len, &t, out, 1) == 1;
 }
 
+/* A method's name as a host pointer into the image buffer (the #Strings heap entry,
+ * NUL-terminated UTF-8): the EE's _GetUtf8Name hands MemberInfoCache exactly this pointer,
+ * tied to the image bytes' lifetime. NULL when the row does not read. */
+const char *wet_netmeta_method_name_ptr(const uint8_t *buf, size_t len, uint32_t row) {
+    const netimg *img = NULL;
+    const char *why = "ok";
+    if (!row || !(img = net_load(buf, len, &why))) return NULL;
+    const deftables *d = &img->d;
+    if (!d->nrows[T_METHODDEF] || row > d->nrows[T_METHODDEF] || !d->rowsize[T_METHODDEF]) return NULL;
+    size_t o = d->off[T_METHODDEF] + (size_t)(row - 1) * d->rowsize[T_METHODDEF];
+    int ok = 1;
+    uint32_t nameidx = rd_idx(img->tbl, img->tblsz, o + 8, d->wide_str, &ok);
+    if (!ok) return NULL;
+    return heap_str(img, nameidx);
+}
+
 int wet_netmeta_type_full_name(const uint8_t *buf, size_t len, uint32_t row, char *out, size_t cap) {
     if (!out || cap < 2 || !row) return 0;
     out[0] = 0;
