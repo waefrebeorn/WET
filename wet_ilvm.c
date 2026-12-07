@@ -7685,6 +7685,12 @@ typedef struct dynmeth {
     int neh, capeh;
     struct { int ehbase; int state; int tryoff; } ehst[32];
     int nehst;
+    /* Staging tokens from DynamicScope.GetTokenFor, mapped back to the handle objects they
+     * were minted for: the bodied Emit(OpCode, ConstructorInfo) decomposes into an opcode
+     * emit plus an int-token emit, and that int alone says nothing at build time. */
+    wobj *tokmap_obj[256];
+    int32_t tokmap_key[256];
+    int ntokmap;
 } dynmeth;
 typedef struct dynasm { char *name; } dynasm;
 
@@ -7863,6 +7869,18 @@ static int i_ilg_emit(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out)
     wet_ilv ov = a[2];
     wobj *oo = obj_of(&ov);
     if (ov.kind == ILV_I4 || ov.kind == ILV_I8 || ov.kind == ILV_R8) {
+        /* A STAGING TOKEN from DynamicScope.GetTokenFor, arriving through the bodied
+         * Emit(OpCode, MethodBase) decomposition: rewrite it as the token patch it came
+         * from, or the recorded stream carries a meaningless integer. */
+        {
+            int32_t key9 = (int32_t)ov.i;
+            for (int q9 = 0; q9 < d->ntokmap; q9++) {
+                if (d->tokmap_key[q9] != key9) continue;
+                if (!dm_patch_add(d, 1, d->iln, 0, d->tokmap_obj[q9])) { fail(vm, "out of memory (IL patches)"); return 0; }
+                for (int i = 0; i < 4; i++) if (!dm_put(d, 0)) { fail(vm, "out of memory (IL stream)"); return 0; }
+                return 1;
+            }
+        }
         /* numeric operand: size decided by the opcode at encode time (patch kind 4) */
         int64_t val = (ov.kind == ILV_R8) ? ov.i : ov.i;
         if (!dm_patch_add(d, 4, d->iln, val, NULL)) { fail(vm, "out of memory (IL patches)"); return 0; }
@@ -7884,7 +7902,8 @@ static int i_ilg_emit(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out)
     }
     static uint32_t s_locb_row = 0; static int s_locb_img = -1;
     if (oo->kind == WOBJ_OBJ && is_emit_type(vm, oo, "LocalBuilder", &s_locb_row, &s_locb_img)) {
-        int64_t idx = oo->n > 0 ? oo->v[0].i : 0;
+        int32_t lsl9b = type_field_slot_named(vm, oo->type_row, (int)oo->img, "m_localIndex");
+        int64_t idx = (lsl9b >= 0 && lsl9b < oo->n) ? oo->v[lsl9b].i : 0;
         if (!dm_patch_add(d, 4, d->iln, idx, NULL)) { fail(vm, "out of memory (IL patches)"); return 0; }
         for (int i = 0; i < 8; i++) if (!dm_put(d, 0)) { fail(vm, "out of memory (IL stream)"); return 0; }
         return 1;
@@ -7903,16 +7922,50 @@ static int i_ilg_emit(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out)
     for (int i = 0; i < 4; i++) if (!dm_put(d, 0)) { fail(vm, "out of memory (IL stream)"); return 0; }
     return 1;
 }
+/* DynamicScope.GetTokenFor(handle[, type]): mints the staging integer the bodied emitter
+ * then feeds back as Emit's operand. Record handle -> staging key on the dynmeth so the
+ * numeric emit can be rewritten as the token patch it actually is. */
+static int i_ilg_gettokenfor(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)rt; (void)n;
+    dynmeth *d = dm_from(a[0]);
+    if (!d) { fail(vm, "GetTokenFor on a generator this runtime did not create"); return 0; }
+    wobj *oo = (n >= 2) ? obj_of(&a[1]) : NULL;
+    if (!oo) { fail(vm, "GetTokenFor without a handle this runtime made"); return 0; }
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_I4;
+    for (int q = 0; q < d->ntokmap; q++)
+        if (d->tokmap_obj[q] == oo) { out->i = d->tokmap_key[q]; return 1; }
+    if (d->ntokmap >= 256) { fail(vm, "GetTokenFor: the staging token table is full"); return 0; }
+    int32_t key = (int32_t)(0x71000000u + (uint32_t)d->ntokmap);
+    d->tokmap_obj[d->ntokmap] = oo;
+    d->tokmap_key[d->ntokmap] = key;
+    d->ntokmap++;
+    out->i = key;
+    return 1;
+}
+
 static int i_ilg_declarelocal(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     dynmeth *d = dm_from(a[0]);
     if (!d) { fail(vm, "ILGenerator.DeclareLocal on a generator this runtime did not create"); return 0; }
     if (d->nlocals >= 64) { fail(vm, "ILGenerator.DeclareLocal: more locals than this runtime records"); return 0; }
-    if (n >= 2) d->ltypes[d->nlocals] = obj_of(&a[1]);
-    wobj *lb = obj_new(vm, rt, WOBJ_OBJ, 1605, 4, 0);
+    wobj *ltype9 = (n >= 2) ? obj_of(&a[1]) : NULL;
+    if (n >= 2) d->ltypes[d->nlocals] = ltype9;
+    wet_rt *lrt9 = rt_for(vm, 1);
+    int32_t ln9 = (lrt9 && 1605 <= lrt9->ntypes) ? base_slots(vm, lrt9, 1, 1605) + lrt9->ninst[1605] : 4;
+    if (ln9 < 1) ln9 = 4;
+    wobj *lb = obj_new(vm, lrt9 ? lrt9 : rt, WOBJ_OBJ, 1605, ln9, 0);
     if (!lb) { fail(vm, "out of memory (LocalBuilder)"); return 0; }
     lb->img = 1;
-    lb->v[0].kind = ILV_I4;
-    lb->v[0].i = d->nlocals++;
+    {
+        int32_t lsl9 = type_field_slot_named(vm, 1605, 1, "m_localIndex");
+        if (lsl9 < 0 || lsl9 >= lb->n) { fail(vm, "DeclareLocal: LocalBuilder has no m_localIndex slot"); return 0; }
+        lb->v[lsl9].kind = ILV_I4;
+        lb->v[lsl9].i = d->nlocals++;
+        {
+            int32_t tsl9 = type_field_slot_named(vm, 1605, 1, "m_localType");
+            if (ltype9 && tsl9 >= 0 && tsl9 < lb->n) lb->v[tsl9] = ref_of(ltype9);
+        }
+    }
     *out = ref_of(lb);
     return 1;
 }
@@ -9678,6 +9731,28 @@ static int i_type_getmethodimpl(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet
                     const char *sp = sg.params[q];
                     if (!strncmp(sp, "valuetype ", 10)) sp += 10;
                     else if (!strncmp(sp, "class ", 6)) sp += 6;
+                    if (sp[0] == '!' && sp[1] >= '0' && sp[1] <= '9') {
+                        /* A generic TYPE's own parameter (!0 of Nullable`1): it matches the
+                         * RECEIVER instantiation's argument at that index. Without this,
+                         * GetConstructor(Nullable<T>) answered null for every closed T. */
+                        int vk9 = atoi(sp + 1);
+                        char an9[WET_NET_NAME_MAX * 2];
+                        an9[0] = 0;
+                        int have9 = 0;
+                        if (tt->pri && vk9 >= 0 && 2 * vk9 + 1 < tt->n) {
+                            int ai9 = (int)tt->v[2 * vk9 + 1].i;
+                            int sv9 = (int)vm->cur;
+                            if (ai9 >= 0 && ai9 < vm->nimg && ai9 != sv9) {
+                                vm->img[sv9].rt = vm->rt;
+                                if (img_switch(vm, ai9)) {
+                                    if (type_name_of_token(vm, (uint32_t)tt->v[2 * vk9].i, an9, sizeof an9) && an9[0]) have9 = 1;
+                                    vm->img[ai9].rt = vm->rt;
+                                    img_switch(vm, sv9);
+                                }
+                            } else if (type_name_of_token(vm, (uint32_t)tt->v[2 * vk9].i, an9, sizeof an9) && an9[0]) have9 = 1;
+                        }
+                        if (have9 && !strcmp(sig_name_norm(an9), pnames[q])) continue;
+                    }
                     if (strcmp(sig_name_norm(sp), pnames[q])) {
                         if (wet_tr())
                             fprintf(stderr, "[getm] param %d: signature '%s' vs asked '%s'\n", q,
@@ -9723,7 +9798,7 @@ static int i_type_getmethodimpl(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet
     if (sw) img_switch(vm, save);
     if (found < 0) {                                  /* not found: a null reference, as the CLR */
         memset(out, 0, sizeof *out);
-        out->kind = ILV_I4;
+        out->kind = ILV_REF;
         return 1;
     }
     if (wet_tr()) {
@@ -29739,6 +29814,10 @@ static const wet_intrin g_intrin[] = {
     {"System.Reflection.Emit.DynamicMethod", "CreateDelegate", 1, 1, i_dyn_createdelegate, 1},
     {"System.Reflection.Emit.DynamicMethod", "CreateDelegate", 2, 1, i_dyn_createdelegate, 1},
     {"System.Reflection.Emit.ILGenerator", "Emit", 1, 1, i_ilg_emit, 1},
+    {"System.Reflection.Emit.DynamicILGenerator", "GetTokenFor", 1, 1, i_ilg_gettokenfor, 1},
+    {"System.Reflection.Emit.DynamicILGenerator", "GetTokenFor", 2, 1, i_ilg_gettokenfor, 1},
+    {"System.Reflection.Emit.ILGenerator", "GetTokenFor", 1, 1, i_ilg_gettokenfor, 1},
+    {"System.Reflection.Emit.ILGenerator", "GetTokenFor", 2, 1, i_ilg_gettokenfor, 1},
     {"System.Reflection.Emit.ILGenerator", "Emit", 2, 1, i_ilg_emit, 1},
     {"System.Reflection.Emit.ILGenerator", "EmitCall", 3, 1, i_ilg_emit, 1},
     {"System.Reflection.Emit.ILGenerator", "DeclareLocal", 1, 1, i_ilg_declarelocal, 1},

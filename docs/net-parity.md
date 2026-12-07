@@ -9517,3 +9517,11 @@ SetStartHelper took the Parameterized branch). Object.MemberwiseClone/Delegate.C
 shallow-copy. Multicast invoke runs each element through delegate_method_image +
 delegate_virtual_row like the single path (it ran the row in the TYPE's image:
 IAssemblyEnum::Clone for B::TestB on test-703, caught by the gate).
+MEASURED (this commit, 517/4/22 suite 92/0/0): gtest-etree-04 refused->same. GetConstructor
+on a generic type now matches !k parameters against the receiver instantiation's
+arguments (Nullable<T>.ctor(T) answered null before); the not-found answer of
+GetMethodImpl is a null REF (was an I4 zero, which the emitter read as a numeric token
+and wrote token 0 into the synthetic image). DynamicScope.GetTokenFor staging ints are
+mapped back to their handle objects and rewritten as token patches at Emit. LocalBuilder
+mints at the real field layout with m_localIndex/m_localType by name (was 4 slots:
+ldfld slot 4 refused).
