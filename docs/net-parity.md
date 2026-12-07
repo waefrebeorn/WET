@@ -9509,3 +9509,11 @@ IsInstanceOfType closed-token identity compares via the OBJECT's gin record (tok
 slots are overwritten by framework RuntimeType cache writes -- measured heap pointer in
 arg slot 1). gtest-349 advances through CGP + target checks to InvokeMethod's receiver
 shape (delegate object where the EE expects the method handle struct).
+MEASURED (this commit, 516/4/23 suite 92/0/0): test-19 refused->same. Cooperative
+threads: SetStart records the delegate, Start marks it, Join runs it inline (output
+order matches the CLR on test-19). Delegate mints now resolve their owner when the
+MemberRef left it 0 (isinst ThreadStart on a ThreadStart delegate answered false and
+SetStartHelper took the Parameterized branch). Object.MemberwiseClone/Delegate.Clone
+shallow-copy. Multicast invoke runs each element through delegate_method_image +
+delegate_virtual_row like the single path (it ran the row in the TYPE's image:
+IAssemblyEnum::Clone for B::TestB on test-703, caught by the gate).

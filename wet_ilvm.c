@@ -12862,6 +12862,94 @@ static int i_rth_secflags(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *
     return 1;
 }
 
+static int dl_run_now(wet_ilvm *vm, wet_rt *rt, wobj *d, wet_ilv *args, int nargs, wet_ilv *out);
+
+/* Object.MemberwiseClone / Delegate.Clone: a shallow copy -- same shape, same slots,
+ * new object. Delegate.Combine chains through Clone, so this is on every event += path. */
+static int i_obj_clone(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)n;
+    wobj *o = obj_of(&a[0]);
+    if (!o) { fail(vm, "MemberwiseClone on a missing receiver"); return 0; }
+    wet_rt *ort = (o->img >= 0 && o->img < vm->nimg) ? rt_for(vm, (int)o->img) : rt;
+    wobj *c = obj_new(vm, ort ? ort : rt, o->kind, o->type_row, o->n, o->ek);
+    if (!c) { fail(vm, "out of memory"); return 0; }
+    /* Shallow-copy the shape fields and the cells into the clone's own slot array
+     * (obj_new gave it one; a struct assignment would alias the original's). */
+    c->gin = o->gin;
+    c->pri = o->pri;
+    c->ek = o->ek;
+    c->img = o->img;
+    c->stok = o->stok;
+    c->simg = o->simg;
+    c->etok = o->etok;
+    c->eimg = o->eimg;
+    c->rank = o->rank;
+    if (o->n > 0 && c->v && o->v) memcpy(c->v, o->v, sizeof(wet_ilv) * (size_t)o->n);
+    *out = ref_of(c);
+    return 1;
+}
+
+/* Cooperative threads. This runtime is single-threaded: SetStart records the start
+ * delegate, Start marks the thread started, and Join runs the delegate inline before
+ * returning -- the observable order (main runs to its Join) matches the desktop's usual
+ * scheduling on the fixtures that print from both sides (measured on test-19: the CLR
+ * prints "Inside main" first). There is no preemption: a thread that never reaches a
+ * Join never runs, exactly like a thread nobody waits for on this host. */
+typedef struct { wobj *thr; wet_ilv start; int started; int done; } coop_thread;
+static coop_thread g_coop[64];
+static int g_ncoop = 0;
+
+static coop_thread *coop_find(wobj *t, int create) {
+    for (int i = 0; i < g_ncoop; i++) if (g_coop[i].thr == t) return &g_coop[i];
+    if (!create || g_ncoop >= 64) return NULL;
+    coop_thread *c = &g_coop[g_ncoop++];
+    memset(c, 0, sizeof *c);
+    c->thr = t;
+    return c;
+}
+
+static int i_thread_setstart(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)vm; (void)rt; (void)n; (void)out;
+    wobj *t = obj_of(&a[0]);
+    if (!t) { fail(vm, "Thread.SetStart on a missing receiver"); return 0; }
+    coop_thread *c = coop_find(t, 1);
+    if (!c) { fail(vm, "Thread.SetStart: the cooperative thread table is full"); return 0; }
+    c->start = a[1];
+    c->started = 0;
+    c->done = 0;
+    return 1;
+}
+
+static int i_thread_start(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)vm; (void)rt; (void)n; (void)out;
+    wobj *t = obj_of(&a[0]);
+    if (!t) { fail(vm, "Thread.Start on a missing receiver"); return 0; }
+    coop_thread *c = coop_find(t, 1);
+    if (!c) { fail(vm, "Thread.Start: the cooperative thread table is full"); return 0; }
+    c->started = 1;
+    return 1;
+}
+
+static int i_thread_join(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)n;
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_I4;
+    wobj *t = obj_of(&a[0]);
+    coop_thread *c = t ? coop_find(t, 0) : NULL;
+    if (c && c->started && !c->done) {
+        c->done = 1;
+        wobj *d = obj_of(&c->start);
+        if (d) {
+            wet_ilv rv;
+            int rrc = dl_run_now(vm, rt, d, NULL, 0, &rv);
+            if (rrc == 2) return 2;   /* the thread's exception surfaces here, as unhandled */
+            if (!rrc) return 0;
+        }
+    }
+    out->i = 1;
+    return 1;
+}
+
 /* RuntimeMethodHandle.InvokeMethod(handle, target, arguments, sig, isConstructor): the EE
  * fast-invoke. The handle names the method (through its gin record when closed), the
  * argument array holds boxed values to pass as-is, and the result comes back boxed the
@@ -29558,6 +29646,11 @@ static const wet_intrin g_intrin[] = {
     {"System.RuntimeMethodHandle", "GetMethodFromCanonical", 1, 0, i_rth_getstub, 1},
     {"System.RuntimeMethodHandle", "GetSpecialSecurityFlags", 1, 0, i_rth_secflags, 1},
     {"System.RuntimeMethodHandle", "InvokeMethod", 4, 1, i_rmh_invokemethod, 1},
+    {"System.Threading.Thread", "SetStart", 2, 1, i_thread_setstart, 1},
+    {"System.Object", "MemberwiseClone", 0, 1, i_obj_clone, 1},
+    {"System.Delegate", "Clone", 0, 1, i_obj_clone, 1},
+    {"System.Threading.Thread", "Start", 0, 1, i_thread_start, 1},
+    {"System.Threading.Thread", "Join", 0, 1, i_thread_join, 1},
     {"System.Reflection.EventInfo", "GetAddMethod", 1, 1, i_evt_getadd, 1},
     {"System.Reflection.EventInfo", "GetRemoveMethod", 1, 1, i_evt_getremove, 1},
     {"System.Reflection.RuntimeEventInfo", "GetAddMethod", 1, 1, i_evt_getadd, 1},
@@ -39051,18 +39144,30 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                         for (int i = 0; i < np; i++) dargv[dn + i] = f.st[f.sp - np + i];
                         dn += np;
                         int pushed = gbind_push_owned(vm, c.mv, c.mimg, c.nmv, c.owner, c.img);
-                        int rr = run_in_image(vm, (int)d->img, (uint32_t)d->n, dargv, dn, &lrv);
-                        if (pushed) gen_pop(vm);
-                        if (rr == 2) {
-                            f.sp -= np + 1;
-                            uint32_t npc = pc;
-                            int h = eh_throw(vm, rt, &f, pc, vm->exc_value, &npc);
-                            if (h < 0) { ok = 0; dead = 1; break; }
-                            if (h == 0) { esc = vm->exc_value; ok = 3; dead = 1; break; }
-                            pc = npc;
-                            continue;
+                        /* The pair (row, image) is judged exactly as the single-delegate branch
+                         * below judges it: the list element's TYPE image (d->img) is where its
+                         * delegate type lives, not where its method row lives -- running row 9
+                         * of the type's image ran IAssemblyEnum::Clone for B::TestB (test-703). */
+                        {
+                            uint32_t dro9 = (uint32_t)d->n;
+                            wobj *rrecv9 = obj_of(&d->v[0]);
+                            int vimg9 = delegate_method_image(vm, d, dro9, rrecv9, np);
+                            uint32_t vrow9 = (d->ek == 2) ? dro9
+                                                          : delegate_virtual_row(vm, vimg9, dro9, rrecv9, &vimg9);
+                            int rr = run_in_image(vm, vimg9, vrow9, dargv, dn, &lrv);
+                            if (pushed) gen_pop(vm);
+                            if (rr == 2) {
+                                f.sp -= np + 1;
+                                uint32_t npc = pc;
+                                int h = eh_throw(vm, rt, &f, pc, vm->exc_value, &npc);
+                                if (h < 0) { ok = 0; dead = 1; break; }
+                                if (h == 0) { esc = vm->exc_value; ok = 3; dead = 1; break; }
+                                pc = npc;
+                                continue;
+                            }
+                            if (!rr) { ok = 0; dead = 1; break; }
                         }
-                        if (!rr) { ok = 0; dead = 1; break; }
+                        continue;
                     }
                     if (!ok) break;
                     f.sp -= np + 1;
@@ -40179,6 +40284,18 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                             wobj *di = obj_new(vm, rt, WOBJ_DELEGATE, 0, (int32_t)fc.intrin, 0);
                             if (!di) { fail(vm, "out of memory"); ok = 0; break; }
                             di->type_row = (uint32_t)c.owner;
+                            if (!di->type_row && (in.token >> 24) == 0x0Au) {
+                                uint32_t ctok8 = 0;
+                                if (wet_netmeta_memberref(vm->buf, vm->len, in.token & 0x00FFFFFFu, &ctok8,
+                                                          NULL, 0, NULL) && ctok8) {
+                                    uint32_t orow8 = 0;
+                                    int oimg8 = (int)vm->cur;
+                                    g_allow_asm_load = 1;
+                                    int okt8 = open_type_of_token(vm, ctok8, &orow8, &oimg8);
+                                    g_allow_asm_load = 0;
+                                    if (okt8 && orow8) di->type_row = orow8;
+                                }
+                            }
                             if (c.nta > 0)
                                 di->gin = (int16_t)objgen_record_class(c.owner, (int8_t)c.img, c.ta, c.taimg, c.nta);
                             di->v[0] = f.st[f.sp - 2];
@@ -40261,6 +40378,18 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                      * `n`: obj_new clamps a negative length to zero, so a sign-bit flag in the
                      * row field is silently discarded (measured: the delegate arrived at Invoke
                      * with n=0 and the run refused with "method row not found"). */
+                    if (!c.owner && (in.token >> 24) == 0x0Au) {
+                        uint32_t ctok9 = 0;
+                        if (wet_netmeta_memberref(vm->buf, vm->len, in.token & 0x00FFFFFFu, &ctok9,
+                                                  NULL, 0, NULL) && ctok9) {
+                            uint32_t orow9 = 0;
+                            int oimg9 = (int)vm->cur;
+                            g_allow_asm_load = 1;
+                            int okt9 = open_type_of_token(vm, ctok9, &orow9, &oimg9);
+                            g_allow_asm_load = 0;
+                            if (okt9 && orow9) { c.owner = orow9; c.img = oimg9; }
+                        }
+                    }
                     wobj *d = obj_new(vm, rt, WOBJ_DELEGATE, 0, (int32_t)frow,
                                       (uint8_t)(nonvirt ? 2 : 0));
                     if (!d) { fail(vm, "out of memory"); ok = 0; break; }
