@@ -41689,8 +41689,50 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                             int dim3 = vm->cur;
                             if (type_row_of_name(vm, ns4, nm4, &dr3, &dim3, NULL, 0))
                                 bfit = type_derives_from(vm, dim3, dr3, "System.MulticastDelegate");
+                            if (!bfit && bo->gin > 0 && bo->gin <= g_nobjgen) {
+                                /* The delegate's own type recorded at the mint: the cast fits
+                                 * when that type derives from the target (MarshalByRefObject
+                                 * sits ABOVE MulticastDelegate, so asking the target's chain
+                                 * for MulticastDelegate answers the wrong direction). */
+                                objgen *dg9c = &g_objgen[bo->gin - 1];
+                                uint32_t krow9 = dg9c->klass & 0x00FFFFFFu;
+                                int kimg9 = (int)dg9c->kimg;
+                                if ((dg9c->klass >> 24) == 0x01u) {
+                                    int sv9c = (int)vm->cur;
+                                    if (kimg9 != sv9c) { vm->img[sv9c].rt = vm->rt; img_switch(vm, (uint8_t)kimg9); }
+                                    char wy9c[96];
+                                    wy9c[0] = 0;
+                                    uint32_t rr9c = 0;
+                                    int ri9c = kimg9;
+                                    if (type_row_of_typeref(vm, krow9, &rr9c, &ri9c, wy9c, sizeof wy9c) && rr9c) {
+                                        krow9 = rr9c;
+                                        kimg9 = ri9c;
+                                    }
+                                    if (kimg9 != (int)vm->cur) { vm->img[kimg9].rt = vm->rt; img_switch(vm, sv9c); }
+                                }
+                                if (krow9 && type_derives_from(vm, kimg9, krow9, fq)) bfit = 1;
+                                else if (krow9 == dr3 && kimg9 == dim3) bfit = 1;
+                            }
                         }
                         if (!bfit) {
+                            /* The delegate's type is recorded (gin/stok): a target outside
+                             * its chain is a definite NO -- a catchable InvalidCastException
+                             * on the desktop (the binder's MarshalByRefObject test), not a
+                             * refusal. Answerless only when no type was recorded. */
+                            if ((bo->gin > 0 && bo->gin <= g_nobjgen) || bo->stok > 0) {
+                                if (op == 0x75) {
+                                    wet_ilv nv;
+                                    memset(&nv, 0, sizeof nv);
+                                    nv.kind = ILV_REF;
+                                    f.st[f.sp - 1] = nv;
+                                    break;
+                                }
+                                int rzc = raise_bcl(vm, rt, &f, "System.InvalidCastException", "",
+                                                    &pc, &esc);
+                                if (rzc < 0) { ok = 0; break; }
+                                if (rzc == 0) { ok = 3; break; }
+                                continue;
+                            }
                             char dw2[300];
                             snprintf(dw2, sizeof dw2,
                                      "castclass/isinst of a delegate to a type that is not a "
@@ -43365,6 +43407,26 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                         type_row_of_name(vm, "", tn, &nrow9, &nimg9, NULL, 0);
                     }
                     if (nrow9 && (uint32_t)b->stok == nrow9 && (int)b->simg == nimg9) break;
+                }
+                if (b && b->kind == WOBJ_DELEGATE && b->gin > 0 && b->gin <= g_nobjgen) {
+                    /* The delegate's recorded instantiation names its type even when no
+                     * stok was stamped: compare the class name in the record's image. */
+                    objgen *dg9 = &g_objgen[b->gin - 1];
+                    char dn9[WET_SIG_NAME_MAX];
+                    dn9[0] = 0;
+                    int dsv9 = (int)vm->cur;
+                    int dsw9 = ((int)dg9->kimg != dsv9);
+                    if (!dsw9 || img_switch(vm, (uint8_t)dg9->kimg)) {
+                        type_name_of_token(vm, dg9->klass < 0x01000000u ? (0x02000000u | dg9->klass) : dg9->klass, dn9, sizeof dn9);
+                        if (dsw9) { vm->img[dg9->kimg].rt = vm->rt; img_switch(vm, dsv9); }
+                    }
+                    char *lb9 = strchr(dn9, '[');
+                    if (lb9) *lb9 = 0;
+                    char *lt9 = strchr(tn, '<');
+                    if (lt9) *lt9 = 0;
+                    char *lb9b = strchr(tn, '[');
+                    if (lb9b) *lb9b = 0;
+                    if (dn9[0] && !strcmp(dn9, tn)) break;
                 }
                 if (b && obj_fits_name(vm, b, tn)) break;              /* castclass: same reference */
                 if (!b && !tprim && as_i(&uv) == 0) break;             /* null to a class: null */

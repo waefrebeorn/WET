@@ -9536,3 +9536,9 @@ index no longer enters statics keys).
 Delegate stok strictness at bind/newobj mints likewise reverted (broke test-async-20:
 stok/simg mismatched the binder's unbox target). dtest-046 advances through priming
 to a delegate castclass refusal, still refused.
+MEASURED (this commit, gate-neutral 517/4/22 suite 92/0/0): castclass/isinst of a
+delegate whose type is recorded (gin/stok) answers definite NO as a catchable
+InvalidCastException / null (the binder's MarshalByRefObject test on the update
+delegate) instead of an uncatchable refusal; unbox.any of a delegate matches by the
+gin record's klass name when no stok was stamped. dtest-046 advances to the binder's
+Missing-Lambda wall (PredefinedMembers lookup), still refused.
