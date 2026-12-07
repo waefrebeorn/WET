@@ -233,6 +233,8 @@ typedef struct {
      * on a task. Opaque here (wobj lives in the .c), so the array is void *. */
     void    *pending[WET_ILVM_PENDING];
     void    *sync_ctx;              /* SynchronizationContext.Current, as set */
+    int      cur_tid;               /* ManagedThreadId of the code running now (0 = main, 1) */
+    int      next_tid;              /* next pool thread id to hand a queued item (0 = start at 3) */
     int8_t   pkind[WET_ILVM_PENDING];   /* 0 = suspended continuation, 1 = StartNew work */
     void    *pdel[WET_ILVM_PENDING];    /* kind 1: the delegate to run */
     void    *ptask[WET_ILVM_PENDING];   /* kind 1: the task it completes */

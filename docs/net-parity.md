@@ -9607,3 +9607,10 @@ full-name-only fits were tried and reverted same-day (measured regressions:
 MEASURED (this commit, 527/3/13 suite 92/0/0): TaskFactory`1.StartNew registered
 (the generic factory derives from Object in metadata, so the non-generic
 registration never matched through the base walk). test-async-26 refused->same.
+MEASURED (this commit, 528/3/12 suite 92/0/0): queue discipline + thread identity --
+a suspended continuation runs only once its awaited task completes (deferred items
+rotate in the drain instead of faulting GetResult early); awaiter_task_of accepts
+the task itself when the cell names its first slot; queued work and continuations
+run on pool thread ids (3, 4, ... allocated per item, restored after), so
+ManagedThreadId and Thread.CurrentThread observations match the pool schedule;
+TplEtwProvider.RunningContinuation no-op. test-async-55 refused->same.

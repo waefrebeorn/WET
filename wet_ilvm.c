@@ -13806,7 +13806,11 @@ static int i_thread_join(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *o
         wobj *d = obj_of(&c->start);
         if (d) {
             wet_ilv rv;
+            int saved_tid9 = vm->cur_tid;
+            vm->cur_tid = vm->next_tid > 0 ? vm->next_tid : 3;
+            vm->next_tid = vm->cur_tid + 1;
             int rrc = dl_run_now(vm, rt, d, NULL, 0, &rv);
+            vm->cur_tid = saved_tid9;
             if (rrc == 2) return 2;   /* the thread's exception surfaces here, as unhandled */
             if (!rrc) return 0;
         }
@@ -25397,9 +25401,9 @@ static int i_tickcount(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out
 }
 
 static int i_cur_thread_id(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
-    (void)vm; (void)rt; (void)a; (void)n;
+    (void)rt; (void)a; (void)n;
     out->kind = ILV_I4;
-    out->i = 1;
+    out->i = vm->cur_tid > 0 ? vm->cur_tid : 1;
     out->d = 0;
     return 1;
 }
@@ -26619,13 +26623,17 @@ static int awaiter_task_null(wet_ilvm *vm, wet_ilv *a) {
  * documented definition (`ConfiguredTaskAwaiter<T>.IsCompleted => m_task.IsCompleted`). */
 static wobj *task_through_refs(wet_ilvm *vm, const wet_ilv *v);
 
+static int type_is_task(wet_ilvm *vm, wobj *o);
+
 static wobj *awaiter_task_of(wet_ilvm *vm, const wet_ilv *a) {
     wobj *o = obj_of(a);
     if (!o) {
         wet_ilv *c = cell_of(a);
         o = c ? obj_of(c) : NULL;
     }
-    if (!o || o->kind != WOBJ_VAL || !o->type_row) return NULL;
+    if (!o) return NULL;
+    if (type_is_task(vm, o)) return o;   /* the cell named the task's own first slot */
+    if (o->kind != WOBJ_VAL || !o->type_row) return NULL;
     int fs = type_field_slot_named(vm, o->type_row, (int)o->img, "m_task");
     if (fs < 0 || fs >= (int)o->n) return NULL;
     return task_through_refs(vm, &o->v[fs]);
@@ -27652,6 +27660,10 @@ static int i_bld_awaituncompleted(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, w
     }
     vm->pending[vm->npending] = (void *)sm;
     vm->pkind[vm->npending] = 0;
+    /* The awaited task: this continuation may only run once it completes (a TCS the
+     * program completes later, from Main). Extracted from the awaiter now, while the
+     * awaiter is still on the stack. */
+    vm->ptask[vm->npending] = (void *)awaiter_task_of(vm, &a[1]);
     vm->prow[vm->npending] = vm->mrow;
     vm->pimg[vm->npending] = vm->mimg;
     vm->npending++;
@@ -27665,8 +27677,38 @@ static int i_bld_awaituncompleted(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, w
  * would. */
 static int drain_pending(wet_ilvm *vm, wet_rt *rt, wobj *until) {
     int guard = 0;
+    int deferred = 0;
     while (vm->npending > 0 && guard++ < 100000) {
         if (until && (until->v[0].i == 1 || until->v[0].i == 2)) break;
+        /* A continuation whose awaited task has not completed yet waits (rotated to the
+         * back); if every queued item is deferred, the queue is blocked on outside
+         * progress (a SetResult still to come) and draining stops without running it. */
+        if (vm->pkind[0] == 0 && vm->ptask[0] &&
+            task_state_of(vm, (wobj *)vm->ptask[0]) == 0) {
+            if (++deferred >= vm->npending) break;
+            void *sv0 = vm->pending[0];
+            int8_t sv1 = vm->pkind[0];
+            void *sv2 = vm->pdel[0];
+            void *sv3 = vm->ptask[0];
+            uint32_t sv4 = vm->prow[0];
+            int8_t sv5 = vm->pimg[0];
+            for (int i = 1; i < vm->npending; i++) {
+                vm->pending[i - 1] = vm->pending[i];
+                vm->pkind[i - 1] = vm->pkind[i];
+                vm->pdel[i - 1] = vm->pdel[i];
+                vm->ptask[i - 1] = vm->ptask[i];
+                vm->prow[i - 1] = vm->prow[i];
+                vm->pimg[i - 1] = vm->pimg[i];
+            }
+            vm->pending[vm->npending - 1] = sv0;
+            vm->pkind[vm->npending - 1] = sv1;
+            vm->pdel[vm->npending - 1] = sv2;
+            vm->ptask[vm->npending - 1] = sv3;
+            vm->prow[vm->npending - 1] = sv4;
+            vm->pimg[vm->npending - 1] = sv5;
+            continue;
+        }
+        deferred = 0;
         wobj *sm = (wobj *)vm->pending[0];
         uint32_t prow9 = vm->prow[0];
         int pimg9 = (int)vm->pimg[0];
@@ -27682,6 +27724,9 @@ static int drain_pending(wet_ilvm *vm, wet_rt *rt, wobj *until) {
             vm->pimg[i - 1] = vm->pimg[i];
         }
         vm->npending--;
+        int saved_tid9 = vm->cur_tid;
+        vm->cur_tid = vm->next_tid > 0 ? vm->next_tid : 3;
+        vm->next_tid = vm->cur_tid + 1;
         if (pkind9 == 1) {
             /* StartNew work: run the delegate and complete its task (faulted if it threw,
              * exactly as the inline path did). A continuation suspended on this task sits
@@ -27693,11 +27738,13 @@ static int drain_pending(wet_ilvm *vm, wet_rt *rt, wobj *until) {
                 task_set_state(vm, ptask9, 2);
                 exc_take(vm, &ptask9->v[2]);
             } else if (!rc) {
+                vm->cur_tid = saved_tid9;
                 return 0;
             } else {
                 task_set_state(vm, ptask9, 1);
                 ptask9->v[1] = rv;
             }
+            vm->cur_tid = saved_tid9;
             continue;
         }
         int rc;
@@ -27709,8 +27756,10 @@ static int drain_pending(wet_ilvm *vm, wet_rt *rt, wobj *until) {
             if (rc == 2) {                    /* a continuation threw: the CLR faults its task, not
                                            * whoever happens to be draining */
             memset(&vm->exc_value, 0, sizeof vm->exc_value);
+            vm->cur_tid = saved_tid9;
             continue;
         }
+        vm->cur_tid = saved_tid9;
         if (!rc) return 0;
     }
     if (guard >= 100000) {
@@ -30696,6 +30745,7 @@ static const wet_intrin g_intrin[] = {
     {"System.RuntimeType", "GetHashCode", 0, 1, i_obj_hash, 1},
     {"System.RuntimeType", "CheckValue", 4, 1, i_type_checkvalue, 1},
     {"System.Enum", "GetValue", 0, 0, i_enum_getvalue, 1},
+    {"System.Threading.Tasks.TplEtwProvider", "RunningContinuation", 2, 0, i_void_, 1},
     {"System.Delegate", "FindMethodHandle", 0, 0, i_delegate_findmethodhandle, 1},
     {"System.RuntimeTypeHandle", "IsGenericTypeDefinition", 1, 1, i_type_isgenericdef, 1},
     {"System.RuntimeTypeHandle", "HasInstantiation", 1, 1, i_rth_hasinst, 1},
