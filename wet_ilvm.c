@@ -2419,6 +2419,25 @@ static uint32_t type_row_hash_term(uint32_t row) {
     return (uint32_t)(0x54D5D73Eu * row + 0x6B0256E0u);
 }
 
+/* The EE term is `typeID * 711650207 + 2506965631` where typeID is assigned lazily in
+ * first-hash touch order (stored odd: 3, 5, 7, ...; measured: an empty struct answers
+ * munge(3) whether it is row 2 in one program or row 4 in another -- touch order, not
+ * row, decides). One id is consumed before any user code in every measured program. */
+static uint32_t type_id_term(wet_ilvm *vm, uint32_t row, int img) {
+    uint32_t key = (row << 8) | (uint32_t)(img & 0xFF);
+    for (int i = 0; i < vm->n_tid; i++)
+        if (vm->tid_keys[i] == key) return vm->tid_vals[i];
+    uint32_t id = vm->next_type_id ? vm->next_type_id : 3;
+    vm->next_type_id = id + 2;
+    uint32_t term = id * 711650207u + 2506965631u;
+    if (vm->n_tid < 8192) {
+        vm->tid_keys[vm->n_tid] = key;
+        vm->tid_vals[vm->n_tid] = term;
+        vm->n_tid++;
+    }
+    return term;
+}
+
 /* A field's storage size from its signature blob (FIELD 0x06 then the type), and whether it is a
  * reference. Padding detection needs the DECLARED size: a byte and a short are stored in this
  * runtime as ILV_I4 slots, but the struct's layout (and therefore its hash) follows the metadata. */
@@ -2440,6 +2459,119 @@ static int field_size_sig(wet_ilvm *vm, const wet_netmeta_field *f, int *isref) 
         return (int)sizeof(void *);
     default: return 4;
     }
+}
+
+static wobj *struct_obj_of(wet_ilvm *vm, const wet_ilv *v, uint32_t owner, int owner_img);
+static wobj *unbox_val(wobj *o);
+
+/* Packed storage bytes of a struct value, when the EE would compare it bit-wise
+ * (CanCompareBits): no reference field (transitively) and no interior padding. The
+ * caller switches current image is NOT assumed; this helper switches and restores. */
+static int vtype_packed_bytes(wet_ilvm *vm, const wobj *o, unsigned char *buf, int cap, int *out_size, int depth) {
+    if (!o || !o->type_row || depth > 8) return 0;
+    int save = (int)vm->cur;
+    int sw = ((int)o->img != save);
+    if (sw) {
+        vm->img[save].rt = vm->rt;
+        if (!img_switch(vm, (int)o->img)) { vm->img[save].rt = vm->rt; return 0; }
+    }
+    wet_netmeta_type t;
+    wet_netmeta_field fs[128];
+    int n = 0;
+    if (wet_netmeta_type_row(vm->buf, vm->len, o->type_row, &t))
+        n = wet_netmeta_fields(vm->buf, vm->len, &t, fs, 128);
+    wet_rt *crt = rt_get(vm);
+    int poff = 0, aoff = 0, ok = 1;
+    for (int i = 0; i < n && i < 128; i++) {
+        if (fs[i].flags & 0x0010) continue;
+        if (fs[i].flags & 0x0040) continue;
+        int isref = 0;
+        int sz = field_size_sig(vm, &fs[i], &isref);
+        if (isref) { ok = 0; break; }
+        int32_t slot = (crt && fs[i].row <= (uint32_t)crt->nfields) ? crt->fslot[fs[i].row] : -1;
+        const wet_ilv *sl = (slot >= 0 && slot < o->n) ? &o->v[slot] : NULL;
+        if (sz < 1) {
+            /* a nested struct: its packed bytes, recursively */
+            if (!sl || (sl->kind != ILV_REF && sl->kind != ILV_ADDR)) { ok = 0; break; }
+            wobj *in = obj_of(sl);
+            if (!in) {
+                wet_ilv *cc = cell_of(sl);
+                in = cc ? obj_of(cc) : NULL;
+            }
+            if (!in || in->kind != WOBJ_VAL) { ok = 0; break; }
+            int isz = 0;
+            unsigned char tmp[256];
+            int save2 = (int)vm->cur;
+            if (!vtype_packed_bytes(vm, in, tmp, (int)sizeof tmp, &isz, depth + 1)) { ok = 0; break; }
+            if ((int)vm->cur != save2) { vm->img[vm->cur].rt = vm->rt; img_switch(vm, save2); }
+            sz = isz;
+            int na = (aoff + (sz > 8 ? 8 : sz) - 1) / (sz > 8 ? 8 : sz) * (sz > 8 ? 8 : sz);
+            if (na != poff) { ok = 0; break; }
+            if (poff + sz > cap) { ok = 0; break; }
+            memcpy(buf + poff, tmp, (size_t)sz);
+            poff += sz;
+            aoff = na + sz;
+            continue;
+        }
+        int al = sz > 8 ? 8 : sz;
+        int na = (aoff + al - 1) / al * al;
+        if (na != poff) { ok = 0; break; }
+        if (poff + sz > cap) { ok = 0; break; }
+        if (sl) {
+            if (sl->kind == ILV_REF || sl->kind == ILV_ADDR) { ok = 0; break; }
+            if (sz == 8 && sl->kind == ILV_R8) memcpy(buf + poff, &sl->d, 8);
+            else if (sz == 4 && sl->kind == ILV_R8) { float fv = (float)sl->d; memcpy(buf + poff, &fv, 4); }
+            else {
+                uint64_t bits = (uint64_t)sl->i;
+                if (sz < 8) bits &= (sz >= 4 ? 0xFFFFFFFFull : sz == 2 ? 0xFFFFull : 0xFFull);
+                memcpy(buf + poff, &bits, (size_t)sz);
+            }
+        } else {
+            memset(buf + poff, 0, (size_t)sz);
+        }
+        poff += sz;
+        aoff = na + sz;
+    }
+    if (sw) { vm->img[(int)vm->cur].rt = vm->rt; img_switch(vm, save); }
+    if (!ok) return 0;
+    *out_size = poff;
+    return 1;
+}
+
+static int i_valuetype_cancompare(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)rt; (void)n;
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_I4;
+    wobj *o = obj_of(&a[0]);
+    if (!o && a[0].kind == ILV_ADDR) o = struct_obj_of(vm, &a[0], 0, -1);
+    if (o && o->kind == WOBJ_BOX) {
+        wobj *in = unbox_val(o);
+        if (in) o = in;
+    }
+    unsigned char buf[256];
+    int sz = 0;
+    out->i = (o && vtype_packed_bytes(vm, o, buf, (int)sizeof buf, &sz, 0)) ? 1 : 0;
+    return 1;
+}
+
+static int i_valuetype_fastequals(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)n;
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_I4;
+    wobj *x = obj_of(&a[0]);
+    wobj *y = obj_of(&a[1]);
+    if (!x || !y) return 1;
+    x = unbox_val(x) ? unbox_val(x) : x;
+    y = unbox_val(y) ? unbox_val(y) : y;
+    if (x->type_row != y->type_row || x->img != y->img) return 1;
+    unsigned char bx[256], by[256];
+    int sx = 0, sy = 0;
+    if (vtype_packed_bytes(vm, x, bx, (int)sizeof bx, &sx, 0) &&
+        vtype_packed_bytes(vm, y, by, (int)sizeof by, &sy, 0) &&
+        sx == sy && !memcmp(bx, by, (size_t)sx))
+        out->i = 1;
+    (void)rt;
+    return 1;
 }
 
 /* ValueType.GetHashCode for a struct, reconstructed from measurement (docs/net-parity.md,
@@ -2470,83 +2602,141 @@ static uint32_t wet_val_hash(wet_ilvm *vm, wet_rt *rt, const wobj *o, int depth)
             in = cc ? obj_of(cc) : NULL;
         }
         if (!in || in->kind != WOBJ_VAL || in->type_row != o->type_row) break;
-        if (in->n == 1 && (in->v[0].kind == ILV_REF || in->v[0].kind == ILV_ADDR)) break;
+        /* A boxed struct's slot0 REF->VAL is the value itself, and an ldloca wrapper
+         * is the same shape: unwrap either way (a struct cannot contain itself). */
         o = in;
     }
-    uint32_t h = type_row_hash_term(o->type_row);
-    int hasref = 0;
-    for (int32_t i = 0; i < o->n; i++)
-        if (o->v[i].kind == ILV_REF || o->v[i].kind == ILV_ADDR) { hasref = 1; break; }
-    /* Padding: lay the declared fields out with natural alignment and see whether any field starts
-     * after the running end (interior hole) or the struct's size exceeds the last field's end. */
-    int pad = 0;
-    int sizes[64];
-    int nf = 0;
+    uint32_t h = type_id_term(vm, o->type_row, (int)o->img);
+    /* The EE's two shapes (ObjectNative::GetHashCode): a bit-compare of the whole
+     * value when the type has no reference fields and no interior padding -- XOR of
+     * the complete 4-byte words of the packed storage -- else the hash of the FIRST
+     * non-null field (RegularGetValueTypeHashCode). Both XORed with the type term. */
+    if (depth > 8) return h;
     {
         int save = (int)vm->cur;
         int sw = ((int)o->img != save);
         if (sw) {
             vm->img[save].rt = vm->rt;
-            if (!img_switch(vm, (int)o->img)) { vm->img[save].rt = vm->rt; return h ^ 0u; }
+            if (!img_switch(vm, (int)o->img)) { vm->img[save].rt = vm->rt; return h; }
         }
         wet_netmeta_type t;
         wet_netmeta_field fs[64];
         int n = 0;
         if (wet_netmeta_type_row(vm->buf, vm->len, o->type_row, &t))
             n = wet_netmeta_fields(vm->buf, vm->len, &t, fs, 64);
-        int off = 0, align = 1;
+        int canfast = 1, pad = 0;
+        int poff = 0, aoff = 0;
+        int sizes[64];
+        int nf = 0;
+        unsigned char *buf = NULL;
+        int bufsz = 0;
         for (int i = 0; i < n && i < 64; i++) {
-            if (fs[i].flags & 0x0010) continue;                   /* static */
-            if (fs[i].flags & 0x0040) continue;                   /* literal */
+            if (fs[i].flags & 0x0010) continue;
+            if (fs[i].flags & 0x0040) continue;
             int isref = 0;
             int sz = field_size_sig(vm, &fs[i], &isref);
+            if (isref) canfast = 0;
             if (sz < 1) sz = 4;
-            if (sz > align) align = sz;
-            if (off % sz) {                                       /* align to the field */
-                int na = (off + sz - 1) / sz * sz;
-                if (na != off) pad = 1;
-                off = na;
-            }
+            int al = sz;
+            int na = (aoff + al - 1) / al * al;
+            if (na != poff) pad = 1;
             if (i < 64) sizes[nf++] = sz;
-            off += sz;
-        }
-        if (off % align) pad = 1;                                  /* trailing padding */
-        if (sw) {
-            vm->img[(int)vm->cur].rt = vm->rt;
-            img_switch(vm, save);
-        }
-    }
-    if (nf > (int)o->n) nf = (int)o->n;
-    if (!hasref && pad) return h;                                  /* branch 3 */
-    /* Branches 1 and 2: XOR the words. A field's own words come from its declared size; the slot's
-     * low bytes carry the value. */
-    for (int32_t i = 0; i < o->n; i++) {
-        const wet_ilv *sl = &o->v[i];
-        int sz = (i < nf) ? sizes[i] : 4;
-        if (sl->kind == ILV_REF || sl->kind == ILV_ADDR) {
-            wobj *r = obj_of(sl);
-            if (!r) continue;                                      /* null: contributes 0 */
-            if (r->kind == WOBJ_STR) {
-                wet_ilv sv = *sl, sh;
-                memset(&sh, 0, sizeof sh);
-                if (i_str_get_hash(vm, rt, &sv, 1, &sh)) h ^= (uint32_t)sh.i;
-            } else if (r->kind == WOBJ_VAL || r->kind == WOBJ_BOX) {
-                h ^= wet_val_hash(vm, rt, r, depth + 1);
+            {
+                wet_rt *crt2 = rt_get(vm);
+                if (crt2 && fs[i].row <= (uint32_t)crt2->nfields) {
+                    int32_t slot2 = crt2->fslot[fs[i].row];
+                    if (slot2 >= 0 && slot2 < o->n &&
+                        (o->v[slot2].kind == ILV_REF || o->v[slot2].kind == ILV_ADDR))
+                        canfast = 0;   /* nested struct or reference: regular path */
+                }
             }
-            continue;
+            poff += sz;
+            aoff = na + sz;
         }
-        if (sl->kind == ILV_R8) {
-            uint64_t bits;
-            memcpy(&bits, &sl->d, sizeof bits);
-            if (sz >= 8) h ^= (uint32_t)bits ^ (uint32_t)(bits >> 32);
-            else h ^= (uint32_t)bits;
-            continue;
+        if (canfast && !pad) {
+            bufsz = poff;
+            if (bufsz > 0 && bufsz <= 65536) buf = (unsigned char *)calloc(1, (size_t)bufsz);
+            if (bufsz == 0 || buf) {
+                int coff = 0;
+                for (int i = 0; i < nf; i++) {
+                    int sz = sizes[i];
+                    int32_t slot = -1;
+                    {
+                        wet_rt *crt = rt_get(vm);
+                        if (crt && fs[i].row <= (uint32_t)crt->nfields) slot = crt->fslot[fs[i].row];
+                    }
+                    const wet_ilv *sl = (slot >= 0 && slot < o->n) ? &o->v[slot] : NULL;
+                    if (sl && sz == 8 && sl->kind == ILV_R8) {
+                        memcpy(buf + coff, &sl->d, 8);
+                    } else if (sl && sz == 4 && sl->kind == ILV_R8) {
+                        float fv = (float)sl->d;
+                        memcpy(buf + coff, &fv, 4);
+                    } else if (sl) {
+                        uint64_t bits = (uint64_t)sl->i;
+                        if (sz < 8) bits &= (sz >= 4 ? 0xFFFFFFFFull : sz == 2 ? 0xFFFFull : 0xFFull);
+                        memcpy(buf + coff, &bits, (size_t)sz);
+                    }
+                    coff += sz;
+                }
+                for (int i = 0; i + 4 <= bufsz; i += 4) {
+                    uint32_t w;
+                    memcpy(&w, buf + i, 4);
+                    h ^= w;
+                }
+                free(buf);
+                if (sw) { vm->img[(int)vm->cur].rt = vm->rt; img_switch(vm, save); }
+                return h;
+            }
+            free(buf);
+            canfast = 0;
         }
-        uint64_t v = (uint64_t)sl->i;
-        if (sz >= 8) h ^= (uint32_t)v ^ (uint32_t)(v >> 32);
-        else h ^= (uint32_t)v;
+        /* Regular: first non-null field, declaration order (the managed reflection
+         * equivalent the EE slow path mirrors). */
+        {
+            uint32_t fh = 0;
+            int32_t fslot_i = -1;
+            const wet_ilv *fcell = NULL;
+            for (int i = 0; i < n && i < 64; i++) {
+                if (fs[i].flags & 0x0010) continue;
+                if (fs[i].flags & 0x0040) continue;
+                wet_rt *crt = rt_get(vm);
+                if (!crt || fs[i].row > (uint32_t)crt->nfields) continue;
+                int32_t slot = crt->fslot[fs[i].row];
+                if (slot < 0 || slot >= o->n) continue;
+                const wet_ilv *sl = &o->v[slot];
+                if (sl->kind == ILV_REF && !obj_of(sl)) continue;   /* null reference */
+                fslot_i = slot;
+                fcell = sl;
+                break;
+            }
+            if (fcell) {
+                if (fcell->kind == ILV_REF || fcell->kind == ILV_ADDR) {
+                    wobj *r = obj_of(fcell);
+                    if (r && r->kind == WOBJ_STR) {
+                        wet_ilv sv = *fcell, sh;
+                        memset(&sh, 0, sizeof sh);
+                        if (i_str_get_hash(vm, rt, &sv, 1, &sh)) fh = (uint32_t)sh.i;
+                    } else if (r && (r->kind == WOBJ_VAL || r->kind == WOBJ_BOX)) {
+                        fh = wet_val_hash(vm, rt, r, depth + 1);
+                    } else if (r) {
+                        fh = (uint32_t)r->hid;
+                    }
+                } else if (fcell->kind == ILV_R8) {
+                    uint64_t bits;
+                    memcpy(&bits, &fcell->d, sizeof bits);
+                    fh = (uint32_t)bits ^ (uint32_t)(bits >> 32);
+                } else if (fcell->kind == ILV_I8) {
+                    fh = (uint32_t)fcell->i ^ (uint32_t)(fcell->i >> 32);
+                } else {
+                    fh = (uint32_t)fcell->i;
+                }
+                (void)fslot_i;
+            }
+            if (sw) { vm->img[(int)vm->cur].rt = vm->rt; img_switch(vm, save); }
+            return h ^ fh;
+        }
     }
-    return h;
+
 }
 
 static int i_str_substring(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
@@ -14173,6 +14363,12 @@ static int i_obj_hash(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out)
                 h = h * 31 + (int64_t)(uint32_t)o->v[q9].i + (int64_t)(o->v[q9 + 1].i + 1) * 7;
         }
         out->i = (int64_t)(int32_t)h;
+        return 1;
+    }
+    if (o && (o->kind == WOBJ_VAL || o->kind == WOBJ_BOX) && o->type_row) {
+        /* A value type's Object.GetHashCode is the EE value hash (type term XOR
+         * field contribution), not the box's identity. */
+        out->i = (int64_t)(int32_t)wet_val_hash(vm, rt, o, 0);
         return 1;
     }
     out->i = o ? (int64_t)(int32_t)o->hid : 0;
@@ -31735,6 +31931,8 @@ static const wet_intrin g_intrin[] = {
     {"System.Resources.ResourceManager", "GetString", 2, 1, i_rm_getstring, 1},
     {"System.Resources.ResourceManager", "GetString", 3, 1, i_rm_getstring, 1},
     {"System.ValueType", "GetHashCode", 0, 1, i_valuetype_hash, 1},
+    {"System.ValueType", "CanCompareBits", 1, 1, i_valuetype_cancompare, 1},
+    {"System.ValueType", "FastEqualsCheck", 2, 1, i_valuetype_fastequals, 1},
     {"System.Reflection.MethodInfo", "get_IsStatic", 0, 1, i_method_isstatic, 1},
     {"System.Reflection.MethodBase", "get_IsStatic", 0, 1, i_method_isstatic, 1},
     {"System.Reflection.MethodInfo", "get_IsGenericMethod", 0, 1, i_method_isgenericdef, 1},

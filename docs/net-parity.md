@@ -9644,3 +9644,9 @@ InternalGetNames/InternalGetValues answered from the same collected table;
 Enum.InternalBoxEnum boxes by the underlying element kind. test-437 differ->same.
 NOTE: one 254-tie order in the hand probe (GetEnumNames listing) still differs from
 the desktop ([d,b] vs [b,d]); no gated fixture depends on it.
+MEASURED (this commit, 534/1/8 suite 92/0/0): EE value-type hash reproduced --
+term = typeID*711650207 + 2506965631 with typeID assigned lazily in first-hash
+touch order (3,5,7,...; touch order, not TypeDef row: the row-linear fit from an
+earlier probe was confounded by touch order == row order there), XOR packed-word
+storage when bit-comparable, else first-non-null-field hash; CanCompareBits and
+FastEqualsCheck intrinsics share the packed layout. gtest-iter-14 differ->same.

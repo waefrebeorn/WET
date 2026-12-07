@@ -233,6 +233,10 @@ typedef struct {
      * on a task. Opaque here (wobj lives in the .c), so the array is void *. */
     void    *pending[WET_ILVM_PENDING];
     void    *sync_ctx;              /* SynchronizationContext.Current, as set */
+    uint32_t tid_keys[8192];        /* (row<<8 | img) -> EE type id, assigned in first-hash touch order */
+    uint32_t tid_vals[8192];
+    int      n_tid;
+    uint32_t next_type_id;          /* 0 until first assignment (which is 3), then += 2 */
     int      cur_tid;               /* ManagedThreadId of the code running now (0 = main, 1) */
     int      next_tid;              /* next pool thread id to hand a queued item (0 = start at 3) */
     int8_t   pkind[WET_ILVM_PENDING];   /* 0 = suspended continuation, 1 = StartNew work */
