@@ -9410,3 +9410,15 @@ EHMAX 16->64. GRECMAX 512->4096, INTERNMAX 512->32768 (both reset per VM; both p
 degraded silently -- gin0 tokens and non-canonical interned strings). enum_literals now walks
 fields in 128-chunks (same pattern as field_row_of_token) and REFUSES on literal-buffer
 overflow instead of returning a truncated name list. WET_EV_MAX/FINMAX already fail honestly.
+
+## MEASURED (neutral cleanup): hardcoded Emit type rows -> resolved identity
+
+Pass 3 (gate-neutral 512/4/27, suite 92/0/0, empty diff): Label/LocalBuilder matched by literal
+mscorlib rows 1604/1605 and DynamicMethod by row 1592+img1 -- replaced with name-resolved
+(row,img) identity cached per type, and dynmeth records validated by a registry of live pointers
+plus a magic field (dereferencing an unchecked slot-0 I8 to test magic SEGFAULTED on
+test-async-20 -- registry membership is by equality, no deref before proof). Slot-0 census:
+remaining ->v[0] reads are our own representations (boxes, string chars, surrogate mints),
+definitional; framework-struct slot reads were already converted to by-name in earlier passes.
+No hardcoded method-row dispatch remains in code (mtype[] reads only). Next: targ push/pop
+pairing audit (leaked frame answered unbox in etree), getenv consolidation.

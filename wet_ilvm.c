@@ -7340,6 +7340,7 @@ typedef struct dyneh {
     wobj *catchtype;
 } dyneh;
 typedef struct dynmeth {
+    uint32_t magic;   /* DM_MAGIC: a slot-0 I8 in some framework-shaped object is not automatically ours */
     char *name;
     wobj *rettype, *params, *module;
     wobj *ilg;
@@ -7359,9 +7360,22 @@ typedef struct dynmeth {
 } dynmeth;
 typedef struct dynasm { char *name; } dynasm;
 
+#define DM_MAGIC 0x44594D31u   /* "DYM1" */
+/* Registry of live dynmeth records: a slot-0 I8 in some framework-shaped object may hold any
+ * integer (a ticks count, a handle id), and dereferencing it to check a magic field SEGFAULTS
+ * (measured on test-async-20). Membership is by pointer equality only -- never dereferenced
+ * before proven ours. Records are never freed (same lifetime as the process). */
+static dynmeth *g_dmreg[8192];
+static int g_ndmreg;
+static int dm_registered(const dynmeth *d) {
+    for (int i = 0; i < g_ndmreg; i++) if (g_dmreg[i] == d) return 1;
+    return 0;
+}
 static dynmeth *dynmeth_new(const char *name) {
     dynmeth *d = (dynmeth *)calloc(1, sizeof *d);
     if (!d) return NULL;
+    d->magic = DM_MAGIC;
+    if (g_ndmreg < (int)(sizeof g_dmreg / sizeof g_dmreg[0])) g_dmreg[g_ndmreg++] = d;
     d->name = strdup(name ? name : "");
     d->labels = (int *)malloc(64 * sizeof(int));
     d->caplabels = 64;
@@ -7415,13 +7429,32 @@ static int dm_emit_opcode(dynmeth *d, int op) {
     if (op < 0x100) return dm_put(d, (uint8_t)op);
     return dm_put(d, 0xFE) && dm_put(d, (uint8_t)(op & 0xFF));
 }
+/* Emit operand types by IDENTITY (row+image), resolved by name once -- was type_row == 1604/1605
+ * literals (mscorlib rows), which false-match any other image's row 1604. mscorlib is image 1 by
+ * this host's construction (runmain pins it), and the resolver verifies the image it found. */
+static int emit_type_row(wet_ilvm *vm, const char *name, uint32_t *cache_row, int *cache_img) {
+    if (*cache_row) return (int)*cache_img;
+    uint32_t row = 0;
+    int img = -1;
+    if (!type_row_of_name(vm, "System.Reflection.Emit", name, &row, &img, NULL, 0) || !row) return -1;
+    *cache_row = row;
+    *cache_img = img;
+    return img;
+}
+static int is_emit_type(wet_ilvm *vm, const wobj *o, const char *name, uint32_t *cache_row, int *cache_img) {
+    int img = emit_type_row(vm, name, cache_row, cache_img);
+    return img >= 0 && o->type_row == *cache_row && (int)o->img == img;
+}
+
 static dynmeth *dm_from(wet_ilv v) {
     wobj *o = obj_of(&v);
     if (!o) return NULL;
     if (o->kind == WOBJ_BOX && o->ek == WET_EK_ILGEN && o->n > 0)   /* ILGenerator marker */
         return (dynmeth *)(intptr_t)o->v[0].i;
-    if (o->n > 0 && o->v[0].kind == ILV_I8)                  /* DynamicMethod record in slot 0 */
-        return (dynmeth *)(intptr_t)o->v[0].i;
+    if (o->n > 0 && o->v[0].kind == ILV_I8) {                 /* DynamicMethod record in slot 0 */
+        dynmeth *d9 = (dynmeth *)(intptr_t)o->v[0].i;
+        return (d9 && dm_registered(d9) && d9->magic == DM_MAGIC) ? d9 : NULL;
+    }
     return NULL;
 }
 static int i_dyn_new(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
@@ -7515,12 +7548,14 @@ static int i_ilg_emit(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out)
         for (int i = 0; i < 4; i++) if (!dm_put(d, 0)) { fail(vm, "out of memory (IL stream)"); return 0; }
         return 1;
     }
-    if (oo->kind == WOBJ_VAL && oo->type_row == 1604 && oo->n > 0) {   /* Label */
+    static uint32_t s_label_row = 0; static int s_label_img = -1;
+    if (oo->kind == WOBJ_VAL && oo->n > 0 && is_emit_type(vm, oo, "Label", &s_label_row, &s_label_img)) {
         if (!dm_patch_add(d, 2, d->iln, oo->v[0].i, NULL)) { fail(vm, "out of memory (IL patches)"); return 0; }
         for (int i = 0; i < 4; i++) if (!dm_put(d, 0)) { fail(vm, "out of memory (IL stream)"); return 0; }
         return 1;
     }
-    if (oo->kind == WOBJ_OBJ && oo->type_row == 1605) {                 /* LocalBuilder */
+    static uint32_t s_locb_row = 0; static int s_locb_img = -1;
+    if (oo->kind == WOBJ_OBJ && is_emit_type(vm, oo, "LocalBuilder", &s_locb_row, &s_locb_img)) {
         int64_t idx = oo->n > 0 ? oo->v[0].i : 0;
         if (!dm_patch_add(d, 4, d->iln, idx, NULL)) { fail(vm, "out of memory (IL patches)"); return 0; }
         for (int i = 0; i < 8; i++) if (!dm_put(d, 0)) { fail(vm, "out of memory (IL stream)"); return 0; }
@@ -8728,9 +8763,9 @@ static int i_method_isstatic(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_il
     if (n < 1) { fail(vm, "get_IsStatic with no receiver"); return 0; }
     wobj *m = obj_of(&a[0]);
     if (!m || m->ek != WET_EK_METHHANDLE || !m->type_row) {
-        /* a DynamicMethod (framework object, row 1592): static unless an owner type was given */
-        if (m && m->type_row == 1592 && (int)m->img == 1) {
-            dynmeth *d9 = dm_from(a[0]);
+        /* a DynamicMethod (our record, magic-validated): static unless an owner type was given */
+        dynmeth *d9 = dm_from(a[0]);
+        if (d9 && m && m->ek != WET_EK_ILGEN) {
             memset(out, 0, sizeof *out);
             out->kind = ILV_I4;
             out->i = d9 ? d9->isstatic : 1;
@@ -13477,8 +13512,8 @@ static int i_event_name(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *ou
 
 static int i_type_name(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     wobj *mo0 = obj_of(&a[0]);
-    if (mo0 && mo0->type_row == 1592 && (int)mo0->img == 1) {
-        dynmeth *d9 = dm_from(a[0]);
+    dynmeth *d9 = mo0 ? dm_from(a[0]) : NULL;
+    if (d9 && mo0->ek != WET_EK_ILGEN) {
         if (d9) return mk_str_u8(vm, rt, d9->name, out);
     }
     if (mo0 && mo0->kind == WOBJ_BOX && mo0->ek == WET_EK_METHHANDLE) return i_method_name(vm, rt, a, n, out);
