@@ -1115,6 +1115,7 @@ enum { PRI_NONE = 0, PRI_BOOL, PRI_CHAR, PRI_I1, PRI_U1, PRI_I2, PRI_U2, PRI_I4,
 
 /* Defined with the boxed-primitive helpers below; the string intrinsics need it first. */
 static int intrin_raise(wet_ilvm *vm, wet_rt *rt, const char *name);
+static int obj_fits_name(wet_ilvm *vm, wobj *o, const char *fq);
 static int mname_in_image(wet_ilvm *vm, uint32_t row, int img, char *out, size_t cap);
 /* Defined with the object intrinsics below; Format needs it for each argument. */
 /* A MONITOR HERE CANNOT CONTEND. This runtime runs one thread, so `lock (o) { }` never blocks and
@@ -6409,7 +6410,14 @@ static int method_handle_row_img(wet_ilvm *vm, wet_ilv v, uint32_t *row, int *im
     }
     if (v.kind == ILV_I4 || v.kind == ILV_I8) {
         if (!handle_ptr_unpack(v.i, row, img)) return 0;
-        return *img >= 0 && *img < vm->nimg && method_row_in_img(vm, *img, *row);
+        if (*img >= 0 && *img < vm->nimg && method_row_in_img(vm, *img, *row)) return 1;
+        /* A bare row (the pack's image half zero -- a half-paired mint): the row number
+         * still names the method in SOME loaded image; take the program image first. */
+        if (*img < 0 && *row) {
+            for (int k = 0; k < vm->nimg; k++)
+                if (method_row_in_img(vm, k, *row)) { *img = k; return 1; }
+        }
+        return 0;
     }
     wobj *o = obj_of(&v);
     if (!o) return 0;
@@ -9223,9 +9231,30 @@ static int i_method_cgp(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *ou
         uint32_t mrow9 = 0;
         int mimg9 = -1;
         wobj *mbox9 = NULL;
-        if (!method_handle_row_img(vm, a[0], &mrow9, &mimg9, &mbox9, 0) || !mbox9) {
+        if (!method_handle_row_img(vm, a[0], &mrow9, &mimg9, &mbox9, 0)) {
             fail(vm, "ContainsGenericParameters on something that is not a method handle");
             return 0;
+        }
+        if (!mbox9) {
+            /* A bare packed row: the declaring type's instantiation (when closed) is the
+             * answer for a non-generic method; a generic method's own parameters decide. */
+            wobj *ro8 = obj_of(&a[0]);
+            int32_t dsl8 = ro8 ? type_field_slot_named(vm, ro8->type_row, (int)ro8->img, "m_declaringType") : -1;
+            wobj *dt8 = (ro8 && dsl8 >= 0 && dsl8 < ro8->n) ? obj_of(&ro8->v[dsl8]) : NULL;
+            m = mk_row_token(vm, rt, mrow9, mimg9, WET_EK_METHHANDLE);
+            if (!m) { out->i = 0; return 1; }
+            if (dt8 && dt8->gin > 0 && dt8->gin <= g_nobjgen) {
+                objgen *gr8 = &g_objgen[dt8->gin - 1];
+                int open8 = 0;
+                for (int q8 = 0; q8 < gr8->n; q8++) {
+                    uint32_t at8 = gr8->t[q8];
+                    if ((at8 >> 24) == 0x13u || (at8 >> 24) == 0x1Eu) open8 = 1;
+                }
+                if (!open8) { out->i = 0; return 1; }
+            }
+            m->gin = dt8 ? dt8->gin : 0;
+            out->i = method_gparam_count(vm, m);
+            return 1;
         }
         m = mbox9;
     }
@@ -12148,6 +12177,22 @@ static int i_rtmh_getmethoddef(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_
  * DEFAULT (0x00) means CallingConventions.Standard (0x01), VARARG (0x05) means VarArgs (0x02), and
  * everything else is Any (0x03); HasThis (0x20) / ExplicitThis (0x40) are copied through. Stated
  * explicitly because it is derived from ECMA-335 II.23.2.3 + CallingConventions, not measured. */
+static wobj *sig_gparam_fallback(wet_ilvm *vm, wet_rt *rt, uint32_t owner, int oimg, int kind, uint32_t idx) {
+    if (!owner) return NULL;
+    int save = (int)vm->cur, sw = 0;
+    if (oimg != save) {
+        vm->img[save].rt = vm->rt;
+        if (!img_switch(vm, oimg)) return NULL;
+        sw = 1;
+    }
+    wet_netmeta_gparam g[16];
+    int n = wet_netmeta_generic_params(vm->buf, vm->len, kind, owner, g, 16);
+    wobj *r = NULL;
+    if (idx < (uint32_t)n) r = mk_gparam_token(vm, rt, g[idx].row, oimg);
+    if (sw) { vm->img[oimg].rt = vm->rt; img_switch(vm, save); }
+    return r;
+}
+
 static int i_signature_getsignature(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     memset(out, 0, sizeof *out);
     out->kind = ILV_VOID;
@@ -12159,31 +12204,43 @@ static int i_signature_getsignature(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n,
         fail(vm, "Signature.GetSignature: the member is not a method handle this runtime produced");
         return 0;
     }
+    /* The member may arrive as the MethodInfo OBJECT (its type_row then names
+     * RuntimeMethodInfo, not the method): unwrap its handle to the method row. */
+    uint32_t mem_row = mem->type_row;
+    int mem_img = (int)mem->img;
+    {
+        uint32_t hr = 0;
+        int hi = -1;
+        if (method_handle_row_img(vm, a[4], &hr, &hi, 0, 0) && hr) {
+            mem_row = hr;
+            mem_img = hi;
+        }
+    }
     if (!rt_for(vm, (int)mem->img)) {
         fail(vm, "Signature.GetSignature: the member's row is not in a loaded image");
         return 0;
     }
     int save = (int)vm->cur, sw = 0;
-    if ((int)mem->img != save) {
+    if (mem_img != save) {
         vm->img[save].rt = vm->rt;
-        if (!img_switch(vm, (int)mem->img)) { fail(vm, "Signature.GetSignature: cannot switch image"); return 0; }
+        if (!img_switch(vm, mem_img)) { fail(vm, "Signature.GetSignature: cannot switch image"); return 0; }
         sw = 1;
     }
     wet_netmeta_method md;
     const uint8_t *blob = NULL;
     size_t blen = 0;
     wet_sig_method sg;
-    int okm = wet_netmeta_method_at(vm->buf, vm->len, mem->type_row, &md) &&
+    int okm = wet_netmeta_method_at(vm->buf, vm->len, mem_row, &md) &&
               wet_netmeta_blob(vm->buf, vm->len, md.sig_idx, &blob, &blen) &&
               wet_sig_parse_method(blob, blen, &sg);
     if (!okm || !blob || blen == 0) {
-        if (sw) { vm->img[(int)mem->img].rt = vm->rt; img_switch(vm, save); }
+        if (sw) { vm->img[mem_img].rt = vm->rt; img_switch(vm, save); }
         fail(vm, "Signature.GetSignature: the member's signature blob is not readable");
         return 0;
     }
     wobj *arr = obj_new(vm, rt, WOBJ_ARR, 0, (uint8_t)(sg.nparams ? sg.nparams : 1), ILV_REF);
     if (!arr) {
-        if (sw) { vm->img[(int)mem->img].rt = vm->rt; img_switch(vm, save); }
+        if (sw) { vm->img[mem_img].rt = vm->rt; img_switch(vm, save); }
         fail(vm, "Signature.GetSignature: out of memory");
         return 0;
     }
@@ -12195,12 +12252,68 @@ static int i_signature_getsignature(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n,
     int okw = 1;
     if (blob[0] & 0x10) okw = rd_cu(blob, blen, &so, &gcnt);   /* GENERIC calling convention */
     if (okw) okw = rd_cu(blob, blen, &so, &np);
-    if (okw) {
-        rv = type_obj_of_sig(vm, rt, blob, blen, &so, (int)mem->img, 0);   /* the RETURN type */
+    if (okw && so < blen && (blob[so] == 0x13u || blob[so] == 0x1Eu)) {
+        uint8_t pe9 = blob[so++];
+        uint32_t pidx9 = 0;
+        wobj *src9 = NULL;
+        if (pe9 == 0x13u) {
+            if (n >= 6) src9 = obj_of(&a[5]);
+        } else {
+            uint32_t hr9 = 0;
+            int hi9 = -1;
+            wobj *hb9 = NULL;
+            if (method_handle_row_img(vm, a[4], &hr9, &hi9, &hb9, 0) && hb9) src9 = hb9;
+        }
+        if (rd_cu(blob, blen, &so, &pidx9) && src9 && src9->gin > 0 &&
+            src9->gin <= g_nobjgen && pidx9 < (uint32_t)g_objgen[src9->gin - 1].n) {
+            objgen *gr9 = &g_objgen[src9->gin - 1];
+            uint32_t arow9 = 0;
+            int aimg9 = (int)gr9->img[pidx9];
+            if (open_type_of_token(vm, gr9->t[pidx9], &arow9, &aimg9) && arow9)
+                rv = mk_type_token(vm, rt, arow9, (uint8_t)aimg9);
+        }
+        if (!rv) rv = sig_gparam_fallback(vm, rt,
+                                         pe9 == 0x13u ? (src9 ? src9->type_row : 0) : mem_row,
+                                         pe9 == 0x13u ? (src9 ? (int)src9->img : mem_img) : mem_img,
+                                         pe9 == 0x13u ? 0 : 1, pidx9);
+        if (!rv) okw = 0;
+    } else if (okw) {
+        rv = type_obj_of_sig(vm, rt, blob, blen, &so, mem_img, 0);   /* the RETURN type */
         if (!rv) okw = 0;
     }
     for (uint32_t i = 0; okw && i < np; i++) {
-        wobj *pt = type_obj_of_sig(vm, rt, blob, blen, &so, (int)mem->img, 0);
+        wobj *pt = NULL;
+        if (so < blen && (blob[so] == 0x13u || blob[so] == 0x1Eu)) {
+            /* A generic parameter in the signature: answer with the INSTANTION's
+             * argument (declaring type's gin for !i; the handle's own gin for !!i),
+             * never a null element -- CheckArguments dereferences every entry. */
+            uint8_t pe9 = blob[so++];
+            uint32_t pidx9 = 0;
+            wobj *src9 = NULL;
+            if (pe9 == 0x13u) {
+                if (n >= 6) src9 = obj_of(&a[5]);
+            } else {
+                uint32_t hr9 = 0;
+                int hi9 = -1;
+                wobj *hb9 = NULL;
+                if (method_handle_row_img(vm, a[4], &hr9, &hi9, &hb9, 0) && hb9) src9 = hb9;
+            }
+            if (rd_cu(blob, blen, &so, &pidx9) && src9 && src9->gin > 0 &&
+                src9->gin <= g_nobjgen && pidx9 < (uint32_t)g_objgen[src9->gin - 1].n) {
+                objgen *gr9 = &g_objgen[src9->gin - 1];
+                uint32_t arow9 = 0;
+                int aimg9 = (int)gr9->img[pidx9];
+                if (open_type_of_token(vm, gr9->t[pidx9], &arow9, &aimg9) && arow9)
+                    pt = mk_type_token(vm, rt, arow9, (uint8_t)aimg9);
+            }
+            if (!pt) pt = sig_gparam_fallback(vm, rt,
+                                              pe9 == 0x13u ? (src9 ? src9->type_row : 0) : mem_row,
+                                              pe9 == 0x13u ? (src9 ? (int)src9->img : mem_img) : mem_img,
+                                              pe9 == 0x13u ? 0 : 1, pidx9);
+            if (!pt) { okw = 0; break; }
+        } else {
+            pt = type_obj_of_sig(vm, rt, blob, blen, &so, mem_img, 0);
+        }
         if (!pt) { okw = 0; break; }
         if (i < arr->n) arr->v[i] = ref_of(pt);
     }
@@ -12244,11 +12357,18 @@ static int i_signature_getsignature(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n,
                 sig->v[slot] = cv;
             } else if (!strcmp(fs[i].name, "m_declaringType")) {
                 sig->v[slot] = (n >= 6 && obj_of(&a[5])) ? a[5] : ref_of(NULL);
+            } else if (!strcmp(fs[i].name, "m_pMethod")) {
+                /* The MethodDesc*: InvokeMethod's identity. Packed like IRuntimeMethodInfo.Value. */
+                wet_ilv pv;
+                memset(&pv, 0, sizeof pv);
+                pv.kind = ILV_I8;
+                pv.i = (int64_t)(mem_row | (((uint32_t)mem_img & 0xFF) << 24));
+                sig->v[slot] = pv;
             }
         }
         if (ssw) { vm->img[timg].rt = vm->rt; img_switch(vm, ssave); }
     }
-    if (sw) { vm->img[(int)mem->img].rt = vm->rt; img_switch(vm, save); }
+    if (sw) { vm->img[mem_img].rt = vm->rt; img_switch(vm, save); }
     if (!haveT || !okwrote) {
         fail(vm, "Signature.GetSignature: the Signature type or its m_arguments field is not in mscorlib");
         return 0;
@@ -12981,6 +13101,60 @@ static void argiter_owner(wet_ilvm *vm, uint32_t *row, int *img) {
     type_row_of_name(vm, "System", "ArgIterator", row, img, NULL, 0);
 }
 
+static int i_type_checkvalue(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    /* Type.CheckValue(value, binder, culture, member): validate value against this type
+     * and hand it back (or throw). A generic-parameter receiver is judged by its
+     * constraint; a null value passes every reference check. */
+    if (n < 2) { fail(vm, "CheckValue needs a value"); return 0; }
+    wobj *tt = obj_of(&a[0]);
+    if (tt && tt->ek == WET_EK_TYPEBOX && !tt->type_row && tt->etok > 0) {
+        int save = (int)vm->cur, sw = 0;
+        if ((int)tt->img != save) {
+            vm->img[save].rt = vm->rt;
+            if (!img_switch(vm, (int)tt->img)) { *out = a[1]; return 1; }
+            sw = 1;
+        }
+        uint32_t ctoks[8];
+        int ncon = wet_netmeta_generic_constraints(vm->buf, vm->len, (uint32_t)tt->etok, ctoks, 8);
+        uint32_t crow = 0;
+        int cimg = -1;
+        for (int q = 0; q < ncon; q++) {
+            uint32_t ct = ctoks[q];
+            uint32_t r2 = 0;
+            int i2 = (int)tt->img;
+            if ((ct >> 24) == 0x02u) { crow = ct & 0xFFFFFFu; cimg = (int)tt->img; break; }
+            if ((ct >> 24) == 0x01u) {
+                char wy[96];
+                wy[0] = 0;
+                if (type_row_of_typeref(vm, ct & 0xFFFFFFu, &r2, &i2, wy, sizeof wy) && r2) {
+                    crow = r2; cimg = i2; break;
+                }
+            }
+            if ((ct >> 24) == 0x1Bu && open_type_of_token(vm, ct, &r2, &i2) && r2) {
+                crow = r2; cimg = i2; break;
+            }
+        }
+        if (sw) { vm->img[(int)tt->img].rt = vm->rt; img_switch(vm, save); }
+        wobj *vo = obj_of(&a[1]);
+        if (!vo || !crow) { *out = a[1]; return 1; }
+        char cn2[WET_SIG_NAME_MAX];
+        cn2[0] = 0;
+        {
+            wet_rt *crt = rt_for(vm, cimg);
+            if (crt && crow >= 1 && crow <= (uint32_t)crt->ntypes) {
+                const wet_netmeta_type *cty = &crt->types[crow - 1];
+                snprintf(cn2, sizeof cn2, "%s.%s", cty->ns ? cty->ns : "", cty->name ? cty->name : "");
+            }
+        }
+        if (cn2[0] && !obj_fits_name(vm, vo, cn2) && !type_derives_from(vm, (int)vo->img, vo->type_row, cn2))
+            return intrin_raise(vm, rt, "System.ArgumentException");
+        *out = a[1];
+        return 1;
+    }
+    *out = a[1];
+    return 1;
+}
+
 static int i_argiter_ctor(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     uint32_t orow = 0; int oimg = -1; argiter_owner(vm, &orow, &oimg);
     wobj *o = struct_obj_of(vm, &a[0], orow, oimg);
@@ -13236,22 +13410,88 @@ static int i_thread_join(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *o
  * fast-invoke. The handle names the method (through its gin record when closed), the
  * argument array holds boxed values to pass as-is, and the result comes back boxed the
  * same way IL would leave it. */
-static int i_rmh_invokemethod(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
-    if (n < 5) { fail(vm, "InvokeMethod needs (handle, target, arguments, sig, isConstructor)"); return 0; }
+static int i_rmh_getvalue(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    /* IRuntimeMethodInfo.Value: the MethodDesc pointer. This runtime's MethodDesc IS
+     * (image, row) packed into the pointer-sized slot: mrow | mimg<<24. */
     uint32_t mrow = 0;
     int mimg = -1;
     wobj *mbox = NULL;
     if (!method_handle_row_img(vm, a[0], &mrow, &mimg, &mbox, 0) || !mrow) {
-        fail(vm, "InvokeMethod: the receiver is not a method handle");
-        return 0;
+        out->kind = ILV_I8; out->i = 0; out->d = 0;
+        return 1;
+    }
+    out->kind = ILV_I8;
+    out->i = (int64_t)(mrow | ((uint32_t)(mimg & 0xFF) << 24));
+    out->d = 0;
+    return 1;
+}
+
+static int i_rmh_invokemethod(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    /* The EE shape is STATIC (target, args, sig, isConstructor) with the handle riding
+     * in the sig slot; an instance spelling (handle, target, args, sig, isCtor) is
+     * accepted too -- normalise both to (handle, target, args). */
+    wet_ilv *hcell = NULL, *tcell = NULL, *acell = NULL;
+    if (n >= 5) { hcell = &a[0]; tcell = &a[1]; acell = &a[2]; }
+    else if (n == 4) { tcell = &a[0]; acell = &a[1]; hcell = &a[2]; }
+    else { fail(vm, "InvokeMethod needs (handle, target, arguments, sig, isConstructor)"); return 0; }
+    uint32_t mrow = 0;
+    int mimg = -1;
+    wobj *mbox = NULL;
+    wobj *sigobj = obj_of(hcell);
+    uint32_t siggin = 0;
+    if (!method_handle_row_img(vm, *hcell, &mrow, &mimg, &mbox, 0) || !mrow) {
+        /* The static EE shape: the method rides in Signature.m_pMethod (packed by
+         * IRuntimeMethodInfo.Value above), and the declaring type's instantiation in
+         * Signature.m_declaringType. */
+        wobj *so = sigobj;
+        int32_t psl = so ? type_field_slot_named(vm, so->type_row, (int)so->img, "m_pMethod") : -1;
+        if (so && psl >= 0 && psl < so->n && so->v[psl].i) {
+            int64_t pk = so->v[psl].i;
+            mrow = (uint32_t)(pk & 0xFFFFFF);
+            mimg = (int)((pk >> 24) & 0xFF);
+            int32_t dsl = type_field_slot_named(vm, so->type_row, (int)so->img, "m_declaringType");
+            if (dsl >= 0 && dsl < so->n) {
+                wobj *dt9 = obj_of(&so->v[dsl]);
+                if (dt9 && dt9->gin > 0) siggin = (uint32_t)dt9->gin;
+            }
+        } else {
+            fail(vm, "InvokeMethod: the receiver is not a method handle");
+            return 0;
+        }
     }
     wet_netmeta_method mm;
     if (!wet_netmeta_method_at(vm->img[mimg].buf, vm->img[mimg].len, mrow, &mm)) {
         fail(vm, "InvokeMethod: the method row does not parse");
         return 0;
     }
+    if (!mm.rva) {
+        /* No body: a delegate's Invoke. The EE resolves the target from the delegate
+         * instance in the target slot -- exactly dl_run_now's job (overload choice by
+         * the delegate type's instantiation). */
+        wobj *tgt = obj_of(tcell);
+        wobj *aa = obj_of(acell);
+        if (tgt && tgt->kind == WOBJ_DELEGATE && aa && aa->kind == WOBJ_ARR) {
+            wet_ilv rv2;
+            memset(&rv2, 0, sizeof rv2);
+            int rr2 = dl_run_now(vm, rt, tgt, aa->v, (int)aa->n, &rv2);
+            if (rr2 == 2) return 2;
+            if (!rr2) return 0;
+            if (rv2.kind == ILV_I4 || rv2.kind == ILV_I8 || rv2.kind == ILV_R8) {
+                wobj *pb = obj_new(vm, rt, WOBJ_BOX, 0, 1, elem_of_kind((uint8_t)rv2.kind));
+                if (!pb) { fail(vm, "InvokeMethod: out of memory boxing result"); return 0; }
+                pb->pri = (uint8_t)pri_of_elem(pb->ek);
+                pb->v[0] = rv2;
+                *out = ref_of(pb);
+                return 1;
+            }
+            *out = rv2;
+            return 1;
+        }
+        fail(vm, "InvokeMethod: bodyless method that is not a delegate Invoke");
+        return 0;
+    }
     int isstatic = (mm.flags & 0x0010u) != 0;
-    wobj *argsarr = obj_of(&a[2]);
+    wobj *argsarr = obj_of(acell);
     if (!argsarr || argsarr->kind != WOBJ_ARR) {
         fail(vm, "InvokeMethod: the arguments are not an array");
         return 0;
@@ -13263,12 +13503,15 @@ static int i_rmh_invokemethod(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_i
     if (mbox && mbox->gin > 0 && mbox->gin <= g_nobjgen) {
         objgen *gr = &g_objgen[mbox->gin - 1];
         npushed = gbind_push_owned(vm, gr->t, gr->img, gr->n, mrow, mimg);
+    } else if (siggin > 0 && siggin <= (uint32_t)g_nobjgen) {
+        objgen *gr = &g_objgen[siggin - 1];
+        npushed = gbind_push_owned(vm, gr->t, gr->img, gr->n, mrow, mimg);
     }
     wet_ilv argv[24];
     int na = 0;
     if (!isstatic) {
         if (na >= 24) { fail(vm, "InvokeMethod: too many arguments"); return 0; }
-        argv[na++] = a[1];
+        argv[na++] = *tcell;
     }
     for (int32_t q = 0; q < argsarr->n; q++) {
         if (na >= 24) { fail(vm, "InvokeMethod: too many arguments"); return 0; }
@@ -13281,6 +13524,15 @@ static int i_rmh_invokemethod(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_i
     if (sw) { vm->img[mimg].rt = vm->rt; img_switch(vm, save); }
     if (rr == 2) return 2;
     if (!rr) return 0;
+    if (rv.kind == ILV_I4 || rv.kind == ILV_I8 || rv.kind == ILV_R8) {
+        /* The EE returns boxed: a raw primitive cell fails the caller's unbox.any. */
+        wobj *pb = obj_new(vm, rt, WOBJ_BOX, 0, 1, elem_of_kind((uint8_t)rv.kind));
+        if (!pb) { fail(vm, "InvokeMethod: out of memory boxing result"); return 0; }
+        pb->pri = (uint8_t)pri_of_elem(pb->ek);
+        pb->v[0] = rv;
+        *out = ref_of(pb);
+        return 1;
+    }
     *out = rv;
     return 1;
 }
@@ -29928,9 +30180,13 @@ static const wet_intrin g_intrin[] = {
     {"System.RuntimeMethodHandle", "GetMethodFromCanonical", 1, 0, i_rth_getstub, 1},
     {"System.RuntimeMethodHandle", "GetSpecialSecurityFlags", 1, 0, i_rth_secflags, 1},
     {"System.RuntimeMethodHandle", "InvokeMethod", 4, 1, i_rmh_invokemethod, 1},
+    {"System.RuntimeMethodHandle", "get_Value", 0, 1, i_rmh_getvalue, 1},
+    {"System.RuntimeMethodHandleInternal", "get_Value", 0, 1, i_rmh_getvalue, 1},
+    {"System.IRuntimeMethodInfo", "get_Value", 0, 1, i_rmh_getvalue, 1},
     {"System.Threading.Thread", "SetStart", 2, 1, i_thread_setstart, 1},
     {"System.Object", "MemberwiseClone", 0, 1, i_obj_clone, 1},
     {"System.RuntimeType", "GetHashCode", 0, 1, i_obj_hash, 1},
+    {"System.RuntimeType", "CheckValue", 4, 1, i_type_checkvalue, 1},
     {"System.ArgIterator", ".ctor", 1, 1, i_argiter_ctor, 1},
     {"System.ArgIterator", "GetRemainingCount", 0, 1, i_argiter_count, 1},
     {"System.ArgIterator", "GetNextArg", 0, 1, i_argiter_next, 1},

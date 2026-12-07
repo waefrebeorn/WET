@@ -9550,3 +9550,13 @@ returns that box, ArgIterator (ArgPtr/RemainingArgs/ArgCookie fields) and
 TypedReference.ToObject/InternalToObject intrinsics walk it (struct receivers via
 ADDR materialise the zeroed local on first touch, resolve_obj's contract).
 test-269 refused->same (CLR-identical output).
+MEASURED (this commit, 519/4/20 suite 92/0/0): reflection Invoke end to end --
+RuntimeMethodHandle.InvokeMethod normalised for the static EE shape (target, args,
+sig, isCtor); the method identity rides in Signature.m_pMethod (packed by
+IRuntimeMethodInfo.Value/get_Value and filled by Signature.GetSignature, which now
+unwraps a MethodInfo-shaped member to its row and substitutes generic parameters
+from the declaring instantiation, falling back to the open parameter token);
+bodyless delegate Invoke dispatches through dl_run_now and prim results box;
+Type.CheckValue intrinsic judges values against a generic parameter's constraint;
+bare-row handle packs resolve their image, and CGP answers from the declaring
+type's instantiation when no handle box survives. gtest-349 refused->same.
