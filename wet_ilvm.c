@@ -3541,6 +3541,9 @@ static int type_row_of_name(wet_ilvm *vm, const char *tns, const char *tnm, uint
                            int *img_out, char *why, size_t whycap) {
     int hits = 0;
     for (int k = 0; k < vm->nimg; k++) {
+        if (vm->img[k].binder == 2) continue;   /* synthetic DynamicMethod image: its placeholder
+                                                   * "System.Object" TypeDef must not make every
+                                                   * real lookup ambiguous */
         int save = vm->cur;
         if (k != save) {
             vm->img[save].rt = vm->rt;
@@ -23594,7 +23597,7 @@ static int grec_find(uint32_t klass, int8_t kimg, const uint32_t *a, const int8_
 static uint32_t grec_token_for(uint32_t klass, int8_t kimg, const uint32_t *a, const int8_t *aimg, int n) {
     if (n < 0 || n > 4) return 0;
     int gi = grec_find(klass, kimg, a, aimg, n);
-    if (gi >= 0) return gi;
+    if (gi >= 0) return 0xF0000000u | (uint32_t)gi;   /* was bare gi: a dedupe hit returned an unencoded index (0 = failure at gi 0) */
     if (g_ngrec >= GRECMAX) return 0;
     gi = g_ngrec++;
     g_grec[gi].klass = klass;
@@ -28758,7 +28761,11 @@ int wet_ilvm_add_image(wet_ilvm *vm, const uint8_t *buf, size_t len) {
      * pointer-keyed cache in this file and in wet_netmeta is stale from here. */
     wet_cache_gen++;
     wet_netmeta_reset_caches();
-    g_ngrec = 0;                 /* generic records name rows of the images loaded so far */
+    /* g_ngrec is NOT reset here (was): generic records name this VM's image indices, which
+     * add_image only appends to -- but LIVE 0xF0 tokens in targ/objgen records minted before
+     * an assembly load dangle the moment the table resets under them (measured on
+     * gtest-etree-03: targ[0]=0xF0000001 with g_ngrec==1 after System.Core loaded). The reset
+     * belongs at VM free, with the other per-VM tables. */
     if (vm->nimg >= WET_ILVM_IMAGES) return -1;
     vm->img[vm->nimg].buf = buf;
     vm->img[vm->nimg].len = len;
@@ -41035,7 +41042,41 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                                 obj_fits_name(vm, b, nb9))
                                 okv = 1;
                         }
-                        if (!okv && !btok_v && b && b->kind == WOBJ_DELEGATE) {
+                        if (!okv && b && b->kind == WOBJ_DELEGATE) {
+                            /* bound_var_token may have answered from an OUTER frame (its pass 1
+                             * has no owner filter: a leaked targ frame's element token wins over
+                             * this frame's grec, which it deliberately skips). For a delegate the
+                             * owner-matched targ entry IS the target type: if it is a grec record,
+                             * compare the delegate's recorded type against the record's klass. */
+                            uint32_t vt9 = in.token;
+                            const uint8_t *eb9 = NULL;
+                            size_t el9 = 0;
+                            if ((vt9 >> 24) == 0x1Bu &&
+                                wet_netmeta_typespec_blob(vm->buf, vm->len, vt9 & 0x00FFFFFFu, &eb9, &el9) &&
+                                el9 == 2 && eb9[0] == 0x13) {
+                                uint32_t vi9 = eb9[1];
+                                uint32_t own9 = (vm->mrow && vm->mrow <= rt->nmethods) ? rt->mtype[vm->mrow] : 0;
+                                for (int fr9 = vm->ntarg - 1; fr9 >= 0 && own9; fr9--) {
+                                    if (vm->targ[fr9].owner != own9 || (int)vm->targ[fr9].owner_img != (int)vm->mimg) continue;
+                                    if (vi9 >= (uint32_t)vm->targ[fr9].n) continue;
+                                    uint32_t tk9 = vm->targ[fr9].t[vi9];
+                                    if ((tk9 >> 24) == 0xF0u) {
+                                        uint32_t gi9 = tk9 & 0x00FFFFFFu;
+                                        if (gi9 < (uint32_t)g_ngrec && g_grec[gi9].klass) {
+                                            if (!b->stok) break;   /* no recorded delegate type: only the bt==0 legacy accept below may take it */
+                                            uint32_t kr9 = 0;
+                                            int ki9 = (int)g_grec[gi9].kimg;
+                                            if ((g_grec[gi9].klass >> 24) == 0x02u) kr9 = g_grec[gi9].klass & 0x00FFFFFFu;
+                                            else open_type_of_token(vm, g_grec[gi9].klass, &kr9, &ki9);
+                                            if (kr9 && (uint32_t)b->stok == kr9 && (int)b->simg == ki9) { okv = 1; break; }
+                                        }
+                                    }
+                                    break;
+                                }
+                                if (okv) { /* resolved by klass identity */ }
+                                else if (!btok_v) okv = 1;   /* no binding at all: legacy guard below */
+                                goto ubx_delegate_done9;
+                            }
                             /* `unbox.any !0` where `!0` has NO binding: a DELEGATE is never a value
                              * type, so the instruction can only be the reference-type form of
                              * II.9.4 -- castclass -- which leaves the value alone. Measured on
@@ -41045,6 +41086,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                             okv = 1;
                             if (getenv("WET_UBX")) fprintf(stderr, "[ubx-guard] il=%u\n", (unsigned)pc);
                         }
+                    ubx_delegate_done9: ;
                         if (okv) break;
                         if (getenv("WET_UBX")) fprintf(stderr, "[ubx-ice] A at il=%u\n", (unsigned)pc);
                         if (getenv("WET_UBX")) fprintf(stderr, "[ide] A tok=0x%08X pc=%u bt=0x%08X\n",
@@ -41156,10 +41198,6 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                     ok = 0;
                     break;
                 }
-                if (getenv("WET_UBX"))
-                    fprintf(stderr, "[ubx2] tn='%s' bk=%d btr=%u fits=%d\n", tn,
-                            b ? (int)b->kind : -1, b ? b->type_row : 0,
-                            b ? obj_fits_name(vm, b, tn) : -1);
                 if (b && obj_fits_name(vm, b, tn)) break;              /* castclass: same reference */
                 if (!b && !tprim && as_i(&uv) == 0) break;             /* null to a class: null */
                 /* The CLR raises here, catchably: a null to a value type is NullReference, a
@@ -42134,6 +42172,7 @@ void wet_ilvm_free(wet_ilvm *vm) {
      * across programs and filled it in ~24 fixtures, after which every generic binding
      * silently became gin 0 (measured: test-async-20 Add_1 FAILED only in batch). */
     g_nobjgen = 0;
+    g_ngrec = 0;
     if (!vm->rt) return;
     wet_rt *rt = (wet_rt *)vm->rt;
     /* The bytes of assemblies this VM fetched itself are the VM's to release; the images the host

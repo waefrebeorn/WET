@@ -9357,3 +9357,15 @@ Expression.Lambda' (priming never finished). Next: dump 239's IsEquivalentTo (26
 236's loc5/loc12 guard flow against CLR behavior; the guard likely keys on AggregateType
 identity reachable via aggSym.GetThisType() field594, which our priming may leave null
 (getThisType 1047 stores into field 0x594=1436 only via the 1851 path).
+
+## MEASURED (win): etree-03/05/08/20 SAME (508/4/31 -> 512/4/27)
+
+Expression<T>.Compile's `unbox.any TDelegate` refused InvalidCast (row5114 il_0007) from three
+stacked defects: bound_var_token skipped 0xF0 targ entries and answered from a leaked outer
+frame (element token 0xFF000008); add_image reset g_ngrec on every assembly load, dangling live
+0xF0 tokens (measured token 0xF0000001 with g_ngrec==1); grec_token_for returned bare indices on
+dedupe hits. Fixes: owner-matched grec resolution at the unbox consumer (klass row/img vs the
+delegate's stok/simg, stok==0 not auto-accepted when a binding exists); g_ngrec reset moved to
+VM free; encoded dedupe return; type_row_of_name skips synthetic images (placeholder
+System.Object). Gates: mono 512/4/27, suite 92/0/0, verdict diff shows only the four
+etree fixtures refused->same.
