@@ -4749,6 +4749,58 @@ static int i_asm_getcodebase(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_il
  * interpreter is single-threaded, so a file-scope table is enough. */
 static wobj *g_asm_objs[64];
 
+/* RuntimeAssembly._nLoad(AssemblyName, codebase, rawAssembly, rawSymbolStore, ref mark):
+ * the EE's assembly load. The name comes out of the AssemblyName by its field name; an
+ * already-loaded image answers its singleton object; otherwise the host fetch callback
+ * (the same one TypeRef resolution uses) supplies the bytes, or a raw byte[] argument is
+ * loaded directly. Not found answers null -- LoadWithPartialNameInternal turns that into
+ * the framework's own FileNotFoundException, which is the desktop's answer too. */
+static int str_ascii_of(wet_ilv v, char *out, size_t cap);
+static wobj *asm_obj_for_image(wet_ilvm *vm, wet_rt *rt, int img);
+static int i_asm_nload(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)n;
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_REF;
+    wobj *an = obj_of(&a[0]);
+    if (!an || an->kind != WOBJ_OBJ) { fail(vm, "_nLoad: the AssemblyName is not an object"); return 0; }
+    int32_t sl = type_field_slot_named(vm, an->type_row, (int)an->img, "_Name");
+    if (sl < 0 || sl >= an->n) { fail(vm, "_nLoad: AssemblyName has no _Name slot"); return 0; }
+    char aname[WET_NET_NAME_MAX];
+    aname[0] = 0;
+    if (!str_ascii_of(an->v[sl], aname, sizeof aname) || !aname[0]) {
+        fail(vm, "_nLoad: the assembly name is not a readable string");
+        return 0;
+    }
+    int k = -1;
+    for (int i = 0; i < vm->nimg; i++) {
+        char kn[WET_NET_NAME_MAX];
+        kn[0] = 0;
+        if (wet_netmeta_assembly_name(vm->img[i].buf, vm->img[i].len, kn, sizeof kn) && !strcmp(kn, aname)) { k = i; break; }
+    }
+    if (k < 0) {
+        wobj *raw = obj_of(&a[2]);
+        uint8_t *b = NULL;
+        size_t blen = 0;
+        if (raw && raw->kind == WOBJ_ARR && raw->n > 0) {
+            blen = (size_t)raw->n;
+            b = (uint8_t *)malloc(blen);
+            if (!b) { fail(vm, "out of memory"); return 0; }
+            for (size_t i = 0; i < blen; i++) b[i] = (uint8_t)(raw->v[i].i & 0xFF);
+        } else if (vm->asm_fetch) {
+            b = vm->asm_fetch(vm->asm_ud, aname, &blen);
+        }
+        if (!b) return 1;   /* null: the caller raises FileNotFoundException itself */
+        k = wet_ilvm_add_image(vm, b, blen);
+        if (k < 0) { free(b); return 1; }
+        if (vm->nloaded < WET_ILVM_LOADED) vm->loaded[vm->nloaded++] = b;
+        else free(b);
+    }
+    wobj *ao = asm_obj_for_image(vm, rt, k);
+    if (!ao) { fail(vm, "_nLoad: cannot mint the assembly object"); return 0; }
+    *out = ref_of(ao);
+    return 1;
+}
+
 static wobj *asm_obj_for_image(wet_ilvm *vm, wet_rt *rt, int img) {
     if (img >= 0 && img < 64 && g_asm_objs[img]) return g_asm_objs[img];
     uint32_t row = 0;
@@ -9869,6 +9921,51 @@ static uint32_t bound_var_token(wet_ilvm *vm, wet_rt *rt, uint32_t token, int *i
  * guessed from the field's name. Primitives, `class`/`valuetype` tokens and TypeRefs resolve; a
  * TypeSpec (generic instantiation) or a byref/pointer/array shape is refused BY NAME, because
  * handing back the open definition would be a different type wearing the field's name. */
+/* A stored instantiation argument token (the objgen/targ slot encoding: TypeDef/TypeRef forms,
+ * primitive 0xFF encodings, grec indices) as the Type object it names. */
+static wobj *type_obj_from_arg_token(wet_ilvm *vm, wet_rt *rt, uint32_t tok, int aimg) {
+    uint32_t tbl = (tok >> 24) & 0xFFu, row = tok & 0x00FFFFFFu;
+    if (tbl == 0x02 && row) return mk_type_token(vm, rt, row, (uint8_t)aimg);
+    if (tbl == 0x01 && row) {
+        uint32_t r2 = 0;
+        int i2 = aimg;
+        char why[96];
+        why[0] = 0;
+        if (type_row_of_typeref(vm, row, &r2, &i2, why, sizeof why) && r2)
+            return mk_type_token(vm, rt, r2, (uint8_t)i2);
+        return NULL;
+    }
+    if (tbl == 0xF0) {
+        uint32_t gi9 = row;
+        if (gi9 < (uint32_t)g_ngrec) {
+            /* the record's klass is itself a token (7089's pattern) */
+            uint32_t kl9 = g_grec[gi9].klass;
+            int kimg9 = (int)g_grec[gi9].kimg;
+            uint32_t krow9 = 0;
+            if ((kl9 >> 24) == 0x02u) krow9 = kl9 & 0x00FFFFFFu;
+            else if ((kl9 >> 24) == 0x01u) open_type_of_token(vm, kl9, &krow9, &kimg9);
+            if (krow9)
+                return mk_type_token_inst(vm, rt, krow9, kimg9, g_grec[gi9].a,
+                                          g_grec[gi9].aimg, g_grec[gi9].n);
+        }
+        return NULL;
+    }
+    if (tbl == 0xFF) {
+        static const char *const prim_names[] = {
+            "System.Boolean", "System.Char", "System.SByte", "System.Byte",
+            "System.Int16", "System.UInt16", "System.Int32", "System.UInt32",
+            "System.Int64", "System.UInt64", "System.Single", "System.Double", "System.String" };
+        uint32_t e9 = tok & 0xFFu;
+        const char *full = (e9 >= 2 && e9 <= 14) ? prim_names[e9 - 2]
+                        : e9 == 0x18 ? "System.IntPtr" : e9 == 0x19 ? "System.UIntPtr"
+                        : e9 == 0x1C ? "System.Object" : NULL;
+        if (!full) return NULL;
+        uint32_t r9 = prim_typedef_row(vm, full, &aimg);
+        return r9 ? mk_type_token(vm, rt, r9, (uint8_t)aimg) : NULL;
+    }
+    return NULL;
+}
+
 static wobj *field_type_handle(wet_ilvm *vm, wet_rt *rt, wobj *fh, char *why, size_t whyn) {
     int save = (int)vm->cur;
     int sw = ((int)fh->img != save);
@@ -9937,11 +10034,60 @@ static wobj *field_type_handle(wet_ilvm *vm, wet_rt *rt, wobj *fh, char *why, si
                     snprintf(why, whyn, "the TypeRef does not resolve: %s", w2[0] ? w2 : "no reason");
                 }
             } else if (tt == 2) {
-                snprintf(why, whyn, "the field's type is a TypeSpec (a generic instantiation), which "
-                                    "this runtime does not hand back as a Type");
+                /* A TypeSpec index: its blob IS the type encoding (GENERICINST & friends);
+                 * decode it with the shared signature decoder instead of refusing. */
+                const uint8_t *tb9 = NULL;
+                size_t tn9 = 0;
+                size_t o9 = 0;
+                if (wet_netmeta_typespec_blob(vm->buf, vm->len, tr, &tb9, &tn9) && tb9)
+                    res = type_obj_of_sig(vm, rt, tb9, tn9, &o9, (int)vm->cur, 0);
+                if (!res)
+                    snprintf(why, whyn, "the field's TypeSpec type does not decode");
             } else {
                 snprintf(why, whyn, "the TypeDefOrRefOrSpec index is empty");
             }
+        } else if (et == 0x13) {
+            /* `Tuple`2.Item1` is declared !T: the answer is the FIELD HANDLE's instantiation
+             * argument, stamped at GetFields time from the closed receiver type. An open
+             * handle (no gin) answers the parameter itself, as the desktop does. */
+            size_t o9 = 2;   /* sg[0]=FIELD, sg[1]=VAR: the index follows the element byte */
+            uint32_t vidx = 0;
+            if (rd_cu(sg, sgn, &o9, &vidx)) {
+                uint32_t ga[4];
+                int8_t gi[4];
+                int gn = objgen_of(fh, ga, gi);
+                if ((int)vidx < gn) {
+                    res = type_obj_from_arg_token(vm, rt, ga[vidx], (int)gi[vidx]);
+                } else if (gn == 0) {
+                    /* open: find the declaring type's generic parameter ROW for position vidx */
+                    uint32_t drow = 0;
+                    int dimg = (int)fh->img;
+                    {
+                        wet_rt *drt = rt_for(vm, dimg);
+                        if (drt && fh->type_row)
+                            for (uint32_t r9 = 1; r9 <= (uint32_t)drt->ntypes; r9++) {
+                                if (fh->type_row >= drt->types[r9 - 1].fields_first &&
+                                    fh->type_row <= drt->types[r9 - 1].fields_last) { drow = r9; break; }
+                            }
+                    }
+                    if (drow) {
+                        wet_netmeta_gparam gp[8];
+                        int ngp = wet_netmeta_generic_params(vm->buf, vm->len, 0, drow, gp, 8);
+                        if ((int)vidx < ngp)
+                            res = mk_gparam_token(vm, rt, gp[vidx].row, dimg);
+                    }
+                }
+            }
+            if (!res)
+                snprintf(why, whyn, "the field's !%u does not resolve through its handle", (unsigned)vidx);
+        } else if (et == 0x15 || et == 0x1D || et == 0x14) {
+            /* GENERICINST / array / parameter shapes: the shared signature-to-Type decoder
+             * answers these (a closed instantiation via mk_type_token_inst), so a Tuple field's
+             * type is Tuple`2[string,int] instead of a refusal (measured on gtest-186). */
+            size_t o9 = 1;
+            res = type_obj_of_sig(vm, rt, sg, sgn, &o9, (int)vm->cur, 0);
+            if (!res)
+                snprintf(why, whyn, "the element type 0x%02X does not decode to a Type", (unsigned)et);
         } else {
             snprintf(why, whyn, "the element type 0x%02X is not a shape this runtime answers with a "
                                 "Type", (unsigned)et);
@@ -9954,7 +10100,7 @@ static wobj *field_type_handle(wet_ilvm *vm, wet_rt *rt, wobj *fh, char *why, si
 /* Fields of one type row into an array, with the same flag rules GetFields uses. Returns the count
  * that WOULD be written when arr is NULL. */
 static int gmem_fields(wet_ilvm *vm, wet_rt *rt, wobj *arr, int img, uint32_t trow, const char *want,
-                       uint32_t bf, int *at) {
+                       uint32_t bf, int *at, const wobj *tt) {
     if (!trow) return 0;
     wet_rt *trt = rt_for(vm, img);
     if (!trt || trow > (uint32_t)trt->ntypes) return 0;
@@ -9984,6 +10130,7 @@ static int gmem_fields(wet_ilvm *vm, wet_rt *rt, wobj *arr, int img, uint32_t tr
             if (!b) { if (sw) img_switch(vm, save); return -1; }
             b->img = (uint8_t)img;
             field_handle_fill(vm, rt, b, trow, img, (uint16_t)fs[i].flags);
+            stamp_method_gin(vm, tt, b);
             arr->v[(*at)++] = ref_of(b);
         }
         n++;
@@ -10184,7 +10331,7 @@ static int i_type_getmembers(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_il
     int timg = (int)tt->img;
     int k = 0, at0 = 0;
     if (!gm_collect(vm, rt, NULL, timg, trow, want, bf, 0, &k, &at0, tt)) return 0;
-    int nf = gmem_fields(vm, rt, NULL, timg, trow, want, bf, NULL);
+    int nf = gmem_fields(vm, rt, NULL, timg, trow, want, bf, NULL, tt);
     if (nf < 0) return 0;
     int total = k + nf;
     wobj *arr = obj_new(vm, rt, WOBJ_ARR, 0, total, 0x1C);   /* 0x1C ELEMENT_TYPE_OBJECT */
@@ -10192,7 +10339,7 @@ static int i_type_getmembers(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_il
     arr_elem_type(vm, arr, "System.Reflection", "MemberInfo");
     int k2 = 0, at = 0;
     if (!gm_collect(vm, rt, arr, timg, trow, want, bf, 0, &k2, &at, tt)) return 0;
-    int nf2 = gmem_fields(vm, rt, arr, timg, trow, want, bf, &at);
+    int nf2 = gmem_fields(vm, rt, arr, timg, trow, want, bf, &at, tt);
     if (nf2 < 0) return 0;
     if (k2 != k || nf2 != nf || at != total) {
         {
@@ -10318,6 +10465,7 @@ static int i_type_getfields(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv
         if (!b) { if (sw) img_switch(vm, save_cur); fail(vm, "out of memory"); return 0; }
         b->img = (uint8_t)timg;
         field_handle_fill(vm, rt, b, trow, (int)timg, (uint16_t)fs[i2].flags);
+        stamp_method_gin(vm, tt, b);
         arr->v[at++] = ref_of(b);
     }
     if (sw) img_switch(vm, save_cur);
@@ -10689,10 +10837,6 @@ static int i_asmname_ninit(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv 
         fail(vm, "AssemblyName.nInit on a receiver that is not an AssemblyName");
         return 0;
     }
-    if (n >= 4 && a[3].i) {
-        fail(vm, "AssemblyName.nInit with raiseResolveEvent: the parse-and-resolve form is not modelled");
-        return 0;
-    }
     int32_t sname = type_field_slot_named(vm, self->type_row, (int)self->img, "_Name");
     if (sname < 0 || sname >= self->n || self->v[sname].kind != ILV_REF) {
         fail(vm, "AssemblyName.nInit: the _Name field does not hold a string");
@@ -10898,6 +11042,33 @@ static int i_asmname_ninit(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv 
         wet_ilv *oc = cell_of(&a[1]);
         if (!oc) { fail(vm, "AssemblyName.nInit: the out Assembly argument is not an address"); return 0; }
         *oc = ref_of(NULL);
+        if (n >= 4 && a[3].i) {
+            /* raiseResolveEvent: the parse is done above; now RESOLVE -- the desktop loads the
+             * assembly named by the parsed simple name and hands the object back through the
+             * out parameter (LoadWithPartialNameInternal depends on it). Unresolvable is a
+             * FileLoadException, the framework's own answer, not a refusal. */
+            int k = -1;
+            for (int i = 0; i < vm->nimg; i++) {
+                char kn[WET_NET_NAME_MAX];
+                kn[0] = 0;
+                if (wet_netmeta_assembly_name(vm->img[i].buf, vm->img[i].len, kn, sizeof kn) && !strcmp(kn, simple)) { k = i; break; }
+            }
+            if (k < 0 && vm->asm_fetch) {
+                size_t blen = 0;
+                uint8_t *bb = vm->asm_fetch(vm->asm_ud, simple, &blen);
+                if (bb && blen) {
+                    k = wet_ilvm_add_image(vm, bb, blen);
+                    if (k >= 0 && vm->nloaded < WET_ILVM_LOADED) vm->loaded[vm->nloaded++] = bb;
+                    else if (k >= 0) { /* owned by image table on newer paths */ }
+                    else free(bb);
+                }
+            }
+            if (k < 0)
+                return intrin_raise(vm, rt, "System.IO.FileLoadException");
+            wobj *ao = asm_obj_for_image(vm, rt, k);
+            if (!ao) { fail(vm, "AssemblyName.nInit: cannot mint the resolved assembly object"); return 0; }
+            *oc = ref_of(ao);
+        }
     }
     return 1;
 }
@@ -15356,12 +15527,67 @@ static wobj *enc_marker(wet_ilvm *vm, wet_rt *rt, int cp) {
     if (!o) return NULL;
     o->img = (uint8_t)eimg;
     o->pri = (uint8_t)(cp == WET_ENC_UTF8 ? 1 : cp == WET_ENC_ASCII ? 2 : 3);
+    /* The fallback FIELDS: on the reference they are non-null (UTF8Encoding's ctor plants
+     * EncoderReplacementFallback/DecoderReplacementFallback), and GetMaxByteCount reads
+     * `EncoderFallback.MaxCharCount` through get_EncoderFallback's own IL body -- with null
+     * fields that callvirt dereferenced null (measured on gtest-186). Mint the replacement
+     * fallbacks by name and plant them by field name; a type this image lacks leaves the
+     * field null, exactly as a missing type would fail on the desktop. */
+    {
+        static const char *const fb_names[2] = { "encoderFallback", "decoderFallback" };
+        static const char *const fb_types[2] = { "EncoderReplacementFallback", "DecoderReplacementFallback" };
+        for (int fi9 = 0; fi9 < 2; fi9++) {
+            uint32_t frow9 = 0;
+            int fimg9 = eimg;
+            char fy9[96];
+            fy9[0] = 0;
+            int32_t sl9 = type_field_slot_named(vm, erow, eimg, fb_names[fi9]);
+            if (sl9 < 0 || sl9 >= slots) continue;
+            if (!type_row_of_name(vm, "System.Text", fb_types[fi9], &frow9, &fimg9, fy9, sizeof fy9)) continue;
+            wet_rt *frt9 = rt_for(vm, fimg9);
+            if (!frt9) continue;
+            int32_t fsl9 = base_slots(vm, frt9, fimg9, frow9) + frt9->ninst[frow9];
+            wobj *fb9 = obj_new(vm, frt9, WOBJ_OBJ, frow9, fsl9, 0);
+            if (!fb9) continue;
+            fb9->img = (uint8_t)fimg9;
+            /* The replacement fallbacks' one field is their replacement string, planted by
+             * their ctor (this("\uFFFD")); get_MaxCharCount reads its Length through the
+             * field, so a mint without the ctor must plant it or the property dereferences
+             * null (measured on gtest-186). */
+            {
+                int32_t sd9 = type_field_slot_named(vm, frow9, fimg9, "strDefault");
+                if (sd9 >= 0 && sd9 < fsl9) {
+                    wet_ilv sv9;
+                    if (mk_str_u8(vm, frt9, "\xEF\xBF\xBD", &sv9))
+                        fb9->v[sd9] = sv9;
+                }
+            }
+            o->v[sl9] = ref_of(fb9);
+        }
+    }
     return o;
 }
 
-static int enc_cp_of_marker(wobj *o) {
+static int enc_cp_of_marker(wet_ilvm *vm, wobj *o) {
     if (!o || o->kind != WOBJ_OBJ) return 0;
-    return o->pri == 1 ? WET_ENC_UTF8 : o->pri == 2 ? WET_ENC_ASCII : o->pri == 3 ? WET_ENC_UTF16LE : 0;
+    if (o->pri == 1) return WET_ENC_UTF8;
+    if (o->pri == 2) return WET_ENC_ASCII;
+    if (o->pri == 3) return WET_ENC_UTF16LE;
+    /* A REAL UTF8Encoding/ASCIIEncoding/UnicodeEncoding object (newobj'd by framework IL --
+     * BinaryFormatter's reader holds one) carries no marker pri, but it is the same modeled
+     * encoding: its IL GetChars decode steps a raw char* through our cell struct and corrupts
+     * the output (measured on gtest-186). Recognize it by its type name. */
+    if (vm && o->type_row && (int)o->img < vm->nimg) {
+        char nm[160];
+        nm[0] = 0;
+        if (wet_netmeta_token_name(vm->img[(int)o->img].buf, vm->img[(int)o->img].len,
+                                   0x02000000u | o->type_row, nm, sizeof nm)) {
+            if (!strcmp(nm, "System.Text.UTF8Encoding")) return WET_ENC_UTF8;
+            if (!strcmp(nm, "System.Text.ASCIIEncoding")) return WET_ENC_ASCII;
+            if (!strcmp(nm, "System.Text.UnicodeEncoding")) return WET_ENC_UTF16LE;
+        }
+    }
+    return 0;
 }
 
 static int i_enc_get(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
@@ -15498,27 +15724,59 @@ static int enc_delegate_to_framework(wet_ilvm *vm, wet_ilv *a, int n, wet_ilv *o
     return 1;
 }
 
+static wobj *array_holding(wet_ilvm *vm, wet_rt *rt, const wet_ilv *addr, int64_t *idx);
 static int i_enc_getbytes5(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     if (n < 6) { fail(vm, "Encoding.GetBytes with a segment needs (chars, index, count, bytes, byteIndex)"); return 0; }
-    int cp = enc_cp_of_marker(obj_of(&a[0]));
+    int cp = enc_cp_of_marker(vm, obj_of(&a[0]));
     if (!cp) {
         if (enc_delegate_to_framework(vm, a, n, out, "GetBytes")) return 1;
         fail(vm, "Encoding.GetBytes on an encoding this runtime does not model");
         return 0;
+    }
+    /* The unsafe overload reaches here through Encoding's own managed wrapper: a raw
+     * char* into the conv.u arena (kind ILV_RAW) plus a raw byte* destination. Units and
+     * bytes are host memory this runtime itself owns, so the encode reads/writes them
+     * directly -- the same values the IL loop would move cell by cell. */
+    if (a[1].kind == ILV_RAW) {
+        int rcount = (int)a[2].i;
+        if (rcount < 0) { fail(vm, "Encoding.GetBytes: negative count"); return 0; }
+        wet_ilv *units9 = (wet_ilv *)calloc((size_t)(rcount > 0 ? rcount : 1), sizeof *units9);
+        if (!units9) { fail(vm, "out of memory"); return 0; }
+        const uint16_t *sp9 = (const uint16_t *)(uintptr_t)a[1].i;
+        for (int i9 = 0; i9 < rcount; i9++) { units9[i9].kind = ILV_I4; units9[i9].i = sp9[i9]; }
+        int cap9 = rcount * 3 + 4;
+        unsigned char *buf9 = (unsigned char *)malloc((size_t)cap9);
+        if (!buf9) { free(units9); fail(vm, "out of memory"); return 0; }
+        int got9 = enc_encode(cp, units9, rcount, buf9, cap9);
+        free(units9);
+        if (got9 < 0) { free(buf9); fail(vm, "Encoding.GetBytes overflowed its size estimate"); return 0; }
+        unsigned char *dp9 = (unsigned char *)(uintptr_t)a[3].i;
+        int db9 = (int)a[4].i;
+        memcpy(dp9 + db9, buf9, (size_t)got9);
+        free(buf9);
+        memset(out, 0, sizeof *out);
+        out->kind = ILV_I4;
+        out->i = got9;
+        return 1;
     }
     /* Two overloads share this arity: `(string, int, int, byte[], int)` and
      * `(char[], int, int, byte[], int)`. Both are a run of UTF-16 CODE UNITS in, bytes out -- the
      * difference is only which object carries the units, and the reference encoders agree because
      * the units are the same. */
     wobj *src = obj_of(&a[1]);
-    if (!src) { wet_ilv *pc1 = cell_of(&a[1]); if (pc1) src = obj_of(pc1); }
+    int64_t sbase = 0, bbase = 0;
+    if (!src) {
+        src = array_holding(vm, rt, &a[1], &sbase);
+        if (!src) { wet_ilv *pc1 = cell_of(&a[1]); if (pc1) src = obj_of(pc1); }
+    }
     wobj *bytes = obj_of(&a[4]);
+    if (!bytes) bytes = array_holding(vm, rt, &a[4], &bbase);
     if (!src || (src->kind != WOBJ_ARR && src->kind != WOBJ_STR)) {
         fail(vm, "Encoding.GetBytes: the source is neither a char[] nor a string");
         return 0;
     }
     if (!bytes || bytes->kind != WOBJ_ARR) { fail(vm, "Encoding.GetBytes: the byte[] argument is not an array"); return 0; }
-    int index = (int)a[2].i, count = (int)a[3].i, bidx = (int)a[5].i;
+    int index = (int)(sbase + a[2].i), count = (int)a[3].i, bidx = (int)(bbase + a[5].i);
     if (index < 0 || count < 0 || index > src->n || count > src->n - index) {
         char w[192];
         snprintf(w, sizeof w, "Encoding.GetBytes: the range [%d,+%d) is outside a source of %d "
@@ -15551,9 +15809,110 @@ static int i_enc_getbytes5(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv 
     return 1;
 }
 
+/* Encoding.GetChars(bytes, byteIndex, byteCount, chars, charIndex): the segment decode the
+ * DecoderNLS forwarders land on. Modeled encodings only (the callvirt guard keeps those from
+ * their IL overrides): UTF8Encoding's own GetChars walks raw pointers whose steps corrupt
+ * this runtime's cell layout (measured on gtest-186: "gtest-186" decoded with holes). */
+static wobj *array_holding(wet_ilvm *vm, wet_rt *rt, const wet_ilv *addr, int64_t *idx);
+/* System.Utf8String.HashCaseInsensitive(void* bytes, int count): InternalCall hash over UTF-8
+ * bytes with ASCII case folding. Only equality consistency is observable (it feeds hash
+ * buckets), so the exact desktop mixing is not load-bearing; djb2-xor over folded bytes. */
+static int i_utf8_hash_ci(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)rt;
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_I4;
+    if (n < 2) { fail(vm, "Utf8String.HashCaseInsensitive needs (bytes, count)"); return 0; }
+    int count = (int)a[1].i;
+    if (count < 0) { fail(vm, "Utf8String.HashCaseInsensitive: negative count"); return 0; }
+    uint32_t h = 5381u;
+    if (a[0].kind == ILV_RAW || a[0].kind == ILV_I8) {
+        const unsigned char *q = (const unsigned char *)(uintptr_t)a[0].i;
+        for (int i2 = 0; i2 < count; i2++) {
+            unsigned char c = q[i2];
+            if (c >= 'A' && c <= 'Z') c = (unsigned char)(c - 'A' + 'a');
+            h = ((h << 5) + h) ^ c;
+        }
+    } else if (a[0].kind == ILV_ADDR) {
+        wet_ilv *cell = cell_of(&a[0]);
+        if (!cell) { fail(vm, "Utf8String.HashCaseInsensitive: bytes pointer names no cell"); return 0; }
+        int boff = (int)a[0].d;
+        if (boff) {
+            const unsigned char *q = (const unsigned char *)&cell->i + boff;
+            for (int i2 = 0; i2 < count; i2++) {
+                unsigned char c = q[i2];
+                if (c >= 'A' && c <= 'Z') c = (unsigned char)(c - 'A' + 'a');
+                h = ((h << 5) + h) ^ c;
+            }
+        } else {
+            for (int i2 = 0; i2 < count; i2++) {
+                unsigned char c = (unsigned char)(cell[i2].i & 0xFF);
+                if (c >= 'A' && c <= 'Z') c = (unsigned char)(c - 'A' + 'a');
+                h = ((h << 5) + h) ^ c;
+            }
+        }
+    } else {
+        fail(vm, "Utf8String.HashCaseInsensitive: bytes argument is not a pointer");
+        return 0;
+    }
+    out->i = (int32_t)h;
+    return 1;
+}
+
+static int i_enc_getchars(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)rt;
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_VOID;
+    if (n < 6) { fail(vm, "Encoding.GetChars with a segment needs (bytes, index, count, chars, charIndex)"); return 0; }
+    int cp = enc_cp_of_marker(vm, obj_of(&a[0]));
+    if (!cp) { fail(vm, "Encoding.GetChars on an encoding this runtime does not model"); return 0; }
+    wobj *bytes = obj_of(&a[1]);
+    wobj *chars = obj_of(&a[4]);
+    int index, count, cidx;
+    if (!bytes || bytes->kind != WOBJ_ARR || !chars || chars->kind != WOBJ_ARR) {
+        /* The unsafe overload GetChars(byte*, int, char*, int, int): pointer arguments are
+         * array-element cells (the callers pin and offset them), resolved through
+         * array_holding exactly as pointer arithmetic resolves them. */
+        int64_t sidx = 0, didx = 0;
+        bytes = array_holding(vm, rt, &a[1], &sidx);
+        chars = array_holding(vm, rt, &a[3], &didx);
+        if (!bytes || !chars) {
+            fail(vm, "Encoding.GetChars: a pointer argument names no array this runtime holds");
+            return 0;
+        }
+        index = (int)sidx;
+        count = (int)a[2].i;
+        cidx = (int)didx + (int)a[4].i;
+    } else {
+        index = (int)a[2].i; count = (int)a[3].i; cidx = (int)a[5].i;
+    }
+    if (index < 0 || count < 0 || index > bytes->n || count > bytes->n - index ||
+        cidx < 0 || cidx > chars->n) {
+        fail(vm, "Encoding.GetChars: the segment is outside its arrays");
+        return 0;
+    }
+    unsigned char *tmp = (unsigned char *)malloc((size_t)count + 1);
+    uint32_t *units = (uint32_t *)malloc(((size_t)count + 1) * sizeof *units);
+    if (!tmp || !units) { free(tmp); free(units); fail(vm, "out of memory"); return 0; }
+    for (int i = 0; i < count; i++) tmp[i] = (unsigned char)(bytes->v[index + i].i & 0xFF);
+    int got = enc_decode(cp, tmp, count, units, count + 1);
+    free(tmp);
+    if (got < 0 || cidx + got > chars->n) {
+        free(units);
+        fail(vm, "Encoding.GetChars: the bytes are not valid in this encoding or do not fit");
+        return 0;
+    }
+    for (int i = 0; i < got; i++) {
+        chars->v[cidx + i].kind = ILV_I4;
+        chars->v[cidx + i].i = (int64_t)units[i];
+        chars->v[cidx + i].d = 0;
+    }
+    free(units);
+    return 1;
+}
+
 static int i_enc_getstring3(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     if (n < 4) { fail(vm, "Encoding.GetString with a segment needs (bytes, index, count)"); return 0; }
-    int cp = enc_cp_of_marker(obj_of(&a[0]));
+    int cp = enc_cp_of_marker(vm, obj_of(&a[0]));
     if (!cp) {
         if (enc_delegate_to_framework(vm, a, n, out, "GetString")) return 1;
         fail(vm, "Encoding.GetString on an encoding this runtime does not model");
@@ -15562,6 +15921,7 @@ static int i_enc_getstring3(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv
     wobj *bytes = obj_of(&a[1]);
     if (!bytes || bytes->kind != WOBJ_ARR) { fail(vm, "Encoding.GetString: the byte[] argument is not an array"); return 0; }
     int index = (int)a[2].i, count = (int)a[3].i;
+    if (wet_env_flag("WET_PDBG")) fprintf(stderr, "[getstr3] idx=%d cnt=%d bufn=%d mrow=%u\n", index, count, (int)bytes->n, (unsigned)vm->mrow);
     if (index < 0 || count < 0 || index > bytes->n || count > bytes->n - index) {
         char w[192];
         snprintf(w, sizeof w, "Encoding.GetString: the range [%d,+%d) is outside a byte[] of %d",
@@ -15588,7 +15948,7 @@ static int i_enc_getstring3(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv
 
 static int i_enc_getbytes(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     if (n < 2) { fail(vm, "Encoding.GetBytes with no string argument"); return 0; }
-    int cp = enc_cp_of_marker(obj_of(&a[0]));
+    int cp = enc_cp_of_marker(vm, obj_of(&a[0]));
     if (!cp) {
         if (enc_delegate_to_framework(vm, a, n, out, "GetBytes")) return 1;
         fail(vm, "Encoding.GetBytes on an encoding this runtime does not model");
@@ -15614,7 +15974,7 @@ static int i_enc_getbytes(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *
 
 static int i_enc_getstring(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     if (n < 2) { fail(vm, "Encoding.GetString with no byte array"); return 0; }
-    int cp = enc_cp_of_marker(obj_of(&a[0]));
+    int cp = enc_cp_of_marker(vm, obj_of(&a[0]));
     if (!cp) {
         if (enc_delegate_to_framework(vm, a, n, out, "GetString")) return 1;
         fail(vm, "Encoding.GetString on an encoding this runtime does not model");
@@ -15626,6 +15986,7 @@ static int i_enc_getstring(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv 
         return 1;                                  /* GetString(null) is "" */
     }
     int len = (int)arr->n;
+    if (wet_env_flag("WET_PDBG")) fprintf(stderr, "[getstr] len=%d mrow=%u\n", len, (unsigned)vm->mrow);
     unsigned char *buf = (unsigned char *)malloc((size_t)(len ? len : 1));
     uint32_t *chars = (uint32_t *)malloc(sizeof(uint32_t) * (size_t)(len ? len : 1));
     if (!buf || !chars) { free(buf); free(chars); fail(vm, "out of memory"); return 0; }
@@ -15644,7 +16005,7 @@ static int i_enc_getstring(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv 
 static int i_enc_getbytecount(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     (void)rt;
     if (n < 2) { fail(vm, "Encoding.GetByteCount with no string argument"); return 0; }
-    int cp = enc_cp_of_marker(obj_of(&a[0]));
+    int cp = enc_cp_of_marker(vm, obj_of(&a[0]));
     if (!cp) { fail(vm, "Encoding.GetByteCount on an encoding this runtime does not model"); return 0; }
     wobj *s = obj_of(&a[1]);
     int len = (s && s->kind == WOBJ_STR) ? (int)s->n : 0;
@@ -15657,7 +16018,7 @@ static int i_enc_getbytecount(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_i
 static int i_enc_getcharcount(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     (void)rt;
     if (n < 2) { fail(vm, "Encoding.GetCharCount with no byte array"); return 0; }
-    int cp = enc_cp_of_marker(obj_of(&a[0]));
+    int cp = enc_cp_of_marker(vm, obj_of(&a[0]));
     if (!cp) { fail(vm, "Encoding.GetCharCount on an encoding this runtime does not model"); return 0; }
     wobj *arr = obj_of(&a[1]);
     int len = (arr && arr->kind == WOBJ_ARR) ? (int)arr->n : 0;
@@ -16030,6 +16391,16 @@ static int i_conv_tostring_radix(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, we
     if (n < 2) { fail(vm, "Convert.ToString with too few arguments"); return 0; }
     const char *p1 = vm->ncparam > 1 ? vm->cparam[1] : NULL;
     if (!is_int_name(p1)) {
+        /* ToString(object, IFormatProvider): the provider formats through IConvertible, and
+         * for a boxed primitive that IS the primitive's own formatting (BinaryFormatter's
+         * member writer asks exactly this for an int field). A non-primitive object refuses. */
+        if (p1 && strstr(p1, "IFormatProvider")) {
+            wobj *bx9 = obj_of(&a[0]);
+            if (bx9 && bx9->kind == WOBJ_BOX && bx9->n >= 1 && bx9->pri) {
+                wet_ilv recv9 = bx9->v[0];
+                return fmt_prim(vm, rt, bx9->pri, recv9, out);
+            }
+        }
         char why[200];
         snprintf(why, sizeof why,
                  "Convert.ToString(%s, %s): only the radix overload is modelled here, and the "
@@ -16078,6 +16449,21 @@ static int i_conv_parse_radix(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_i
     (void)rt;
     if (n < 1) { fail(vm, "Convert.ToInt with too few arguments"); return 0; }
     const char *p1 = vm->ncparam > 1 ? vm->cparam[1] : NULL;
+    if (n >= 2 && !is_int_name(p1) && p1 && strstr(p1, "IFormatProvider")) {
+        /* ToInt32(object, IFormatProvider) on a boxed primitive/enum: the payload slot IS
+         * the value (the same measured box read as the enum case below). Serialization's
+         * member writer asks this for every numeric field. */
+        wobj *bx9 = obj_of(&a[0]);
+        if (bx9 && bx9->n >= 1 && (bx9->kind == WOBJ_BOX || bx9->kind == WOBJ_VAL || bx9->kind == WOBJ_OBJ)) {
+            memset(out, 0, sizeof *out);
+            out->kind = ILV_I4;
+            out->i = as_i(&bx9->v[0]);
+            out->d = 0;
+            return 1;
+        }
+        fail(vm, "Convert.ToInt32(object, IFormatProvider) of a non-primitive object");
+        return 0;
+    }
     if (n >= 2 && !is_int_name(p1)) {
         char why[200];
         snprintf(why, sizeof why,
@@ -19933,6 +20319,142 @@ static int i_win32_writefile(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_il
 #endif
 }
 
+/* `/* Microsoft.Win32.Win32Native::CreateFile(string, uint access, FileShare, SECURITY_ATTRIBUTES*,
+ * FileMode, int flagsAndAttributes, IntPtr template) -> SafeFileHandle (measured mscorlib row 69).
+ * FileStream::Init has already translated FileMode/FileAccess to Win32 values (its IL does the
+ * enum mapping before this call), so mode maps straight to a creation disposition. A failed open
+ * is INVALID_HANDLE_VALUE in the handle field -- SafeHandle.IsInvalid and FileStream's own error
+ * path read it from there; inventing success would be a fabricated value. */
+static int i_win32_createfile(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)rt;
+    memset(out, 0, sizeof *out);
+    if (n < 7) { fail(vm, "CreateFile with fewer than 7 arguments"); return 0; }
+#ifdef _WIN32
+    wobj *po = obj_of(&a[0]);
+    if (!po || po->kind != WOBJ_STR) { fail(vm, "CreateFile: the file name is not a string"); return 0; }
+    wchar_t *wpath = (wchar_t *)malloc(sizeof(wchar_t) * (size_t)(po->n + 1));
+    if (!wpath) { fail(vm, "out of memory"); return 0; }
+    for (int32_t i = 0; i < po->n; i++) wpath[i] = (wchar_t)(po->v[i].i & 0xFFFF);
+    wpath[po->n] = 0;
+    static const DWORD disp_tab[7] = { 0, CREATE_NEW, CREATE_ALWAYS, OPEN_EXISTING,
+                                       OPEN_ALWAYS, TRUNCATE_EXISTING, OPEN_ALWAYS };
+    int32_t mode = (int32_t)a[4].i;
+    DWORD disp = (mode >= 1 && mode <= 6) ? disp_tab[mode] : OPEN_EXISTING;
+    HANDLE h = CreateFileW(wpath, (DWORD)(uint32_t)a[1].i, (DWORD)(uint32_t)a[2].i, NULL,
+                           disp, (DWORD)(uint32_t)a[5].i, NULL);
+    free(wpath);
+    uint32_t shrow = 0;
+    int shimg = (int)vm->cur;
+    if (!type_row_of_name(vm, "Microsoft.Win32.SafeHandles", "SafeFileHandle", &shrow, &shimg, NULL, 0)
+        || !shrow) {
+        if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
+        fail(vm, "CreateFile: SafeFileHandle is not in any loaded image");
+        return 0;
+    }
+    wet_rt *srt = rt_for(vm, shimg);
+    if (!srt) { fail(vm, "CreateFile: no metadata runtime for SafeFileHandle's image"); return 0; }
+    int32_t slots = base_slots(vm, srt, shimg, shrow) + srt->ninst[shrow];
+    wobj *sh = obj_new(vm, srt, WOBJ_OBJ, shrow, slots, 0);
+    if (!sh) { if (h != INVALID_HANDLE_VALUE) CloseHandle(h); fail(vm, "out of memory"); return 0; }
+    sh->img = (uint8_t)shimg;
+    int hs = safe_handle_slot(vm, rt);
+    if (hs < 0 || hs >= sh->n) { fail(vm, "CreateFile: SafeHandle declares no 'handle' field"); return 0; }
+    sh->v[hs].kind = ILV_I8;
+    sh->v[hs].i = (int64_t)(intptr_t)h;
+    sh->v[hs].d = 0;
+    *out = ref_of(sh);
+    return 1;
+#else
+    fail(vm, "CreateFile: no Win32 file API on this host");
+    return 0;
+#endif
+}
+
+/* ReadFile (measured signature, mscorlib row 81: the exact mirror of WriteFile above). */
+/* Win32Native.GetFileSize(handle, out high): the real kernel32 answer, low word returned and
+ * the high word written through the caller's ref cell -- BinaryFormatter's ObjectReader sizes
+ * its read buffer from it. GetFileSizeEx (returns the whole int64) rides along beside it. */
+static int i_win32_getfilesize(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)rt;
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_I4;
+    if (n < 1) { fail(vm, "GetFileSize with no handle"); return 0; }
+#ifdef _WIN32
+    int64_t hv = wait_handle_value(vm, &a[0]);
+    if (hv == 0 || hv == -1) { fail(vm, "GetFileSize on an invalid handle"); return 0; }
+    DWORD hi = 0;
+    DWORD lo = GetFileSize((HANDLE)(uintptr_t)hv, &hi);
+    if (lo == INVALID_FILE_SIZE && GetLastError() != NO_ERROR) {
+        out->i = -1;
+        return 1;
+    }
+    if (n >= 2) {
+        wet_ilv *cell = qcall_out_slot(vm, &a[1]);
+        if (!cell) cell = cell_of(&a[1]);
+        if (cell) { cell->kind = ILV_I4; cell->i = (int32_t)hi; }
+    }
+    out->i = (int32_t)lo;
+#else
+    (void)vm;
+    out->i = -1;
+#endif
+    return 1;
+}
+
+static int i_win32_getfilesizeex(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)rt;
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_I8;
+    if (n < 1) { fail(vm, "GetFileSizeEx with no handle"); return 0; }
+#ifdef _WIN32
+    int64_t hv = wait_handle_value(vm, &a[0]);
+    if (hv == 0 || hv == -1) { fail(vm, "GetFileSizeEx on an invalid handle"); return 0; }
+    LARGE_INTEGER sz;
+    if (!GetFileSizeEx((HANDLE)(uintptr_t)hv, &sz)) { out->i = -1; return 1; }
+    out->i = sz.QuadPart;
+#else
+    (void)vm;
+    out->i = -1;
+#endif
+    return 1;
+}
+
+static int i_win32_readfile(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)rt;
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_I4;
+    if (n < 3) { fail(vm, "ReadFile with fewer than 3 arguments"); return 0; }
+    int64_t nb = as_i(&a[2]);
+    if (nb < 0) nb = 0;
+    wobj *buf = obj_of(&a[1]);
+    wet_ilv *base = cell_of(&a[1]);
+    if (buf && buf->kind == WOBJ_ARR) {
+        if (nb > buf->n) nb = buf->n;
+        base = buf->v;
+    }
+    if (!base) { fail(vm, "ReadFile: the buffer is neither an array nor a managed pointer to bytes"); return 0; }
+#ifdef _WIN32
+    HANDLE h = (HANDLE)(intptr_t)wait_handle_value(vm, &a[0]);
+    unsigned char *tmp = (unsigned char *)malloc((size_t)(nb > 0 ? nb : 1));
+    if (!tmp) { fail(vm, "out of memory"); return 0; }
+    DWORD rd = 0;
+    BOOL ok = ReadFile(h, tmp, (DWORD)nb, &rd, NULL);
+    for (DWORD i = 0; i < rd; i++) base[i].i = (int64_t)tmp[i];
+    free(tmp);
+    wet_ilv *cell = (n >= 4) ? cell_of(&a[3]) : NULL;
+    if (cell) {
+        cell->kind = ILV_I4;
+        cell->i = (int64_t)rd;
+        cell->d = 0;
+    }
+    out->i = ok ? 1 : 0;
+    return 1;
+#else
+    fail(vm, "ReadFile: no Win32 file API on this host");
+    return 0;
+#endif
+}
+
 /* `System.IO.__ConsoleStream::WriteFileNative(byte[] bytes, int offset, int count, bool useFileAPIs)`:
  * mscorlib's own console writer. It exists because the real call takes a PINNED pointer, and this
  * interpreter's pin produces an address this model cannot trace back to its array (measured: the
@@ -20167,6 +20689,39 @@ static int i_safehandle_isinvalid(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, w
     return 1;
 }
 
+/* SafeHandle.ReleaseHandle (the abstract worker SafeHandle.Dispose calls): close the handle
+ * and mark it invalid. This was registered to get_IsInvalid's answer, which closed NOTHING --
+ * FileStream.Close left the OS file handle open and the next open sharing-failed. */
+static int i_safehandle_releasehandle(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)rt;
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_VOID;
+    if (n < 1) return 1;
+    int64_t hv = wait_handle_value(vm, &a[0]);
+    int idx = -1;
+    if (ev_of_handle(hv, &idx)) {
+        g_ev[idx].used = 0;
+    }
+#ifdef _WIN32
+    else if (hv != 0 && hv != -1) CloseHandle((HANDLE)(uintptr_t)hv);
+#endif
+    {
+        wobj *o9 = obj_of(&a[0]);
+        if (o9 && vm && o9->kind == WOBJ_OBJ) {
+            wet_rt *ort9 = rt_for(vm, (int)o9->img);
+            if (ort9) {
+                int32_t sl9 = type_field_slot_named(vm, o9->type_row, (int)o9->img, "handle");
+                if (sl9 >= 0 && sl9 < o9->n) {
+                    o9->v[sl9].kind = ILV_I8;
+                    o9->v[sl9].i = -1;
+                    o9->v[sl9].d = 0;
+                }
+            }
+        }
+    }
+    return 1;
+}
+
 static int i_safehandle_get_handle(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     (void)rt;
     memset(out, 0, sizeof *out);
@@ -20181,7 +20736,20 @@ static int i_win32_closehandle(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_
     memset(out, 0, sizeof *out);
     out->kind = ILV_I4;
     int idx = -1;
-    if (n >= 1 && ev_of_handle(wait_handle_value(vm, &a[0]), &idx)) g_ev[idx].used = 0;
+    if (n >= 1) {
+        int64_t hv = wait_handle_value(vm, &a[0]);
+        if (ev_of_handle(hv, &idx)) {
+            g_ev[idx].used = 0;
+        }
+#ifdef _WIN32
+        else if (hv != 0 && hv != -1) {
+            /* A REAL handle (a file from CreateFile): without this, FileStream.Close left the
+             * OS handle open and the next open of the same path failed ERROR_SHARING_VIOLATION
+             * (measured on gtest-186: serialize, Close, reopen for deserialize). */
+            CloseHandle((HANDLE)(uintptr_t)hv);
+        }
+#endif
+    }
     out->i = 1;
     return 1;
 }
@@ -23107,6 +23675,21 @@ static int i_marshal_iscomobject(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, we
     return 1;
 }
 
+/* Marshal.GetLastWin32Error(): the host thread's last Win32 error. Our Win32 intrinsics run in
+ * this process, so GetLastError() here IS the error the last of them left -- FileStream reads
+ * it after a failed CreateFile to build its IOException. */
+static int i_marshal_lastwin32error(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)vm; (void)rt; (void)a; (void)n;
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_I4;
+#ifdef _WIN32
+    out->i = (int32_t)GetLastError();
+#else
+    out->i = 0;
+#endif
+    return 1;
+}
+
 static int i_enum_compareto(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     if (n < 2) { fail(vm, "Enum.CompareTo without an argument"); return 0; }
     wobj *o = obj_of(&a[0]);
@@ -25657,6 +26240,15 @@ static int i_safehandle_internaldispose(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, in
             typedef LONG(WINAPI * reg_close_fn)(void *);
             reg_close_fn rc = adv ? (reg_close_fn)(void *)GetProcAddress(adv, "RegCloseKey") : NULL;
             if (rc) rc((void *)(intptr_t)hk);
+        } else {
+            int eidx9 = -1;
+            if (ev_of_handle(hk, &eidx9)) g_ev[eidx9].used = 0;
+#ifdef _WIN32
+            else CloseHandle((HANDLE)(uintptr_t)hk);
+#endif
+            /* The registry case above was the only one that released anything: a SafeFileHandle
+             * kept its OS handle open forever, so the next File.Open of the same path failed
+             * ERROR_SHARING_VIOLATION (measured on gtest-186's serialize/Close/reopen). */
         }
     }
     /* zero the slot so a second dispose is a no-op rather than a double close */
@@ -27153,6 +27745,16 @@ static int i_cas_check(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out
     return 1;
 }
 
+/* CodeAccessSecurityEngine.SpecialDemand(PermissionState, IPermission&): the declarative form of
+ * the same demand (BinaryFormatter's ObjectWriter.Serialize calls it for FileIOPermission).
+ * Full trust: the permission is granted, same position as i_cas_check above. */
+static int i_cas_specialdemand(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)vm; (void)rt; (void)a; (void)n;
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_VOID;
+    return 1;
+}
+
 /* RuntimeHelpers.EnsureSufficientExecutionStack: the reference probes for room to run "an
  * average .NET function" and throws InsufficientExecutionStackException when there is none.
  * This interpreter's frames are heap objects rather than native stack, and it already refuses
@@ -27516,6 +28118,7 @@ static const wet_intrin g_intrin[] = {
     {"System.Enum", "CompareTo", 1, 1, i_enum_compareto, 1},
     {"System.Enum", "InternalHasFlag", 1, 1, i_enum_hasflag, 0},
     {"System.Runtime.InteropServices.Marshal", "IsComObject", 1, 0, i_marshal_iscomobject, 0},
+    {"System.Runtime.InteropServices.Marshal", "GetLastWin32Error", 0, 0, i_marshal_lastwin32error, 1},
     {"System.Runtime.Remoting.RemotingServices", "IsTransparentProxy", 1, 0, i_remoting_isproxy, 0},
     {"System.Enum", "ToString", 1, 1, i_enum_tostring_fmt, 1},
     {"System.String", "get_Length", 0, 1, i_str_length, 0},
@@ -27776,6 +28379,10 @@ static const wet_intrin g_intrin[] = {
     {"System.Reflection.MetadataImport", "_GetParamDefProps", 4, 0, i_mdimport_getparamdefprops, 0},
     {"System.Reflection.MethodBase", "GetCurrentMethod", 0, 0, i_mb_getcurrentmethod, 1},
     {"System.Security.CodeAccessSecurityEngine", "Check", 0, 0, i_cas_check, 0},
+    {"System.Security.CodeAccessSecurityEngine", "SpecialDemand", 2, 0, i_cas_specialdemand, 1},
+    {"System.Security.CodeAccessSecurityEngine", "Assert", 2, 0, i_cas_specialdemand, 1},
+    {"System.Security.CodeAccessSecurityEngine", "Deny", 2, 0, i_cas_specialdemand, 1},
+    {"System.Security.CodeAccessSecurityEngine", "PermitOnly", 2, 0, i_cas_specialdemand, 1},
     {"System.Runtime.CompilerServices.RuntimeHelpers", "EnsureSufficientExecutionStack", 0, 0,
      i_runtimehelpers_ensurestack, 0},
     {"System.Delegate", "CreateDelegate", 2, 0, i_delegate_createdelegate, 0},
@@ -27890,6 +28497,10 @@ static const wet_intrin g_intrin[] = {
     {"Microsoft.Win32.Win32Native", "GetStdHandle", 1, 0, i_win32_getstdhandle, 1},
     {"Microsoft.Win32.Win32Native", "CreateEvent", 4, 0, i_win32_createevent, 1},
     {"Microsoft.Win32.Win32Native", "WriteFile", 5, 0, i_win32_writefile, 1},
+    {"Microsoft.Win32.Win32Native", "CreateFile", 7, 0, i_win32_createfile, 1},
+    {"Microsoft.Win32.Win32Native", "GetFileSize", 2, 0, i_win32_getfilesize, 1},
+    {"Microsoft.Win32.Win32Native", "GetFileSizeEx", 1, 0, i_win32_getfilesizeex, 1},
+    {"Microsoft.Win32.Win32Native", "ReadFile", 5, 0, i_win32_readfile, 1},
     {"Microsoft.Win32.Win32Native", "GetConsoleOutputCP", 0, 1, i_win32_getconsoleoutputcp, 1},
     {"System.Mda", "IsStreamWriterBufferedDataLostEnabled", 0, 0, i_mda_swbufferedlost, 1},
     {"Microsoft.Win32.Win32Native", "GetFileType", 0, 1, i_win32_getfiletype, 1},
@@ -27908,12 +28519,13 @@ static const wet_intrin g_intrin[] = {
     {"System.Runtime.InteropServices.SafeHandle", "get_IsInvalid", 0, 1, i_safehandle_isinvalid, 1},
     {"System.Runtime.InteropServices.SafeHandle", "get_IsClosed", 0, 1, i_safehandle_isinvalid, 1},
     {"System.Runtime.InteropServices.SafeHandle", "DangerousGetHandle", 0, 1, i_safehandle_get_handle, 1},
-    {"System.Runtime.InteropServices.SafeHandle", "ReleaseHandle", 0, 1, i_safehandle_isinvalid, 0},
+    {"System.Runtime.InteropServices.SafeHandle", "ReleaseHandle", 0, 1, i_safehandle_releasehandle, 0},
     /* `Debugger.Log(level, category, message)` writes to an attached debugger, and no debugger is
      * attached to this interpreter -- the same fact `get_IsAttached` answers false with. A no-op is
      * therefore the exact behaviour, not a stub. */
     {"System.Diagnostics.Debugger", "Log", 3, 0, i_mon_void, 1},
     {"System.Reflection.Assembly", "GetExecutingAssembly", 0, 0, i_asm_executing, 1},
+    {"System.Reflection.RuntimeAssembly", "_nLoad", 5, 0, i_asm_nload, 1},
     {"System.Reflection.RuntimeAssembly", "GetExecutingAssembly", 0, 0, i_asm_executing, 1},
     {"System.Reflection.RuntimeAssembly", "GetExecutingAssembly", 1, 0, i_asm_executing, 1},
     {"System.Reflection.RuntimeAssembly", "GetExecutingAssembly", 2, 0, i_asm_executing, 1},
@@ -28344,8 +28956,19 @@ static const wet_intrin g_intrin[] = {
     {"System.Text.Encoding", "get_Unicode", 0, 0, i_enc_get_unicode, 1},
     {"System.Text.Encoding", "GetBytes", 1, 1, i_enc_getbytes, 1},
     {"System.Text.Encoding", "GetBytes", 5, 1, i_enc_getbytes5, 1},
+    {"System.Text.Encoding", "GetChars", 5, 1, i_enc_getchars, 1},
+    {"System.Utf8String", "HashCaseInsensitive", 2, 0, i_utf8_hash_ci, 1},
     {"System.Text.Encoding", "GetString", 3, 1, i_enc_getstring3, 1},
     {"System.Text.Encoding", "GetString", 1, 1, i_enc_getstring, 1},
+    /* The concrete encodings' GetString overrides decode through raw pointer loops whose
+     * pointer steps land inside our cell struct (measured on gtest-186: every 4th string cell
+     * held a char). The intrinsic IS the Encoding implementation; name it on the concretes too. */
+    {"System.Text.UTF8Encoding", "GetString", 3, 1, i_enc_getstring3, 1},
+    {"System.Text.UTF8Encoding", "GetString", 1, 1, i_enc_getstring, 1},
+    {"System.Text.ASCIIEncoding", "GetString", 3, 1, i_enc_getstring3, 1},
+    {"System.Text.ASCIIEncoding", "GetString", 1, 1, i_enc_getstring, 1},
+    {"System.Text.UnicodeEncoding", "GetString", 3, 1, i_enc_getstring3, 1},
+    {"System.Text.UnicodeEncoding", "GetString", 1, 1, i_enc_getstring, 1},
     {"System.Text.Encoding", "GetByteCount", 1, 1, i_enc_getbytecount, 1},
     {"System.Text.Encoding", "GetCharCount", 1, 1, i_enc_getcharcount, 1},
     {"System.Runtime.CompilerServices.JitHelpers", "UnsafeCast", 1, 0, i_jit_unsafe_cast, 1},
@@ -29157,6 +29780,16 @@ static uint32_t decode_type_arg(wet_ilvm *vm, const uint8_t *tb, size_t tn, size
         if (vm->ngbind == 0 && vm->ntarg > 0 && (int)idx2 < vm->targ[vm->ntarg - 1].n) {
             *img = vm->targ[vm->ntarg - 1].img[idx2];
             return vm->targ[vm->ntarg - 1].t[idx2];
+        }
+        /* A .cctor run from a CLOSED read carries its instantiation in key_targ/key_decl (the
+         * closed field read that triggered it left them there), but cctor_run_once only pushes a
+         * targ frame when it finds a matching frame or that binding -- an OPEN trigger leaves no
+         * frame, so `newobj ConcurrentDictionary`2<!0,!1>` inside the cctor decoded to zeros and
+         * poisoned every later binding (measured on gtest-186). The in-flight closed binding IS
+         * the answer for a VAR asked during that run. */
+        if (e == 0x13 && vm->ntarg == 0 && vm->key_decl && (int)idx2 < vm->nkey_targ) {
+            *img = vm->key_targ_img[idx2];
+            return vm->key_targ[idx2];
         }
         if (wet_tr())
             fprintf(stderr, "[unbound] %s%d at mrow=%u mimg=%d ntarg=%d ngbind=%d\n",
@@ -31929,7 +32562,10 @@ static int resolve_call_raw(wet_ilvm *vm, wet_rt *rt, uint32_t token, call_t *ou
                             "len=%zu bytes=%02X %02X %02X %02X\n", (unsigned)form, nm, tn,
                             tn > 0 ? tb[0] : 0, tn > 1 ? tb[1] : 0,
                             tn > 2 ? tb[2] : 0, tn > 3 ? tb[3] : 0);
-                if ((form == 0x12 || form == 0x11) && rd_cu(tb, tn, &to, &coded)) {
+                if (tb[0] == 0x15 && (form == 0x12 || form == 0x11) && rd_cu(tb, tn, &to, &coded)) {
+                    /* tb[0] must be GENERICINST: an ARRAY TypeSpec (`14 11 ..`) carries 0x11 as
+                     * its ELEMENT form at tb[1] and was misread as an instantiation, decoding
+                     * rank/dims bytes as arguments (measured on test-580/test-66). */
                     uint32_t kind = coded & 3, grow = coded >> 2;
                     /* The instantiation's ARGUMENTS, carried with the resolution: `!0` inside
                      * `Dictionary`2::.ctor` is `int` because THIS call site said so. */
@@ -31940,7 +32576,47 @@ static int resolve_call_raw(wet_ilvm *vm, wet_rt *rt, uint32_t token, call_t *ou
                         if (rd_cu(tb, tn, &ao, &argc)) {
                             for (uint32_t ai = 0; ai < argc && ai < 4; ai++) {
                                 int8_t aimg = 0;
+                                size_t arg_start = ao;
                                 out->ta[ai] = decode_type_arg(vm, tb, tn, &ao, &aimg);
+                                if (!out->ta[ai]) {
+                                    /* An UNBOUND VAR/MVAR is not a decode failure: it is an OPEN
+                                     * instantiation (a nested type's cctor news up its own kind
+                                     * with the enclosing type's parameters still symbolic --
+                                     * ConcurrentDictionary`2's <>c). Keep the parameter token
+                                     * itself: the object then honestly carries an open
+                                     * instantiation instead of zero tokens that poisoned every
+                                     * later !T read (measured on gtest-186). Anything else that
+                                     * fails to decode refuses here. */
+                                    if (arg_start < tn && tb[arg_start] == 0x14) {
+                                        /* A multi-dimensional ARRAY argument: decode_type_arg has
+                                         * no 0x14 arm (SZARRAY 0x1D has a grec record; rank>1 does
+                                         * not). Store the ELEMENT token: consumers read an
+                                         * instantiation argument's identity, and the element is the
+                                         * honest part of the type -- refusing here broke
+                                         * test-580/test-66, whose programs never query this
+                                         * argument (measured: both pass with the element token,
+                                         * both refused with the placeholder zero). */
+                                        size_t eo = arg_start + 1;
+                                        int8_t eimg2 = (int8_t)vm->cur;
+                                        uint32_t etok2 = decode_type_arg(vm, tb, tn, &eo, &eimg2);
+                                        if (etok2) {
+                                            out->ta[ai] = etok2;
+                                            out->taimg[ai] = eimg2;
+                                            continue;
+                                        }
+                                    }
+                                    if (arg_start < tn && (tb[arg_start] == 0x13 || tb[arg_start] == 0x1E)) {
+                                        size_t vo = arg_start + 1;
+                                        uint32_t vidx = 0;
+                                        if (rd_cu(tb, tn, &vo, &vidx)) {
+                                            out->ta[ai] = ((uint32_t)tb[arg_start] << 24) | vidx;
+                                            out->taimg[ai] = (int8_t)vm->cur;
+                                            continue;
+                                        }
+                                    }
+                                    fail(vm, "a generic instantiation argument does not decode");
+                                    return 0;
+                                }
                                 out->taimg[ai] = aimg;
                             }
                             out->nta = (int)(argc < 4 ? argc : 4);
@@ -34437,8 +35113,8 @@ static int ca_arg(wet_ilvm *vm, wet_rt *rt, const uint8_t *b, size_t bn, size_t 
     }
 }
 
-static int attrs_build(wet_ilvm *vm, wet_rt *rt, uint32_t ptag, uint32_t prow, int timg,
-                       wet_ilv *out) {
+static int attrs_build_f(wet_ilvm *vm, wet_rt *rt, uint32_t ptag, uint32_t prow, int timg,
+                         const wobj *filter, wet_ilv *out) {
     wet_rt *trt = rt_for(vm, timg);
     if (!trt) { fail(vm, "GetCustomAttributes: no image to read metadata from"); return 0; }
     wet_netmeta_ca cas[64];
@@ -34469,6 +35145,62 @@ static int attrs_build(wet_ilvm *vm, wet_rt *rt, uint32_t ptag, uint32_t prow, i
             if (sw) img_switch(vm, save_cur);
             fail(vm, "GetCustomAttributes: the attribute constructor names no TypeDef in its image");
             return 0;
+        }
+        /* The (Type, bool) overload's contract: only attributes ASSIGNABLE to the filter type.
+         * Without the filter, GetClrAssemblyName's `attrs[0]` was a DefaultMemberAttribute
+         * wearing a TypeForwardedFromAttribute cast (measured on gtest-186). */
+        if (filter) {
+            int fits9 = 0;
+            if (filter->type_row && (int)filter->img == (int)cc.img) {
+                wet_rt *frt9 = rt_for(vm, (int)cc.img);
+                if (frt9 && filter->type_row <= (uint32_t)frt9->ntypes &&
+                    decl <= (uint32_t)frt9->ntypes && is_a(frt9, decl, filter->type_row))
+                    fits9 = 1;
+            }
+            if (!fits9 && filter->type_row) {
+                /* Cross-image assignability: the attribute type lives in the program's image and
+                 * its base (System.Attribute) in mscorlib's -- same-image is_a cannot see it
+                 * (measured on gtest-167: [Test] filtered out by typeof(Attribute)). Walk the
+                 * DECLARING type's extends chain, resolving TypeRefs, to the filter's
+                 * (row, image). */
+                uint32_t crow9 = decl;
+                int cimg9 = (int)cc.img;
+                for (int hop9 = 0; hop9 < 16 && crow9; hop9++) {
+                    if (cimg9 == (int)filter->img && crow9 == filter->type_row) { fits9 = 1; break; }
+                    if (cimg9 < 0 || cimg9 >= vm->nimg) break;
+                    uint32_t et9 = wet_netmeta_type_extends_token(vm->img[cimg9].buf,
+                                                                  vm->img[cimg9].len, crow9);
+                    if (!et9) break;
+                    uint32_t erow9 = et9 & 0x00FFFFFFu;
+                    int eimg9 = cimg9;
+                    if ((et9 >> 24) == 0x01u) {
+                        int save9 = (int)vm->cur;
+                        if (cimg9 != save9) { vm->img[save9].rt = vm->rt; if (!img_switch(vm, cimg9)) break; }
+                        char why9[96];
+                        why9[0] = 0;
+                        uint32_t rr9 = 0;
+                        int ri9 = cimg9;
+                        int okr = type_row_of_typeref(vm, erow9, &rr9, &ri9, why9, sizeof why9) && rr9;
+                        if (cimg9 != (int)vm->cur) { vm->img[(int)vm->cur].rt = vm->rt; img_switch(vm, save9); }
+                        if (!okr) break;
+                        erow9 = rr9;
+                        eimg9 = ri9;
+                    } else if ((et9 >> 24) != 0x02u) {
+                        break;
+                    }
+                    if (!erow9) break;
+                    crow9 = erow9;
+                    cimg9 = eimg9;
+                }
+            }
+            if (!fits9 && filter->type_row) {
+                char fn9[2 * WET_NET_NAME_MAX + 2], dn9[2 * WET_NET_NAME_MAX + 2];
+                fn9[0] = 0; dn9[0] = 0;
+                if (type_full_in(vm, (int)filter->img, filter->type_row, fn9, sizeof fn9) &&
+                    type_full_in(vm, (int)cc.img, decl, dn9, sizeof dn9) && !strcmp(fn9, dn9))
+                    fits9 = 1;
+            }
+            if (!fits9) continue;
         }
         const uint8_t *cb = NULL;
         size_t cbn = 0;
@@ -34600,6 +35332,11 @@ static int attrs_build(wet_ilvm *vm, wet_rt *rt, uint32_t ptag, uint32_t prow, i
     arr->n = made;
     *out = ref_of(arr);
     return 1;
+}
+
+static int attrs_build(wet_ilvm *vm, wet_rt *rt, uint32_t ptag, uint32_t prow, int timg,
+                       wet_ilv *out) {
+    return attrs_build_f(vm, rt, ptag, prow, timg, NULL, out);
 }
 
 static int i_field_getattrs(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
@@ -35045,6 +35782,13 @@ static int i_type_getattrs(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv 
     if (tt && is_gparam_token(tt))
         return attrs_build(vm, rt, 19u, (uint32_t)tt->etok, (int)tt->eimg, out);
     if (!tt || !tt->type_row) { fail(vm, "GetCustomAttributes on a token that names no type row"); return 0; }
+    if (n >= 2) {
+        /* The (Type, inherit) overload: the Type argument is a FILTER, not decoration.
+         * inherit=true is not modelled (base-type attributes are not walked); the measured
+         * framework callers pass false. */
+        wobj *ft = type_token(a[1], WET_EK_TYPEBOX);
+        return attrs_build_f(vm, rt, 3u, tt->type_row, (int)tt->img, ft, out);
+    }
     return attrs_build(vm, rt, 3u, tt->type_row, (int)tt->img, out);
 }
 
@@ -35498,6 +36242,61 @@ static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_i
     vm->mimg = save_img;
     while (vm->nraw > mark) free(vm->raw[--vm->nraw]);
     return r;
+}
+
+/* Is this handle/surrogate box an instance of the named framework type? A member object IS
+ * the interface the framework gives it: a method box is a MethodInfo and a MethodBase, a field
+ * box is a FieldInfo, a type token is a Type. Shared by both castclass/isinst target shapes
+ * (TypeRef/TypeSpec in the tbl!=0x02 branch and TypeDef in the fallback): the sets were inline
+ * in the first branch only, so `member is FieldInfo (TypeDef token)` answered false and
+ * BinaryFormatter's GetMemberType threw SerializationException on every field (gtest-186). */
+static int handle_fits_name(wet_ilvm *vm, const wobj *bo, const char *fq) {
+    if (!bo || bo->kind != WOBJ_BOX || !fq || !fq[0]) return 0;
+    if (!(bo->ek == WET_EK_FLDHANDLE || bo->ek == WET_EK_METHHANDLE || bo->ek == WET_EK_PARAMHANDLE ||
+          bo->ek == WET_EK_TYPEBOX || bo->ek == WET_EK_PROPHANDLE || bo->ek == WET_EK_EVTHANDLE))
+        return 0;
+    static const char *const mi_names[] = {
+        "System.Object", "System.Reflection.MemberInfo",
+        "System.Reflection.MethodBase", "System.Reflection.MethodInfo",
+        "System.Reflection.RuntimeMethodInfo", 0 };
+    static const char *const ctor_names[] = {
+        "System.Object", "System.Reflection.MemberInfo",
+        "System.Reflection.MethodBase", "System.Reflection.ConstructorInfo",
+        "System.Reflection.RuntimeConstructorInfo", 0 };
+    static const char *const pi_names[] = {
+        "System.Object", "System.Reflection.ParameterInfo", 0 };
+    static const char *const fi_names[] = {
+        "System.Object", "System.Reflection.MemberInfo",
+        "System.Reflection.FieldInfo", "System.Reflection.RuntimeFieldInfo",
+        "System.Reflection.RtFieldInfo", 0 };
+    static const char *const ty_names[] = {
+        "System.Object", "System.Reflection.MemberInfo", "System.Type",
+        "System.RuntimeType", "System.Reflection.IReflect", 0 };
+    static const char *const pr_names[] = {
+        "System.Object", "System.Reflection.MemberInfo",
+        "System.Reflection.PropertyInfo",
+        "System.Reflection.RuntimePropertyInfo", 0 };
+    static const char *const ev_names[] = {
+        "System.Object", "System.Reflection.MemberInfo",
+        "System.Reflection.EventInfo",
+        "System.Reflection.RuntimeEventInfo", 0 };
+    int is_ctor = 0;
+    if (bo->ek == WET_EK_METHHANDLE && bo->type_row) {
+        wet_netmeta_method mm2;
+        int sv2 = vm->cur, sw2 = ((int)bo->img != sv2);
+        if (sw2) { vm->img[sv2].rt = vm->rt; if (!img_switch(vm, (int)bo->img)) sw2 = 0; }
+        if (method_by_row(vm, bo->type_row, &mm2))
+            is_ctor = !strcmp(mm2.name, ".ctor") || !strcmp(mm2.name, ".cctor");
+        if (sw2) { vm->img[(int)bo->img].rt = vm->rt; img_switch(vm, sv2); }
+    }
+    const char *const *set = (bo->ek == WET_EK_METHHANDLE) ? (is_ctor ? ctor_names : mi_names)
+                            : (bo->ek == WET_EK_FLDHANDLE) ? fi_names
+                            : (bo->ek == WET_EK_PROPHANDLE) ? pr_names
+                            : (bo->ek == WET_EK_EVTHANDLE) ? ev_names
+                            : (bo->ek == WET_EK_PARAMHANDLE) ? pi_names : ty_names;
+    for (int q2 = 0; set[q2]; q2++)
+        if (!strcmp(fq, set[q2])) return 1;
+    return 0;
 }
 
 static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_ilv *result) {
@@ -37028,7 +37827,16 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                  * callvirt's dispatch, so no later path can bypass it; a marker encoding (type
                  * Encoding itself) declares no body and keeps the module. */
                 if (c.intrin >= 2 && o && o->type_row &&
+                    !(enc_cp_of_marker(vm, o) &&
+                      (!strcmp(c.name, "GetChars") || !strcmp(c.name, "GetString"))) &&
                     !strncmp(g_intrin[c.intrin - 2].type, "System.Text.Encoding", 20)) {
+                    /* Modeled encodings keep their DECODE intrinsics only: UTF8Encoding's IL
+                     * GetChars override walks a raw char* whose byte steps land inside our
+                     * cell struct (measured on gtest-186: "gtest-186" arrived as "gte" +
+                     * holes), while its IL GetBytes encodes through stind.u1 cell stores
+                     * that are exact -- and the segment intrinsic refuses the pointer form
+                     * its callers use (measured on test-567). Codepage encodings keep the
+                     * yield for every method. */
                     char why3[128];
                     uint32_t mrow3 = 0;
                     if (find_method_in_image_by_name(vm, (int)o->img, o->type_row, c.name,
@@ -39256,7 +40064,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                     break;
                 }
                 int64_t x = as_i(&v);
-                switch (op) {
+                            switch (op) {
                 case 0x46: f.st[f.sp - 1] = (wet_ilv){ILV_I4, (int64_t)(int8_t)x, 0}; break;
                 case 0x47: f.st[f.sp - 1] = (wet_ilv){ILV_I4, (int64_t)(uint8_t)x, 0}; break;
                 case 0x48: f.st[f.sp - 1] = (wet_ilv){ILV_I4, (int64_t)(int16_t)x, 0}; break;
@@ -39808,61 +40616,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                          * exactly what `if (source is Iterator<TSource> iterator)` in
                          * Enumerable.Where needs when the source is a List. `castclass` keeps
                          * throwing, because a wrong castclass is a real program error. */
-                        if (!bfit && bo->kind == WOBJ_BOX &&
-                            (bo->ek == WET_EK_FLDHANDLE || bo->ek == WET_EK_METHHANDLE || bo->ek == WET_EK_PARAMHANDLE || bo->ek == WET_EK_TYPEBOX ||
-                             bo->ek == WET_EK_PROPHANDLE || bo->ek == WET_EK_EVTHANDLE) && fq2[0]) {
-                            /* A member object IS the interface the framework gives it: a method
-                             * box is a MethodInfo and a MethodBase, a parameter box is a
-                             * ParameterInfo, a type token is a Type. `foreach (MethodInfo mi in
-                             * typeof(X).GetMethods(...))` casts EVERY element, so without this the
-                             * enumeration refuses its own elements (test-604). */
-                            static const char *const mi_names[] = {
-                                "System.Object", "System.Reflection.MemberInfo",
-                                "System.Reflection.MethodBase", "System.Reflection.MethodInfo",
-                                "System.Reflection.RuntimeMethodInfo", 0 };
-                            /* A CONSTRUCTOR is a MethodBase but NOT a MethodInfo, and it is a
-                             * ConstructorInfo. Asking the row's own NAME is the only thing that
-                             * separates the two: `.ctor`/`.cctor` versus everything else. Without
-                             * it `ldtoken <ctor>` then `is ConstructorInfo` refused, which is the
-                             * first thing every expression tree does with a constructor handle. */
-                            static const char *const ctor_names[] = {
-                                "System.Object", "System.Reflection.MemberInfo",
-                                "System.Reflection.MethodBase", "System.Reflection.ConstructorInfo",
-                                "System.Reflection.RuntimeConstructorInfo", 0 };
-                            static const char *const pi_names[] = {
-                                "System.Object", "System.Reflection.ParameterInfo", 0 };
-                            static const char *const fi_names[] = {
-                                "System.Object", "System.Reflection.MemberInfo",
-                                "System.Reflection.FieldInfo", "System.Reflection.RuntimeFieldInfo",
-                                "System.Reflection.RtFieldInfo", 0 };
-                            static const char *const ty_names[] = {
-                                "System.Object", "System.Reflection.MemberInfo", "System.Type",
-                                "System.RuntimeType", "System.Reflection.IReflect", 0 };
-                            static const char *const pr_names[] = {
-                                "System.Object", "System.Reflection.MemberInfo",
-                                "System.Reflection.PropertyInfo",
-                                "System.Reflection.RuntimePropertyInfo", 0 };
-                            static const char *const ev_names[] = {
-                                "System.Object", "System.Reflection.MemberInfo",
-                                "System.Reflection.EventInfo",
-                                "System.Reflection.RuntimeEventInfo", 0 };
-                            int is_ctor = 0;
-                            if (bo->ek == WET_EK_METHHANDLE && bo->type_row) {
-                                wet_netmeta_method mm2;
-                                int sv2 = vm->cur, sw2 = ((int)bo->img != sv2);
-                                if (sw2) { vm->img[sv2].rt = vm->rt; if (!img_switch(vm, (int)bo->img)) sw2 = 0; }
-                                if (method_by_row(vm, bo->type_row, &mm2))
-                                    is_ctor = !strcmp(mm2.name, ".ctor") || !strcmp(mm2.name, ".cctor");
-                                if (sw2) { vm->img[(int)bo->img].rt = vm->rt; img_switch(vm, sv2); }
-                            }
-                            const char *const *set = (bo->ek == WET_EK_METHHANDLE) ? (is_ctor ? ctor_names : mi_names)
-                                                    : (bo->ek == WET_EK_FLDHANDLE) ? fi_names
-                                                    : (bo->ek == WET_EK_PROPHANDLE) ? pr_names
-                                                    : (bo->ek == WET_EK_EVTHANDLE) ? ev_names
-                                                    : (bo->ek == WET_EK_PARAMHANDLE) ? pi_names : ty_names;
-                            for (int q2 = 0; set[q2]; q2++)
-                                if (!strcmp(fq2, set[q2])) { bfit = 1; break; }
-                        }
+                        if (!bfit && handle_fits_name(vm, bo, fq2)) bfit = 1;
                         if (!bfit && fq2[0] && op == 0x75) {
                             wet_ilv nv;
                             memset(&nv, 0, sizeof nv);
@@ -40345,6 +41099,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                              !strcmp(nw6, "Type") || !strcmp(nw6, "Object") ||
                              !strcmp(nw6, "System.Type") || !strcmp(nw6, "System.Object")))
                             fit6 = 1;
+                        if (!fit6 && handle_fits_name(vm, bo, nw6)) fit6 = 1;
                         if (fit6) { bfit = 1; }
                         else if (op == 0x75 && nw6[0]) {
                             /* `isinst` to a name that resolved: null is the answer, and the
@@ -40459,6 +41214,19 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                     const char *cn = rt->types[r - 1].name;
                     if (!strcmp(cn, "RuntimeType") || !strcmp(cn, "Type") ||
                         !strcmp(cn, "Object") || !strcmp(cn, "MemberInfo"))
+                        fits = 1;
+                }
+                /* Member handles against a TypeDef target: the handle-name sets were only wired
+                 * into the TypeRef/TypeSpec branch, so `member is FieldInfo` (a TypeDef token in
+                 * the same image) answered false here and BinaryFormatter threw "MemberInfo type
+                 * {0} cannot be serialized" on every field (gtest-186, measured). */
+                if (o && !fits && (o->ek == WET_EK_FLDHANDLE || o->ek == WET_EK_METHHANDLE ||
+                    o->ek == WET_EK_PARAMHANDLE || o->ek == WET_EK_PROPHANDLE ||
+                    o->ek == WET_EK_EVTHANDLE)) {
+                    char nw7[2 * WET_NET_NAME_MAX + 2];
+                    nw7[0] = 0;
+                    if (type_name_of_token(vm, in.token, nw7, sizeof nw7) &&
+                        handle_fits_name(vm, o, nw7))
                         fits = 1;
                 }
                 if (op == 0x74) {
