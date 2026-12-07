@@ -9525,3 +9525,14 @@ and wrote token 0 into the synthetic image). DynamicScope.GetTokenFor staging in
 mapped back to their handle objects and rewritten as token patches at Emit. LocalBuilder
 mints at the real field layout with m_localIndex/m_localType by name (was 4 slots:
 ldfld slot 4 refused).
+MEASURED (this commit, gate-neutral 517/4/22 suite 92/0/0): type-token identity is
+(row, image, effective arguments) for hash and equals -- a closed type minted pri-style
+and pri0+gin now hash/compare equal (binder dictionaries keyed on Type). GetHashCode
+answered at RuntimeType/Type and via Object.InternalGetHashCode (bodied Object.
+GetHashCode still runs, so anonymous-type field hashes are untouched; an Object-level
+GetHashCode/Equals intrinsic was tried and REVERTED: it preempted bodied overrides
+(suite 92 -> 81). Grec tokens name canonically through type_name_of_token (record
+index no longer enters statics keys).
+Delegate stok strictness at bind/newobj mints likewise reverted (broke test-async-20:
+stok/simg mismatched the binder's unbox target). dtest-046 advances through priming
+to a delegate castclass refusal, still refused.

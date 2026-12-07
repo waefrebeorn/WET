@@ -12939,6 +12939,64 @@ static int i_rth_secflags(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *
 
 static int dl_run_now(wet_ilvm *vm, wet_rt *rt, wobj *d, wet_ilv *args, int nargs, wet_ilv *out);
 
+/* Object.GetHashCode: the identity hash (the allocation sequence number, which is also
+ * what our member-handle identity answers use -- equal objects must hash equally, and a
+ * type token interned once keeps one number). Object.Equals is reference identity. */
+static int i_obj_hash(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)vm; (void)rt; (void)n;
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_I4;
+    wobj *o = obj_of(&a[0]);
+    if (o && o->kind == WOBJ_BOX && o->ek == WET_EK_TYPEBOX) {
+        /* A type token's identity is its (row, image, arguments), not which mint made it:
+         * the binder's dictionaries key on Type and a fresh token for the same type must
+         * hash and compare equal to the one already stored. */
+        int64_t h = (int64_t)(o->type_row * 31u + (uint32_t)(o->img + 1) * 131u + (uint32_t)o->etok);
+        if (!o->pri && o->gin > 0 && o->gin <= g_nobjgen) {
+            objgen *gr9 = &g_objgen[o->gin - 1];
+            if ((int32_t)gr9->klass == (int32_t)o->type_row) {
+                for (int q9 = 0; q9 < gr9->n; q9++)
+                    h = h * 31 + (int64_t)gr9->t[q9] + (int64_t)(gr9->img[q9] + 1) * 7;
+            }
+        }
+        if (o->pri == 1) {
+            for (int32_t q9 = 0; q9 + 1 < o->n; q9 += 2)
+                h = h * 31 + (int64_t)(uint32_t)o->v[q9].i + (int64_t)(o->v[q9 + 1].i + 1) * 7;
+        }
+        out->i = (int64_t)(int32_t)h;
+        return 1;
+    }
+    out->i = o ? (int64_t)(int32_t)o->hid : 0;
+    return 1;
+}
+static int i_obj_equals(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)vm; (void)rt;
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_I4;
+    wobj *x = (n >= 1) ? obj_of(&a[0]) : NULL;
+    wobj *y = (n >= 2) ? obj_of(&a[1]) : NULL;
+    if (x == y) { out->i = 1; return 1; }
+    if (x && y && x->kind == WOBJ_BOX && y->kind == WOBJ_BOX &&
+        x->ek == WET_EK_TYPEBOX && y->ek == WET_EK_TYPEBOX &&
+        x->type_row == y->type_row && x->img == y->img && x->etok == y->etok) {
+        /* Effective arguments: inline pairs (pri) or the gin record -- the same closed
+         * type arrives in both spellings and must compare equal. */
+        uint32_t xa[4], ya[4];
+        int8_t xi[4], yi[4];
+        int xn = 0, yn = 0;
+        if (x->pri == 1) { xn = x->n / 2; for (int q9 = 0; q9 < xn && q9 < 4; q9++) { xa[q9] = (uint32_t)x->v[2*q9].i; xi[q9] = (int8_t)x->v[2*q9+1].i; } }
+        else if (x->gin > 0 && x->gin <= g_nobjgen) { objgen *g9 = &g_objgen[x->gin - 1]; if ((int32_t)g9->klass == (int32_t)x->type_row) { xn = g9->n; for (int q9 = 0; q9 < xn && q9 < 4; q9++) { xa[q9] = g9->t[q9]; xi[q9] = g9->img[q9]; } } }
+        if (y->pri == 1) { yn = y->n / 2; for (int q9 = 0; q9 < yn && q9 < 4; q9++) { ya[q9] = (uint32_t)y->v[2*q9].i; yi[q9] = (int8_t)y->v[2*q9+1].i; } }
+        else if (y->gin > 0 && y->gin <= g_nobjgen) { objgen *g9 = &g_objgen[y->gin - 1]; if ((int32_t)g9->klass == (int32_t)y->type_row) { yn = g9->n; for (int q9 = 0; q9 < yn && q9 < 4; q9++) { ya[q9] = g9->t[q9]; yi[q9] = g9->img[q9]; } } }
+        int eq9 = (xn == yn);
+        for (int q9 = 0; eq9 && q9 < xn; q9++) if (xa[q9] != ya[q9] || xi[q9] != yi[q9]) eq9 = 0;
+        out->i = eq9;
+        return 1;
+    }
+    out->i = 0;
+    return 1;
+}
+
 /* Object.MemberwiseClone / Delegate.Clone: a shallow copy -- same shape, same slots,
  * new object. Delegate.Combine chains through Clone, so this is on every event += path. */
 static int i_obj_clone(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
@@ -29723,6 +29781,9 @@ static const wet_intrin g_intrin[] = {
     {"System.RuntimeMethodHandle", "InvokeMethod", 4, 1, i_rmh_invokemethod, 1},
     {"System.Threading.Thread", "SetStart", 2, 1, i_thread_setstart, 1},
     {"System.Object", "MemberwiseClone", 0, 1, i_obj_clone, 1},
+    {"System.RuntimeType", "GetHashCode", 0, 1, i_obj_hash, 1},
+    {"System.Object", "InternalGetHashCode", 0, 1, i_obj_hash, 1},
+    {"System.Type", "GetHashCode", 0, 1, i_obj_hash, 1},
     {"System.Delegate", "Clone", 0, 1, i_obj_clone, 1},
     {"System.Threading.Thread", "Start", 0, 1, i_thread_start, 1},
     {"System.Threading.Thread", "Join", 0, 1, i_thread_join, 1},
@@ -31300,8 +31361,50 @@ static int prim_marker_name(uint8_t e, char *out, size_t cap) {
     return 0;
 }
 
+static int type_name_of_token_d(wet_ilvm *vm, uint32_t tok, char *out, size_t cap, int depth);
+
 static int type_name_of_token(wet_ilvm *vm, uint32_t tok, char *out, size_t cap) {
+    return type_name_of_token_d(vm, tok, out, cap, 0);
+}
+
+static int type_name_of_token_d(wet_ilvm *vm, uint32_t tok, char *out, size_t cap, int depth) {
     out[0] = 0;
+    if (((tok >> 24) & 0xFFu) == 0xF0u && depth < 4) {
+        /* A recorded generic instantiation: name it from its record (klass + arguments),
+         * never from the record INDEX -- the same instantiation recorded twice takes two
+         * indexes, and name_key over the index made one cache block answer as two. */
+        int gi = (int)(tok & 0x00FFFFFFu);
+        if (gi < 0 || gi >= g_ngrec) return 0;
+        grec_ent *gr = &g_grec[gi];
+        int save = (int)vm->cur;
+        int sw = ((int)gr->kimg != save);
+        if (sw) { vm->img[save].rt = vm->rt; if (!img_switch(vm, (uint8_t)gr->kimg)) return 0; }
+        int ok = type_name_of_token_d(vm, gr->klass, out, cap, depth + 1);
+        size_t used = ok ? strlen(out) : 0;
+        if (ok) {
+            char sep[3] = "[";
+            for (int q = 0; q < gr->n; q++) {
+                char an[WET_SIG_NAME_MAX];
+                an[0] = 0;
+                /* argument tokens live in their own images: name them there */
+                {
+                    int asave = (int)vm->cur;
+                    int asw = ((int)gr->aimg[q] != asave);
+                    if (asw) { vm->img[asave].rt = vm->rt; img_switch(vm, (uint8_t)gr->aimg[q]); }
+                    type_name_of_token_d(vm, gr->a[q], an, sizeof an, depth + 1);
+                    if (asw) { vm->img[gr->aimg[q]].rt = vm->rt; img_switch(vm, (uint8_t)asave); }
+                }
+                if (used + 1 + strlen(an) + 2 >= cap) { ok = 0; break; }
+                snprintf(out + used, cap - used, "%s%s", sep, an);
+                used = strlen(out);
+                sep[0] = ',';
+            }
+            if (ok && used + 2 < cap) { out[used] = ']'; out[used + 1] = 0; }
+            else ok = 0;
+        }
+        if (sw) { vm->img[gr->kimg].rt = vm->rt; img_switch(vm, (uint8_t)save); }
+        return ok;
+    }
     uint32_t tbl = (tok >> 24) & 0xFF, r = tok & 0x00FFFFFFu;
     if (tbl == 0xFF) return prim_marker_name((uint8_t)(r & 0xFF), out, cap);
     if (tbl == 0x02) {
@@ -43215,6 +43318,53 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                     }
                     ok = 0;
                     break;
+                }
+                if (b && b->kind == WOBJ_DELEGATE && b->stok > 0) {
+                    /* The delegate's recorded type IS its identity: a name built from the
+                     * VAR substitution names the same type the mint recorded. */
+                    char *dot9 = strrchr(tn, '.');
+                    uint32_t nrow9 = 0;
+                    int nimg9 = -1;
+                    if (dot9) {
+                        char ns9[WET_NET_NAME_MAX];
+                        size_t nl9 = (size_t)(dot9 - tn);
+                        if (nl9 >= sizeof ns9) nl9 = sizeof ns9 - 1;
+                        memcpy(ns9, tn, nl9);
+                        ns9[nl9] = 0;
+                        {
+                            /* Scan the delegate's own image only: the full name can be
+                             * ambiguous across images (Func`4 exists in two), and the
+                             * mint already told us which image the type lives in. The
+                             * namespace/name split is tried at every dot: tn spells the
+                             * argument list too, whose dots must not be taken as the split. */
+                            wet_rt *srt9 = rt_for(vm, (int)b->simg);
+                            if (srt9) {
+                                for (char *dp9 = tn; *dp9 && !nrow9; dp9++) {
+                                    if (*dp9 != '.') continue;
+                                    char nsx[WET_NET_NAME_MAX], nmx[WET_NET_NAME_MAX];
+                                    size_t nl9 = (size_t)(dp9 - tn);
+                                    if (nl9 >= sizeof nsx) continue;
+                                    memcpy(nsx, tn, nl9);
+                                    nsx[nl9] = 0;
+                                    snprintf(nmx, sizeof nmx, "%s", dp9 + 1);
+                                    char *lb9 = strchr(nmx, '[');
+                                    if (lb9) *lb9 = 0;
+                                    for (uint32_t r9 = 1; r9 <= (uint32_t)srt9->ntypes; r9++) {
+                                        const wet_netmeta_type *ty9 = &srt9->types[r9 - 1];
+                                        if (ty9->name && !strcmp(ty9->name, nmx) &&
+                                            !strcmp(ty9->ns ? ty9->ns : "", nsx)) {
+                                            nrow9 = r9;
+                                            nimg9 = (int)b->simg;
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        type_row_of_name(vm, "", tn, &nrow9, &nimg9, NULL, 0);
+                    }
+                    if (nrow9 && (uint32_t)b->stok == nrow9 && (int)b->simg == nimg9) break;
                 }
                 if (b && obj_fits_name(vm, b, tn)) break;              /* castclass: same reference */
                 if (!b && !tprim && as_i(&uv) == 0) break;             /* null to a class: null */
