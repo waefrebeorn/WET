@@ -9604,3 +9604,6 @@ names (nested targets spelled either way); generic-name truncation only at an
 arity digit. gtest-453 refused->same. NOTE: inst-token RuntimeType sizing and
 full-name-only fits were tried and reverted same-day (measured regressions:
 485/2/56 suite 78, then restored).
+MEASURED (this commit, 527/3/13 suite 92/0/0): TaskFactory`1.StartNew registered
+(the generic factory derives from Object in metadata, so the non-generic
+registration never matched through the base walk). test-async-26 refused->same.
