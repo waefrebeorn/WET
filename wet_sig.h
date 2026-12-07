@@ -28,6 +28,7 @@ typedef struct {
     uint32_t generic_arity;         /* only when cc has GENERIC                     */
     char     ret[WET_SIG_NAME_MAX];
     char     params[8][WET_SIG_NAME_MAX];   /* first 8, enough to check the common case */
+    uint32_t vararg_n;              /* types after the 0x41 sentinel (II.23.2.1)     */
 } wet_sig_method;
 
 typedef struct {

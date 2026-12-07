@@ -208,10 +208,25 @@ int wet_sig_parse_method(const uint8_t *blob, size_t n, wet_sig_method *out) {
     }
     if (!wet_sig_compressed(&r, &out->nparams)) return 0;
     if (!wet_sig_type(&r, out->ret, sizeof out->ret, 0)) return 0;
-    for (uint32_t i = 0; i < out->nparams; i++) {
-        char one[WET_SIG_NAME_MAX];
-        if (!wet_sig_type(&r, one, sizeof one, 0)) return 0;
-        if (i < 8) snprintf(out->params[i], sizeof out->params[0], "%s", one);
+    {
+        uint32_t total = out->nparams;
+        int seen_vararg = 0;
+        for (uint32_t i = 0; i < total; i++) {
+            if (!seen_vararg && r.i < r.n && blob[r.i] == 0x41) {
+                /* The VARARG sentinel (II.23.2.1): types before it are the fixed
+                 * parameters (nparams as matched against a definition), types after
+                 * it are the callsite's varargs. ParamCount includes both. */
+                r.i++;
+                seen_vararg = 1;
+                out->nparams = i;
+                out->vararg_n = total - i;
+                continue;
+            }
+            char one[WET_SIG_NAME_MAX];
+            if (!wet_sig_type(&r, one, sizeof one, 0)) return 0;
+            if (!seen_vararg && i < 8) snprintf(out->params[i], sizeof out->params[0], "%s", one);
+        }
+        if (!seen_vararg) out->vararg_n = 0;
     }
     return r.err == 0;
 }

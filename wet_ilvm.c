@@ -12942,6 +12942,155 @@ static int dl_run_now(wet_ilvm *vm, wet_rt *rt, wobj *d, wet_ilv *args, int narg
 /* Object.GetHashCode: the identity hash (the allocation sequence number, which is also
  * what our member-handle identity answers use -- equal objects must hash equally, and a
  * type token interned once keeps one number). Object.Equals is reference identity. */
+/* __arglist machinery (ECMA III.4.19): the caller gather above packs the varargs into
+ * an ek-0xEB box (slot 0 = count, slots 1.. = values). ArgIterator walks it; each
+ * GetNextArg hands out a TypedReference whose value slot POINTS at the box slot (the
+ * stable cell), which TypedReference.ToObject dereferences by the arg's own kind. */
+static wobj *arglist_of(wet_ilvm *vm, wet_ilv *cell) {
+    wobj *o = obj_of(cell);
+    if (o && o->kind == WOBJ_BOX && o->ek == 0xEB) return o;
+    wet_ilv *c = cell_of(cell);
+    if (c) return arglist_of(vm, c);
+    return NULL;
+}
+
+static wobj *struct_obj_of(wet_ilvm *vm, const wet_ilv *v, uint32_t owner, int owner_img) {
+    if (!v) return NULL;
+    if (v->kind == ILV_REF) return wobj_at(vm, (intptr_t)v->i);
+    if (v->kind == ILV_ADDR) {
+        wet_ilv *c = cell_of(v);
+        if (!c) return NULL;
+        if (c->kind == ILV_REF) return wobj_at(vm, (intptr_t)c->i);
+        /* A zeroed struct local: the CLI storage IS the local, and the first touch
+         * materialises it (resolve_obj's contract). Write the object back into the
+         * cell so every later ldloca of the same local finds the same object. */
+        wet_rt *ort = rt_for(vm, owner_img);
+        if (!ort || !owner || owner > (uint32_t)ort->ntypes) return NULL;
+        int32_t nn = ort->ninst[owner];
+        wobj *z = obj_new(vm, ort, WOBJ_VAL, owner, nn > 0 ? nn : 1, 0);
+        if (!z) return NULL;
+        z->img = (uint8_t)owner_img;
+        *c = ref_of(z);
+        return z;
+    }
+    return NULL;
+}
+
+static void argiter_owner(wet_ilvm *vm, uint32_t *row, int *img) {
+    *row = 0; *img = -1;
+    type_row_of_name(vm, "System", "ArgIterator", row, img, NULL, 0);
+}
+
+static int i_argiter_ctor(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    uint32_t orow = 0; int oimg = -1; argiter_owner(vm, &orow, &oimg);
+    wobj *o = struct_obj_of(vm, &a[0], orow, oimg);
+    wobj *al = n > 1 ? arglist_of(vm, &a[1]) : NULL;
+    if (o && al) {
+        int32_t sl = type_field_slot_named(vm, o->type_row, (int)o->img, "ArgPtr");
+        if (sl >= 0 && sl < o->n) o->v[sl] = a[1];
+        int32_t nv = (int32_t)al->v[0].i;
+        int32_t rem = type_field_slot_named(vm, o->type_row, (int)o->img, "RemainingArgs");
+        if (rem >= 0 && rem < o->n) { o->v[rem].kind = ILV_I4; o->v[rem].i = nv; }
+        int32_t tot = type_field_slot_named(vm, o->type_row, (int)o->img, "ArgCookie");
+        if (tot >= 0 && tot < o->n) { o->v[tot].kind = ILV_I8; o->v[tot].i = nv; }
+    }
+    out->kind = ILV_VOID;
+    return 1;
+}
+
+static int i_argiter_count(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    uint32_t orow = 0; int oimg = -1; argiter_owner(vm, &orow, &oimg);
+    wobj *o = struct_obj_of(vm, &a[0], orow, oimg);
+    int32_t remv = 0;
+    if (o) {
+        int32_t rem = type_field_slot_named(vm, o->type_row, (int)o->img, "RemainingArgs");
+        if (rem >= 0 && rem < o->n) remv = (int32_t)o->v[rem].i;
+    }
+    out->kind = ILV_I4;
+    out->i = remv;
+    out->d = 0;
+    return 1;
+}
+
+static int i_argiter_next(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    uint32_t orow = 0; int oimg = -1; argiter_owner(vm, &orow, &oimg);
+    wobj *o = struct_obj_of(vm, &a[0], orow, oimg);
+    wobj *al = NULL;
+    int32_t iter = -1;
+    int32_t rem_slot = -1;
+    if (o) {
+        int32_t sl = type_field_slot_named(vm, o->type_row, (int)o->img, "ArgPtr");
+        if (sl >= 0 && sl < o->n) al = wobj_at(vm, (intptr_t)o->v[sl].i);
+        int32_t tot = type_field_slot_named(vm, o->type_row, (int)o->img, "ArgCookie");
+        rem_slot = type_field_slot_named(vm, o->type_row, (int)o->img, "RemainingArgs");
+        int32_t tot9 = (tot >= 0 && tot < o->n) ? (int32_t)o->v[tot].i : 0;
+        int32_t rem9 = (rem_slot >= 0 && rem_slot < o->n) ? (int32_t)o->v[rem_slot].i : 0;
+        iter = tot9 - rem9;
+    }
+    if (!o || !al || iter < 0 || iter >= (int32_t)al->v[0].i) {
+        out->kind = ILV_I4; out->i = 0; out->d = 0;
+        return 1;
+    }
+    uint32_t trow = 0;
+    int timg = -1;
+    type_row_of_name(vm, "System", "TypedReference", &trow, &timg, NULL, 0);
+    wobj *tr = obj_new(vm, rt, WOBJ_VAL, trow, 2, 0);
+    if (!tr) { fail(vm, "out of memory building TypedReference"); return 0; }
+    tr->img = (uint8_t)timg;
+    int32_t vs = type_field_slot_named(vm, tr->type_row, (int)tr->img, "Value");
+    if (vs < 0) vs = 0;
+    if (vs < tr->n) {
+        tr->v[vs].kind = ILV_REF;
+        tr->v[vs].i = (int64_t)(intptr_t)&al->v[iter + 1];
+        tr->v[vs].d = 0;
+    }
+    if (rem_slot >= 0 && rem_slot < o->n) o->v[rem_slot].i -= 1;
+    out->kind = ILV_REF;
+    out->i = (int64_t)(intptr_t)tr;
+    out->d = 0;
+    return 1;
+}
+
+static int i_typedref_toobject(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    uint32_t orow = 0; int oimg = -1; argiter_owner(vm, &orow, &oimg);
+    wobj *o = struct_obj_of(vm, &a[0], orow, oimg);
+    if (!o && a[0].kind == ILV_I8) {
+        /* Static InternalToObject(IntPtr): the argument is the ADDRESS of the
+         * TypedReference storage (ldarga; conv.u in the bodied wrapper). */
+        wet_ilv *cell9 = (wet_ilv *)(intptr_t)a[0].i;
+        if (cell9 && cell9->kind == ILV_REF) o = wobj_at(vm, (intptr_t)cell9->i);
+        else if (cell9) o = struct_obj_of(vm, &(wet_ilv){ILV_ADDR, a[0].i, 0}, orow, oimg);
+    }
+    if (!o) { out->kind = ILV_REF; out->i = 0; out->d = 0; return 1; }
+    int32_t vs = type_field_slot_named(vm, o->type_row, (int)o->img, "Value");
+    if (vs < 0) vs = 0;
+    if (vs >= o->n) { out->kind = ILV_REF; out->i = 0; out->d = 0; return 1; }
+    wet_ilv val;
+    memset(&val, 0, sizeof val);
+    if (o->v[vs].kind == ILV_ADDR) {
+        wet_ilv *cell = cell_of(&o->v[vs]);
+        if (cell) val = *cell; else { *out = o->v[vs]; return 1; }
+    } else if (o->v[vs].kind == ILV_REF && !wobj_at(vm, (intptr_t)o->v[vs].i)) {
+        /* Our GetNextArg stored the ADDRESS of the arglist slot as the Value: a
+         * wet_ilv* that no heap head owns. Dereference it as a cell. */
+        val = *(wet_ilv *)(intptr_t)o->v[vs].i;
+    } else if (o->v[vs].kind == ILV_I4 || o->v[vs].kind == ILV_I8) val = o->v[vs];
+    else { *out = o->v[vs]; return 1; }
+    wobj *vo = obj_of(&val);
+    if (vo && vo->kind == WOBJ_BOX && !vo->type_row && vo->ek == 0) { *out = vo->v[0]; return 1; }
+    if (val.kind == ILV_I4 || val.kind == ILV_I8 || val.kind == ILV_R8) {
+        /* ToObject boxes: an unboxed primitive cell would fail the caller's unbox.any. */
+        wobj *pb = obj_new(vm, rt, WOBJ_BOX, 0, 1, elem_of_kind((uint8_t)val.kind));
+        if (!pb) { fail(vm, "out of memory boxing TypedReference value"); return 0; }
+        pb->pri = (uint8_t)pri_of_elem(pb->ek);
+        pb->v[0] = val;
+        *out = ref_of(pb);
+        return 1;
+    }
+    *out = val;
+    return 1;
+}
+
 static int i_obj_hash(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     (void)vm; (void)rt; (void)n;
     memset(out, 0, sizeof *out);
@@ -29782,6 +29931,11 @@ static const wet_intrin g_intrin[] = {
     {"System.Threading.Thread", "SetStart", 2, 1, i_thread_setstart, 1},
     {"System.Object", "MemberwiseClone", 0, 1, i_obj_clone, 1},
     {"System.RuntimeType", "GetHashCode", 0, 1, i_obj_hash, 1},
+    {"System.ArgIterator", ".ctor", 1, 1, i_argiter_ctor, 1},
+    {"System.ArgIterator", "GetRemainingCount", 0, 1, i_argiter_count, 1},
+    {"System.ArgIterator", "GetNextArg", 0, 1, i_argiter_next, 1},
+    {"System.TypedReference", "ToObject", 0, 1, i_typedref_toobject, 1},
+    {"System.TypedReference", "InternalToObject", 1, 1, i_typedref_toobject, 1},
     {"System.Object", "InternalGetHashCode", 0, 1, i_obj_hash, 1},
     {"System.Type", "GetHashCode", 0, 1, i_obj_hash, 1},
     {"System.Delegate", "Clone", 0, 1, i_obj_clone, 1},
@@ -33484,6 +33638,26 @@ static int resolve_call_raw(wet_ilvm *vm, wet_rt *rt, uint32_t token, call_t *ou
         int bodyless_inst = 0;            /* the bodyless match was an interface member */
         why[0] = 0;
         if (((class_tok >> 24) & 0xFF) == 0x02) out->owner = class_tok & 0x00FFFFFFu;
+        if (((class_tok >> 24) & 0xFF) == 0x06) {
+            /* MemberRefParent MethodDef: a vararg callsite names the DEFINITION directly
+             * (the call's own signature carries the vararg types). The member IS that
+             * row; its declaring type is the owner. */
+            out->row = class_tok & 0x00FFFFFFu;
+            out->owner = 0;
+            {
+                wet_rt *prt = rt_for(vm, (int)vm->cur);
+                if (prt) {
+                    for (uint32_t ti = 1; ti <= (uint32_t)prt->ntypes; ti++) {
+                        const wet_netmeta_type *ty = &prt->types[ti - 1];
+                        if (ty->methods_last && out->row >= ty->methods_first &&
+                            out->row <= ty->methods_last) { out->owner = ti; break; }
+                    }
+                }
+            }
+            out->img = (int8_t)vm->cur;
+            if (trace) fprintf(stderr, "[resolve]   parent MethodDef %u -> row %u owner %u\n",
+                               (unsigned)out->row, (unsigned)out->row, (unsigned)out->owner);
+        }
         /* A MemberRef whose parent is a TYPESPEC: ECMA-335 II.22.25 lets MemberRefParent be a
          * TypeSpec, and III.1.1.4 says the member is then the one on the type the SIGNATURE names
          * (`Func`2<CallSite,object>::Invoke`). Neither branch below can see it -- the parent's
@@ -37054,22 +37228,39 @@ static int do_call(wet_ilvm *vm, frame *f, uint32_t token, wet_ilv *out) {
      * receiver on the stack and shifted every argument -- inside a constructor that meant
      * `this` was the first ARGUMENT, so the base ctor wrote through a null pointer. */
     int np = (int)sg.nparams + ((sg.cc & 0x20) ? 1 : 0);
+    /* VARARG callsite: the vararg values sit ABOVE this and the fixed parameters on the
+     * caller stack (the callsite signature's sentinel list says how many). They are
+     * gathered into one RuntimeArgumentHandle-shaped box (ek 0xEB) appended after the
+     * fixed parameters, which is the single __arglist argument the callee frame binds. */
+    int vnpop = np + (int)sg.vararg_n;
     if (trace_on() && !strcmp(c.name, "GetDeclaringType"))
         fprintf(stderr, "[gdt] '%s' row=%u img=%d cc=0x%02X nparams=%u np=%d sp=%d owner=%u\n",
                 c.name, (unsigned)row, dimg, (unsigned)sg.cc, (unsigned)sg.nparams, np, f->sp,
                 (unsigned)c.owner);
-    if (f->sp < np) {
+    if (f->sp < vnpop) {
         char why[200];
         snprintf(why, sizeof why,
-                 "call with too few arguments on the stack (need %d = %u declared%s, have %d)",
-                 np, (unsigned)sg.nparams, (sg.cc & 0x20) ? " + this" : "", f->sp);
+                 "call with too few arguments on the stack (need %d = %u declared%s+%u vararg, have %d)",
+                 vnpop, (unsigned)sg.nparams, (sg.cc & 0x20) ? " + this" : "",
+                 (unsigned)sg.vararg_n, f->sp);
         fail(vm, why);
         return 0;
     }
-    wet_ilv argv[16];
-    if (np > 16) { fail(vm, "call with more than 16 arguments"); return 0; }
-    for (int i = 0; i < np; i++) argv[i] = f->st[f->sp - np + i];
-    f->sp -= np;
+    wet_ilv argv[24];
+    if (vnpop > 24) { fail(vm, "call with more than 24 arguments"); return 0; }
+    for (int i = 0; i < vnpop; i++) argv[i] = f->st[f->sp - vnpop + i];
+    f->sp -= vnpop;
+    if (sg.vararg_n > 0 && np < 24) {
+        wobj *al = obj_new(vm, rt, WOBJ_BOX, 0, (int32_t)sg.vararg_n + 1, 0xEB);
+        if (!al) { fail(vm, "out of memory building __arglist"); return 0; }
+        al->v[0].kind = ILV_I4; al->v[0].i = (int32_t)sg.vararg_n;
+        for (uint32_t q = 0; q < sg.vararg_n; q++) al->v[q + 1] = argv[np + (int)q];
+        argv[np].kind = ILV_REF;
+        argv[np].i = (int64_t)(intptr_t)al;
+        argv[np].d = 0;
+        np++;
+    }
+    vnpop = np;
     if (trace_on() && np >= 1 && np <= 4) {
         fprintf(stderr, "[argv] mrow=%u '%s' np=%d:", (unsigned)vm->mrow, c.name, np);
         for (int i = 0; i < np; i++) {
@@ -39038,6 +39229,25 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                 }
                 if (c.intrin == 1) { f.sp -= (int)c.sig.nparams + 1; break; }   /* Object::.ctor() */
                 int np = (int)c.sig.nparams;
+                if (c.sig.vararg_n > 0) {
+                    /* Vararg callvirt: gather the varargs above the receiver into the
+                     * ek-0xEB box (same gather as `call`), leaving fixed + arglist on the
+                     * stack so the ordinary np accounting below stays exact. */
+                    int vn9 = (int)c.sig.vararg_n;
+                    int tot9 = np + vn9;
+                    if (f.sp >= tot9 + 1) {
+                        wobj *al9 = obj_new(vm, rt, WOBJ_BOX, 0, vn9 + 1, 0xEB);
+                        if (!al9) { fail(vm, "out of memory building __arglist"); ok = 0; break; }
+                        al9->v[0].kind = ILV_I4; al9->v[0].i = vn9;
+                        for (int q9 = 0; q9 < vn9; q9++)
+                            al9->v[q9 + 1] = f.st[f.sp - tot9 + np + q9];
+                        f.st[f.sp - tot9 + np] = ref_of(al9);
+                        f.sp -= (vn9 - 1);
+                        np += 1;
+                        c.sig.nparams += 1;
+                        c.sig.vararg_n = 0;
+                    }
+                }
                 if (np + 1 > 16) { fail(vm, "callvirt with more than 16 arguments"); ok = 0; break; }
                 if (f.sp < np + 1) {
                     char mm[192];
@@ -44333,6 +44543,14 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                 f.sp++;
                 break;
             }
+            case 0x00:                                                        /* arglist */
+                /* The __arglist handle: the caller gathered the varargs into the ek-0xEB
+                 * box appended after the fixed parameters, so the handle IS the last
+                 * argument cell. */
+                NEED(1);
+                if (f.nargs > 0) f.st[f.sp++] = f.arg[f.nargs - 1];
+                else { f.st[f.sp].kind = ILV_REF; f.st[f.sp].i = 0; f.st[f.sp].d = 0; f.sp++; }
+                break;
             default:
                 snprintf(g_msg, sizeof g_msg, "unsupported prefixed opcode FE%02X at il offset %u",
                          op, pc);

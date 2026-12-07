@@ -9542,3 +9542,11 @@ InvalidCastException / null (the binder's MarshalByRefObject test on the update
 delegate) instead of an uncatchable refusal; unbox.any of a delegate matches by the
 gin record's klass name when no stok was stamped. dtest-046 advances to the binder's
 Missing-Lambda wall (PredefinedMembers lookup), still refused.
+MEASURED (this commit, 518/4/21 suite 92/0/0): __arglist varargs end to end -- sig
+parser reads the 0x41 VARARG sentinel (fixed vs vararg counts), MemberRef parents
+that are MethodDef rows resolve to the definition, call/callvirt gather varargs into
+an ek-0xEB arglist box appended after the fixed parameters, the arglist opcode (FE00)
+returns that box, ArgIterator (ArgPtr/RemainingArgs/ArgCookie fields) and
+TypedReference.ToObject/InternalToObject intrinsics walk it (struct receivers via
+ADDR materialise the zeroed local on first touch, resolve_obj's contract).
+test-269 refused->same (CLR-identical output).
