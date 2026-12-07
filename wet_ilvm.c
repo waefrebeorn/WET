@@ -1121,6 +1121,7 @@ enum { PRI_NONE = 0, PRI_BOOL, PRI_CHAR, PRI_I1, PRI_U1, PRI_I2, PRI_U2, PRI_I4,
 /* Defined with the boxed-primitive helpers below; the string intrinsics need it first. */
 static int intrin_raise(wet_ilvm *vm, wet_rt *rt, const char *name);
 static int obj_fits_name(wet_ilvm *vm, wobj *o, const char *fq);
+static uint32_t typedef_nested_child(wet_ilvm *vm, int img, uint32_t prow, const char *nm);
 static int type_field_slot_named(wet_ilvm *vm, uint32_t trow, int timg, const char *nm);
 static int64_t handle_ptr_pack(uint32_t row, int img);
 static int mname_in_image(wet_ilvm *vm, uint32_t row, int img, char *out, size_t cap);
@@ -3507,9 +3508,20 @@ static int drain_pending(wet_ilvm *vm, wet_rt *rt, wobj *until);
  * struct inside -- so a field access on a one-slot box of a VAL is the same question asked one
  * level down. Reading the box's own slot instead answered `square -1334893392`. */
 static wobj *unbox_val(wobj *o) {
-    if (o && o->kind == WOBJ_BOX && o->n == 1) {
+    /* A box of a struct holds one slot: the struct itself. Boxes can nest (a boxed
+     * state machine boxed again for an interface call), and a struct boxed through
+     * its address arrives as a managed pointer cell -- walk all of it down. */
+    for (int hops = 0; hops < 4 && o && o->kind == WOBJ_BOX && o->n == 1; hops++) {
         wobj *in = obj_of(&o->v[0]);
         if (in && (in->kind == WOBJ_VAL || in->kind == WOBJ_OBJ)) return in;
+        wet_ilv *c = cell_of(&o->v[0]);
+        if (c) {
+            wobj *in2 = obj_of(c);
+            if (in2 && (in2->kind == WOBJ_VAL || in2->kind == WOBJ_OBJ)) return in2;
+            if (in2 && in2->kind == WOBJ_BOX) { o = in2; continue; }
+        }
+        if (in && in->kind == WOBJ_BOX) { o = in; continue; }
+        return o;
     }
     return o;
 }
@@ -3760,7 +3772,68 @@ static int type_row_of_typeref(wet_ilvm *vm, uint32_t tr, uint32_t *row_out, int
                                char *why, size_t whycap) {
     char tns[WET_NET_NAME_MAX], tnm[WET_NET_NAME_MAX];
     if (!wet_netmeta_typeref_name(vm->buf, vm->len, tr, tns, sizeof tns, tnm, sizeof tnm)) return 0;
+    /* A nested TypeRef names its ENCLOSING type in its scope (ConfiguredTaskAwaiter`1 inside
+     * ConfiguredTaskAwaiter): resolve the parent first and the child inside it -- a by-name
+     * search finds the OUTER type instead, in two images at once. */
+    {
+        uint32_t stab = 0, srow = 0;
+        int scok9 = wet_netmeta_typeref_scope(vm->buf, vm->len, tr, &stab, &srow);
+        if (scok9 && srow && stab == 1u) {   /* scope TABLE 0x01 = TypeRef (the enclosing type) */
+            uint32_t prow = 0;
+            int pimg = -1;
+            if (open_type_of_token(vm, 0x01000000u | srow, &prow, &pimg) && prow) {
+                uint32_t cr = typedef_nested_child(vm, pimg, prow, tnm);
+                if (cr) { *row_out = cr; *img_out = pimg; return 1; }
+            }
+        }
+    }
     if (type_row_of_name(vm, tns, tnm, row_out, img_out, why, whycap)) return 1;
+    /* Ambiguous by name (the same type forwarded into two loaded images): the TypeRef's
+     * ResolutionScope names the assembly that owns it -- answer from THAT image only. A
+     * Module scope (tag 0) names the CURRENT image itself. */
+    {
+        char an[WET_NET_NAME_MAX];
+        an[0] = 0;
+        int want_img = -1;
+        {
+            uint32_t stab9 = 0xFFu, srow9 = 0;
+            wet_netmeta_typeref_scope(vm->buf, vm->len, tr, &stab9, &srow9);
+            if (stab9 == 0u) want_img = (int)vm->cur;   /* T_MODULE: defined in this module */
+        }
+        int have_asm = (wet_netmeta_typeref_asm(vm->buf, vm->len, tr, an, sizeof an) == 1 && an[0]);
+        if (want_img >= 0 || have_asm) {
+            for (int k = 0; k < vm->nimg; k++) {
+                if (want_img >= 0 && k != want_img) continue;
+                char kn[WET_NET_NAME_MAX];
+                kn[0] = 0;
+                if (want_img < 0) {
+                    if (!wet_netmeta_assembly_name(vm->img[k].buf, vm->img[k].len, kn, sizeof kn)) continue;
+                    if (strcmp(kn, an)) continue;
+                }
+                int save = vm->cur;
+                if (k != save) {
+                    vm->img[save].rt = vm->rt;
+                    if (!img_switch(vm, k)) continue;
+                }
+                wet_netmeta m;
+                int found = 0;
+                if (wet_netmeta_parse(vm->buf, vm->len, &m)) {
+                    const wet_netmeta_type *ts = wet_netmeta_types_get(vm->buf, vm->len);
+                    int nt = ts ? wet_netmeta_types_cached(vm->buf, vm->len, NULL) : 0;
+                    for (int i = 0; i < nt; i++) {
+                        if (ts[i].name[0] && !strcmp(ts[i].name, tnm) && !strcmp(ts[i].ns, tns)) {
+                            *row_out = ts[i].row;
+                            *img_out = k;
+                            found = 1;
+                            break;
+                        }
+                    }
+                }
+                if (k != save) img_switch(vm, save);
+                if (found) return 1;
+            }
+        }
+    }
     if (!asm_load_once(vm, tr)) return 0;
     return type_row_of_name(vm, tns, tnm, row_out, img_out, why, whycap);
 }
@@ -22165,6 +22238,14 @@ static int i_win32_wait_single(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_
         return 1;
     }
     if (ms == 0) { out->i = WET_WAIT_TIMEOUT; return 1; }
+    /* Queued work (StartNew delegates, suspended continuations) is what would signal this
+     * event on the pool: run it before answering, the way Task.Wait drains the queue. */
+    if (!drain_pending(vm, rt, NULL)) return 0;
+    if (g_ev[idx].signalled) {
+        if (!g_ev[idx].manual) g_ev[idx].signalled = 0;
+        out->i = WET_WAIT_OBJECT_0;
+        return 1;
+    }
     if (ms > 0) {
         /* A FINITE timeout is answerable without another thread: the CLR would wait that long and
          * return WAIT_TIMEOUT when nothing signalled, and nothing here can signal a VM event from
@@ -26782,9 +26863,10 @@ static int dl_run_now(wet_ilvm *vm, wet_rt *rt, wobj *d, wet_ilv *args, int narg
     return rc2;
 }
 
-/* TaskFactory.StartNew / Task.Run: run the work now and hand back a completed task. The delegate
- * is argv[1] (argv[0] is the factory), and any further arguments are scheduler/options/state --
- * none of which mean anything to a runtime with one stream. */
+/* TaskFactory.StartNew: queue the work and hand back a WaitingToRun task. The delegate
+ * is argv[1] (argv[0] is the factory); it runs when the program blocks (Wait/Result drain
+ * the run queue, the CLR's inline-execution rule). Task.Run keeps the run-now bargain
+ * below -- its unwrap shape needs the inner task's identity at once. */
 static void exc_take(wet_ilvm *vm, wet_ilv *into);
 
 static int i_task_startnew(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
@@ -26796,18 +26878,21 @@ static int i_task_startnew(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv 
     }
     wobj *t = task_new(vm, rt);
     if (!t) { fail(vm, "out of memory"); return 0; }
-    wet_ilv rv;
-    memset(&rv, 0, sizeof rv);
-    int rc = dl_run_now(vm, rt, d, NULL, 0, &rv);
-    if (rc == 2 || (rc == 0 && vm->exc_value.kind)) {   /* the task carries it, as in the CLR */
-        task_set_state(vm, t, 2);
-        exc_take(vm, &t->v[2]);
-    } else if (!rc) {
+    /* Scheduled, not run: StartNew queues the work (WaitingToRun) and the delegate runs
+     * when the program blocks on a task (Wait/Result drain the queue -- the CLR's inline
+     * execution rule). Running it HERE would deadlock against the very WaitOne the work
+     * performs (test-async-07: the signal arrives after StartNew returns). */
+    if (vm->npending >= WET_ILVM_PENDING) {
+        fail(vm, "StartNew: the run queue is full");
         return 0;
-    } else {
-        task_set_state(vm, t, 1);
-        t->v[1] = rv;
     }
+    vm->pending[vm->npending] = NULL;
+    vm->pkind[vm->npending] = 1;
+    vm->pdel[vm->npending] = (void *)d;
+    vm->ptask[vm->npending] = (void *)t;
+    vm->prow[vm->npending] = 0;
+    vm->pimg[vm->npending] = 0;
+    vm->npending++;
     *out = ref_of(t);
     return 1;
 }
@@ -27320,6 +27405,22 @@ static int i_bld_start(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out
  * waits in the run queue. The CLR would hand it to the thread pool; with one stream it runs the
  * next time this program blocks on the task -- the same order the pool would give when there is
  * nothing else to run. */
+static int i_syncctx_set(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)rt; (void)n;
+    vm->sync_ctx = (void *)obj_of(&a[0]);
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_VOID;
+    return 1;
+}
+
+static int i_syncctx_get(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)rt; (void)a; (void)n;
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_REF;
+    if (vm->sync_ctx) *out = ref_of((wobj *)vm->sync_ctx);
+    return 1;
+}
+
 static int i_bld_awaituncompleted(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     (void)rt;
     if (n < 3) { fail(vm, "AwaitUnsafeOnCompleted without (awaiter, state machine)"); return 0; }
@@ -27330,8 +27431,36 @@ static int i_bld_awaituncompleted(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, w
         return 0;
     }
     /* The continuation is the method that is running RIGHT NOW -- the state machine's own
-     * MoveNext -- so its row is the frame's, not something to look up again from the struct. */
+     * MoveNext -- so its row is the frame's, not something to look up again from the struct.
+     * Without ConfigureAwait(false) the await captured the current SynchronizationContext:
+     * the continuation is POSTED there (its Post override observes the post -- counters,
+     * signals), and only then queued here for the drain that stands in for the pool. */
+    if (vm->sync_ctx) {
+        wobj *ctx = (wobj *)vm->sync_ctx;
+        uint32_t prow9 = 0;
+        int pimg9 = -1;
+        if (ctx->type_row && find_method_in_image_by_name(vm, (int)ctx->img, ctx->type_row,
+                                                          "Post", 2, &prow9, &pimg9, NULL, 0)) {
+            wobj *del = obj_new(vm, rt, WOBJ_DELEGATE, 0, (int32_t)vm->mrow, 2);
+            if (del) {
+                del->img = (uint8_t)vm->mimg;
+                del->eimg = (uint8_t)vm->mimg;
+                del->pri = 8;
+                del->v[0] = ref_of(sm);
+                wet_ilv pargv[3];
+                pargv[0] = ref_of(ctx);
+                pargv[1] = ref_of(del);
+                pargv[2] = ref_of(sm);
+                wet_ilv prv;
+                memset(&prv, 0, sizeof prv);
+                int prc = run_in_image(vm, pimg9, prow9, pargv, 3, &prv);
+                if (prc == 2) return 2;
+                if (!prc) { vm->error = NULL; memset(&vm->exc_value, 0, sizeof vm->exc_value); }
+            }
+        }
+    }
     vm->pending[vm->npending] = (void *)sm;
+    vm->pkind[vm->npending] = 0;
     vm->prow[vm->npending] = vm->mrow;
     vm->pimg[vm->npending] = vm->mimg;
     vm->npending++;
@@ -27350,12 +27479,36 @@ static int drain_pending(wet_ilvm *vm, wet_rt *rt, wobj *until) {
         wobj *sm = (wobj *)vm->pending[0];
         uint32_t prow9 = vm->prow[0];
         int pimg9 = (int)vm->pimg[0];
+        int pkind9 = vm->pkind[0];
+        wobj *pdel9 = (wobj *)vm->pdel[0];
+        wobj *ptask9 = (wobj *)vm->ptask[0];
         for (int i = 1; i < vm->npending; i++) {
             vm->pending[i - 1] = vm->pending[i];
+            vm->pkind[i - 1] = vm->pkind[i];
+            vm->pdel[i - 1] = vm->pdel[i];
+            vm->ptask[i - 1] = vm->ptask[i];
             vm->prow[i - 1] = vm->prow[i];
             vm->pimg[i - 1] = vm->pimg[i];
         }
         vm->npending--;
+        if (pkind9 == 1) {
+            /* StartNew work: run the delegate and complete its task (faulted if it threw,
+             * exactly as the inline path did). A continuation suspended on this task sits
+             * BEHIND it in the FIFO, so it resumes next. */
+            wet_ilv rv;
+            memset(&rv, 0, sizeof rv);
+            int rc = dl_run_now(vm, rt, pdel9, NULL, 0, &rv);
+            if (rc == 2 || (rc == 0 && vm->exc_value.kind)) {
+                task_set_state(vm, ptask9, 2);
+                exc_take(vm, &ptask9->v[2]);
+            } else if (!rc) {
+                return 0;
+            } else {
+                task_set_state(vm, ptask9, 1);
+                ptask9->v[1] = rv;
+            }
+            continue;
+        }
         int rc;
         if (prow9) {
             rc = run_movenext_at(vm, rt, sm, prow9, pimg9);
@@ -29714,6 +29867,11 @@ static const wet_intrin g_intrin[] = {
     {"System.Runtime.CompilerServices.TaskAwaiter`1", "GetResult", 0, 1, i_task_result, 1},
     {"System.Runtime.CompilerServices.AsyncTaskMethodBuilder", "Create", 0, 0, i_bld_create, 1},
     {"System.Runtime.CompilerServices.AsyncTaskMethodBuilder", "Start", 1, 1, i_bld_start, 1},
+    {"System.Runtime.CompilerServices.AsyncVoidMethodBuilder", "Start", 1, 1, i_bld_start, 1},
+    {"System.Threading.SynchronizationContext", "SetSynchronizationContext", 1, 1, i_syncctx_set, 1},
+    {"System.Threading.SynchronizationContext", "get_Current", 0, 1, i_syncctx_get, 1},
+    {"System.Runtime.CompilerServices.AsyncVoidMethodBuilder", "AwaitOnCompleted", 2, 1, i_bld_awaituncompleted, 1},
+    {"System.Runtime.CompilerServices.AsyncVoidMethodBuilder", "AwaitUnsafeOnCompleted", 2, 1, i_bld_awaituncompleted, 1},
     {"System.Runtime.CompilerServices.AsyncTaskMethodBuilder", "SetResult", 0, 1, i_bld_setresult, 1},
     {"System.Runtime.CompilerServices.AsyncTaskMethodBuilder", "SetException", 1, 1, i_bld_setexception, 1},
     {"System.Runtime.CompilerServices.AsyncTaskMethodBuilder", "get_Task", 0, 1, i_bld_gettask, 1},
@@ -30345,6 +30503,7 @@ static const wet_intrin g_intrin[] = {
     {"System.Delegate", "FindMethodHandle", 0, 0, i_delegate_findmethodhandle, 1},
     {"System.RuntimeTypeHandle", "IsGenericTypeDefinition", 1, 1, i_type_isgenericdef, 1},
     {"System.RuntimeTypeHandle", "HasInstantiation", 1, 1, i_rth_hasinst, 1},
+    {"System.Exception", "GetStackTracesDeepCopy", 3, 1, i_void_, 1},
     {"System.ModuleHandle", "GetToken", 1, 1, i_modhandle_gettoken, 1},
     {"System.RuntimeTypeHandle", "GetAssembly", 1, 1, i_rth_getassembly, 1},
     {"System.Reflection.Module", "GetCustomAttributes", 1, 0, i_module_getattrs, 1},
@@ -31354,12 +31513,9 @@ static uint32_t decode_type_arg(wet_ilvm *vm, const uint8_t *tb, size_t tn, size
         uint32_t kind = coded & 3, row = coded >> 2;
         if (kind == 0) return 0x02000000u | row;              /* a TypeDef of this image */
         if (kind == 1) {                                       /* a TypeRef: find its own image */
-            char tns2[WET_NET_NAME_MAX], tnm2[WET_NET_NAME_MAX];
             uint32_t trow2 = 0;
             int timg2 = vm->cur;
-            if (wet_netmeta_typeref_name(vm->buf, vm->len, row, tns2, sizeof tns2, tnm2,
-                                         sizeof tnm2) &&
-                type_row_of_name(vm, tns2, tnm2, &trow2, &timg2, NULL, 0)) {
+            if (type_row_of_typeref(vm, row, &trow2, &timg2, NULL, 0)) {
                 *img = (int8_t)timg2;
                 return 0x02000000u | trow2;
             }
@@ -31381,12 +31537,9 @@ static uint32_t decode_type_arg(wet_ilvm *vm, const uint8_t *tb, size_t tn, size
         int8_t kimg = (int8_t)vm->cur;
         if (kind == 0) klass = 0x02000000u | row;
         else if (kind == 1) {
-            char tns2[WET_NET_NAME_MAX], tnm2[WET_NET_NAME_MAX];
             uint32_t trow2 = 0;
             int timg2 = vm->cur;
-            if (wet_netmeta_typeref_name(vm->buf, vm->len, row, tns2, sizeof tns2, tnm2,
-                                         sizeof tnm2) &&
-                type_row_of_name(vm, tns2, tnm2, &trow2, &timg2, NULL, 0)) {
+            if (type_row_of_typeref(vm, row, &trow2, &timg2, NULL, 0)) {
                 klass = 0x02000000u | trow2;
                 kimg = (int8_t)timg2;
             }
@@ -32557,7 +32710,10 @@ static int open_type_of_token(wet_ilvm *vm, uint32_t tok, uint32_t *row, int *im
             if (wet_netmeta_typeref_scope(vm->buf, vm->len, r, &stab, &srow) && srow) {
                 uint32_t prow = 0;
                 int pimg = -1;
-                if (open_type_of_token(vm, 0x01000000u | srow, &prow, &pimg) && prow) {
+                /* Scope-resolved, not by-name: the parent forwarded into two loaded images
+                 * (ConfiguredTaskAwaitable in mscorlib and System.Core) is ambiguous by
+                 * name but its own scope names exactly one. */
+                if (type_row_of_typeref(vm, srow, &prow, &pimg, NULL, 0) && prow) {
                     uint32_t cr = typedef_nested_child(vm, pimg, prow, nm);
                     if (cr) { *row = cr; *img = pimg; return 1; }
                 }
@@ -32669,7 +32825,9 @@ static int open_type_of_token(wet_ilvm *vm, uint32_t tok, uint32_t *row, int *im
  * `unbox.any Func`3` on a delegate refuse with InvalidCastException (measured on dtest-005, where
  * the value's own token name carries `<...>` but the asked-for name is the open definition). */
 static int name_is_open_form(const char *have, const char *want) {
-    size_t h = strcspn(have, "<"), w = strcspn(want, "<");
+    /* The open spelling stops at the argument list opener, whichever it is: `<` in a
+     * C# spelling, `[` in the metadata spelling type_name_of_token builds. */
+    size_t h = strcspn(have, "<["), w = strcspn(want, "<[");
     return h == w && h > 0 && !strncmp(have, want, h);
 }
 
@@ -32716,10 +32874,21 @@ static int obj_fits_name(wet_ilvm *vm, wobj *o, const char *fq) {
     for (int depth = 0; depth < 16 && r && !answer; depth++) {
         if (img < 0 || img >= vm->nimg || !img_switch(vm, img)) break;
         char nm[2 * WET_NET_NAME_MAX + 2];
-        if (!wet_netmeta_token_name(vm->buf, vm->len, 0x02000000u | r, nm, sizeof nm)) break;
+        /* The FULL name (enclosing types with '+'): a leaf-only name never matches a
+         * nested target spelled in full, and vice versa the walk below also tries the
+         * leaf through name_is_open_form's callers -- full is the common spelling. */
+        if (!type_full_in(vm, img, r, nm, sizeof nm)) break;
         if (wet_env_flag("WET_UBX"))
             fprintf(stderr, "[ofn] img=%d r=%u nm='%s' fq='%s'\n", img, r, nm, fq);
         if (!strcmp(nm, fq) || name_is_open_form(nm, fq)) { answer = 1; break; }
+        /* A leaf-spelled target (`<>c__DisplayClass0` from a TypeRef) against the full
+         * name: the suffix after the last '+' or '.' is the same leaf. */
+        {
+            const char *leaf = nm;
+            for (const char *q = nm; *q; q++)
+                if (*q == '+' || *q == '.') leaf = q + 1;
+            if (leaf != nm && !strcmp(leaf, fq)) { answer = 1; break; }
+        }
         if (type_implements(vm, img, r, fq)) { answer = 1; break; }
         uint32_t etok = wet_netmeta_type_extends_token(vm->buf, vm->len, r);
         if (!etok) break;
@@ -39436,16 +39605,27 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                                 }
                             }
                         } else {
-                            /* The binding names neither a TypeDef of this image nor a primitive
-                             * (a TypeRef encoding, or an instantiation). Proceeding with row 0
-                             * left the managed pointer on the stack and the following callvirt
-                             * read it as a null reference -- an unhandled NRE where the honest
-                             * answer is "this prefix has no type to ask". */
-                            fail(vm, "constrained. !!T: the in-flight binding names a type this "
-                                     "interpreter cannot resolve to a row (not a TypeDef of this "
-                                     "image, not a primitive)");
-                            ok = 0;
-                            break;
+                            /* The binding names a TypeRef or an instantiation (0xF0 record):
+                             * resolve it to (row, image) the way every other token resolves --
+                             * the constrained type's own image is what dispatch needs. */
+                            int cimg2 = (int)vm->gbind[vm->ngbind - 1].img[midx];
+                            int cok9 = 0;
+                            {
+                                /* The binding token is spelled in the image that RECORDED it
+                                 * (the caller's), not the image executing now: resolve there. */
+                                int sv9 = (int)vm->cur;
+                                if (cimg2 != sv9) { vm->img[sv9].rt = vm->rt; img_switch(vm, (uint8_t)cimg2); }
+                                cok9 = open_type_of_token(vm, btok, &crow, &cimg2);
+                                if ((int)vm->cur != sv9) { vm->img[cimg2].rt = vm->rt; img_switch(vm, (uint8_t)sv9); }
+                            }
+                            if (!cok9 || !crow) {
+                                fail(vm, "constrained. !!T: the in-flight binding names a type this "
+                                         "interpreter cannot resolve to a row (not a TypeDef of this "
+                                         "image, not a primitive)");
+                                ok = 0;
+                                break;
+                            }
+                            crow_img_early = cimg2;
                         }
                         if (wet_tr())
                             fprintf(stderr, "[constrained] !!%u -> token 0x%08X row=%u\n",
@@ -43961,8 +44141,11 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                     }
                 }
                 if (named) {
+                    /* Cut the argument list off a generic spelling (`Tuple`2<...>`), but a
+                     * nested type's own name contains '<' too (`Tester+<>c__DisplayClass3`):
+                     * only an arity digit before '<' marks the argument list. */
                     char *lt = strchr(tn, '<');
-                    if (lt) *lt = 0;
+                    if (lt && lt > tn && lt[-1] >= '0' && lt[-1] <= '9') *lt = 0;
                 }
                 int tprim = named ? prim_of_name(tn) : 0;
                 if (b && b->kind == WOBJ_BOX) {
@@ -44055,7 +44238,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                     char *lb9 = strchr(dn9, '[');
                     if (lb9) *lb9 = 0;
                     char *lt9 = strchr(tn, '<');
-                    if (lt9) *lt9 = 0;
+                    if (lt9 && lt9 > tn && lt9[-1] >= '0' && lt9[-1] <= '9') *lt9 = 0;
                     char *lb9b = strchr(tn, '[');
                     if (lb9b) *lb9b = 0;
                     if (dn9[0] && !strcmp(dn9, tn)) break;

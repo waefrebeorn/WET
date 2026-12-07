@@ -9580,3 +9580,16 @@ IsGenericTypeDefinition intrinsics; MethodInfo.CreateDelegate unwraps
 framework copies and routes DynamicMethod receivers to the dynmeth builder;
 synthetic-image operand encoding accepts a RuntimeMethodInfo copy as a method
 operand. test-anon-172 refused->same.
+MEASURED (this commit, 525/3/15 suite 92/0/0): Task.Factory.StartNew is deferred
+(queued work runs at Wait/Result/WaitForSingleObject drains, the CLR inline rule);
+the run queue carries continuation and StartNew work in one FIFO. AsyncVoidMethodBuilder
+Start/AwaitOnCompleted/AwaitUnsafeOnCompleted modelled like the Task builder;
+SynchronizationContext.Current/SetSynchronizationContext stored, and await
+continuations POST through the captured context before queueing (counters/signals
+in overrides observe it). TypeRef resolution is scope-aware (assembly scope and
+Module scope in type_row_of_typeref; nested parents resolved scoped in
+open_type_of_token), decode_type_arg routes TypeRefs through it, constrained. !!T
+resolves its binding in the recording image, unbox_val walks nested boxes and
+address cells, obj_fits_name compares full names (leaf spellings still accepted),
+generic-name truncation only at an arity digit, Exception.GetStackTracesDeepCopy
+no-op. test-async-01/02/07/23 refused-or-differ->same.

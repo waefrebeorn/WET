@@ -232,6 +232,10 @@ typedef struct {
     /* The run queue: continuations of suspended state machines, drained when the program blocks
      * on a task. Opaque here (wobj lives in the .c), so the array is void *. */
     void    *pending[WET_ILVM_PENDING];
+    void    *sync_ctx;              /* SynchronizationContext.Current, as set */
+    int8_t   pkind[WET_ILVM_PENDING];   /* 0 = suspended continuation, 1 = StartNew work */
+    void    *pdel[WET_ILVM_PENDING];    /* kind 1: the delegate to run */
+    void    *ptask[WET_ILVM_PENDING];   /* kind 1: the task it completes */
     uint32_t prow[WET_ILVM_PENDING];   /* the MoveNext row each continuation resumes */
     int8_t   pimg[WET_ILVM_PENDING];
     int      npending;
