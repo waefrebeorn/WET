@@ -9650,3 +9650,12 @@ touch order (3,5,7,...; touch order, not TypeDef row: the row-linear fit from an
 earlier probe was confounded by touch order == row order there), XOR packed-word
 storage when bit-comparable, else first-non-null-field hash; CanCompareBits and
 FastEqualsCheck intrinsics share the packed layout. gtest-iter-14 differ->same.
+MEASURED (this commit, 534/1/8 suite 92/0/0): castclass/isinst of a delegate to a
+VAR/MVAR target resolves the binding (bound_var_token) and compares the delegate's
+recorded instantiation argument-for-argument; RuntimeMethodHandle.InvokeMethod no
+longer wraps binder/compiled-delegate exceptions in TargetInvocationException
+(wrap kept for ordinary reflection callers, whose bodied wrapper spins in resource
+formatting here). dtest-007 stays differ (5 of 13 subtests: binder priming paths
+still diverge); a gin-klass delegate-identity fallback for unbox.any was tried and
+reverted same-day -- accepting delegates on klass alone broke binder priming
+(test-async-20 Add_1 timeout), measured.

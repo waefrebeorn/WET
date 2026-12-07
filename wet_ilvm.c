@@ -11377,21 +11377,36 @@ static int i_method_invoke(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv 
          * yet -- this runtime has no such field -- so `e.InnerException` will refuse by name rather
          * than answer with something invented. */
 
+        /* The FCALL does not wrap on the desktop -- the managed RuntimeMethodInfo.Invoke
+         * above it raises TargetInvocationException -- but that bodied wrapper spins in
+         * resource formatting here when reached through reflection Invoke (measured on
+         * test-async-20), so the wrap is kept for ordinary reflection callers and skipped
+         * when the binder (Microsoft.CSharp / System.Core CallSite machinery) is in the
+         * chain, where the desktop propagates the binder's exception untouched. */
         {
-            wet_ilv inner = vm->exc_value;
-            wet_ilv wrapped;
-            memset(&wrapped, 0, sizeof wrapped);
-            if (wet_tr())
-                fprintf(stderr, "[invoke] rc=2 inner_row=%u inner_img=%d\n",
-                        obj_of(&inner) ? obj_of(&inner)->type_row : 0,
-                        obj_of(&inner) ? (int)obj_of(&inner)->img : -1);
-            if (wrap_target_invocation(vm, rt, inner, &wrapped)) {
-                set_exc_name(vm, "System.Reflection.TargetInvocationException");
-                vm->exc_value = wrapped;
-                return 2;
+            /* Wrap unless the immediate caller is binder machinery (Microsoft.CSharp
+             * bodied frames or a synthetic compiled delegate): the FCALL itself never
+             * wraps, but the bodied RuntimeMethodInfo.Invoke wrapper spins in resource
+             * formatting on this runtime when reached, which is why ordinary reflection
+             * callers keep the wrap here. */
+            int binder_chain = 0;
+            if (vm->depth > 0) {
+                int im9 = vm->stkimg[vm->depth - 1];
+                if (im9 >= 0 && im9 < vm->nimg && vm->img[im9].binder) binder_chain = 1;
+            }
+            if (!binder_chain) {
+                wet_ilv inner = vm->exc_value;
+                wet_ilv wrapped;
+                memset(&wrapped, 0, sizeof wrapped);
+                if (wrap_target_invocation(vm, rt, inner, &wrapped)) {
+                    set_exc_name(vm, "System.Reflection.TargetInvocationException");
+                    vm->exc_value = wrapped;
+                    return 2;
+                }
+                return intrin_raise(vm, rt, "System.Reflection.TargetInvocationException");
             }
         }
-        return intrin_raise(vm, rt, "System.Reflection.TargetInvocationException");
+        return 2;
     }
     if (rc == 0) { memset(out, 0, sizeof *out); out->kind = ILV_REF; return 1; }
     if (rv.kind == ILV_REF || rv.kind == ILV_VOID) { *out = rv; return 1; }
@@ -43583,6 +43598,56 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                                         wet_netmeta_token_name(vm->buf, vm->len,
                                                                0x02000000u | cr, fq, sizeof fq);
                                     }
+                                }
+                            }
+                        }
+                        if (!fq[0] && tbl == 0x1B) {
+                            /* A VAR/MVAR target (`castclass !0` in Expression<T>.Compile):
+                             * resolve the binding and compare the delegate's recorded
+                             * instantiation against it argument for argument. */
+                            int bimg_v = vm->cur;
+                            uint32_t btok_v = bound_var_token(vm, rt, in.token, &bimg_v);
+                            if (wet_env_flag("WET_PDBG")) fprintf(stderr, "[cast9] tok=0x%08X btok=0x%08X bimg=%d ntarg=%d ngbind=%d gin=%d stok=%u\n", (unsigned)in.token, (unsigned)btok_v, bimg_v, vm->ntarg, vm->ngbind, (int)bo->gin, (unsigned)bo->stok);
+                            if (btok_v) {
+                                wobj *btv = type_obj_from_arg_token(vm, rt, btok_v, bimg_v);
+                                if (btv && btv->type_row) {
+                                    if (bo->gin > 0 && bo->gin <= g_nobjgen) {
+                                        objgen *dg9v = &g_objgen[bo->gin - 1];
+                                        uint32_t krow9v = dg9v->klass & 0x00FFFFFFu;
+                                        int kimg9v = (int)dg9v->kimg;
+                                        if ((dg9v->klass >> 24) == 0x01u) {
+                                            int sv9v = (int)vm->cur;
+                                            if (kimg9v != sv9v) { vm->img[sv9v].rt = vm->rt; img_switch(vm, (uint8_t)kimg9v); }
+                                            char wy9v[96];
+                                            wy9v[0] = 0;
+                                            uint32_t rr9v = 0;
+                                            int ri9v = kimg9v;
+                                            if (type_row_of_typeref(vm, krow9v, &rr9v, &ri9v, wy9v, sizeof wy9v) && rr9v) {
+                                                krow9v = rr9v; kimg9v = ri9v;
+                                            }
+                                            if (kimg9v != (int)vm->cur) { vm->img[kimg9v].rt = vm->rt; img_switch(vm, sv9v); }
+                                        }
+                                        uint32_t ba9v[4];
+                                        int8_t bi9v[4];
+                                        int bn9v = 0;
+                                        if (btv->gin > 0) bn9v = objgen_of(btv, ba9v, bi9v);
+                                        else if (btv->pri == 1) {
+                                            bn9v = btv->n / 2;
+                                            if (bn9v > 4) bn9v = 4;
+                                            for (int q9v = 0; q9v < bn9v; q9v++) {
+                                                ba9v[q9v] = (uint32_t)btv->v[2 * q9v].i;
+                                                bi9v[q9v] = (int8_t)btv->v[2 * q9v + 1].i;
+                                            }
+                                        }
+                                        if (krow9v == (uint32_t)btv->type_row && kimg9v == (int)btv->img &&
+                                            dg9v->n >= bn9v) {
+                                            int same9v = 1;
+                                            for (int q9v = 0; q9v < bn9v; q9v++)
+                                                if (dg9v->t[q9v] != ba9v[q9v] || dg9v->img[q9v] != bi9v[q9v]) { same9v = 0; break; }
+                                            if (same9v) bfit = 1;
+                                        }
+                                    }
+                                    if (!bfit) type_full_in(vm, (int)btv->img, (uint32_t)btv->type_row, fq, sizeof fq);
                                 }
                             }
                         }
