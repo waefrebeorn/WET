@@ -9076,6 +9076,21 @@ static int i_dyn_createdelegate(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet
     del->img = (uint8_t)sidx;
     del->eimg = (uint8_t)sidx;
     del->gin = deltok->gin;
+    if (!del->gin && deltok->pri && deltok->n >= 2) {
+        int ar9 = type_arity_declared(vm, deltok->type_row, (int)deltok->img);
+        uint32_t gt9[4];
+        int8_t gi9[4];
+        int gn9 = (int)deltok->n / 2;
+        if (gn9 > ar9) gn9 = ar9;
+        if (gn9 > 4) gn9 = 4;
+        int all9 = gn9 > 0;
+        for (int j9 = 0; j9 < gn9; j9++) {
+            gt9[j9] = (uint32_t)deltok->v[2 * j9].i;
+            gi9[j9] = (int8_t)deltok->v[2 * j9 + 1].i;
+            if (!gt9[j9]) all9 = 0;
+        }
+        if (all9) del->gin = (int16_t)objgen_record_class(deltok->type_row, (int8_t)deltok->img, gt9, gi9, gn9);
+    }
     del->stok = (int32_t)deltok->type_row;   /* the delegate TYPE, for unbox.any/castclass identity */
     del->simg = deltok->img;
     if (n >= 3) del->v[0] = a[2];
@@ -12771,6 +12786,135 @@ static int i_rth_getattrs(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *
     return 1;
 }
 
+/* RuntimeMethodHandle.IsGenericMethodDefinition/IsGenericMethod(handle): the definition
+ * question is answered by the handle's own instantiation -- a closed instantiation is a
+ * generic method that is NOT its own definition. */
+static int i_rth_isgen(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out, int defq) {
+    (void)rt; (void)n;
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_I4;
+    wobj *in9 = NULL;
+    uint32_t row = 0;
+    int img = -1;
+    if (!method_handle_row_img(vm, a[0], &row, &img, &in9, 0) || !in9) {
+        fail(vm, "IsGenericMethod on a value that is not a method handle");
+        return 0;
+    }
+    int cnt = method_gparam_count(vm, in9);
+    if (defq) out->i = (!in9->gin && cnt > 0) ? 1 : 0;
+    else out->i = (in9->gin > 0 || cnt > 0) ? 1 : 0;
+    return 1;
+}
+static int i_rth_isgendef(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    return i_rth_isgen(vm, rt, a, n, out, 1);
+}
+static int i_rth_isgenm(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    return i_rth_isgen(vm, rt, a, n, out, 0);
+}
+
+/* RuntimeMethodHandle.GetMethodInstantiation(method): the Type[] of the instantiation the
+ * handle carries (its gin record's arguments), empty for an open definition. */
+static int i_rth_getinst(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)n;
+    wobj *in9 = NULL;
+    uint32_t row = 0;
+    int img = -1;
+    if (!method_handle_row_img(vm, a[0], &row, &img, &in9, 0) || !in9) {
+        fail(vm, "GetMethodInstantiation on a value that is not a method handle");
+        return 0;
+    }
+    int cnt = 0;
+    uint32_t gtoks[4];
+    int gimgs[4];
+    if (in9->gin > 0 && in9->gin <= g_nobjgen) {
+        objgen *gr = &g_objgen[in9->gin - 1];
+        cnt = gr->n;
+        for (int q = 0; q < cnt; q++) { gtoks[q] = gr->t[q]; gimgs[q] = (int)gr->img[q]; }
+    }
+    wobj *arr = obj_new(vm, rt, WOBJ_ARR, 0, cnt, ILV_REF);
+    if (!arr) { fail(vm, "out of memory"); return 0; }
+    arr_elem_type(vm, arr, "System", "Type");
+    for (int q = 0; q < cnt; q++) {
+        uint32_t trow2 = 0;
+        int timg2 = gimgs[q];
+        wobj *tk = NULL;
+        if ((gtoks[q] >> 24) == 0xFFu && (gtoks[q] & 0x00FF0000u) == 0x00010000u) {
+            tk = mk_gparam_token(vm, rt, gtoks[q] & 0x00FFFFFFu, gimgs[q]);
+        } else if (open_type_of_token(vm, gtoks[q], &trow2, &timg2) && trow2) {
+            tk = mk_type_token(vm, rt, trow2, timg2);
+        }
+        if (!tk) { fail(vm, "GetMethodInstantiation: an instantiation argument does not decode"); return 0; }
+        arr->v[q] = ref_of(tk);
+    }
+    arr->n = cnt;
+    *out = ref_of(arr);
+    return 1;
+}
+
+/* RuntimeMethodHandle.GetSpecialSecurityFlags(method): the declarative-security flags of
+ * the MethodDef. Programs here run full-trust with no CAS policy, so the EE's answer for
+ * an ordinary method is 0 (no critical/ILLEGAL bits that would block a late-bound invoke). */
+static int i_rth_secflags(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)vm; (void)rt; (void)a; (void)n;
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_I4;
+    out->i = 0;
+    return 1;
+}
+
+/* RuntimeMethodHandle.InvokeMethod(handle, target, arguments, sig, isConstructor): the EE
+ * fast-invoke. The handle names the method (through its gin record when closed), the
+ * argument array holds boxed values to pass as-is, and the result comes back boxed the
+ * same way IL would leave it. */
+static int i_rmh_invokemethod(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    if (n < 5) { fail(vm, "InvokeMethod needs (handle, target, arguments, sig, isConstructor)"); return 0; }
+    uint32_t mrow = 0;
+    int mimg = -1;
+    wobj *mbox = NULL;
+    if (!method_handle_row_img(vm, a[0], &mrow, &mimg, &mbox, 0) || !mrow) {
+        fail(vm, "InvokeMethod: the receiver is not a method handle");
+        return 0;
+    }
+    wet_netmeta_method mm;
+    if (!wet_netmeta_method_at(vm->img[mimg].buf, vm->img[mimg].len, mrow, &mm)) {
+        fail(vm, "InvokeMethod: the method row does not parse");
+        return 0;
+    }
+    int isstatic = (mm.flags & 0x0010u) != 0;
+    wobj *argsarr = obj_of(&a[2]);
+    if (!argsarr || argsarr->kind != WOBJ_ARR) {
+        fail(vm, "InvokeMethod: the arguments are not an array");
+        return 0;
+    }
+    int save = (int)vm->cur, sw = (mimg != save);
+    if (sw && !img_switch(vm, mimg)) { fail(vm, "InvokeMethod: cannot switch image"); return 0; }
+    wet_rt *mrt = rt_get(vm);
+    int npushed = 0;
+    if (mbox && mbox->gin > 0 && mbox->gin <= g_nobjgen) {
+        objgen *gr = &g_objgen[mbox->gin - 1];
+        npushed = gbind_push_owned(vm, gr->t, gr->img, gr->n, mrow, mimg);
+    }
+    wet_ilv argv[24];
+    int na = 0;
+    if (!isstatic) {
+        if (na >= 24) { fail(vm, "InvokeMethod: too many arguments"); return 0; }
+        argv[na++] = a[1];
+    }
+    for (int32_t q = 0; q < argsarr->n; q++) {
+        if (na >= 24) { fail(vm, "InvokeMethod: too many arguments"); return 0; }
+        argv[na++] = argsarr->v[q];
+    }
+    wet_ilv rv;
+    memset(&rv, 0, sizeof rv);
+    int rr = run_in_image(vm, mimg, mrow, argv, na, &rv);
+    if (npushed) gen_pop(vm);
+    if (sw) { vm->img[mimg].rt = vm->rt; img_switch(vm, save); }
+    if (rr == 2) return 2;
+    if (!rr) return 0;
+    *out = rv;
+    return 1;
+}
+
 /* RuntimeMethodHandle.GetStubIfNeeded(handle, method, methodArray): the EE returns a
  * prestub handle when the method needs one (reverse P/Invoke thunks and the like). This
  * runtime has no stubs -- every method is directly callable -- so the identity handle is
@@ -13973,6 +14117,16 @@ static int i_type_isinstance(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_il
             return 0;
         }
         if (to->type_row == frow && to->img == (uint8_t)fimg && !to->pri) {
+            rc = 1;
+        } else if (to->type_row == frow && to->img == (uint8_t)fimg && to->pri == 1 &&
+                   o->gin > 0 && o->gin <= g_nobjgen && g_objgen[o->gin - 1].klass == to->type_row &&
+                   g_objgen[o->gin - 1].kimg == (int8_t)to->img) {
+            /* A CLOSED token against an object of the same open row whose recorded
+             * instantiation is that very type: identical. (The token's own argument slots
+             * cannot be trusted for the comparison -- framework IL writes RuntimeType
+             * cache fields into type-token objects, measured: arg slot 1 held a heap
+             * pointer where the second IList belonged. The OBJECT's record, written at
+             * construction from the call site, is the witness.) */
             rc = 1;
         } else {
             int arc = assignable_walk(vm, to, frow, fimg, 0, NULL, NULL, 0);
@@ -29398,6 +29552,12 @@ static const wet_intrin g_intrin[] = {
     {"System.RuntimeMethodHandle", "IsConstructor", 1, 0, i_rth_isctor, 1},
     {"System.RuntimeMethodHandle", "HasMethodInstantiation", 1, 0, i_rth_hasmethinst, 1},
     {"System.RuntimeMethodHandle", "GetAttributes", 1, 0, i_rth_getattrs, 1},
+    {"System.RuntimeMethodHandle", "IsGenericMethodDefinition", 1, 0, i_rth_isgendef, 1},
+    {"System.RuntimeMethodHandle", "IsGenericMethod", 1, 0, i_rth_isgenm, 1},
+    {"System.RuntimeMethodHandle", "GetMethodInstantiation", 1, 0, i_rth_getinst, 1},
+    {"System.RuntimeMethodHandle", "GetMethodFromCanonical", 1, 0, i_rth_getstub, 1},
+    {"System.RuntimeMethodHandle", "GetSpecialSecurityFlags", 1, 0, i_rth_secflags, 1},
+    {"System.RuntimeMethodHandle", "InvokeMethod", 4, 1, i_rmh_invokemethod, 1},
     {"System.Reflection.EventInfo", "GetAddMethod", 1, 1, i_evt_getadd, 1},
     {"System.Reflection.EventInfo", "GetRemoveMethod", 1, 1, i_evt_getremove, 1},
     {"System.Reflection.RuntimeEventInfo", "GetAddMethod", 1, 1, i_evt_getadd, 1},
@@ -40019,6 +40179,8 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                             wobj *di = obj_new(vm, rt, WOBJ_DELEGATE, 0, (int32_t)fc.intrin, 0);
                             if (!di) { fail(vm, "out of memory"); ok = 0; break; }
                             di->type_row = (uint32_t)c.owner;
+                            if (c.nta > 0)
+                                di->gin = (int16_t)objgen_record_class(c.owner, (int8_t)c.img, c.ta, c.taimg, c.nta);
                             di->v[0] = f.st[f.sp - 2];
                             di->img = (uint8_t)vm->cur;
                             di->ek = 1;                   /* ek: this delegate targets an intrinsic */
@@ -40107,6 +40269,8 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                      * TypeDef row and raised InvalidCastException on a delegate of exactly that
                      * type -- measured on test-27, nine programs in the Mono corpus. */
                     d->type_row = (uint32_t)c.owner;
+                    if (c.nta > 0)
+                        d->gin = (int16_t)objgen_record_class(c.owner, (int8_t)c.img, c.ta, c.taimg, c.nta);
                     d->v[0] = f.st[f.sp - 2];        /* target; null for a static method */
                     d->img = (uint8_t)(c.img ? c.img : vm->cur);   /* the TYPE's image */
                     d->eimg = (uint8_t)fimg;                       /* the METHOD's image */

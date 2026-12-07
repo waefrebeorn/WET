@@ -9499,3 +9499,13 @@ DeclaringType unwraps framework-shaped copies (RuntimeMethodInfo instances: stor
 m_declaringType, else handle walk); handle unwraps accept class instances, not only
 VAL/BOX. gtest-349 advances to the CGP-on-Invoke wall (MemberInfoCache reflected token
 is the open definition; closed instantiation does not survive the packed-handle path).
+MEASURED (this commit, gate-neutral 515/4/24 suite 92/0/0): delegate mints from newobj
+now record the type instantiation (c.ta) on the delegate object (was gin 0: GetType()
+answered the open definition); DynamicMethod.CreateDelegate records from the pri token.
+RuntimeMethodHandle gains IsGenericMethodDefinition/IsGenericMethod (gin-aware),
+GetMethodInstantiation, GetMethodFromCanonical (identity), GetSpecialSecurityFlags (0),
+InvokeMethod (fast invoke runs the named method with the target/args array). Type.
+IsInstanceOfType closed-token identity compares via the OBJECT's gin record (token arg
+slots are overwritten by framework RuntimeType cache writes -- measured heap pointer in
+arg slot 1). gtest-349 advances through CGP + target checks to InvokeMethod's receiver
+shape (delegate object where the EE expects the method handle struct).
