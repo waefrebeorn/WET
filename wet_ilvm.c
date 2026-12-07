@@ -1933,6 +1933,9 @@ static int str_eq(const wet_ilv *x, const wet_ilv *y);
 static int i_str_index_of(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     (void)rt;
     if (n < 2 || !is_str(&a[0])) { fail(vm, "String.IndexOf without a string receiver"); return 0; }
+    if (n < 2 || !is_str(&a[0])) {
+        fail(vm, "String.IndexOf without a string receiver"); return 0;
+    }
     const wobj *s = obj_of(&a[0]);
     int32_t startIndex = 0, count = s->n;
     int ordinal_ignore_case = 0;
@@ -3131,6 +3134,24 @@ static int i_arr_set(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int nargs, wet_ilv *o
                 (unsigned)arr->ek, rank, (long long)k, (int)arr->v[k].kind,
                 obj_of(&arr->v[k]) ? obj_of(&arr->v[k])->type_row : 0,
                 obj_of(&arr->v[k]) ? obj_of(&arr->v[k])->n : 0);
+    return 1;
+}
+
+static int i_arr_clear(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)out;
+    if (n < 3) { fail(vm, "Array.Clear with fewer than three arguments"); return 0; }
+    wobj *arr = obj_of(&a[0]);
+    if (!arr || arr->kind != WOBJ_ARR) { fail(vm, "Array.Clear on something that is not an array"); return 0; }
+    int64_t idx = as_i(&a[1]), len = as_i(&a[2]);
+    if (idx < 0 || len < 0 || idx + len > arr->n) {
+        fail(vm, "Array.Clear range outside the array");
+        return 0;
+    }
+    for (int64_t i = idx; i < idx + len; i++) {
+        memset(&arr->v[i], 0, sizeof arr->v[i]);
+        arr->v[i].kind = ILV_REF;
+    }
+    (void)rt;
     return 1;
 }
 
@@ -6953,6 +6974,7 @@ static int i_param_ptype(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *o
         wet_netmeta_blob(vm->buf, vm->len, md.sig_idx, &blob, &blen) &&
         wet_sig_parse_method(blob, blen, &sg) && seq >= 1 && (uint32_t)seq <= sg.nparams)
         oks = 1;
+    if (sw) { vm->img[pgimg].rt = vm->rt; img_switch(vm, save); }
     if (wet_tr())
         fprintf(stderr, "[ptype] real=%d prow=%u pimg=%d mrow=%u mimg=%d seq=%d oks=%d nparams=%u cur=%d pgimg=%d save=%d sw=%d\n",
                 pr.is_real, (unsigned)pr.prow, pr.pimg, (unsigned)mrow, pr.mimg, seq, oks,
@@ -7054,6 +7076,50 @@ static int i_param_ptype(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *o
         }
     }
     if (sw) { vm->img[pgimg].rt = vm->rt; img_switch(vm, save); }
+    if (oks && nm[0]) {
+        const char *full = nm;
+        /* `sig_type_name` answers with the IL spelling, which keeps the element prefix
+         * ("class System.Object", "valuetype System.Int32"). The prefix is the SIGNATURE's way of
+         * saying which grammar form it used, not part of the name. */
+        if (!strncmp(full, "class ", 6)) full += 6;
+        else if (!strncmp(full, "valuetype ", 10)) full += 10;
+        full = sig_name_norm(full);
+        uint32_t row = 0;
+        int rimg = pgimg;
+        if (type_row_by_fullname(vm, full, &row, &rimg)) {
+            wobj *th = mk_type_token(vm, rt, row, rimg);
+            if (!th) { fail(vm, "out of memory"); return 0; }
+            *out = ref_of(th);
+            return 1;
+        }
+    }
+    /* The name path is exhausted. A parameter type written IN the signature -- `Func`2<int,string>`
+     * -- is not a token anywhere, so `sig_type_name` could only spell it `class#2<int32,string>`;
+     * the Type those bytes name can be built directly. Reached only where the old code refused. */
+    if (oks && blob && blen) {
+        size_t so = 1;                                   /* calling convention */
+        uint32_t gcnt = 0, np = 0;
+        int okw = 1;
+        if (blob[0] & 0x10) okw = rd_cu(blob, blen, &so, &gcnt);
+        if (okw) okw = rd_cu(blob, blen, &so, &np);
+        if (okw) okw = sig_skip_type(blob, blen, &so);      /* the return type */
+        for (uint32_t i = 0; okw && i < np; i++) {
+            if ((int)i + 1 == seq) break;
+            if (!sig_skip_type(blob, blen, &so)) { okw = 0; break; }
+        }
+        if (okw && seq >= 1 && (uint32_t)seq <= np) {
+            int save2 = (int)vm->cur;
+            int sw2 = 0;
+            wobj *tt;
+            if (pgimg != save2) {
+                vm->img[save2].rt = vm->rt;
+                if (img_switch(vm, pgimg)) sw2 = 1;
+            }
+            tt = type_obj_of_sig(vm, rt, blob, blen, &so, pgimg, 0);
+            if (sw2) { vm->img[pgimg].rt = vm->rt; img_switch(vm, save2); }
+            if (tt) { *out = ref_of(tt); return 1; }
+        }
+    }
     if (oks && nm[0]) {
         const char *full = nm;
         /* `sig_type_name` answers with the IL spelling, which keeps the element prefix
@@ -7213,11 +7279,358 @@ static int i_valuetype_hash(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv
 /* MethodInfo.IsStatic: the MethodDef's own MethodAttributes./* MethodInfo.IsStatic: the MethodDef's own MethodAttributes. 0x0010 is `static` in ECMA-335
  * II.23.1.10, and the row is the only place it is written down -- a method handle here carries the
  * row and the image, nothing else. */
+/* ===== Reflection.Emit: DynamicMethod recording ============================
+ * LambdaCompiler builds a DynamicMethod, emits IL through ILGenerator, then
+ * CreateDelegate. The anonymous assembly behind DynamicMethod is created by an
+ * InternalCall (nCreateDynamicAssembly) this interpreter cannot run, so the whole
+ * surface is modelled here: assembly/module handles are opaque records, DynamicMethod
+ * carries its record pointer in slot 0, ILGenerator is a marker box (ek 0xE5) over the
+ * same record, and every Emit appends encoded bytes with a patch list (tokens, labels,
+ * strings, locals) resolved when CreateDelegate builds the runnable body. */
+typedef struct dynpatch {
+    int kind;            /* 1 token, 2 label, 3 string, 4 numeric, 5 switch */
+    size_t at;           /* offset of the operand in the IL stream */
+    int64_t aux;         /* label id / numeric value / switch count */
+    wobj *obj;           /* token handle / string object / Label[] array */
+} dynpatch;
+typedef struct dyneh {
+    int flags;           /* EH clause flags: 0 catch, 1 filter, 2 finally, 4 fault */
+    size_t tryoff, trylen, handleroff, handlerlen, filteroff;
+    wobj *catchtype;
+} dyneh;
+typedef struct dynmeth {
+    char *name;
+    wobj *rettype, *params, *module;
+    wobj *ilg;
+    int isstatic;
+    uint8_t *il;
+    size_t iln, ilcap;
+    dynpatch *patch;
+    int npatch, cappatch;
+    wobj *ltypes[64];
+    int nlocals;
+    int *labels;
+    int nlabels, caplabels;
+    dyneh *eh;
+    int neh, capeh;
+    struct { int ehbase; int state; int tryoff; } ehst[32];
+    int nehst;
+} dynmeth;
+typedef struct dynasm { char *name; } dynasm;
+
+static dynmeth *dynmeth_new(const char *name) {
+    dynmeth *d = (dynmeth *)calloc(1, sizeof *d);
+    if (!d) return NULL;
+    d->name = strdup(name ? name : "");
+    d->labels = (int *)malloc(64 * sizeof(int));
+    d->caplabels = 64;
+    for (int i = 0; i < 64; i++) d->labels[i] = -1;
+    d->eh = (dyneh *)calloc(32, sizeof *d->eh);
+    d->capeh = 32;
+    return d;
+}
+static int dm_put(dynmeth *d, uint8_t b) {
+    if (d->iln >= d->ilcap) {
+        size_t nc = d->ilcap ? d->ilcap * 2 : 256;
+        uint8_t *nb = (uint8_t *)realloc(d->il, nc);
+        if (!nb) return 0;
+        d->il = nb;
+        d->ilcap = nc;
+    }
+    d->il[d->iln++] = b;
+    return 1;
+}
+static int dm_patch_add(dynmeth *d, int kind, size_t at, int64_t aux, wobj *obj) {
+    if (d->npatch >= d->cappatch) {
+        int nc = d->cappatch ? d->cappatch * 2 : 32;
+        dynpatch *np = (dynpatch *)realloc(d->patch, (size_t)nc * sizeof *np);
+        if (!np) return 0;
+        d->patch = np;
+        d->cappatch = nc;
+    }
+    d->patch[d->npatch].kind = kind;
+    d->patch[d->npatch].at = at;
+    d->patch[d->npatch].aux = aux;
+    d->patch[d->npatch].obj = obj;
+    d->npatch++;
+    return 1;
+}
+static int dm_opcode_of(wet_ilvm *vm, wet_ilv v) {
+    /* OpCode.Value (row 19631): size==2 ? (m_s1<<8)|m_s2 : m_s2 */
+    static int sl_size = -2, sl_s1 = -1, sl_s2 = -1;
+    if (sl_size == -2) {
+        sl_size = type_field_slot_named(vm, 1622, 1, "m_size");
+        sl_s1 = type_field_slot_named(vm, 1622, 1, "m_s1");
+        sl_s2 = type_field_slot_named(vm, 1622, 1, "m_s2");
+    }
+    wobj *o = obj_of(&v);
+    if (!o || sl_s2 < 0 || sl_s2 >= o->n) return -1;
+    if (sl_size >= 0 && sl_size < o->n && o->v[sl_size].i == 2 && sl_s1 >= 0 && sl_s1 < o->n)
+        return (int)((o->v[sl_s1].i << 8) | (o->v[sl_s2].i & 0xFF));
+    return (int)(o->v[sl_s2].i & 0xFF);
+}
+static int dm_emit_opcode(dynmeth *d, int op) {
+    if (op < 0x100) return dm_put(d, (uint8_t)op);
+    return dm_put(d, 0xFE) && dm_put(d, (uint8_t)(op >> 8));
+}
+static dynmeth *dm_from(wet_ilv v) {
+    wobj *o = obj_of(&v);
+    if (!o) return NULL;
+    if (o->kind == WOBJ_BOX && o->ek == 0xE5 && o->n > 0)   /* ILGenerator marker */
+        return (dynmeth *)(intptr_t)o->v[0].i;
+    if (o->n > 0 && o->v[0].kind == ILV_I8)                  /* DynamicMethod record in slot 0 */
+        return (dynmeth *)(intptr_t)o->v[0].i;
+    return NULL;
+}
+static int i_dyn_new(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)rt;
+    dynmeth *d = dynmeth_new("");
+    dynasm *da = (dynasm *)calloc(1, sizeof *da);
+    if (!d || !da) { fail(vm, "out of memory (dynamic assembly)"); return 0; }
+    da->name = strdup("Anonymously Hosted DynamicMethods Assembly");
+    (void)n;
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_I8;
+    out->i = (int64_t)(intptr_t)da;
+    return 1;
+}
+static int i_dyn_ctor(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)out;
+    wobj *self = obj_of(&a[0]);
+    if (!self) { fail(vm, "DynamicMethod..ctor without a receiver"); return 0; }
+    char nm[160];
+    nm[0] = 0;
+    if (n >= 2 && a[1].kind == ILV_REF) str_ascii_of(a[1], nm, sizeof nm);
+    dynmeth *d = dynmeth_new(nm);
+    if (!d) { fail(vm, "out of memory (DynamicMethod)"); return 0; }
+    if (n >= 3) d->rettype = obj_of(&a[2]);
+    if (n >= 4) d->params = obj_of(&a[3]);
+    if (n >= 6) d->module = obj_of(&a[4]);
+    d->isstatic = !(n >= 6 && obj_of(&a[4]) && obj_of(&a[4])->ek == 0xFF);
+    if (self->n > 0) {
+        self->v[0].kind = ILV_I8;
+        self->v[0].i = (int64_t)(intptr_t)d;
+        self->v[0].d = 0;
+    }
+    (void)rt;
+    return 1;
+}
+static int i_dyn_getilg(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)n;
+    dynmeth *d = dm_from(a[0]);
+    if (!d) { fail(vm, "DynamicMethod.GetILGenerator on a method this runtime did not create"); return 0; }
+    if (!d->ilg) {
+        wobj *g = obj_new(vm, rt, WOBJ_BOX, 0, 1, 0xE5);
+        if (!g) { fail(vm, "out of memory (ILGenerator)"); return 0; }
+        g->v[0].kind = ILV_I8;
+        g->v[0].i = (int64_t)(intptr_t)d;
+        d->ilg = g;
+    }
+    *out = ref_of(d->ilg);
+    return 1;
+}
+static int dm_label_new(wet_ilvm *vm, wet_rt *rt, dynmeth *d, wet_ilv *out) {
+    if (d->nlabels >= d->caplabels) {
+        int nc = d->caplabels * 2;
+        int *nl = (int *)realloc(d->labels, (size_t)nc * sizeof(int));
+        if (!nl) { fail(vm, "out of memory (labels)"); return 0; }
+        for (int i = d->caplabels; i < nc; i++) nl[i] = -1;
+        d->labels = nl;
+        d->caplabels = nc;
+    }
+    int id = d->nlabels++;
+    wobj *v = obj_new(vm, rt, WOBJ_VAL, 1604, 1, 0);
+    if (!v) { fail(vm, "out of memory (Label)"); return 0; }
+    v->img = 1;
+    v->v[0].kind = ILV_I4;
+    v->v[0].i = id;
+    *out = ref_of(v);
+    return 1;
+}
+static int i_ilg_emit(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)out;
+    dynmeth *d = dm_from(a[0]);
+    if (!d) { fail(vm, "ILGenerator.Emit on a generator this runtime did not create"); return 0; }
+    if (n < 2) { fail(vm, "ILGenerator.Emit without an opcode"); return 0; }
+    int op = dm_opcode_of(vm, a[1]);
+    if (op < 0) { fail(vm, "ILGenerator.Emit: opcode value does not decode"); return 0; }
+    /* EmitCall carries the method at a[2] with the same shape */
+    if (!dm_emit_opcode(d, op)) { fail(vm, "out of memory (IL stream)"); return 0; }
+    if (n < 3) return 1;
+    wet_ilv ov = a[2];
+    wobj *oo = obj_of(&ov);
+    if (ov.kind == ILV_I4 || ov.kind == ILV_I8 || ov.kind == ILV_R8) {
+        /* numeric operand: size decided by the opcode at encode time (patch kind 4) */
+        int64_t val = (ov.kind == ILV_R8) ? ov.i : ov.i;
+        if (!dm_patch_add(d, 4, d->iln, val, NULL)) { fail(vm, "out of memory (IL patches)"); return 0; }
+        /* placeholder widest form; trimmed at encode time */
+        for (int i = 0; i < 8; i++) if (!dm_put(d, 0)) { fail(vm, "out of memory (IL stream)"); return 0; }
+        return 1;
+    }
+    if (!oo) { fail(vm, "ILGenerator.Emit: operand is not an object this runtime made"); return 0; }
+    if (oo->kind == WOBJ_STR) {
+        if (!dm_patch_add(d, 3, d->iln, 0, oo)) { fail(vm, "out of memory (IL patches)"); return 0; }
+        for (int i = 0; i < 4; i++) if (!dm_put(d, 0)) { fail(vm, "out of memory (IL stream)"); return 0; }
+        return 1;
+    }
+    if (oo->kind == WOBJ_VAL && oo->type_row == 1604 && oo->n > 0) {   /* Label */
+        if (!dm_patch_add(d, 2, d->iln, oo->v[0].i, NULL)) { fail(vm, "out of memory (IL patches)"); return 0; }
+        for (int i = 0; i < 4; i++) if (!dm_put(d, 0)) { fail(vm, "out of memory (IL stream)"); return 0; }
+        return 1;
+    }
+    if (oo->kind == WOBJ_OBJ && oo->type_row == 1605) {                 /* LocalBuilder */
+        int64_t idx = oo->n > 0 ? oo->v[0].i : 0;
+        if (!dm_patch_add(d, 4, d->iln, idx, NULL)) { fail(vm, "out of memory (IL patches)"); return 0; }
+        for (int i = 0; i < 8; i++) if (!dm_put(d, 0)) { fail(vm, "out of memory (IL stream)"); return 0; }
+        return 1;
+    }
+    if (oo->kind == WOBJ_ARR) {                                          /* Label[] (switch) */
+        if (!dm_patch_add(d, 5, d->iln, oo->n, oo)) { fail(vm, "out of memory (IL patches)"); return 0; }
+        for (int i = 0; i < 4 + 4 * oo->n; i++) if (!dm_put(d, 0)) { fail(vm, "out of memory (IL stream)"); return 0; }
+        return 1;
+    }
+    /* a token operand: method/field/type handle */
+    if (!dm_patch_add(d, 1, d->iln, 0, oo)) { fail(vm, "out of memory (IL patches)"); return 0; }
+    for (int i = 0; i < 4; i++) if (!dm_put(d, 0)) { fail(vm, "out of memory (IL stream)"); return 0; }
+    return 1;
+}
+static int i_ilg_declarelocal(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    dynmeth *d = dm_from(a[0]);
+    if (!d) { fail(vm, "ILGenerator.DeclareLocal on a generator this runtime did not create"); return 0; }
+    if (d->nlocals >= 64) { fail(vm, "ILGenerator.DeclareLocal: more locals than this runtime records"); return 0; }
+    if (n >= 2) d->ltypes[d->nlocals] = obj_of(&a[1]);
+    wobj *lb = obj_new(vm, rt, WOBJ_OBJ, 1605, 4, 0);
+    if (!lb) { fail(vm, "out of memory (LocalBuilder)"); return 0; }
+    lb->img = 1;
+    lb->v[0].kind = ILV_I4;
+    lb->v[0].i = d->nlocals++;
+    *out = ref_of(lb);
+    return 1;
+}
+static int i_ilg_definelabel(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)n;
+    dynmeth *d = dm_from(a[0]);
+    if (!d) { fail(vm, "ILGenerator.DefineLabel on a generator this runtime did not create"); return 0; }
+    return dm_label_new(vm, rt, d, out);
+}
+static int i_ilg_marklabel(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)out;
+    dynmeth *d = dm_from(a[0]);
+    wobj *oo = (n >= 2) ? obj_of(&a[1]) : NULL;
+    if (!d || !oo || oo->n < 1) { fail(vm, "ILGenerator.MarkLabel with a label this runtime did not define"); return 0; }
+    int id = (int)oo->v[0].i;
+    if (id < 0 || id >= d->nlabels) { fail(vm, "ILGenerator.MarkLabel: label id out of range"); return 0; }
+    d->labels[id] = (int)d->iln;
+    return 1;
+}
+static int dm_eh_push(dynmeth *d, int state) {
+    if (d->nehst >= 32) return 0;
+    d->ehst[d->nehst].ehbase = d->neh;
+    d->ehst[d->nehst].state = state;
+    d->ehst[d->nehst].tryoff = (int)d->iln;
+    d->nehst++;
+    return 1;
+}
+static int dm_eh_clause(dynmeth *d, int flags, size_t tryoff, size_t trylen, size_t hoff, wobj *ct) {
+    if (d->neh >= d->capeh) {
+        int nc = d->capeh * 2;
+        dyneh *ne = (dyneh *)realloc(d->eh, (size_t)nc * sizeof *ne);
+        if (!ne) return 0;
+        d->eh = ne;
+        d->capeh = nc;
+    }
+    dyneh *e = &d->eh[d->neh++];
+    e->flags = flags;
+    e->tryoff = tryoff;
+    e->trylen = trylen;
+    e->handleroff = hoff;
+    e->handlerlen = 0;
+    e->filteroff = 0;
+    e->catchtype = ct;
+    return 1;
+}
+static int i_ilg_beginexception(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)n;
+    dynmeth *d = dm_from(a[0]);
+    if (!d || !dm_eh_push(d, 0)) { fail(vm, "ILGenerator.BeginExceptionBlock: out of EH range"); return 0; }
+    return dm_label_new(vm, rt, d, out);
+}
+static int dm_eh_next(dynmeth *d, int flags, wobj *ct) {
+    if (d->nehst <= 0) return 0;
+    int idx = d->nehst - 1;
+    if (d->ehst[idx].state == 0) {
+        d->ehst[idx].state = 1;
+        /* trylen is fixed by the FIRST handler clause; later clauses share it */
+    }
+    size_t tl = 0;
+    for (int i = d->ehst[idx].ehbase; i < d->neh; i++)
+        if (d->eh[i].tryoff == (size_t)d->ehst[idx].tryoff) { tl = d->eh[i].trylen; break; }
+    if (!tl) tl = d->iln - (size_t)d->ehst[idx].tryoff;
+    return dm_eh_clause(d, flags, (size_t)d->ehst[idx].tryoff, tl, d->iln, ct);
+}
+static int i_ilg_beginblock(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)out; (void)n;
+    dynmeth *d = dm_from(a[0]);
+    if (!d || d->nehst <= 0) { fail(vm, "ILGenerator block without BeginExceptionBlock"); return 0; }
+    return dm_eh_next(d, 2, NULL) ? 1 : (fail(vm, "out of memory (EH clauses)"), 0);
+}
+static int i_ilg_beginfault(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)out; (void)n;
+    dynmeth *d = dm_from(a[0]);
+    if (!d || d->nehst <= 0) { fail(vm, "ILGenerator block without BeginExceptionBlock"); return 0; }
+    return dm_eh_next(d, 4, NULL) ? 1 : (fail(vm, "out of memory (EH clauses)"), 0);
+}
+static int i_ilg_begincatch(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)out;
+    dynmeth *d = dm_from(a[0]);
+    if (!d || d->nehst <= 0) { fail(vm, "ILGenerator.BeginCatchBlock without BeginExceptionBlock"); return 0; }
+    return dm_eh_next(d, 0, n >= 2 ? obj_of(&a[1]) : NULL) ? 1 : (fail(vm, "out of memory (EH clauses)"), 0);
+}
+static int i_ilg_beginfilter(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)out; (void)n;
+    dynmeth *d = dm_from(a[0]);
+    if (!d || d->nehst <= 0) { fail(vm, "ILGenerator.BeginExceptFilterBlock without BeginExceptionBlock"); return 0; }
+    return dm_eh_next(d, 1, NULL) ? 1 : (fail(vm, "out of memory (EH clauses)"), 0);
+}
+static int i_asm_defdynmodule(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)n;
+    wobj *m = obj_new(vm, rt, WOBJ_BOX, 0, 1, 0xE4);
+    if (!m) { fail(vm, "out of memory (dynamic module)"); return 0; }
+    m->v[0] = a[0];
+    m->v[0].kind = ILV_I8;
+    m->v[0].i = 0;
+    *out = ref_of(m);
+    return 1;
+}
+static int i_ilg_endexception(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)out; (void)n;
+    dynmeth *d = dm_from(a[0]);
+    if (!d || d->nehst <= 0) { fail(vm, "ILGenerator.EndExceptionBlock without a block"); return 0; }
+    int idx = --d->nehst;
+    for (int i = d->ehst[idx].ehbase; i < d->neh; i++)
+        d->eh[i].handlerlen = d->iln - d->eh[i].handleroff;
+    if (d->ehst[idx].state == 0)
+        dm_eh_clause(d, 0, (size_t)d->ehst[idx].tryoff, d->iln - (size_t)d->ehst[idx].tryoff,
+                     d->iln, NULL);
+    return 1;
+}
+
+typedef struct dynmeth dynmeth;
+static dynmeth *dm_from(wet_ilv v);
+
 static int i_method_isstatic(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     (void)rt;
     if (n < 1) { fail(vm, "get_IsStatic with no receiver"); return 0; }
     wobj *m = obj_of(&a[0]);
     if (!m || m->ek != 0xFD || !m->type_row) {
+        /* a DynamicMethod (framework object, row 1592): static unless an owner type was given */
+        if (m && m->type_row == 1592 && (int)m->img == 1) {
+            dynmeth *d9 = dm_from(a[0]);
+            memset(out, 0, sizeof *out);
+            out->kind = ILV_I4;
+            out->i = d9 ? d9->isstatic : 1;
+            return 1;
+        }
         fail(vm, "get_IsStatic on something that is not a method handle");
         return 0;
     }
@@ -11758,6 +12171,7 @@ static int i_type_isinstance(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_il
  * a generic PARAMETER receiver (row 0 internally), whose subclass relation is its constraint
  * class (or ValueType under a struct constraint, else Object). Normal tokens keep the IL answer
  * (row 4430), which this intrinsic must not pre-empt for them. */
+
 static int i_type_issubclassof(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     (void)rt;
     if (n < 2) { fail(vm, "Type.IsSubclassOf with fewer than two arguments"); return 0; }
@@ -11949,6 +12363,10 @@ static int i_event_name(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *ou
 
 static int i_type_name(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     wobj *mo0 = obj_of(&a[0]);
+    if (mo0 && mo0->type_row == 1592 && (int)mo0->img == 1) {
+        dynmeth *d9 = dm_from(a[0]);
+        if (d9) return mk_str_u8(vm, rt, d9->name, out);
+    }
     if (mo0 && mo0->kind == WOBJ_BOX && mo0->ek == 0xFD) return i_method_name(vm, rt, a, n, out);
     if (mo0 && mo0->kind == WOBJ_BOX && mo0->ek == 0xFF && !mo0->type_row && mo0->etok > 0) {
         /* a generic parameter: its NAME is the one the GenericParam row carries ("T", "TKey"). */
@@ -25903,6 +26321,7 @@ static const wet_intrin g_intrin[] = {
     {"<array>", "Address", 2, 1, i_arr_address, 0},
     {"<array>", "Address", 3, 1, i_arr_address, 0},
     {"System.Array", "Copy", 3, 0, i_arr_copy, 0},
+    {"System.Array", "Clear", 3, 0, i_arr_clear, 0},
     {"System.Array", "Copy", 5, 0, i_arr_copy, 0},
     /* mscorlib's own `Copy(..., bool reliable)`: six parameters, InternalCall, and the one a
      * growing List<T> reaches. */
@@ -26544,6 +26963,27 @@ static const wet_intrin g_intrin[] = {
     {"System.Type", "op_Inequality", 2, 0, i_type_op_ne, 0},
     {"System.Type", "IsAssignableFrom", 1, 1, i_type_isassignable, 1},
     {"System.Type", "IsSubclassOf", 1, 1, i_type_issubclassof, 1},
+    {"System.Reflection.Emit.AssemblyBuilder", "nCreateDynamicAssembly", 12, 0, i_dyn_new, 1},
+    {"System.Reflection.Emit.AssemblyBuilder", "DefineDynamicModule", 1, 1, i_asm_defdynmodule, 0},
+    {"System.Reflection.Emit.AssemblyBuilder", "DefineDynamicModule", 2, 1, i_asm_defdynmodule, 0},
+    {"System.Reflection.Emit.DynamicMethod", ".ctor", 3, 1, i_dyn_ctor, 1},
+    {"System.Reflection.Emit.DynamicMethod", ".ctor", 4, 1, i_dyn_ctor, 1},
+    {"System.Reflection.Emit.DynamicMethod", ".ctor", 5, 1, i_dyn_ctor, 1},
+    {"System.Reflection.Emit.DynamicMethod", "GetILGenerator", 0, 1, i_dyn_getilg, 1},
+    {"System.Reflection.Emit.DynamicMethod", "GetILGenerator", 1, 1, i_dyn_getilg, 1},
+    {"System.Reflection.Emit.ILGenerator", "Emit", 1, 1, i_ilg_emit, 1},
+    {"System.Reflection.Emit.ILGenerator", "Emit", 2, 1, i_ilg_emit, 1},
+    {"System.Reflection.Emit.ILGenerator", "EmitCall", 3, 1, i_ilg_emit, 1},
+    {"System.Reflection.Emit.ILGenerator", "DeclareLocal", 1, 1, i_ilg_declarelocal, 1},
+    {"System.Reflection.Emit.ILGenerator", "DeclareLocal", 2, 1, i_ilg_declarelocal, 1},
+    {"System.Reflection.Emit.ILGenerator", "DefineLabel", 0, 1, i_ilg_definelabel, 1},
+    {"System.Reflection.Emit.ILGenerator", "MarkLabel", 1, 1, i_ilg_marklabel, 1},
+    {"System.Reflection.Emit.ILGenerator", "BeginExceptionBlock", 0, 1, i_ilg_beginexception, 1},
+    {"System.Reflection.Emit.ILGenerator", "BeginCatchBlock", 1, 1, i_ilg_begincatch, 1},
+    {"System.Reflection.Emit.ILGenerator", "BeginExceptFilterBlock", 0, 1, i_ilg_beginfilter, 1},
+    {"System.Reflection.Emit.ILGenerator", "BeginFinallyBlock", 0, 1, i_ilg_beginblock, 1},
+    {"System.Reflection.Emit.ILGenerator", "BeginFaultBlock", 0, 1, i_ilg_beginfault, 1},
+    {"System.Reflection.Emit.ILGenerator", "EndExceptionBlock", 0, 1, i_ilg_endexception, 1},
     {"System.String", "InternalUseRandomizedHashing", 0, 0, i_string_randhash, 1},
     {"System.Array", "TrySZSort", 4, 0, i_array_tryszsort, 0},
     {"System.Array", "TrySZReverse", 3, 0, i_array_tryszreverse, 0},
@@ -28904,10 +29344,17 @@ static uint32_t field_row_any(wet_ilvm *vm, wet_rt *rt, uint32_t token, int *ok,
                     wet_rt *rt2 = rt_get(vm);
                     uint32_t fr = 0;
                     if (rt2 && trow && trow <= (uint32_t)rt2->ntypes) {
-                        wet_netmeta_field fs[128];
-                        int nf = wet_netmeta_fields(vm->buf, vm->len, &rt2->types[trow - 1], fs, 128);
-                        for (int i = 0; i < nf; i++)
-                            if (!strcmp(fs[i].name, nm)) { fr = fs[i].row; break; }
+                        uint32_t ff2 = rt2->types[trow - 1].fields_first, fl2 = rt2->types[trow - 1].fields_last;
+                        while (ff2 && fl2 >= ff2 && !fr) {
+                            wet_netmeta_type sub2 = rt2->types[trow - 1];
+                            wet_netmeta_field fs[128];
+                            sub2.fields_first = ff2;
+                            int nf = wet_netmeta_fields(vm->buf, vm->len, &sub2, fs, 128);
+                            if (nf <= 0) break;
+                            for (int i = 0; i < nf; i++)
+                                if (!strcmp(fs[i].name, nm)) { fr = fs[i].row; break; }
+                            ff2 += (uint32_t)nf;
+                        }
                     }
                     img_switch(vm, save);
                     if (fr) { *fimg = timg; return fr; }
@@ -28938,10 +29385,18 @@ static uint32_t field_row_any(wet_ilvm *vm, wet_rt *rt, uint32_t token, int *ok,
                     if (kt) {
                         wet_rt *rt2 = rt_get(vm);
                         if (rt2 && kt <= (uint32_t)rt2->ntypes) {
-                            wet_netmeta_field fs[128];
-                            int nf = wet_netmeta_fields(vm->buf, vm->len, &rt2->types[kt - 1], fs, 128);
-                            for (int i = 0; i < nf; i++)
-                                if (!strcmp(fs[i].name, nm)) { fr = fs[i].row; break; }
+                            /* chunked walk: OpCodes alone declares 227 fields */
+                            uint32_t ff2 = rt2->types[kt - 1].fields_first, fl2 = rt2->types[kt - 1].fields_last;
+                            while (ff2 && fl2 >= ff2 && !fr) {
+                                wet_netmeta_type sub2 = rt2->types[kt - 1];
+                                wet_netmeta_field fs[128];
+                                sub2.fields_first = ff2;
+                                int nf = wet_netmeta_fields(vm->buf, vm->len, &sub2, fs, 128);
+                                if (nf <= 0) break;
+                                for (int i = 0; i < nf; i++)
+                                    if (!strcmp(fs[i].name, nm)) { fr = fs[i].row; break; }
+                                ff2 += (uint32_t)nf;
+                            }
                         }
                     }
                     if (fr) { vm->error = err0; *fimg = kimg; if (sw2) img_switch(vm, save2); return fr; }
@@ -32075,14 +32530,6 @@ static int eh_throw(wet_ilvm *vm, wet_rt *rt, frame *f, uint32_t from, wet_ilv e
             fprintf(stderr, "[eh] il_%04X raised twice in this frame with no handler: escaping\n",
                     from);
         return 0;
-    }
-    if (wet_tr()) {
-        fprintf(stderr, "[eh] from il_%04X frame.uw_from=%u active=%d kind=%d clauses=%d\n", from,
-                f->uw_from, f->uw_active, f->uw_kind, f->neh);
-        for (int q = 0; q < f->neh; q++)
-            fprintf(stderr, "[eh]   [%d] kind=%u try=il_%04X..il_%04X handler=il_%04X done=%d\n", q,
-                    f->eh[q].kind, f->eh[q].try_off, f->eh[q].try_off + f->eh[q].try_len,
-                    f->eh[q].handler_off, f->eh_done[q]);
     }
     f->uw_active = 1;
     f->uw_kind = 1;
@@ -36044,6 +36491,31 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                         push_i4(&f, 1);
                         break;
                     }
+                    if (an == 1 && (!strcmp(c.name, "IndexOf") || !strcmp(c.name, "Contains"))) {
+                        /* IList<T>.IndexOf/Contains on a SZARRAY (SZArrayHelper): linear scan
+                         * with value equality (tokens by identity of row/image/arguments). */
+                        wet_ilv want9 = f.st[f.sp - 1];
+                        f.sp -= 1 + an;
+                        int found9 = -1;
+                        for (int64_t i9 = 0; i9 < o->n; i9++) {
+                            wet_ilv *el9 = &o->v[i9];
+                            int eq9 = 0;
+                            if (el9->kind == want9.kind) {
+                                if (el9->kind == ILV_REF) {
+                                    wobj *eo9 = obj_of(el9), *wo9 = obj_of(&want9);
+                                    if (eo9 == wo9) eq9 = 1;
+                                    else if (eo9 && wo9 && eo9->kind == WOBJ_STR && wo9->kind == WOBJ_STR)
+                                        eq9 = str_eq(el9, &want9);
+                                    else if (eo9 && wo9 && eo9->ek == 0xFF && wo9->ek == 0xFF)
+                                        eq9 = handle_same_type(vm, eo9, wo9);
+                                } else if (el9->kind == ILV_R8) eq9 = (el9->d == want9.d);
+                                else eq9 = (el9->i == want9.i);
+                            }
+                            if (eq9) { found9 = (int)i9; break; }
+                        }
+                        push_i4(&f, !strcmp(c.name, "Contains") ? (found9 >= 0) : found9);
+                        break;
+                    }
                     if (an == 1 && !strcmp(c.name, "get_Item")) {
                         wet_ilv ix = f.st[f.sp - 1];
                         f.sp -= 1 + an;   /* index AND receiver */
@@ -36244,7 +36716,8 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                      * System.String::GetCustomAttributes and refused, which stopped test-partial-26
                      * at the second attribute read. A generic parameter IS a System.Type, so its
                      * virtual targets are Type's. */
-                    const char *sown = is_gparam_token(o) ? "System.Type" : "System.String";
+                    const char *sown = (o->ek == 0xE5) ? "System.Reflection.Emit.ILGenerator"
+                                     : is_gparam_token(o) ? "System.Type" : "System.String";
                     int sid = intrin_find(sown, c.name, (int)c.sig.nparams);
                     if (!sid) {
                         {

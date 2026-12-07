@@ -9297,3 +9297,17 @@ LoadSymbolsFromType reset-looped into RuntimeBinderInternalCompilerException; id
 instantiation (gin), and PropertyType substitutes !n from it. Binder now reaches DynamicMethod
 compilation: dtest-050 joins the Reflection.Emit cluster at nCreateDynamicAssembly (18720).
 Open: GetProperties(CallSite<>) enumerates Update but not the inherited Binder (probe-cs).
+
+## MEASURED (neutral, kept): Emit recording phase 1; binder reaches Lambda compile
+
+Gate-neutral (508/4/31, suite 92/92, verdict diff empty). Reflection.Emit model phase 1:
+nCreateDynamicAssembly/DefineDynamicModule markers, DynamicMethod ctor recording (name, return
+type, parameters, staticness), GetILGenerator marker, ILGenerator.Emit recording with a patch
+list (tokens/labels/strings/locals/switch), DeclareLocal/DefineLabel/MarkLabel, EH block
+recording (catch/filter/finally/fault clauses). OpCode.Value decoded from m_s1/m_s2/m_size.
+Supporting fixes: field search walks chunked (OpCodes has 227 fields, searches capped at 128);
+Array.Clear intrinsic; SZARRAY IList<T>.IndexOf/Contains in the array-interface block;
+DynamicMethod Name/IsStatic answers. dtest-050's binder now reaches Lambda compile and fails
+binding && (RuntimeBinderException at SubmitError) before CreateDelegate -- candidate
+evaluation rejects the operators under our reflection answers; root not yet isolated.
+CreateDelegate execution (synthetic image from the recorded IL) is the next phase.
