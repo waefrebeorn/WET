@@ -4402,6 +4402,156 @@ static int i_rth_makebyref(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv 
     return 1;
 }
 
+/* RuntimeTypeHandle.GetNumVirtuals(RuntimeType): the vtable slot count the EE would report --
+ * newslot virtuals declared anywhere in the class hierarchy (overrides reuse the slot). */
+static int i_rth_numvirtuals(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)n;
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_I4;
+    uint32_t row9 = 0;
+    int img9 = -1;
+    wobj *src = obj_of(&a[0]);
+    if (src && src->ek == WET_EK_TYPEBOX && src->type_row) {
+        row9 = src->type_row;
+        img9 = (int)src->img;
+    } else {
+        wobj *uo = NULL;
+        if (!type_handle_unwrap(vm, a[0], &uo, &row9, &img9, 0) || !row9) {
+            fail(vm, "RuntimeTypeHandle.GetNumVirtuals on a handle this runtime cannot unwrap");
+            return 0;
+        }
+    }
+    int save9 = (int)vm->cur;
+    int total9 = 0;
+    for (int depth9 = 0; depth9 < 32 && row9; depth9++) {
+        if (img9 < 0 || img9 >= vm->nimg || !img_switch(vm, img9)) break;
+        wet_rt *trt9 = rt_for(vm, img9);
+        if (!trt9 || row9 > (uint32_t)trt9->ntypes) break;
+        wet_netmeta_method ms9[256];
+        wet_netmeta_method *mh9 = NULL;
+        int nm9 = methods_of(vm, &trt9->types[row9 - 1], ms9, &mh9);
+        wet_netmeta_method *mu9 = mh9 ? mh9 : ms9;
+        for (int i9 = 0; i9 < nm9; i9++)
+            if ((mu9[i9].flags & 0x40u) && (mu9[i9].flags & 0x0100u)) total9++;
+        if (mh9 && mh9 != ms9) free(mh9);
+        uint32_t etok9 = wet_netmeta_type_extends_token(vm->buf, vm->len, row9);
+        if (!etok9) break;
+        uint32_t r2v = 0;
+        int i2v = img9;
+        if (!open_type_of_token(vm, etok9, &r2v, &i2v) || !r2v) break;
+        row9 = r2v;
+        img9 = i2v;
+    }
+    if (save9 != (int)vm->cur && save9 >= 0 && save9 < vm->nimg) img_switch(vm, save9);
+    out->i = total9;
+    out->d = 0;
+    return 1;
+}
+
+/* The RuntimeTypeHandle introduced-method walk: GetFirstIntroducedMethod(type) and
+ * GetNextIntroducedMethod(ref handle) hand out RuntimeMethodHandleInternal values whose
+ * m_value packs (method row | image<<32) -- the enumerator compares that packed value
+ * against IntPtr.Zero for the end. "Introduced" is the type's own MethodDef range in
+ * metadata order, which is the order the EE lists MethodDescs for one type. */
+static int handle_ptr_unpack(int64_t v, uint32_t *row, int *img);
+static wobj *mhandle_val(wet_ilvm *vm, uint32_t mrow, int img) {
+    wet_rt *rt1 = rt_for(vm, 1);
+    uint32_t hrow = 306;
+    wobj *h = obj_new(vm, rt1 ? rt1 : vm->rt, WOBJ_VAL, hrow, 1, 0);
+    if (!h) return NULL;
+    h->img = 1;
+    h->v[0].kind = ILV_I8;
+    h->v[0].i = mrow ? handle_ptr_pack(mrow, img) : 0;
+    h->v[0].d = 0;
+    return h;
+}
+
+static int rth_type_of(wet_ilvm *vm, wet_ilv *v, uint32_t *row, int *img) {
+    wobj *src = obj_of(v);
+    if (src && src->ek == WET_EK_TYPEBOX && src->type_row) {
+        *row = src->type_row;
+        *img = (int)src->img;
+        return 1;
+    }
+    wobj *uo = NULL;
+    return type_handle_unwrap(vm, *v, &uo, row, img, 0) && *row != 0;
+}
+
+static int i_rth_firstintroduced(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)n;
+    uint32_t trow = 0;
+    int timg = -1;
+    if (!rth_type_of(vm, &a[0], &trow, &timg)) {
+        fail(vm, "GetFirstIntroducedMethod: the type handle cannot be unwrapped");
+        return 0;
+    }
+    int save = (int)vm->cur;
+    uint32_t mrow = 0;
+    if (timg >= 0 && timg < vm->nimg && img_switch(vm, timg)) {
+        wet_rt *trt = rt_for(vm, timg);
+        if (trt && trow && trow <= (uint32_t)trt->ntypes && trt->types[trow - 1].methods_last >= trt->types[trow - 1].methods_first)
+            mrow = trt->types[trow - 1].methods_first;
+        img_switch(vm, save);
+    }
+    wobj *h = mhandle_val(vm, mrow, timg);
+    if (!h) { fail(vm, "out of memory"); return 0; }
+    *out = ref_of(h);
+    return 1;
+}
+
+static int i_rth_nextintroduced(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)rt; (void)n;
+    memset(out, 0, sizeof *out);
+    wet_ilv *cell = cell_of(&a[0]);
+    if (!cell) { fail(vm, "GetNextIntroducedMethod: the handle is not a managed pointer"); return 0; }
+    wobj *h = obj_of(cell);
+    if (!h || h->kind != WOBJ_VAL || h->n < 1) {
+        fail(vm, "GetNextIntroducedMethod: the handle is not a method handle value");
+        return 0;
+    }
+    uint32_t mrow = 0;
+    int img = -1;
+    handle_ptr_unpack((uint64_t)h->v[0].i, &mrow, &img);
+    uint64_t nxt = 0;
+    if (mrow && img >= 0 && img < vm->nimg) {
+        wet_rt *trt = rt_for(vm, img);
+        if (trt && mrow <= (uint32_t)trt->nmethods) {
+            uint32_t own = trt->mtype[mrow];
+            if (own && own <= (uint32_t)trt->ntypes && mrow < trt->types[own - 1].methods_last)
+                nxt = handle_ptr_pack(mrow + 1, img);
+        }
+    }
+    h->v[0].i = (int64_t)nxt;
+    return 1;
+}
+
+static int i_rth_getmethodat(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)n;
+    uint32_t trow = 0;
+    int timg = -1;
+    if (!rth_type_of(vm, &a[0], &trow, &timg)) {
+        fail(vm, "RuntimeTypeHandle.GetMethodAt: the type handle cannot be unwrapped");
+        return 0;
+    }
+    int idx = (int)as_i(&a[1]);
+    uint32_t mrow = 0;
+    int save = (int)vm->cur;
+    if (timg >= 0 && timg < vm->nimg && img_switch(vm, timg)) {
+        wet_rt *trt = rt_for(vm, timg);
+        if (trt && trow && trow <= (uint32_t)trt->ntypes) {
+            uint32_t first = trt->types[trow - 1].methods_first;
+            uint32_t last = trt->types[trow - 1].methods_last;
+            if (idx >= 0 && first && last >= first && (uint32_t)idx < last - first + 1)
+                mrow = first + (uint32_t)idx;
+        }
+        img_switch(vm, save);
+    }
+    wobj *h = mhandle_val(vm, mrow, timg);
+    if (!h) { fail(vm, "out of memory"); return 0; }
+    *out = ref_of(h);
+    return 1;
+}
+
 static int i_type_getarrayrank(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     (void)vm; (void)rt; (void)n;
     wobj *tt = obj_of(&a[0]);
@@ -29215,6 +29365,46 @@ static int obj_field_slot(wet_ilvm *vm, wet_rt *rt, const char *type_full, const
 /* String.StartsWith with an explicit comparison. Ordinal and OrdinalIgnoreCase are exact here;
  * the culture-sensitive modes are answered only when both sides are ASCII, where current-culture
  * comparison and ordinal agree -- anything else refuses rather than guessing a collation. */
+static int i_string_endswith(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)rt;
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_I4;
+    out->i = 0;
+    wobj *s = obj_of(&a[0]);
+    wobj *q = obj_of(&a[1]);
+    if (!s || s->kind != WOBJ_STR || !q || q->kind != WOBJ_STR) {
+        fail(vm, "EndsWith: both sides must be strings");
+        return 0;
+    }
+    int cmp = (n >= 3) ? (int)as_i(&a[2]) : 0;      /* 0 = CurrentCulture */
+    int icase = (cmp == 5 || cmp == 1 || cmp == 3);
+    int ordinal = (cmp == 4 || cmp == 5);
+    if (!ordinal) {
+        for (int i = 0; i < s->n; i++)
+            if ((int)(s->v[i].i & 0xFFFF) > 0x7F) {
+                fail(vm, "EndsWith: a culture-sensitive comparison of non-ASCII text is not modelled");
+                return 0;
+            }
+        for (int i = 0; i < q->n; i++)
+            if ((int)(q->v[i].i & 0xFFFF) > 0x7F) {
+                fail(vm, "EndsWith: a culture-sensitive comparison of non-ASCII text is not modelled");
+                return 0;
+            }
+    }
+    if (q->n > s->n) return 1;
+    int32_t off = s->n - q->n;
+    for (int i = 0; i < q->n; i++) {
+        int x = (int)(s->v[off + i].i & 0xFFFF), y = (int)(q->v[i].i & 0xFFFF);
+        if (icase) {
+            if (x >= 'A' && x <= 'Z') x += 32;
+            if (y >= 'A' && y <= 'Z') y += 32;
+        }
+        if (x != y) return 1;
+    }
+    out->i = 1;
+    return 1;
+}
+
 static int i_string_startswith(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     (void)rt;
     memset(out, 0, sizeof *out);
@@ -31622,6 +31812,7 @@ static const wet_intrin g_intrin[] = {
     {"System.String", "PadRight", 2, 1, i_str_padright, 0},
     {"System.String", "StartsWith", 1, 1, i_str_starts, 0},
     {"System.String", "EndsWith", 1, 1, i_str_ends, 0},
+    {"System.String", "EndsWith", 2, 1, i_string_endswith, 0},
     {"System.String", "Contains", 1, 1, i_str_contains, 0},
     {"System.String", "CompareTo", 1, 1, i_str_compare, 0},
     {"System.String", "ToUpper", 0, 1, i_str_upper, 0},
@@ -31914,6 +32105,10 @@ static const wet_intrin g_intrin[] = {
     {"System.Type", "GetArrayRank", 0, 1, i_type_getarrayrank, 1},
     {"System.RuntimeType", "GetArrayRank", 0, 1, i_type_getarrayrank, 1},
     {"System.RuntimeTypeHandle", "MakeByRef", 2, 0, i_rth_makebyref, 1},
+    {"System.RuntimeTypeHandle", "GetNumVirtuals", 1, 0, i_rth_numvirtuals, 1},
+    {"System.RuntimeTypeHandle", "GetFirstIntroducedMethod", 1, 0, i_rth_firstintroduced, 1},
+    {"System.RuntimeTypeHandle", "GetNextIntroducedMethod", 1, 0, i_rth_nextintroduced, 1},
+    {"System.RuntimeTypeHandle", "GetMethodAt", 2, 0, i_rth_getmethodat, 1},
     {"System.Type", "get_IsArray", 0, 1, i_type_isarray_impl, 1},
     {"System.Type", "get_HasElementType", 0, 1, i_type_haselement, 1},
     {"System.Type", "GetEnumUnderlyingType", 0, 1, i_type_getenumunderlying, 1},
@@ -40031,6 +40226,70 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
             fprintf(stderr, "[ntlk] pc=%02X key='%s' hashloc=%lld ret=%p\n", pc, kb9,
                     (long long)(f.nloc > 0 ? f.loc[0].i : -1),
                     (void*)(f.sp > 0 ? obj_of(&f.st[f.sp-1]) : NULL));
+        }
+        if (wet_env_flag("WET_PDBG") && vm->cur == 1 && row == 29145 && (pc == 0 || pc == 0x90)) {
+            char nm9[64];
+            nm9[0] = 0;
+            if (pc == 0 && nargs > 1) str_ascii_of(args[1], nm9, sizeof nm9);
+            wobj *lr9 = (pc == 0x90 && f.sp > 0) ? obj_of(&f.st[f.sp - 1]) : NULL;
+            fprintf(stderr, "[glbn] pc=%02X nargs=%d a3='%s' a6=%lld loc1kind=%d loc1n=%d\n", pc, nargs,
+                    nm9, nargs > 6 ? (long long)as_i(&args[6]) : -99LL,
+                    lr9?(int)lr9->kind:-1, lr9?(int)lr9->n:-1);
+        }
+        if (wet_env_flag("WET_PDBG") && vm->cur == 1 && row == 29146 && pc == 0) {
+            char nm9[64];
+            nm9[0] = 0;
+            str_ascii_of(args[2], nm9, sizeof nm9);
+            fprintf(stderr, "[ins] name='%s'\n", nm9);
+        }
+        if (wet_env_flag("WET_PDBG") && vm->cur == 1 && row == 27184 && pc == 0x0F) {
+            wobj *ar9 = obj_of(&f.st[f.sp - 1]);
+            fprintf(stderr, "[gml] arr=%p kind=%d n=%d\n", (void *)ar9,
+                    ar9?(int)ar9->kind:-1, ar9?(int)ar9->n:-1);
+            if (ar9 && ar9->n > 0) {
+                wobj *mi9 = obj_of(&ar9->v[0]);
+                char nm9[64];
+                nm9[0] = 0;
+                if (mi9 && mi9->n > 2) str_ascii_of(mi9->v[2], nm9, sizeof nm9);
+                fprintf(stderr, "[gml] first kind=%d tr=%u name='%s'\n", mi9?(int)mi9->kind:-1,
+                        mi9?(unsigned)mi9->type_row:0, nm9);
+            }
+        }
+        if (wet_env_flag("WET_PDBG") && vm->cur == 2 && row == 6834 && pc == 0x24) {
+            wobj *mi9 = obj_of(&f.loc[3]);
+            if (mi9) {
+                char nm9[64];
+                nm9[0] = 0;
+                if (mi9->n > 2) str_ascii_of(mi9->v[2], nm9, sizeof nm9);
+                wobj *dt9 = mi9->n > 9 ? obj_of(&mi9->v[9]) : NULL;
+                fprintf(stderr, "[isov] cand=%p name='%s' decltr=%u declimg=%d\n", (void *)mi9, nm9,
+                        dt9?(unsigned)dt9->type_row:0, dt9?(int)dt9->img:-1);
+            }
+        }
+        if (wet_env_flag("WET_PDBG") && vm->cur == 3 && row == 167 && (pc == 0 || pc == 0x59 || pc == 0x68 || pc == 0x7A)) {
+            fprintf(stderr, "[bc] pc=%02X sp=%d\n", pc, f.sp);
+        }
+        if (wet_env_flag("WET_PDBG") && vm->cur == 3 && row == 176 && (pc == 0x90 || pc == 0xB7 || pc == 0x3A)) {
+            fprintf(stderr, "[ploc3] pc=%02X loc3=%p sp=%d\n", pc,
+                    (void *)obj_of(&f.loc[3]), f.sp);
+        }
+        if (wet_env_flag("WET_PDBG") && vm->cur == 3 && row == 176 && pc == 0xBE) {
+            wobj *ty9 = obj_of(&f.loc[3]);
+            fprintf(stderr, "[ploc2] loc3=%p tr=%u arg2=%p\n", (void *)ty9,
+                    ty9?(unsigned)ty9->type_row:0, (void *)obj_of(&args[2]));
+        }
+        if (wet_env_flag("WET_PDBG") && vm->cur == 3 && row == 176 && (pc == 0 || pc == 0xE4)) {
+            wobj *en9 = obj_of(&args[4]);
+            fprintf(stderr, "[ploc] pc=%02X en=%p ek=%02X kind=%d n=%d top=%lld\n", pc, (void *)en9,
+                    en9?(unsigned)en9->ek:0, en9?(int)en9->kind:-1, en9?(int)en9->n:-1,
+                    f.sp > 0 ? (long long)f.st[f.sp - 1].i : -99LL);
+        }
+        if (wet_env_flag("WET_PDBG") && vm->cur == 3 && row == 1258 && pc == 0) {
+            wobj *ty9 = obj_of(&args[3]);
+            wobj *ow9 = (ty9 && ty9->n > 9) ? obj_of(&ty9->v[9]) : NULL;
+            wobj *tk9 = (ow9 && ow9->n > 12) ? obj_of(&ow9->v[12]) : NULL;
+            fprintf(stderr, "[clv] nargs=%d typeobj=%p owntok=%u caller=%u\n", nargs, (void *)ty9,
+                    tk9?(unsigned)tk9->type_row:0, (unsigned)vm->stkrow[vm->depth > 0 ? vm->depth - 1 : 0]);
         }
         if (wet_env_flag("WET_PDBG") && vm->cur == 3 && row == 1132 && pc == 0) {
             wobj *ty9 = obj_of(&args[1]);
