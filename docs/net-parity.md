@@ -9387,3 +9387,15 @@ m_rootNamespace) are in play; on the CLR the priming parent is one stable object
 Next: print SymbolTable `this` + BSYMMGR ptr at 245 cnt9 vs cnt14 to confirm two instances;
 then find who creates the second BSYMMGR/SymbolTable (BinderState per bind is expected --
 the defect may be m_rootNamespace being re-read from a DIFFERENT BSYMMGR via fieldE3).
+
+## MEASURED (neutral cleanup): raw pointer casts + ek magic literals
+
+Hardcoding census pass 1 (gate-neutral: 512/4/27, suite 92/0/0, verdict diff empty):
+(a) Three raw `(wobj *)(intptr_t)` sites that bypassed the cell discipline now go through
+validated helpers: generalized the module-scope heap scan into `wobj_at(vm, ptr)` (md_module_obj
+wraps it); String.Replace diagnostic uses obj_of; the MetadataImport scope read uses
+md_module_obj; builder_of compares via wobj_at. (b) 152 ek-literal comparisons/assignments
+replaced with named constants (WET_EK_TYPEBOX 0xFF, METHHANDLE 0xFD, FLDHANDLE 0xFB,
+PARAMHANDLE 0xFC, PROPHANDLE 0xFE, EVTHANDLE 0xF0, DOMAIN 0xE2, ILGEN 0xE5; TASK_EK already
+named). Remaining census: #define MAX caps audit (silent truncation?), slot-0 framework reads,
+76 getenv debug switches.

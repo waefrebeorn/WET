@@ -928,6 +928,18 @@ static int64_t wet_arr_index(wet_ilvm *vm, const wobj *a, const wet_ilv *idx, in
     return mdarr_index(vm, a, idx, nidx);
 }
 
+/* Box `ek` markers: what KIND of runtime surrogate a box is. Named so a reader does not have
+ * to memorise the hex (0xFF type token, 0xFD method handle -- shared numerically with the
+ * delegate-list array marker below, distinguished by kind==WOBJ_ARR). */
+#define WET_EK_TYPEBOX    0xFFu  /* a System.Type token box (open type, instantiation, or gparam) */
+#define WET_EK_METHHANDLE 0xFDu  /* RuntimeMethodHandle box */
+#define WET_EK_FLDHANDLE  0xFBu  /* RuntimeFieldHandle box */
+#define WET_EK_PARAMHANDLE 0xFCu /* ParameterInfo surrogate box */
+#define WET_EK_PROPHANDLE 0xFEu  /* PropertyInfo handle box */
+#define WET_EK_EVTHANDLE  0xF0u  /* EventInfo handle box */
+#define WET_EK_DOMAIN     0xE2u  /* AppDomain marker box */
+#define WET_EK_ILGEN      0xE5u  /* ILGenerator marker box over a dynmeth record */
+
 static wet_ilv ref_of(const wobj *o) {
     wet_ilv v;
     v.kind = ILV_REF;
@@ -2553,7 +2565,7 @@ static int i_str_replace(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *o
         }
         if (!i_obj_tostring(vm, rt, &a[1], 1, &t1) || !is_str(&t1)) {
             char why[190];
-            wobj *wo = a[1].kind == ILV_REF ? (wobj *)(intptr_t)a[1].i : NULL;
+            wobj *wo = obj_of(&a[1]);
             snprintf(why, sizeof why,
                      "String.Replace: the old-value argument has no ToString (kind=%d i=%lld d=%.0f "
                      "wobj=%s t1kind=%d)", (int)a[1].kind, (long long)a[1].i, a[1].d,
@@ -3452,7 +3464,7 @@ static tcanon *g_tc;
 static int g_tcn, g_tcc;
 
 static wobj *canon_type(wobj *mk) {
-    if (!mk || !mk->ek || mk->ek != 0xFF) return mk;
+    if (!mk || !mk->ek || mk->ek != WET_EK_TYPEBOX) return mk;
     for (int i = 0; i < g_tcn; i++)
         if (g_tc[i].img == (int)mk->img && g_tc[i].row == mk->type_row && g_tc[i].pri == mk->pri)
             return g_tc[i].o;
@@ -3660,7 +3672,7 @@ static int i_obj_gettype(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *o
      * typeof(string).GetType().FullName is System.RuntimeType), not of the type it names. Answering
      * the named type here made `resourceSource is RuntimeType` false inside ResourceManager's own
      * constructor, which threw ArgumentException -- and the binder's resource strings went with it. */
-    if (o->kind == WOBJ_BOX && o->ek == 0xFF) {
+    if (o->kind == WOBJ_BOX && o->ek == WET_EK_TYPEBOX) {
         uint32_t rtrow = 0;
         int rtimg = (int)vm->cur;
         if (!type_row_by_fullname(vm, "System.RuntimeType", &rtrow, &rtimg)) {
@@ -3707,7 +3719,7 @@ static int i_obj_gettype(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *o
      * reference prints System.Reflection.RuntimeEventInfo (test-xml-037). The member-kind table
      * (recv_runtime_type) knows which Runtime*Info class each handle is. */
     if (o->kind == WOBJ_BOX &&
-        (o->ek == 0xFB || o->ek == 0xFC || o->ek == 0xFD || o->ek == 0xFE || o->ek == 0xF0)) {
+        (o->ek == WET_EK_FLDHANDLE || o->ek == WET_EK_PARAMHANDLE || o->ek == WET_EK_METHHANDLE || o->ek == WET_EK_PROPHANDLE || o->ek == WET_EK_EVTHANDLE)) {
         uint32_t mrow = 0;
         int mimg = (int)vm->cur;
         recv_runtime_type(vm, o, &mrow, &mimg);
@@ -3824,7 +3836,7 @@ static int i_obj_gettype(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *o
 static int type_marker_row(wet_ilvm *vm, wet_ilv *a, uint32_t *row, wet_rt **rt2, int *save,
                            int *switched) {
     wobj *tt = obj_of(&a[0]);
-    if (!tt || tt->ek != 0xFF) return 0;
+    if (!tt || tt->ek != WET_EK_TYPEBOX) return 0;
     *row = tt->type_row;
     *save = vm->cur;
     *switched = ((int)tt->img != *save);
@@ -3860,7 +3872,7 @@ static int i_type_isvisible(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv
         uint32_t trow9 = 0; int timg9 = -1;
         if (type_handle_unwrap(vm, a[0], &in, &trow9, &timg9, 0) && in) { /* resolved below */ }
         else in = NULL;
-        if (!in || in->ek != 0xFF) {
+        if (!in || in->ek != WET_EK_TYPEBOX) {
             fail(vm, "RuntimeTypeHandle._IsVisible on a value that is not a type handle");
             return 0;
         }
@@ -3943,7 +3955,7 @@ static int i_type_isarray_impl(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_
     /* pri 2 marks the handle `ldtoken int32[]` made: the marker names the ELEMENT type and says
      * with pri that the type being asked about is the array of it. */
     out->kind = ILV_I4;
-    out->i = (tt && tt->ek == 0xFF && tt->pri == 2) ? 1 : 0;
+    out->i = (tt && tt->ek == WET_EK_TYPEBOX && tt->pri == 2) ? 1 : 0;
     out->d = 0;
     return 1;
 }
@@ -4063,7 +4075,7 @@ static int i_type_shape(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *ou
     if (n < 1) { fail(vm, "a Type shape question with no receiver"); return 0; }
     if (which == 0 || which == 1) {           /* IsByRef, IsPointer */
         wobj *tt = obj_of(&a[0]);
-        if (!tt || tt->ek != 0xFF) {
+        if (!tt || tt->ek != WET_EK_TYPEBOX) {
             fail(vm, "IsByRef/IsPointer on something that is not a type handle");
             return 0;
         }
@@ -4198,7 +4210,7 @@ static int i_type_declaringtype(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet
      * METHOD parameter's DeclaringType is null on the CLR (DeclaringMethod is the other answer). */
     {
         wobj *go9 = obj_of(&a[0]);
-        if (!(go9 && go9->kind == WOBJ_BOX && go9->ek == 0xFF && !go9->type_row && go9->etok > 0)) go9 = NULL;
+        if (!(go9 && go9->kind == WOBJ_BOX && go9->ek == WET_EK_TYPEBOX && !go9->type_row && go9->etok > 0)) go9 = NULL;
         if (!go9) goto dt_not_gparam;
         (void)0;
         int gimg9 = (int)go9->eimg;
@@ -4240,8 +4252,8 @@ static int i_type_declaringtype(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet
      * field the mint filled (RuntimePropertyInfo/RuntimeEventInfo layout, found by name). */
     {
         wobj *ho9 = obj_of(&a[0]);
-        if (ho9 && ho9->kind == WOBJ_BOX && (ho9->ek == 0xFE || ho9->ek == 0xF0)) {
-            const char *cls9 = (ho9->ek == 0xFE) ? "RuntimePropertyInfo" : "RuntimeEventInfo";
+        if (ho9 && ho9->kind == WOBJ_BOX && (ho9->ek == WET_EK_PROPHANDLE || ho9->ek == WET_EK_EVTHANDLE)) {
+            const char *cls9 = (ho9->ek == WET_EK_PROPHANDLE) ? "RuntimePropertyInfo" : "RuntimeEventInfo";
             uint32_t trow9 = 0;
             int timg9 = -1;
             for (int i9 = 0; i9 < vm->nimg && !trow9; i9++) {
@@ -4262,7 +4274,7 @@ static int i_type_declaringtype(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet
     }
     {
         wobj *mo = obj_of(&a[0]);
-        if (mo && mo->kind == WOBJ_BOX && mo->ek == 0xFD && mo->type_row) {
+        if (mo && mo->kind == WOBJ_BOX && mo->ek == WET_EK_METHHANDLE && mo->type_row) {
             int here = (int)mo->img;
             int save = vm->cur;
             wet_rt *mrt = rt_for(vm, here);
@@ -4285,7 +4297,7 @@ static int i_type_declaringtype(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet
          * used to answer only for TYPE handles (test-382: "Type.get_DeclaringType on something
          * that is not a type handle [kind=4 ek=0xFB ...]"). A member handle carries a row of ITS
          * table, so the answer is the type whose field span holds that row. */
-        if (mo && mo->kind == WOBJ_BOX && mo->ek == 0xFB && mo->type_row) {
+        if (mo && mo->kind == WOBJ_BOX && mo->ek == WET_EK_FLDHANDLE && mo->type_row) {
             int fhere = (int)mo->img;
             int fsave = vm->cur;
             wet_rt *frt = rt_for(vm, fhere);
@@ -5399,7 +5411,7 @@ static int i_type_reflectedtype(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet
     (void)rt;
     if (n < 1) { fail(vm, "Type.get_ReflectedType with no receiver"); return 0; }
     wobj *tt = obj_of(&a[0]);
-    if (!tt || tt->ek != 0xFF) {
+    if (!tt || tt->ek != WET_EK_TYPEBOX) {
         fail(vm, "Type.get_ReflectedType on something that is not a type handle");
         return 0;
     }
@@ -5411,7 +5423,7 @@ static int i_type_isgenericparam(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, we
     (void)rt;
     if (n < 1) { fail(vm, "IsGenericParameter with no receiver"); return 0; }
     wobj *tt = obj_of(&a[0]);
-    if (!tt || tt->ek != 0xFF) {
+    if (!tt || tt->ek != WET_EK_TYPEBOX) {
         fail(vm, "IsGenericParameter on something that is not a type handle");
         return 0;
     }
@@ -5430,7 +5442,7 @@ static int i_type_genparampos(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_i
     (void)rt;
     if (n < 1) { fail(vm, "Type.get_GenericParameterPosition with no receiver"); return 0; }
     wobj *tt = obj_of(&a[0]);
-    if (!tt || tt->ek != 0xFF || tt->type_row || tt->etok <= 0) {
+    if (!tt || tt->ek != WET_EK_TYPEBOX || tt->type_row || tt->etok <= 0) {
         fail(vm, "Type.get_GenericParameterPosition on something that is not a generic parameter handle");
         return 0;
     }
@@ -5458,7 +5470,7 @@ static int i_type_genparamattrs(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet
     (void)rt;
     if (n < 1) { fail(vm, "Type.get_GenericParameterAttributes with no receiver"); return 0; }
     wobj *tt = obj_of(&a[0]);
-    if (!tt || tt->ek != 0xFF || tt->type_row || tt->etok <= 0) {
+    if (!tt || tt->ek != WET_EK_TYPEBOX || tt->type_row || tt->etok <= 0) {
         fail(vm, "Type.get_GenericParameterAttributes on something that is not a generic parameter handle");
         return 0;
     }
@@ -5480,7 +5492,7 @@ static int i_type_declaringmethod(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, w
     wobj *tt = obj_of(&a[0]);
     memset(out, 0, sizeof *out);
     out->kind = ILV_REF;
-    if (!tt || tt->ek != 0xFF || tt->type_row || tt->etok <= 0) return 1;   /* not a parameter: null */
+    if (!tt || tt->ek != WET_EK_TYPEBOX || tt->type_row || tt->etok <= 0) return 1;   /* not a parameter: null */
     int gi = (int)tt->eimg;
     if (gi < 0 || gi >= vm->nimg) { fail(vm, "generic parameter handle in an unloaded image"); return 0; }
     int kind = 0;
@@ -5736,7 +5748,7 @@ static int i_type_basetype(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv 
          * needs the parameter itself followed by that base; answering null here (the zero cell
          * a row-0 handle produced) truncated the chain at the parameter. */
         wobj *tt = obj_of(&a[0]);
-        if (tt && tt->ek == 0xFF && !tt->type_row && tt->etok > 0) {
+        if (tt && tt->ek == WET_EK_TYPEBOX && !tt->type_row && tt->etok > 0) {
             int gi = (int)tt->eimg;
             if (gi < 0 || gi >= vm->nimg) { fail(vm, "generic parameter handle in an unloaded image"); return 0; }
             uint32_t ctoks[8];
@@ -5998,18 +6010,18 @@ static int method_row_in_img(wet_ilvm *vm, int img, uint32_t row) {
 static wobj *mk_row_token(wet_ilvm *vm, wet_rt *rt, uint32_t row, int img, uint8_t ek) {
     /* A METHOD handle: the row must be a MethodDef of the image it is paired with. If the caller's
      * image cannot name it, the image follows the row (never the other way round). */
-    if (ek == 0xFDu && row && !method_row_in_img(vm, img, row)) {
+    if (ek == WET_EK_METHHANDLE && row && !method_row_in_img(vm, img, row)) {
         for (int k = 0; k < vm->nimg; k++)
             if (k != img && method_row_in_img(vm, k, row)) { img = k; break; }
     }
-    if (getenv("WET_MDDBG") && ek == 0xFDu)
+    if (getenv("WET_MDDBG") && ek == WET_EK_METHHANDLE)
         fprintf(stderr, "[mk] method handle row=%u img=%d cur=%d\n", row, img, (int)vm->cur);
     int32_t ns = handle_slots_for(vm, img, ek);
     wobj *m = obj_new(vm, rt, WOBJ_BOX, row, ns, ek);
     if (!m) return NULL;
     m->img = (uint8_t)img;
     m->pri = 0;
-    if (ek == 0xFD) {
+    if (ek == WET_EK_METHHANDLE) {
         /* Framework IL reads this box's `m_handle` IntPtr slot by name over the
          * RuntimeMethodInfo/RuntimeConstructorInfo layouts (IRuntimeMethodInfo.Value
          * returns new RuntimeMethodHandleInternal(m_handle)). Fill it in BOTH layouts:
@@ -6090,7 +6102,7 @@ static int method_handle_row_img(wet_ilvm *vm, wet_ilv v, uint32_t *row, int *im
     }
     wobj *o = obj_of(&v);
     if (!o) return 0;
-    if (o->kind == WOBJ_BOX && o->ek == 0xFD && o->type_row) {
+    if (o->kind == WOBJ_BOX && o->ek == WET_EK_METHHANDLE && o->type_row) {
         *row = o->type_row; *img = (int)o->img;
         if (boxout) *boxout = o;
         return 1;
@@ -6124,7 +6136,7 @@ static int field_handle_row_img(wet_ilvm *vm, wet_ilv v, uint32_t *row, int *img
     }
     wobj *o = obj_of(&v);
     if (!o) return 0;
-    if (o->kind == WOBJ_BOX && o->ek == 0xFB && o->type_row) {
+    if (o->kind == WOBJ_BOX && o->ek == WET_EK_FLDHANDLE && o->type_row) {
         *row = o->type_row; *img = (int)o->img; return 1;
     }
     if ((o->kind == WOBJ_VAL || o->kind == WOBJ_BOX) && o->type_row) {
@@ -6155,7 +6167,7 @@ static int type_handle_unwrap(wet_ilvm *vm, wet_ilv v, wobj **out, uint32_t *row
     }
     wobj *o = obj_of(&v);
     if (!o) return 0;
-    if (o->kind == WOBJ_BOX && o->ek == 0xFF && o->type_row) {
+    if (o->kind == WOBJ_BOX && o->ek == WET_EK_TYPEBOX && o->type_row) {
         *out = o; *row = o->type_row; *img = (int)o->img; return 1;
     }
     if ((o->kind == WOBJ_VAL || o->kind == WOBJ_BOX) && o->type_row) {
@@ -6299,7 +6311,7 @@ static int pri_of_elem(uint8_t e);
 static int i_getmethodfromhandle(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     if (n < 1) { fail(vm, "GetMethodFromHandle with no handle"); return 0; }
     wobj *h = obj_of(&a[0]);
-    if (!h || h->ek != 0xFD || !h->type_row) {
+    if (!h || h->ek != WET_EK_METHHANDLE || !h->type_row) {
         fail(vm, "GetMethodFromHandle on a value that is not a method handle");
         return 0;
     }
@@ -6330,7 +6342,7 @@ static int i_getfieldfromhandle(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet
     if (n >= 2) {
         /* The declaring type is named explicitly (the form expression trees bind with). */
         wobj *dt = obj_of(&a[1]);
-        if (dt && dt->ek == 0xFF && dt->type_row) { drow = dt->type_row; dimg = (int)dt->img; }
+        if (dt && dt->ek == WET_EK_TYPEBOX && dt->type_row) { drow = dt->type_row; dimg = (int)dt->img; }
     }
     if (hrt) {
         uint32_t own = owner_type_of_field(vm, hrt, frow);
@@ -6388,7 +6400,7 @@ static wobj *mk_gparam_token(wet_ilvm *vm, wet_rt *rt, uint32_t gpr, int img) {
 static int resolve_name_to_row(wet_ilvm *vm, const char *nm, uint32_t *row, int *img);
 
 static int is_gparam_token(wobj *o) {
-    return o && o->kind == WOBJ_BOX && o->ek == 0xFF && !o->type_row && o->etok > 0;
+    return o && o->kind == WOBJ_BOX && o->ek == WET_EK_TYPEBOX && !o->type_row && o->etok > 0;
 }
 
 /* The generic parameters a member handle declares, as a Type[]: `MethodInfo.GetGenericArguments`
@@ -6424,7 +6436,7 @@ static int gparams_to_array(wet_ilvm *vm, wet_rt *rt, int kind, uint32_t owner_r
 /* How many generic parameters a METHOD handle declares: the MethodDef's GenericParam rows with
  * owner kind 1. A handle that names a constructor is not generic either way. */
 static int method_gparam_count(wet_ilvm *vm, wobj *m) {
-    if (!m || m->ek != 0xFD || !m->type_row) return 0;
+    if (!m || m->ek != WET_EK_METHHANDLE || !m->type_row) return 0;
     int save = vm->cur, sw = ((int)m->img != save);
     if (sw) {
         vm->img[save].rt = vm->rt;
@@ -6896,7 +6908,7 @@ static int param_ref_resolve(wet_ilvm *vm, wet_ilv v, param_ref *pr) {
     }
     if (!o) return 0;
     pr->obj = o;
-    if (o->ek == 0xFC && o->type_row) {
+    if (o->ek == WET_EK_PARAMHANDLE && o->type_row) {
         pr->prow = o->type_row;
         pr->pimg = (int)o->img;
         pr->gin_box = o;
@@ -7406,7 +7418,7 @@ static int dm_emit_opcode(dynmeth *d, int op) {
 static dynmeth *dm_from(wet_ilv v) {
     wobj *o = obj_of(&v);
     if (!o) return NULL;
-    if (o->kind == WOBJ_BOX && o->ek == 0xE5 && o->n > 0)   /* ILGenerator marker */
+    if (o->kind == WOBJ_BOX && o->ek == WET_EK_ILGEN && o->n > 0)   /* ILGenerator marker */
         return (dynmeth *)(intptr_t)o->v[0].i;
     if (o->n > 0 && o->v[0].kind == ILV_I8)                  /* DynamicMethod record in slot 0 */
         return (dynmeth *)(intptr_t)o->v[0].i;
@@ -7436,7 +7448,7 @@ static int i_dyn_ctor(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out)
     if (n >= 3) d->rettype = obj_of(&a[2]);
     if (n >= 4) d->params = obj_of(&a[3]);
     if (n >= 6) d->module = obj_of(&a[4]);
-    d->isstatic = !(n >= 6 && obj_of(&a[4]) && obj_of(&a[4])->ek == 0xFF);
+    d->isstatic = !(n >= 6 && obj_of(&a[4]) && obj_of(&a[4])->ek == WET_EK_TYPEBOX);
     if (self->n > 0) {
         self->v[0].kind = ILV_I8;
         self->v[0].i = (int64_t)(intptr_t)d;
@@ -7521,7 +7533,7 @@ static int i_ilg_emit(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out)
     }
     /* a token operand: method/field/type handle */
     if (!dm_patch_add(d, 1, d->iln, 0, oo)) { fail(vm, "out of memory (IL patches)"); return 0; }
-    if (oo->ek == 0xFD && n >= 4) {
+    if (oo->ek == WET_EK_METHHANDLE && n >= 4) {
         wobj *ta9 = obj_of(&a[3]);
         if (ta9 && ta9->kind == WOBJ_ARR) d->patch[d->npatch - 1].auxobj = ta9;
     }
@@ -7971,7 +7983,7 @@ static int synth_elem_token32(synthb *b, sbuf *out, uint32_t tok, int timg) {
     return 0;
 }
 static int synth_elem_wobj(synthb *b, sbuf *out, wobj *tok) {
-    if (!tok || tok->ek != 0xFF) { b->err = "a recorded operand is not a type token"; return 0; }
+    if (!tok || tok->ek != WET_EK_TYPEBOX) { b->err = "a recorded operand is not a type token"; return 0; }
     if (!tok->type_row && tok->etok > 0) {
         uint32_t grow = ((uint32_t)tok->etok >> 16) == 0xFF01u ? ((uint32_t)tok->etok & 0xFFFFFFu)
                                                                 : (uint32_t)tok->etok;
@@ -8172,7 +8184,7 @@ static uint32_t synth_token_operand(synthb *b, dynpatch *pt) {
     wet_ilvm *vm = b->vm;
     wobj *o = pt->obj;
     if (!o) { b->err = "a recorded operand is missing"; return 0; }
-    if (o->ek == 0xFF) {
+    if (o->ek == WET_EK_TYPEBOX) {
         if (o->pri > 0 || !o->type_row) {
             sbuf tb = {0};
             if (!synth_elem_wobj(b, &tb, o)) { free(tb.b); return 0; }
@@ -8187,7 +8199,7 @@ static uint32_t synth_token_operand(synthb *b, dynpatch *pt) {
     memset(&cell, 0, sizeof cell);
     cell.kind = ILV_REF;
     cell.i = (int64_t)(intptr_t)o;
-    if (o->ek == 0xFD) {
+    if (o->ek == WET_EK_METHHANDLE) {
         uint32_t mrow = 0;
         int mimg = 0;
         wobj *box = NULL;
@@ -8252,7 +8264,7 @@ static uint32_t synth_token_operand(synthb *b, dynpatch *pt) {
         }
         return 0x0A000000u | mref;
     }
-    if (o->ek == 0xFB) {
+    if (o->ek == WET_EK_FLDHANDLE) {
         uint32_t frow = 0;
         int fimg = 0;
         wobj *box = NULL;
@@ -8684,7 +8696,7 @@ static int i_dyn_createdelegate(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet
     dynmeth *d = dm_from(a[0]);
     if (!d) { fail(vm, "DynamicMethod.CreateDelegate on a method this runtime did not create"); return 0; }
     wobj *deltok = obj_of(&a[1]);
-    if (!deltok || deltok->ek != 0xFF) {
+    if (!deltok || deltok->ek != WET_EK_TYPEBOX) {
         fail(vm, "DynamicMethod.CreateDelegate: the delegate type is not a type token");
         return 0;
     }
@@ -8715,7 +8727,7 @@ static int i_method_isstatic(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_il
     (void)rt;
     if (n < 1) { fail(vm, "get_IsStatic with no receiver"); return 0; }
     wobj *m = obj_of(&a[0]);
-    if (!m || m->ek != 0xFD || !m->type_row) {
+    if (!m || m->ek != WET_EK_METHHANDLE || !m->type_row) {
         /* a DynamicMethod (framework object, row 1592): static unless an owner type was given */
         if (m && m->type_row == 1592 && (int)m->img == 1) {
             dynmeth *d9 = dm_from(a[0]);
@@ -8750,7 +8762,7 @@ static int i_method_isgenericdef(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, we
     (void)rt;
     if (n < 1) { fail(vm, "IsGenericMethodDefinition with no receiver"); return 0; }
     wobj *m = obj_of(&a[0]);
-    if (!m || m->ek != 0xFD) {
+    if (!m || m->ek != WET_EK_METHHANDLE) {
         fail(vm, "IsGenericMethodDefinition on something that is not a method handle");
         return 0;
     }
@@ -8763,11 +8775,11 @@ static int i_method_isgenericdef(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, we
 static int i_member_getgenericargs(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     if (n < 1) { fail(vm, "GetGenericArguments with no receiver"); return 0; }
     wobj *m = obj_of(&a[0]);
-    if (m && m->kind == WOBJ_BOX && m->ek == 0xFD && m->type_row)
+    if (m && m->kind == WOBJ_BOX && m->ek == WET_EK_METHHANDLE && m->type_row)
         return gparams_to_array(vm, rt, 1, m->type_row, (int)m->img, out);   /* a method's !!T */
-    if (m && m->ek == 0xFF && m->type_row)
+    if (m && m->ek == WET_EK_TYPEBOX && m->type_row)
         return gparams_to_array(vm, rt, 0, m->type_row, (int)m->img, out);   /* an open type's !T */
-    if (m && m->ek == 0xFF)
+    if (m && m->ek == WET_EK_TYPEBOX)
         return gparams_to_array(vm, rt, 0, 0, (int)m->img, out);             /* not generic: none */
     fail(vm, "GetGenericArguments on a receiver that is neither a type nor a method");
     return 0;
@@ -9108,7 +9120,7 @@ static int i_type_getctorimpl(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_i
     if (!tt) {
         /* `.ctor` can also be asked of a type HANDLE held in a box (a RuntimeType object). */
         wobj *o2 = obj_of(&a[0]);
-        if (o2 && (o2->ek == 0xFF || o2->type_row)) tt = o2;
+        if (o2 && (o2->ek == WET_EK_TYPEBOX || o2->type_row)) tt = o2;
     }
     if (!tt) { fail(vm, "GetConstructorImpl on a receiver that is not a type handle"); return 0; }
     wet_ilv synth[4];
@@ -9185,7 +9197,7 @@ static int i_type_getmethodimpl(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet
         if (ta->n == 0) { exact_empty = 1; continue; }
         for (int k = 0; k < ta->n && npnames < 8; k++) {
             wobj *th = obj_of(&ta->v[k]);
-            if (!th || th->ek != 0xFF) { npnames = 0; break; }
+            if (!th || th->ek != WET_EK_TYPEBOX) { npnames = 0; break; }
             char fn[WET_NET_NAME_MAX * 2];
             fn[0] = 0;
             if (!full_name_of(vm, th, fn, sizeof fn) || !fn[0]) { npnames = 0; break; }
@@ -9496,10 +9508,10 @@ static int i_type_membertype(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_il
     if (!o) { fail(vm, "get_MemberType on a null receiver"); return 0; }
     memset(out, 0, sizeof *out);
     out->kind = ILV_I4;
-    if (o->ek == 0xFB) { out->i = 4;  return 1; }    /* FieldInfo      -> MemberTypes.Field */
-    if (o->ek == 0xF0) { out->i = 2;  return 1; }    /* EventInfo      -> MemberTypes.Event */
-    if (o->ek == 0xFE) { out->i = 16; return 1; }    /* PropertyInfo   -> MemberTypes.Property */
-    if (o->ek == 0xFD) {                             /* MethodInfo / ConstructorInfo */
+    if (o->ek == WET_EK_FLDHANDLE) { out->i = 4;  return 1; }    /* FieldInfo      -> MemberTypes.Field */
+    if (o->ek == WET_EK_EVTHANDLE) { out->i = 2;  return 1; }    /* EventInfo      -> MemberTypes.Event */
+    if (o->ek == WET_EK_PROPHANDLE) { out->i = 16; return 1; }    /* PropertyInfo   -> MemberTypes.Property */
+    if (o->ek == WET_EK_METHHANDLE) {                             /* MethodInfo / ConstructorInfo */
         wobj *tt = o;
         wet_netmeta_method m;
         int save = vm->cur, sw = ((int)tt->img != save);
@@ -9511,7 +9523,7 @@ static int i_type_membertype(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_il
         out->i = is_ctor ? 1 : 8;
         return 1;
     }
-    if (o->ek != 0xFF) {
+    if (o->ek != WET_EK_TYPEBOX) {
         char why[128];
         snprintf(why, sizeof why, "get_MemberType: record kind 0x%02X is not a member this runtime "
                  "carries a MemberTypes answer for", (unsigned)o->ek);
@@ -9536,8 +9548,8 @@ static int i_type_attributes(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_il
     /* `get_Attributes` is inherited from MemberInfo by every member record, so the SAME call site
      * arrives here with a method instead of a type. The method's attributes word is the MethodDef's,
      * which is what i_method_attributes already answers. */
-    if (any && any->ek == 0xFD) return i_method_attributes(vm, rt, a, n, out);
-    if (any && any->ek == 0xFB) {
+    if (any && any->ek == WET_EK_METHHANDLE) return i_method_attributes(vm, rt, a, n, out);
+    if (any && any->ek == WET_EK_FLDHANDLE) {
         /* A FieldInfo record carries the FieldDef row, and this module has no by-row field reader
          * (wet_netmeta_fields answers the fields OF A TYPE). Naming that gap beats answering the
          * type's attributes word, which would be a wrong value. */
@@ -9569,7 +9581,7 @@ static int i_type_attributes(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_il
 static int i_method_createdelegate(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     if (n < 1) { fail(vm, "CreateDelegate with no receiver"); return 0; }
     wobj *m = obj_of(&a[0]);
-    if (!m || m->ek != 0xFD || !m->type_row) {
+    if (!m || m->ek != WET_EK_METHHANDLE || !m->type_row) {
         fail(vm, "CreateDelegate on a record that is not a method handle");
         return 0;
     }
@@ -9718,7 +9730,7 @@ static int i_rtype_newdefault(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_i
     wet_ilv *c0 = cell_of(&v0);
     wobj *tt = obj_of(c0 ? c0 : &v0);
     if (!tt) { fail(vm, "CreateInstanceDefaultCtor on a null type handle"); return 0; }
-    if (tt->ek != 0xFF || !tt->type_row) {
+    if (tt->ek != WET_EK_TYPEBOX || !tt->type_row) {
         char why[192];
         snprintf(why, sizeof why,
                  "CreateInstanceDefaultCtor: the type handle carries no type row (ek=0x%02X row=%u)",
@@ -10524,7 +10536,8 @@ static wobj *deref_obj(wet_ilv v) {
  * believed after it is found, by identity, in a loaded image's heap -- dereferencing an
  * unchecked integer as an object pointer is how a packed handle value segfaulted this
  * path when the two scope conventions were mixed. */
-static wobj *md_module_obj(wet_ilvm *vm, intptr_t ptr) {
+static wobj *wobj_at(wet_ilvm *vm, intptr_t ptr) {
+    if (!ptr) return NULL;
     for (int i = 0; i < vm->nimg; i++) {
         wet_rt *r2 = rt_for(vm, i);
         if (!r2) continue;
@@ -10532,6 +10545,9 @@ static wobj *md_module_obj(wet_ilvm *vm, intptr_t ptr) {
             if (r2->heap[q] == (wobj *)ptr) return r2->heap[q];
     }
     return NULL;
+}
+static wobj *md_module_obj(wet_ilvm *vm, intptr_t ptr) {
+    return wobj_at(vm, ptr);
 }
 /* The one scope decoder every MetadataImport consumer uses. Shapes: a direct scope
  * (native int = module address), or `this` = the MetadataImport struct whose
@@ -11085,7 +11101,7 @@ static int i_rth_getdefaultctor(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet
     wobj *h = obj_of(&v);
     uint32_t trow = 0;
     int timg = (int)vm->cur;
-    if (h && h->ek == 0xFF) { trow = h->type_row; timg = (int)h->img; }
+    if (h && h->ek == WET_EK_TYPEBOX) { trow = h->type_row; timg = (int)h->img; }
     else {
         wobj *in = NULL;
         uint32_t tr2 = 0; int ti2 = -1;
@@ -11209,7 +11225,7 @@ static int i_modhandle_resolvetype(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, 
         }
         if (mh && got == 1) {
             wobj *mod = obj_of(&mv);
-            if (!mod && mv.kind == ILV_I8 && mv.i) mod = (wobj *)(intptr_t)mv.i;
+            if (!mod && mv.kind == ILV_I8 && mv.i) mod = md_module_obj(vm, (intptr_t)mv.i);
             if (getenv("WET_MDDBG"))
                 fprintf(stderr, "[rt] mod=%s kind=%d pri=%d img=%d\n", mod ? "y" : "n",
                         mod ? (int)mod->kind : -1, mod ? (int)mod->pri : -1, mod ? (int)mod->img : -1);
@@ -11649,7 +11665,7 @@ static int i_param_name(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *ou
 
 static int prop_handle(wet_ilvm *vm, wet_ilv *v, wet_netmeta_prop *out, int *pimg) {
     wobj *o = obj_of(v);
-    if (!o || o->ek != 0xFE || !o->type_row) {
+    if (!o || o->ek != WET_EK_PROPHANDLE || !o->type_row) {
         fail(vm, "the receiver is not a property handle");
         return 0;
     }
@@ -11673,7 +11689,7 @@ static int i_prop_name(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out
  * `type_row` is an Event row and its `img` the image that row lives in. */
 static int event_handle(wet_ilvm *vm, wet_ilv *v, wet_netmeta_event *out, int *eimg) {
     wobj *o = obj_of(v);
-    if (!o || o->ek != 0xF0 || !o->type_row) {
+    if (!o || o->ek != WET_EK_EVTHANDLE || !o->type_row) {
         fail(vm, "the receiver is not an event handle");
         return 0;
     }
@@ -12238,7 +12254,7 @@ static int i_method_makegeneric(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet
     int8_t oi[4];
     for (int j = 0; j < k; j++) {
         wobj *th = obj_of(&arr->v[j]);
-        if (!th || th->ek != 0xFF) { fail(vm, "MakeGenericMethod was given a value that is not a Type"); return 0; }
+        if (!th || th->ek != WET_EK_TYPEBOX) { fail(vm, "MakeGenericMethod was given a value that is not a Type"); return 0; }
         if (th->pri && th->n >= 2) {
             /* A constructed generic argument (`Func<int,int>` as a Type object): its
              * arguments ride in slot pairs (token, image) -- read them back and record the
@@ -12498,7 +12514,7 @@ static int i_type_fromhandle(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_il
  * parameters. Used by the System.Type members, which must answer about the token's type and not
  * about whatever image happens to be current. */
 static int token_type_info(wet_ilvm *vm, wobj *tt, uint32_t *row, int *img, int *nparams) {
-    if (!tt || tt->ek != 0xFF) return 0;
+    if (!tt || tt->ek != WET_EK_TYPEBOX) return 0;
     *row = tt->type_row;
     *img = (int)tt->img;
     int save = vm->cur;
@@ -12563,7 +12579,7 @@ static int i_true(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
 
 /* The full name a type token names, in ITS image, or 0 when this runtime cannot spell it. */
 static int token_full_name(wet_ilvm *vm, wobj *tt, char *out, size_t cap) {
-    if (!tt || tt->ek != 0xFF) return 0;
+    if (!tt || tt->ek != WET_EK_TYPEBOX) return 0;
     int save = vm->cur;
     if ((int)tt->img != save) {
         vm->img[save].rt = vm->rt;
@@ -12582,7 +12598,7 @@ static int i_type_isenum(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *o
     (void)rt;
     if (n < 1) { fail(vm, "Type.get_IsEnum with no receiver"); return 0; }
     wobj *tt = obj_of(&a[0]);
-    if (!tt || tt->ek != 0xFF) {
+    if (!tt || tt->ek != WET_EK_TYPEBOX) {
         fail(vm, "Type.get_IsEnum on something that is not a type handle");
         return 0;
     }
@@ -12615,7 +12631,7 @@ static int i_type_gettypecode(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_i
      * `typeof(int[])` and `typeof(T)` all answer Object on the desktop. A generic RECORD (0xF0) and
      * a GenericParam token have no TypeDef row, so the name lookup below cannot see them at all and
      * refused before the map ran. Measured on test-async-21 right after `unbox.any !0` was named. */
-    if (tt && tt->ek == 0xFF &&
+    if (tt && tt->ek == WET_EK_TYPEBOX &&
         (is_gparam_token(tt) || (tt->type_row >> 28) == 0xFu || tt->pri == 2)) {
         memset(out, 0, sizeof *out);
         out->kind = ILV_I4;
@@ -12647,8 +12663,8 @@ static int i_type_gettypecode(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_i
         if (!strcmp(map[i].n, nm)) { code = map[i].code; break; }
     }
     /* A type handle carries ek 0xFF too (array handles then add pri 2), so the array test is the
-     * one from i_type_isarray_impl -- `ek != 0xFF` excluded every handle and this branch never ran. */
-    if (code < 0 && tt && tt->type_row && !(tt->ek == 0xFF && tt->pri == 2)) {
+     * one from i_type_isarray_impl -- `ek != WET_EK_TYPEBOX` excluded every handle and this branch never ran. */
+    if (code < 0 && tt && tt->type_row && !(tt->ek == WET_EK_TYPEBOX && tt->pri == 2)) {
         /* An ENUM's TypeCode is its underlying type's: `enum Bytes : byte` is TypeCode.Byte, not
          * Object. The underlying element comes from the same `value__` signature the storage code
          * reads, and the TypeDef lives in the token's image -- dtest-005 hands over a type from its
@@ -12684,7 +12700,7 @@ static int i_type_gettypecode(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_i
 static int i_type_makegeneric(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     if (n < 2) { fail(vm, "Type.MakeGenericType without a type argument array"); return 0; }
     wobj *tt = obj_of(&a[0]);
-    if (!tt || tt->ek != 0xFF) {
+    if (!tt || tt->ek != WET_EK_TYPEBOX) {
         fail(vm, "Type.MakeGenericType on something that is not a type handle");
         return 0;
     }
@@ -12702,7 +12718,7 @@ static int i_type_makegeneric(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_i
     int8_t ti[4];
     for (int i = 0; i < (int)args->n; i++) {
         wobj *at = obj_of(&args->v[i]);
-        if (!at || at->ek != 0xFF) {
+        if (!at || at->ek != WET_EK_TYPEBOX) {
             fail(vm, "Type.MakeGenericType with an element that is not a type handle");
             return 0;
         }
@@ -12744,7 +12760,7 @@ static int i_type_isgeneric(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv
  * handle: `np` counts the TypeDef's parameters, an argument token is a variable when its top byte
  * is 0x13/0x1E (VAR/MVAR), and a 0xF0 record is walked through its arguments. */
 static int type_has_gvars(wet_ilvm *vm, wobj *tt, int depth) {
-    if (!tt || tt->ek != 0xFF || depth > 4) return 0;
+    if (!tt || tt->ek != WET_EK_TYPEBOX || depth > 4) return 0;
     if (tt->etok > 0 && !tt->type_row) return 1;         /* the parameter itself */
     uint32_t row = 0;
     int img = 0, np = 0;
@@ -12786,7 +12802,7 @@ static wobj *handle_token_of(wet_ilv v) {
         if (!in) break;
         o = in;
     }
-    return (o && o->ek == 0xFF) ? o : NULL;
+    return (o && o->ek == WET_EK_TYPEBOX) ? o : NULL;
 }
 
 /* `RuntimeTypeHandle.ContainsGenericVariables(handle)`: mscorlib's RuntimeType delegates here, and
@@ -12837,7 +12853,7 @@ static int i_type_isgenericdef(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_
 static int i_type_getgenericdef(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     if (n < 1) { fail(vm, "Type.GetGenericTypeDefinition with no receiver"); return 0; }
     wobj *tt = obj_of(&a[0]);
-    if (!tt || tt->ek != 0xFF) {
+    if (!tt || tt->ek != WET_EK_TYPEBOX) {
         fail(vm, "Type.GetGenericTypeDefinition on something that is not a type handle");
         return 0;
     }
@@ -12866,7 +12882,7 @@ static int i_type_getgenericdef(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet
 static int i_type_getgenericargs(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     if (n < 1) { fail(vm, "Type.GetGenericArguments with no receiver"); return 0; }
     wobj *tt = obj_of(&a[0]);
-    if (!tt || tt->ek != 0xFF) {
+    if (!tt || tt->ek != WET_EK_TYPEBOX) {
         fail(vm, "Type.GetGenericArguments on something that is not a type handle");
         return 0;
     }
@@ -13051,7 +13067,7 @@ static int iface_target(wet_ilvm *vm, uint32_t tok, uint32_t *row, int *img, uin
  * quietly answering "no match". */
 static int tok_is(wet_ilvm *vm, wobj *tt, uint32_t row, int img, const uint32_t *args,
                   const int8_t *aimgs, int nargs) {
-    if (!tt || tt->ek != 0xFF) return 0;
+    if (!tt || tt->ek != WET_EK_TYPEBOX) return 0;
     if (tt->type_row != row || (int)tt->img != img) return 0;
     if (nargs <= 0) return 1;
     if (!tt->pri) return -1;
@@ -13208,7 +13224,7 @@ static int array_assign_to_iface(wet_ilvm *vm, wet_rt *rt, wobj *to, wobj *from)
  * that is the answer `typeof(int).GetType()` gives -- so it does NOT answer the row it denotes. */
 static int obj_type_of(wet_ilvm *vm, wobj *o, uint32_t *row, int *img) {
     if (!o) return 0;
-    if (o->ek == 0xFF) {
+    if (o->ek == WET_EK_TYPEBOX) {
         uint32_t r = 0;
         int i2 = 255;
         if (!type_row_by_fullname(vm, "System.RuntimeType", &r, &i2) || !r) return 0;
@@ -13226,7 +13242,7 @@ static int obj_type_of(wet_ilvm *vm, wobj *o, uint32_t *row, int *img) {
 static int i_type_isinstance(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     if (n < 2) { fail(vm, "IsInstanceOfType with fewer than two arguments"); return 0; }
     wobj *to = obj_of(&a[0]);
-    if (!to || to->ek != 0xFF) {
+    if (!to || to->ek != WET_EK_TYPEBOX) {
         fail(vm, "IsInstanceOfType on a receiver that is not a type handle");
         return 0;
     }
@@ -13274,7 +13290,7 @@ static int i_type_issubclassof(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_
     (void)rt;
     if (n < 2) { fail(vm, "Type.IsSubclassOf with fewer than two arguments"); return 0; }
     wobj *me = obj_of(&a[0]), *arg = obj_of(&a[1]);
-    if (!me || !arg || me->ek != 0xFF || arg->ek != 0xFF) {
+    if (!me || !arg || me->ek != WET_EK_TYPEBOX || arg->ek != WET_EK_TYPEBOX) {
         fail(vm, "Type.IsSubclassOf on something that is not a type handle");
         return 0;
     }
@@ -13357,7 +13373,7 @@ static int i_type_isassignable(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_
     if (n < 2) { fail(vm, "Type.IsAssignableFrom with fewer than two arguments"); return 0; }
     wobj *to = obj_of(&a[0]), *from = obj_of(&a[1]);
     if (!to || !from) { fail(vm, "Type.IsAssignableFrom with a null type"); return 0; }
-    if (to->ek != 0xFF || from->ek != 0xFF) {
+    if (to->ek != WET_EK_TYPEBOX || from->ek != WET_EK_TYPEBOX) {
         fail(vm, "Type.IsAssignableFrom on something that is not a type handle");
         return 0;
     }
@@ -13406,7 +13422,7 @@ static int i_type_op_eq(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *ou
     if (!x || !y) {
         eq = (!x && !y);
     } else {
-        if (x->ek != 0xFF || y->ek != 0xFF) {
+        if (x->ek != WET_EK_TYPEBOX || y->ek != WET_EK_TYPEBOX) {
             fail(vm, "Type.op_Equality on something that is not a type handle");
             return 0;
         }
@@ -13438,7 +13454,7 @@ static int i_type_equals(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *o
     if (n < 2) { fail(vm, "Type.Equals with fewer than two arguments"); return 0; }
     wobj *x = obj_of(&a[0]), *y = obj_of(&a[1]);
     int eq = 0;
-    if (x && y && x->ek == 0xFF && y->ek == 0xFF)
+    if (x && y && x->ek == WET_EK_TYPEBOX && y->ek == WET_EK_TYPEBOX)
         eq = (x->type_row == y->type_row && x->img == y->img);
     /* `obj is RuntimeType` is false for a non-handle, which the CLR answers false -- not a failure. */
     out->kind = ILV_I4;
@@ -13465,8 +13481,8 @@ static int i_type_name(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out
         dynmeth *d9 = dm_from(a[0]);
         if (d9) return mk_str_u8(vm, rt, d9->name, out);
     }
-    if (mo0 && mo0->kind == WOBJ_BOX && mo0->ek == 0xFD) return i_method_name(vm, rt, a, n, out);
-    if (mo0 && mo0->kind == WOBJ_BOX && mo0->ek == 0xFF && !mo0->type_row && mo0->etok > 0) {
+    if (mo0 && mo0->kind == WOBJ_BOX && mo0->ek == WET_EK_METHHANDLE) return i_method_name(vm, rt, a, n, out);
+    if (mo0 && mo0->kind == WOBJ_BOX && mo0->ek == WET_EK_TYPEBOX && !mo0->type_row && mo0->etok > 0) {
         /* a generic parameter: its NAME is the one the GenericParam row carries ("T", "TKey"). */
         int gi = (int)mo0->eimg;
         int gs = vm->cur;
@@ -13480,14 +13496,14 @@ static int i_type_name(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out
         if (!okg) { fail(vm, "get_Name: the parameter's row is not in this image's metadata"); return 0; }
         return mk_str_u8(vm, rt, g.name, out);
     }
-    if (mo0 && mo0->kind == WOBJ_BOX && mo0->ek == 0xFC) return i_param_name(vm, rt, a, n, out);
+    if (mo0 && mo0->kind == WOBJ_BOX && mo0->ek == WET_EK_PARAMHANDLE) return i_param_name(vm, rt, a, n, out);
     { param_ref prn; if (param_ref_resolve(vm, a[0], &prn) && prn.is_real) return i_param_name(vm, rt, a, n, out); }
     /* MemberInfo::get_Name is the declaration every member object inherits, and its intrinsic is the
      * one dispatch finds first for a PropertyInfo handle too -- so it must forward a property handle
      * to the Property table rather than answer "not a type token". */
-    if (mo0 && mo0->kind == WOBJ_BOX && mo0->ek == 0xFE) return i_prop_name(vm, rt, a, n, out);
+    if (mo0 && mo0->kind == WOBJ_BOX && mo0->ek == WET_EK_PROPHANDLE) return i_prop_name(vm, rt, a, n, out);
     /* An EventInfo handle reaches MemberInfo::get_Name the same way a PropertyInfo one does. */
-    if (mo0 && mo0->kind == WOBJ_BOX && mo0->ek == 0xF0) return i_event_name(vm, rt, a, n, out);
+    if (mo0 && mo0->kind == WOBJ_BOX && mo0->ek == WET_EK_EVTHANDLE) return i_event_name(vm, rt, a, n, out);
     (void)n;
     wobj *tt = type_token(a[0], 0xFF);
     if (!tt) { fail(vm, "get_Name on a receiver that is not a type token from GetType"); return 0; }
@@ -18293,7 +18309,7 @@ static int i_delegate_getinvoke(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet
     else {
         wobj *d = obj_of(&a[0]);
         if (d && d->kind == WOBJ_DELEGATE && d->type_row) { trow = d->type_row; timg = (int)d->img; }
-        else if (d && d->ek == 0xFFu && d->type_row) { trow = d->type_row; timg = (int)d->img; }
+        else if (d && d->ek == WET_EK_TYPEBOX && d->type_row) { trow = d->type_row; timg = (int)d->img; }
     }
     if (!trow) { fail(vm, "GetInvokeMethod on something that is not a delegate type"); return 0; }
     wet_ilv synth[3];
@@ -21776,7 +21792,7 @@ static int i_create_sort_helper(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet
 static int i_create_for_generic_param(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     if (n < 2) { fail(vm, "CreateInstanceForAnotherGenericParameter without two arguments"); return 0; }
     wobj *tt = obj_of(&a[0]);
-    if (!tt || tt->ek != 0xFF || !tt->type_row) {
+    if (!tt || tt->ek != WET_EK_TYPEBOX || !tt->type_row) {
         fail(vm, "CreateInstanceForAnotherGenericParameter on something that is not a type");
         return 0;
     }
@@ -23252,7 +23268,7 @@ static int i_obj_tostring(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *
     /* A TYPE TOKEN (`GetType()`, `typeof(X)`) is a WOBJ_BOX with ek 0xFF. Its ToString is the
      * type's full name -- the CLR prints "System.Int32" where this runtime printed a row number,
      * because the token fell through to "an object with no type row". */
-    if (o->kind == WOBJ_BOX && o->ek == 0xFF) {
+    if (o->kind == WOBJ_BOX && o->ek == WET_EK_TYPEBOX) {
         if (type_token_tostring(vm, rt, o, out)) return 1;
         {
             char why[300];
@@ -23312,7 +23328,7 @@ static int i_obj_tostring(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *
      * name and arity on the receiver's OWN TypeDef, in the receiver's OWN image, and it refuses to
      * recurse: Object's own body calls GetType().ToString(), which lands back here and must then
      * take the type-name branch, or the two would loop. */
-    if (o->kind != WOBJ_STR && o->type_row && !(o->kind == WOBJ_BOX && o->ek == 0xFF) &&
+    if (o->kind != WOBJ_STR && o->type_row && !(o->kind == WOBJ_BOX && o->ek == WET_EK_TYPEBOX) &&
         g_tostr_depth == 0) {
         uint32_t orow = 0;
         if (own_method_in_image(vm, (int)o->img, o->type_row, "ToString", 0, &orow) && orow) {
@@ -23430,7 +23446,7 @@ static int i_init_array(wet_ilvm *vm, wet_rt *rt, wet_ilv *argv, int nargs, wet_
         /* `ldtoken field` now pushes a field handle object (ek 0xFB naming FieldDef row +
          * image); keep accepting the old raw-token integer shape from any other producer. */
         wobj *hh = obj_of(&argv[1]);
-        if (hh && hh->ek == 0xFB && hh->type_row) {
+        if (hh && hh->ek == WET_EK_FLDHANDLE && hh->type_row) {
             if ((int)hh->img != (int)vm->cur) {
                 vm->error = "RuntimeHelpers.InitializeArray: the field handle belongs to "
                             "another image than the one running";
@@ -24288,7 +24304,7 @@ static wobj *builder_of(wet_ilvm *vm, wet_ilv *a) {
     for (int i = 0; i < vm->nbld; i++) {
         wobj *b = (wobj *)vm->bld[i];
         if (b == o) return b;
-        if (c && b == (wobj *)(intptr_t)a[0].i) return b;      /* the pointer IS the object */
+        if (c && b == wobj_at(vm, (intptr_t)a[0].i)) return b;   /* the pointer IS the object (heap-validated) */
         if (c && b == obj_of(c)) return b;                     /* the cell holds a REF to it */
     }
     if (c) {
@@ -26330,7 +26346,7 @@ static int i_delegate_createdelegate(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n
     int mi = -1;
     for (int i = 1; i < n; i++) {
         wobj *o = obj_of(&a[i]);
-        if (o && (o->ek == 0xFDu || o->ek == 0xE6u)) { mi = i; break; }
+        if (o && (o->ek == WET_EK_METHHANDLE || o->ek == WET_TASK_EK)) { mi = i; break; }
     }
     if (mi < 0) {
         fail(vm, "Delegate.CreateDelegate without a MethodInfo: this runtime binds the delegate to "
@@ -26852,7 +26868,7 @@ static int i_rth_getmetadataimport(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, 
         wet_ilv *cp = cell_of(&a[0]);
         if (cp) th = obj_of(cp);
     }
-    if (!th || th->ek != 0xFF || !th->type_row) {
+    if (!th || th->ek != WET_EK_TYPEBOX || !th->type_row) {
         fail(vm, "RuntimeTypeHandle._GetMetadataImport: the argument is not a RuntimeType");
         return 0;
     }
@@ -27129,7 +27145,7 @@ static int i_rfh_getvalue(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *
     if (n < 1) { fail(vm, "RuntimeFieldHandle.GetValue with no field handle"); return 0; }
     wobj *fh = obj_of(&a[0]);
     if (fh && fh->kind != WOBJ_BOX && fh->n >= 1) fh = obj_of(&fh->v[0]);
-    if (!fh || fh->kind != WOBJ_BOX || fh->ek != 0xFB || !fh->type_row) {
+    if (!fh || fh->kind != WOBJ_BOX || fh->ek != WET_EK_FLDHANDLE || !fh->type_row) {
         fail(vm, "RuntimeFieldHandle.GetValue: the handle does not carry a FieldDef row");
         return 0;
     }
@@ -28490,7 +28506,7 @@ static int write_object_tostring(wet_ilvm *vm, wet_rt *rt, wet_ilv v) {
      * `Type.ToString()`: an instantiation carries its arguments, an OPEN generic its parameter
      * names. Falling through to the plain full name printed "Foo`1" where the CLR prints
      * "Foo`1[T]". */
-    if (o->kind == WOBJ_BOX && o->ek == 0xFF) {
+    if (o->kind == WOBJ_BOX && o->ek == WET_EK_TYPEBOX) {
         wet_ilv s;
         memset(&s, 0, sizeof s);
         if (!type_token_tostring(vm, rt, o, &s)) {
@@ -32641,9 +32657,9 @@ static void recv_runtime_type(wet_ilvm *vm, const wobj *o, uint32_t *row, int *i
     if (!o) return;
     uint32_t r = 0;
     int i2 = (int)o->img;
-    if (o->ek == 0xFF) {
+    if (o->ek == WET_EK_TYPEBOX) {
         if (type_row_of_name(vm, "System", "RuntimeType", &r, &i2, NULL, 0)) { *row = r; *img = i2; }
-    } else if (o->ek == 0xFD) {
+    } else if (o->ek == WET_EK_METHHANDLE) {
         const char *mtn = "RuntimeMethodInfo";
         if ((int)o->img == (int)vm->cur) {
             wet_netmeta_method mm2;
@@ -32652,7 +32668,7 @@ static void recv_runtime_type(wet_ilvm *vm, const wobj *o, uint32_t *row, int *i
                 mtn = "RuntimeConstructorInfo";
         }
         if (type_row_of_name(vm, "System.Reflection", mtn, &r, &i2, NULL, 0)) { *row = r; *img = i2; }
-    } else if (o->ek == 0xFB) {
+    } else if (o->ek == WET_EK_FLDHANDLE) {
         /* A FIELD handle's `type_row` is a FieldDef row. Read as a TypeDef row it landed on <Module>
          * -- row 1 -- so `fi.GetValue(fi)` refused with "type '<Module>' declares 0 method(s) of
          * that name and arity" (test-382). The class is the concrete one .NET Framework uses:
@@ -32663,14 +32679,14 @@ static void recv_runtime_type(wet_ilvm *vm, const wobj *o, uint32_t *row, int *i
             type_row_of_name(vm, "System.Reflection", "RuntimeFieldInfo", &r, &i2, NULL, 0);
         *row = r;
         *img = i2;
-    } else if (o->ek == 0xFE) {
+    } else if (o->ek == WET_EK_PROPHANDLE) {
         /* A PROPERTY handle's `type_row` is a Property row (0x17): as a TypeDef row it named nothing
          * and `p.Name` dispatched to Type's own get_Name, which refused. */
         if (type_row_of_name(vm, "System.Reflection", "RuntimePropertyInfo", &r, &i2, NULL, 0)) {
             *row = r;
             *img = i2;
         }
-    } else if (o->ek == 0xF0) {
+    } else if (o->ek == WET_EK_EVTHANDLE) {
         /* An EVENT handle's `type_row` is an Event row (0x14). No marker was free below 0xFB, so
          * events use 0xF0 -- chosen here and stated in one place: this table, get_MemberType, and
          * mk_event_handle. */
@@ -32678,7 +32694,7 @@ static void recv_runtime_type(wet_ilvm *vm, const wobj *o, uint32_t *row, int *i
             *row = r;
             *img = i2;
         }
-    } else if (o->ek == 0xFC) {
+    } else if (o->ek == WET_EK_PARAMHANDLE) {
         /* A PARAMETER handle's `type_row` is a Param row number. Read as a TypeDef row it landed on
          * <Module>, which is why `p.Attributes` on a ParameterInfo refused (gtest-262). */
         if (type_row_of_name(vm, "System.Reflection", "RuntimeParameterInfo", &r, &i2, NULL, 0)) {
@@ -34527,14 +34543,14 @@ static int attrs_build(wet_ilvm *vm, wet_rt *rt, uint32_t ptag, uint32_t prow, i
 static int i_field_getattrs(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     if (n < 1) { fail(vm, "GetCustomAttributes with no receiver"); return 0; }
     wobj *b = obj_of(&a[0]);
-    if (!b || b->kind != WOBJ_BOX || !b->type_row || (b->ek != 0xFB && b->ek != 0xFD)) {
+    if (!b || b->kind != WOBJ_BOX || !b->type_row || (b->ek != WET_EK_FLDHANDLE && b->ek != WET_EK_METHHANDLE)) {
         fail(vm, "GetCustomAttributes on a receiver this runtime did not produce as a member "
                  "handle");
         return 0;
     }
     /* The handle's ek says WHICH table its row belongs to: 0xFB FieldInfo -> FieldDef (tag 1),
      * 0xFD MethodInfo -> MethodDef (tag 0). Same walk, different parent. */
-    const uint32_t ptag0 = (b->ek == 0xFB) ? 1u : 0u;
+    const uint32_t ptag0 = (b->ek == WET_EK_FLDHANDLE) ? 1u : 0u;
     (void)ptag0;
     if (!attrs_build(vm, rt, ptag0, b->type_row, (int)b->img, out)) return 0;
     /* `GetCustomAttributes(typeof(A), ...)` is documented to return an A[], and the caller proves it
@@ -34544,7 +34560,7 @@ static int i_field_getattrs(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv
     if (n >= 2) {
         wobj *ft = obj_of(&a[1]);
         wobj *ar = obj_of(out);
-        if (ft && ar && ar->kind == WOBJ_ARR && ft->ek == 0xFF && ft->type_row) {
+        if (ft && ar && ar->kind == WOBJ_ARR && ft->ek == WET_EK_TYPEBOX && ft->type_row) {
             ar->etok = (int32_t)(0x02000000u | ft->type_row);   /* TypeDef form: the filter names a
                                                                  * type in the filtering image */
             ar->eimg = ft->img;
@@ -34638,7 +34654,7 @@ static int param_skip_elem(const uint8_t *b, size_t bn, size_t *at) {
 static int i_param_getmods(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out, int want_opt) {
     if (n < 1) { fail(vm, "GetModifiers with no receiver"); return 0; }
     wobj *b = obj_of(&a[0]);
-    if (!b || b->kind != WOBJ_BOX || b->ek != 0xFC || !b->type_row) {
+    if (!b || b->kind != WOBJ_BOX || b->ek != WET_EK_PARAMHANDLE || !b->type_row) {
         fail(vm, "GetModifiers on a receiver this runtime did not produce as a parameter handle");
         return 0;
     }
@@ -34719,7 +34735,7 @@ static int i_param_getmods(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv 
 static int i_field_getmods(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out, int want_opt) {
     if (n < 1) { fail(vm, "GetModifiers with no receiver"); return 0; }
     wobj *b = obj_of(&a[0]);
-    if (!b || b->kind != WOBJ_BOX || b->ek != 0xFB || !b->type_row) {
+    if (!b || b->kind != WOBJ_BOX || b->ek != WET_EK_FLDHANDLE || !b->type_row) {
         fail(vm, "GetModifiers on a receiver this runtime did not produce as a field handle");
         return 0;
     }
@@ -37344,7 +37360,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                 /* FieldInfo.FieldType, answered from the FieldDef's signature. Measured need: the C#
                  * binder reads it for every member it considers, so a missing body here surfaced as
                  * `RuntimeBinderException` on EVERY dynamic access to a program-defined type. */
-                if (o && o->kind == WOBJ_BOX && o->ek == 0xFB && !strcmp(c.name, "get_FieldType")) {
+                if (o && o->kind == WOBJ_BOX && o->ek == WET_EK_FLDHANDLE && !strcmp(c.name, "get_FieldType")) {
                     char why2[192];
                     why2[0] = 0;
                     wobj *tfh = field_type_handle(vm, rt, o, why2, sizeof why2);
@@ -37359,7 +37375,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                     f.st[f.sp++] = ref_of(tfh);
                     break;
                 }
-                if (o && o->kind == WOBJ_BOX && o->ek == 0xFB && !strcmp(c.name, "get_Name")) {
+                if (o && o->kind == WOBJ_BOX && o->ek == WET_EK_FLDHANDLE && !strcmp(c.name, "get_Name")) {
                     char fnm[256];
                     int save_c2 = (int)vm->cur;
                     int sw2 = ((int)o->img != save_c2);
@@ -37386,7 +37402,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                  * `RuntimeMethodHandle.GetHashCode` forwards to this, so every dictionary keyed by
                  * a method handle landed here. */
                 if (o && o->kind == WOBJ_BOX &&
-                    (o->ek == 0xFB || o->ek == 0xFC || o->ek == 0xFD || o->ek == 0xFE) &&
+                    (o->ek == WET_EK_FLDHANDLE || o->ek == WET_EK_PARAMHANDLE || o->ek == WET_EK_METHHANDLE || o->ek == WET_EK_PROPHANDLE) &&
                     np == 0 && !strcmp(c.name, "GetHashCode")) {
                     /* Value-based, like the CLR's handle hash: identity (hid) here made equal
                      * handles land in different Dictionary buckets, so binder symbol caches
@@ -37396,8 +37412,8 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                                          (uint32_t)(o->gin > 0 ? o->gin : 0) * 104729u));
                     break;
                 }
-                if (o && o->kind == WOBJ_BOX && (o->ek == 0xFB || o->ek == 0xFD ||
-                    (o->ek == 0xFC && strcmp(c.name, "GetCustomAttributes"))) &&
+                if (o && o->kind == WOBJ_BOX && (o->ek == WET_EK_FLDHANDLE || o->ek == WET_EK_METHHANDLE ||
+                    (o->ek == WET_EK_PARAMHANDLE && strcmp(c.name, "GetCustomAttributes"))) &&
                     (!strcmp(c.name, "GetCustomAttributes") ||
                      !strcmp(c.name, "GetRequiredCustomModifiers") ||
                      !strcmp(c.name, "GetOptionalCustomModifiers"))) {
@@ -37408,7 +37424,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                     memset(&rv5, 0, sizeof rv5);
                     int ir5 = !strcmp(c.name, "GetCustomAttributes")
                             ? i_field_getattrs(vm, rt, aargv, an, &rv5)
-                            : (o->ek == 0xFC
+                            : (o->ek == WET_EK_PARAMHANDLE
                                    ? i_param_getmods(vm, rt, aargv, an, &rv5,
                                                      !strcmp(c.name, "GetOptionalCustomModifiers"))
                                    : i_field_getmods(vm, rt, aargv, an, &rv5,
@@ -37622,7 +37638,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                                     if (eo9 == wo9) eq9 = 1;
                                     else if (eo9 && wo9 && eo9->kind == WOBJ_STR && wo9->kind == WOBJ_STR)
                                         eq9 = str_eq(el9, &want9);
-                                    else if (eo9 && wo9 && eo9->ek == 0xFF && wo9->ek == 0xFF)
+                                    else if (eo9 && wo9 && eo9->ek == WET_EK_TYPEBOX && wo9->ek == WET_EK_TYPEBOX)
                                         eq9 = handle_same_type(vm, eo9, wo9);
                                 } else if (el9->kind == ILV_R8) eq9 = (el9->d == want9.d);
                                 else eq9 = (el9->i == want9.i);
@@ -37754,7 +37770,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                  * the refusal one frame along: the framework then asked that empty object for
                  * `HostExecutionContextManager`, which is per-host state that cannot be invented
                  * (test-async-80). Null is both true and sufficient. */
-                if (o->kind == WOBJ_BOX && o->ek == 0xE2u) {
+                if (o->kind == WOBJ_BOX && o->ek == WET_EK_DOMAIN) {
                     if (!strcmp(c.name, "get_DomainManager") && !c.sig.nparams) {
                         f.st[f.sp - 1] = (wet_ilv){ .kind = ILV_REF, .i = 0 };
                         break;
@@ -37822,7 +37838,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                  * as a type row and every handle compared unequal to itself (measured:
                  * `a.Equals(a)` false, which made the binder's FindMethodFromMemberInfo miss
                  * every primed method and duplicate its symbols). */
-                if ((o->ek == 0xFD || o->ek == 0xFB) &&
+                if ((o->ek == WET_EK_METHHANDLE || o->ek == WET_EK_FLDHANDLE) &&
                     (!strcmp(c.name, "Equals") || !strcmp(c.name, "GetHashCode"))) {
                     if (!strcmp(c.name, "GetHashCode") && np == 0) {
                         f.sp -= 1;
@@ -37855,8 +37871,8 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                      * System.String::GetCustomAttributes and refused, which stopped test-partial-26
                      * at the second attribute read. A generic parameter IS a System.Type, so its
                      * virtual targets are Type's. */
-                    const char *sown = (o->ek == 0xE5) ? "System.Reflection.Emit.ILGenerator"
-                                     : (o->kind == WOBJ_BOX && o->ek == 0xE2) ? "System.AppDomain"
+                    const char *sown = (o->ek == WET_EK_ILGEN) ? "System.Reflection.Emit.ILGenerator"
+                                     : (o->kind == WOBJ_BOX && o->ek == WET_EK_DOMAIN) ? "System.AppDomain"
                                      : is_gparam_token(o) ? "System.Type" : "System.String";
                     int sid = intrin_find(sown, c.name, (int)c.sig.nparams);
                     if (!sid) {
@@ -37923,7 +37939,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                 /* A type handle is a System.Type whatever its type_row names: the marker carries
                  * the token's row so `Name` can answer, but `GetEnumNames` is a member of Type and
                  * is looked up there. */
-                if (o->ek == 0xFF) {
+                if (o->ek == WET_EK_TYPEBOX) {
                     int sidt = intrin_find("System.Type", c.name, np);
                     if (sidt) {
                     wet_ilv targv[17];
@@ -37959,7 +37975,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                         img_switch(vm, save3);
                     }
                     int sid3 = named3 ? intrin_find(fq3, c.name, np) : 0;
-                    if (!sid3 && o->ek == 0xFF) {
+                    if (!sid3 && o->ek == WET_EK_TYPEBOX) {
                         /* a TYPE TOKEN is a RuntimeType instance here: Type/RuntimeType
                          * intrinsics are its members however the token's own chain is spelled
                          * (Func`3's chain never names System.Type, so without this the cache IL
@@ -38302,16 +38318,16 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                      * every run (measured: top.kind=3, oek=0x00 -- a string object). */
                     (f.st[f.sp - 1].kind == ILV_I4 || f.st[f.sp - 1].kind == ILV_I8 ||
                      (f.st[f.sp - 1].kind == ILV_REF && obj_of(&f.st[f.sp - 1]) &&
-                      (obj_of(&f.st[f.sp - 1])->ek == 0xFDu ||
-                       obj_of(&f.st[f.sp - 1])->ek == 0xE6u ||
-                       obj_of(&f.st[f.sp - 1])->ek == 0xFFu)))) {
+                      (obj_of(&f.st[f.sp - 1])->ek == WET_EK_METHHANDLE ||
+                       obj_of(&f.st[f.sp - 1])->ek == WET_TASK_EK ||
+                       obj_of(&f.st[f.sp - 1])->ek == WET_EK_TYPEBOX)))) {
                     uint32_t ftok = (uint32_t)f.st[f.sp - 1].i;
                     int nonvirt = (ftok & 0x80000000u) != 0;   /* ldftn: the token names a slot */
                     ftok &= 0x7FFFFFFFu;
                     uint32_t frow = 0;
                     int fimg = vm->cur;
                     wobj *mref = (f.st[f.sp - 1].kind == ILV_REF) ? obj_of(&f.st[f.sp - 1]) : NULL;
-                    if (mref && mref->type_row && (mref->ek == 0xFDu || mref->ek == 0xE6u)) {
+                    if (mref && mref->type_row && (mref->ek == WET_EK_METHHANDLE || mref->ek == WET_TASK_EK)) {
                         /* `Delegate::CreateDelegate` hands this ctor a METHOD HANDLE OBJECT, not
                          * the packed `ldftn` token this branch was written around: the top cell is
                          * a REF (measured: top.kind=4, top.i=0x1D90E311A70 -- a pointer), so the
@@ -39729,8 +39745,8 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                          * Enumerable.Where needs when the source is a List. `castclass` keeps
                          * throwing, because a wrong castclass is a real program error. */
                         if (!bfit && bo->kind == WOBJ_BOX &&
-                            (bo->ek == 0xFBu || bo->ek == 0xFDu || bo->ek == 0xFCu || bo->ek == 0xFFu ||
-                             bo->ek == 0xFEu || bo->ek == 0xF0u) && fq2[0]) {
+                            (bo->ek == WET_EK_FLDHANDLE || bo->ek == WET_EK_METHHANDLE || bo->ek == WET_EK_PARAMHANDLE || bo->ek == WET_EK_TYPEBOX ||
+                             bo->ek == WET_EK_PROPHANDLE || bo->ek == WET_EK_EVTHANDLE) && fq2[0]) {
                             /* A member object IS the interface the framework gives it: a method
                              * box is a MethodInfo and a MethodBase, a parameter box is a
                              * ParameterInfo, a type token is a Type. `foreach (MethodInfo mi in
@@ -39767,7 +39783,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                                 "System.Reflection.EventInfo",
                                 "System.Reflection.RuntimeEventInfo", 0 };
                             int is_ctor = 0;
-                            if (bo->ek == 0xFDu && bo->type_row) {
+                            if (bo->ek == WET_EK_METHHANDLE && bo->type_row) {
                                 wet_netmeta_method mm2;
                                 int sv2 = vm->cur, sw2 = ((int)bo->img != sv2);
                                 if (sw2) { vm->img[sv2].rt = vm->rt; if (!img_switch(vm, (int)bo->img)) sw2 = 0; }
@@ -39775,11 +39791,11 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                                     is_ctor = !strcmp(mm2.name, ".ctor") || !strcmp(mm2.name, ".cctor");
                                 if (sw2) { vm->img[(int)bo->img].rt = vm->rt; img_switch(vm, sv2); }
                             }
-                            const char *const *set = (bo->ek == 0xFDu) ? (is_ctor ? ctor_names : mi_names)
-                                                    : (bo->ek == 0xFBu) ? fi_names
-                                                    : (bo->ek == 0xFEu) ? pr_names
-                                                    : (bo->ek == 0xF0u) ? ev_names
-                                                    : (bo->ek == 0xFCu) ? pi_names : ty_names;
+                            const char *const *set = (bo->ek == WET_EK_METHHANDLE) ? (is_ctor ? ctor_names : mi_names)
+                                                    : (bo->ek == WET_EK_FLDHANDLE) ? fi_names
+                                                    : (bo->ek == WET_EK_PROPHANDLE) ? pr_names
+                                                    : (bo->ek == WET_EK_EVTHANDLE) ? ev_names
+                                                    : (bo->ek == WET_EK_PARAMHANDLE) ? pi_names : ty_names;
                             for (int q2 = 0; set[q2]; q2++)
                                 if (!strcmp(fq2, set[q2])) { bfit = 1; break; }
                         }
@@ -40260,7 +40276,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                          * `typeof(MulticastDelegate).IsSubclassOf(typeof(Delegate))` was False whose
                          * BaseType IS Delegate, and the C# binder's CallSite.Create then refused the
                          * type as "not derived from System.Delegate". */
-                        if (!fit6 && op == 0x75 && bo->ek == 0xFF && nw6[0] &&
+                        if (!fit6 && op == 0x75 && bo->ek == WET_EK_TYPEBOX && nw6[0] &&
                             (strstr(nw6, "RuntimeType") || strstr(nw6, "MemberInfo") ||
                              !strcmp(nw6, "Type") || !strcmp(nw6, "Object") ||
                              !strcmp(nw6, "System.Type") || !strcmp(nw6, "System.Object")))
@@ -40375,7 +40391,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                 if (o && !fits && o->kind == WOBJ_ARR && dl_is_list(o) && r && r <= rt->ntypes &&
                     type_is_delegate(vm, r, (int)vm->cur))
                     fits = 1;
-                if (o && o->ek == 0xFF && !fits && r && r <= rt->ntypes) {
+                if (o && o->ek == WET_EK_TYPEBOX && !fits && r && r <= rt->ntypes) {
                     const char *cn = rt->types[r - 1].name;
                     if (!strcmp(cn, "RuntimeType") || !strcmp(cn, "Type") ||
                         !strcmp(cn, "Object") || !strcmp(cn, "MemberInfo"))
@@ -41823,7 +41839,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                  * base handle and the argument handle were different objects for the same type. */
                 if (op == 0x01) {
                     wobj *oa = obj_of(&a), *ob = obj_of(&b);
-                    if (oa && ob && oa->ek == 0xFF && ob->ek == 0xFF) {
+                    if (oa && ob && oa->ek == WET_EK_TYPEBOX && ob->ek == WET_EK_TYPEBOX) {
                         int same = (oa->type_row == ob->type_row && oa->img == ob->img &&
                                     oa->pri == ob->pri && oa->n == ob->n);
                         if (same && oa->pri)
