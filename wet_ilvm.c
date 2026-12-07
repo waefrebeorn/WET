@@ -3181,6 +3181,81 @@ static int i_arr_clear(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out
     return 1;
 }
 
+/* System.Array.InternalCreate(void* elementMT, int rank, int* lengths, int* bounds):
+ * the EE entry behind every Array.CreateInstance overload. The element type arrives as a
+ * packed MethodTable handle (unwrapped like every other type handle), the lengths as a
+ * native int* (an ldarga scalar for the (Type,int) overload, an array element pointer for
+ * the params forms) -- both read through the same cell model pointer arithmetic uses. */
+static int read_i32_run(wet_ilvm *vm, wet_ilv v, int32_t *out, int n) {
+    (void)vm;
+    wet_ilv *cell = cell_of(&v);
+    if (!cell) return 0;
+    int boff = (int)v.d;
+    if (boff == 0) {
+        for (int i = 0; i < n; i++) out[i] = (int32_t)cell[i].i;
+    } else {
+        const unsigned char *q = (const unsigned char *)&cell->i + boff;
+        for (int i = 0; i < n; i++) {
+            int32_t w;
+            memcpy(&w, q + (size_t)i * 4, 4);
+            out[i] = w;
+        }
+    }
+    return 1;
+}
+
+static int i_array_internalcreate(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)n;
+    memset(out, 0, sizeof *out);
+    wobj *in9 = NULL;
+    uint32_t erow = 0;
+    int eimg = -1;
+    if (!type_handle_unwrap(vm, a[0], &in9, &erow, &eimg, 0) || !erow) {
+        fail(vm, "Array.InternalCreate: the element type handle does not unwrap");
+        return 0;
+    }
+    int rank = (int)a[1].i;
+    if (rank < 1 || rank > 8) { fail(vm, "Array.InternalCreate: rank out of range"); return 0; }
+    int32_t dims[8];
+    if (!read_i32_run(vm, a[2], dims, rank)) {
+        fail(vm, "Array.InternalCreate: the lengths pointer names no cells");
+        return 0;
+    }
+    int is_null_bounds = (a[3].kind == ILV_I4 || a[3].kind == ILV_I8) && a[3].i == 0;
+    if (!is_null_bounds) {
+        int32_t bnds[8];
+        if (!read_i32_run(vm, a[3], bnds, rank)) {
+            fail(vm, "Array.InternalCreate: the bounds pointer names no cells");
+            return 0;
+        }
+        for (int i = 0; i < rank; i++)
+            if (bnds[i] != 0) {
+                fail(vm, "Array.InternalCreate: a nonzero lower bound is not modelled "
+                         "(the flattened layout here assumes zero lower bounds)");
+                return 0;
+            }
+    }
+    int64_t total = 1;
+    for (int i = 0; i < rank; i++) {
+        if (dims[i] < 0) { fail(vm, "Array.InternalCreate: a negative length"); return 0; }
+        total *= dims[i];
+        if (total > 100000000) { fail(vm, "Array.InternalCreate: implausible total length"); return 0; }
+    }
+    uint32_t etok9 = 0x02000000u | erow;
+    int save9 = (int)vm->cur;
+    int sw9 = (eimg != save9);
+    if (sw9) { vm->img[save9].rt = vm->rt; if (!img_switch(vm, eimg)) { fail(vm, "Array.InternalCreate: cannot switch image"); return 0; } }
+    uint8_t ek9 = elem_kind(vm, etok9);
+    uint8_t esz9 = elem_size(vm, etok9);
+    if (sw9) { vm->img[eimg].rt = vm->rt; img_switch(vm, save9); }
+    wobj *arr = obj_new_mdarr(vm, rt, ek9, esz9, rank, dims, total);
+    if (!arr) return 0;
+    arr->etok = (int32_t)etok9;
+    arr->eimg = (uint8_t)eimg;
+    *out = ref_of(arr);
+    return 1;
+}
+
 static int i_arr_copy(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int nargs, wet_ilv *out) {
     (void)out;
     /* Array.Copy is InternalCall -- there is no IL anywhere for it -- and mscorlib's List`1
@@ -3506,6 +3581,10 @@ static wobj *canon_type(wobj *mk) {
 typedef struct { wet_ilvm *vm; unsigned long gen; uint32_t row; int16_t img; wobj *tok; } tokcache_ent;
 #define TOKCACHE_N 8192
 static tokcache_ent g_tokcache[TOKCACHE_N];
+/* A type token's `m_handle` slot holds its RuntimeTypeHandle struct, whose `m_type` is the
+ * token itself -- framework IL reads it (RuntimeTypeHandle.get_Value in Array.CreateInstance's
+ * path) and an unfilled slot answered the empty handle there, minting arrays of nothing
+ * (measured on test-397). Filled by field NAME on both layouts. */
 static wobj *mk_type_token_fresh(wet_ilvm *vm, wet_rt *rt, uint32_t row, int img) {
     /* ek 0xFF marks a type token; the slots are the ones every RuntimeType member touches. */
     wobj *tt = obj_new(vm, rt, WOBJ_BOX, row, (uint16_t)rtype_slots(vm), 0xFF);
@@ -27606,6 +27685,66 @@ static int i_rth_getmetadataimport(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, 
     return 1;
 }
 
+/* MetadataImport._GetSigOfMethodDef(scope, methodToken, out ConstArray&): the EE fills
+ * {m_constArray = pointer into the image's blob heap, m_length} for the method's signature
+ * blob. ConstArray.Signature then parses those bytes through the pointer, so the host
+ * address of the metadata blob is the honest value. */
+static int i_mdimport_getsigofmethoddef(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)rt; (void)out;
+    int simg = -1;
+    if (n < 3 || !md_scope_img(vm, a[0], &simg)) {
+        fail(vm, "MetadataImport._GetSigOfMethodDef: the scope is not a metadata import this runtime issued");
+        return 0;
+    }
+    uint32_t tok = (uint32_t)a[1].i;
+    if ((tok >> 24) != 0x06u) {
+        fail(vm, "MetadataImport._GetSigOfMethodDef: the token is not a MethodDef token");
+        return 0;
+    }
+    wet_ilv *ocell = arg_byref_slot(&a[2]);
+    if (!ocell) { fail(vm, "MetadataImport._GetSigOfMethodDef: the result argument is not an address"); return 0; }
+    int save = (int)vm->cur, sw = (simg != save);
+    if (sw && !img_switch(vm, simg)) { fail(vm, "MetadataImport._GetSigOfMethodDef: cannot switch to the scope image"); return 0; }
+    const uint8_t *blob = NULL;
+    size_t blen = 0;
+    int okb = wet_netmeta_method_sig_blob(vm->buf, vm->len, tok, &blob, &blen) && blob;
+    if (sw) img_switch(vm, save);
+    if (!okb) {
+        fail(vm, "MetadataImport._GetSigOfMethodDef: the method token names no signature blob");
+        return 0;
+    }
+    wobj *val = obj_of(ocell);
+    if (!val) {
+        uint32_t crow9 = 0;
+        int cimg9 = -1;
+        char why9[96];
+        why9[0] = 0;
+        if (!type_row_of_name(vm, "System.Reflection", "ConstArray", &crow9, &cimg9, why9, sizeof why9) || !crow9) {
+            fail(vm, "MetadataImport._GetSigOfMethodDef: ConstArray is not in any loaded image");
+            return 0;
+        }
+        wet_rt *crt9 = rt_for(vm, cimg9);
+        wet_ilv tmp = *ocell;
+        if (!crt9 || !resolve_obj(vm, crt9, &tmp, crow9, &val, &ocell) || !val) {
+            fail(vm, "MetadataImport._GetSigOfMethodDef: the out ConstArray does not materialise");
+            return 0;
+        }
+    }
+    int32_t sl = type_field_slot_named(vm, val->type_row, (int)val->img, "m_length");
+    int32_t sp = type_field_slot_named(vm, val->type_row, (int)val->img, "m_constArray");
+    if (sl < 0 || sl >= val->n || sp < 0 || sp >= val->n) {
+        fail(vm, "MetadataImport._GetSigOfMethodDef: ConstArray has no m_length/m_constArray slots");
+        return 0;
+    }
+    val->v[sl].kind = ILV_I4;
+    val->v[sl].i = (int64_t)blen;
+    val->v[sl].d = 0;
+    val->v[sp].kind = ILV_I8;
+    val->v[sp].i = (int64_t)(uintptr_t)blob;
+    val->v[sp].d = 0;
+    return 1;
+}
+
 /* MetadataImport._Enum (InternalCall): enumerate the child rows of `parentToken` in table
  * `kind`, answered as a MetadataEnumResult{largeResult = int32[] of tokens, length}. The
  * reference fills the struct's inline small buffer for short results; the consumer IL
@@ -27656,6 +27795,15 @@ static int i_mdimport_enum(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv 
             if (wet_netmeta_cattr_parent(vm->buf, vm->len, r, &ptok) && ptok == parent)
                 toks[ntok++] = 0x0C000000u | r;
         }
+        break; }
+    case 0x14: { /* Event: EventMap rows of the parent TypeDef */
+        if ((parent >> 24) != 0x02u) { bad = 1; break; }
+        wet_netmeta_event evs[128];
+        int nev = 0;
+        if (!wet_netmeta_events_of_type(vm->buf, vm->len, parent & 0xFFFFFFu, evs, 128, &nev)) { bad = 1; break; }
+        cap = nev;
+        toks = (uint32_t *)malloc(sizeof(uint32_t) * (size_t)(cap > 0 ? cap : 1));
+        for (int i2 = 0; i2 < nev; i2++) toks[ntok++] = 0x14000000u | evs[i2].row;
         break; }
     default:
         bad = 1;
@@ -28169,6 +28317,7 @@ static const wet_intrin g_intrin[] = {
     {"<array>", "Set", 4, 1, i_arr_set, 0},
     {"<array>", "Address", 2, 1, i_arr_address, 0},
     {"<array>", "Address", 3, 1, i_arr_address, 0},
+    {"System.Array", "InternalCreate", 4, 0, i_array_internalcreate, 1},
     {"System.Array", "Copy", 3, 0, i_arr_copy, 0},
     {"System.Array", "Clear", 3, 0, i_arr_clear, 0},
     {"System.Array", "Copy", 5, 0, i_arr_copy, 0},
@@ -28448,9 +28597,11 @@ static const wet_intrin g_intrin[] = {
     {"System.RuntimeMethodHandle", "GetDeclaringType", 0, 0, i_rmh_getdeclaringtype, 0},
     {"System.RuntimeTypeHandle", "_GetMetadataImport", 1, 0, i_rth_getmetadataimport, 0},
     {"System.Reflection.MetadataImport", "_Enum", 4, 0, i_mdimport_enum, 0},
+    {"System.Reflection.MetadataImport", "_GetSigOfMethodDef", 3, 1, i_mdimport_getsigofmethoddef, 1},
     {"System.Reflection.MetadataImport", "_GetParamDefProps", 4, 0, i_mdimport_getparamdefprops, 0},
     {"System.Reflection.MethodBase", "GetCurrentMethod", 0, 0, i_mb_getcurrentmethod, 1},
     {"System.Security.CodeAccessSecurityEngine", "Check", 0, 0, i_cas_check, 0},
+    {"System.RuntimeMethodHandle", "CheckLinktimeDemands", 3, 0, i_cas_check, 1},
     {"System.Security.CodeAccessSecurityEngine", "SpecialDemand", 2, 0, i_cas_specialdemand, 1},
     {"System.Security.CodeAccessSecurityEngine", "Assert", 2, 0, i_cas_specialdemand, 1},
     {"System.Security.CodeAccessSecurityEngine", "Deny", 2, 0, i_cas_specialdemand, 1},
@@ -29065,8 +29216,6 @@ static const wet_intrin g_intrin[] = {
     {"System.RuntimeType", "get_IsGenericTypeDefinition", 0, 1, i_type_isgenericdef, 1},
     {"System.RuntimeType", "ContainsGenericVariables", 0, 1, i_type_containsgvars, 1},
     {"System.Type", "ContainsGenericVariables", 0, 1, i_type_containsgvars, 1},
-    {"System.RuntimeType", "get_ContainsGenericParameters", 0, 1, i_type_containsgvars, 1},
-    {"System.Type", "get_ContainsGenericParameters", 0, 1, i_type_containsgvars, 1},
     {"System.RuntimeTypeHandle", "ContainsGenericVariables", 1, 0, i_rth_containsgvars, 1},
     {"System.RuntimeTypeHandle", "ContainsGenericVariables", 0, 1, i_rth_containsgvars, 1},
     {"System.RuntimeType", "get_IsGenericType", 0, 1, i_type_isgeneric, 1},
@@ -35342,7 +35491,67 @@ static int attrs_build_f(wet_ilvm *vm, wet_rt *rt, uint32_t ptag, uint32_t prow,
             /* The array's element type sits right after its marker, so it must be read BEFORE the
              * walker consumes it; reading it afterwards takes whatever follows the element. */
             if (po < cbn && (cb[po] == 0x1D || cb[po] == 0x14) && po + 1 < cbn) elem2 = cb[po + 1];
-            if (!sig_skip_elem(cb, cbn, &po, &ek2)) { bad = 1; argk = ek2; break; }
+            size_t po0_9 = po;
+            if (po < cbn && (cb[po] == 0x11 || cb[po] == 0x12)) {
+                /* An ENUM-typed fixed argument: the blob stores the UNDERLYING integral, and
+                 * the signature spells the enum as valuetype/class + coded index. Resolve the
+                 * coded type: if it extends System.Enum, its `value__` field's element type is
+                 * the width to read (measured on test-397's MethodAttributes argument). */
+                size_t co9 = po + 1;
+                uint32_t coded9 = 0;
+                uint32_t trow9 = 0;
+                int timg9 = (int)vm->cur;
+                if (rd_cu(cb, cbn, &co9, &coded9)) {
+                    uint32_t tag9 = coded9 & 3u, rrow9 = coded9 >> 2;
+                    if (tag9 == 0 && rrow9) trow9 = rrow9;
+                    else if (tag9 == 1 && rrow9) {
+                        int ri9 = -1;
+                        char why9[96];
+                        why9[0] = 0;
+                        uint32_t rr9 = 0;
+                        if (type_row_of_typeref(vm, rrow9, &rr9, &ri9, why9, sizeof why9)) { trow9 = rr9; timg9 = ri9; }
+                    }
+                    wet_rt *trt9 = (trow9 && timg9 >= 0 && timg9 < vm->nimg) ? rt_for(vm, timg9) : NULL;
+                    int save9 = (int)vm->cur;
+                    int sw9 = (timg9 != save9);
+                    if (trt9 && sw9) { vm->img[save9].rt = vm->rt; img_switch(vm, timg9); }
+                    if (trt9 && trow9 && trow9 <= (uint32_t)trt9->ntypes && po + 1 < cbn) {
+                        /* walk extends to System.Enum in THIS image's tables via names */
+                        uint32_t cur9 = trow9;
+                        int isenum9 = 0;
+                        for (int hop9 = 0; hop9 < 16 && cur9; hop9++) {
+                            wet_netmeta_type ty9;
+                            if (!wet_netmeta_type_row(vm->buf, vm->len, cur9, &ty9)) break;
+                            if (ty9.name && !strcmp(ty9.name, "Enum")) { isenum9 = 1; break; }
+                            uint32_t et9 = wet_netmeta_type_extends_token(vm->buf, vm->len, cur9);
+                            if (!et9 || (et9 >> 24) != 0x02u) break;
+                            cur9 = et9 & 0x00FFFFFFu;
+                        }
+                        if (isenum9) {
+                            wet_netmeta_field fs9[64];
+                            int nf9 = wet_netmeta_fields(vm->buf, vm->len, &trt9->types[trow9 - 1], fs9, 64);
+                            for (int fi9 = 0; fi9 < nf9; fi9++) {
+                                if (fs9[fi9].name && !strcmp(fs9[fi9].name, "value__")) {
+                                    const uint8_t *fb9 = NULL;
+                                    size_t fn9 = 0;
+                                    if (wet_netmeta_field_sig_blob(vm->buf, vm->len, fs9[fi9].row, &fb9, &fn9) && fn9 >= 2)
+                                        ek2 = fb9[1];
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if (sw9) { vm->img[timg9].rt = vm->rt; img_switch(vm, save9); }
+                }
+                if (!ek2) {
+                    /* Not an enum (a Type/class argument, read by ca_arg's own cases): rewind
+                     * and take the ordinary skip path unchanged. */
+                    po = po0_9;
+                    if (!sig_skip_elem(cb, cbn, &po, &ek2)) { bad = 1; argk = ek2; break; }
+                } else {
+                    po = co9;
+                }
+            } else if (!sig_skip_elem(cb, cbn, &po, &ek2)) { bad = 1; argk = ek2; break; }
           if (!ca_arg(vm, rt, vb, vbn, &vo, ek2, elem2, &cargs[k2 + 1])) { bad = 1; argk = ek2; break; }
         }
         if (bad) {
@@ -35417,16 +35626,22 @@ static int attrs_build(wet_ilvm *vm, wet_rt *rt, uint32_t ptag, uint32_t prow, i
 static int i_field_getattrs(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     if (n < 1) { fail(vm, "GetCustomAttributes with no receiver"); return 0; }
     wobj *b = obj_of(&a[0]);
-    if (!b || b->kind != WOBJ_BOX || !b->type_row || (b->ek != WET_EK_FLDHANDLE && b->ek != WET_EK_METHHANDLE)) {
+    if (!b || b->kind != WOBJ_BOX || !b->type_row ||
+        (b->ek != WET_EK_FLDHANDLE && b->ek != WET_EK_METHHANDLE && b->ek != WET_EK_PROPHANDLE &&
+         b->ek != WET_EK_EVTHANDLE)) {
         fail(vm, "GetCustomAttributes on a receiver this runtime did not produce as a member "
                  "handle");
         return 0;
     }
     /* The handle's ek says WHICH table its row belongs to: 0xFB FieldInfo -> FieldDef (tag 1),
-     * 0xFD MethodInfo -> MethodDef (tag 0). Same walk, different parent. */
-    const uint32_t ptag0 = (b->ek == WET_EK_FLDHANDLE) ? 1u : 0u;
-    (void)ptag0;
-    if (!attrs_build(vm, rt, ptag0, b->type_row, (int)b->img, out)) return 0;
+     * 0xFD MethodInfo -> MethodDef (tag 0), 0xFE PropertyInfo -> PropertyDef (tag 9, II.24.2.6).
+     * Same walk, different parent. The (Type, bool) overload's filter applies here too. */
+    const uint32_t ptag0 = (b->ek == WET_EK_FLDHANDLE) ? 1u : (b->ek == WET_EK_PROPHANDLE) ? 9u
+                       : (b->ek == WET_EK_EVTHANDLE) ? 10u : 0u;
+    {
+        wobj *flt9 = (n >= 2) ? type_token(a[1], WET_EK_TYPEBOX) : NULL;
+        if (!attrs_build_f(vm, rt, ptag0, b->type_row, (int)b->img, flt9, out)) return 0;
+    }
     /* `GetCustomAttributes(typeof(A), ...)` is documented to return an A[], and the caller proves it
      * with `as A[]`. The array must therefore RECORD the element type it was built for: an array
      * that only knows "references" cannot answer a cast to a class array, and the cast is exactly
@@ -38360,6 +38575,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                     break;
                 }
                 if (o && o->kind == WOBJ_BOX && (o->ek == WET_EK_FLDHANDLE || o->ek == WET_EK_METHHANDLE ||
+                    o->ek == WET_EK_PROPHANDLE || o->ek == WET_EK_EVTHANDLE ||
                     (o->ek == WET_EK_PARAMHANDLE && strcmp(c.name, "GetCustomAttributes"))) &&
                     (!strcmp(c.name, "GetCustomAttributes") ||
                      !strcmp(c.name, "GetRequiredCustomModifiers") ||

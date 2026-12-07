@@ -9465,3 +9465,20 @@ filters by assignability including cross-image extends walks. Resolve now refuse
 undecodable generic args (open VAR preserved as parameter tokens; ARRAY parents no longer
 misread as GENERICINST). Encoding guard: modeled encodings keep DECODE intrinsics only.
 Remaining refused census: see gate /tmp/g84.txt (27).
+MEASURED (90d49d6, 513/4/26 suite 92/0/0): gtest-etree-27 refused->same. Member handles
+interned per (row,image,table,instantiation) like type tokens (MethodInfo.op_Equality
+short-circuits false for distinct RuntimeMethodInfo boxes; desktop handles are canonical).
+GetMethodFromHandle(handle, declaringType) stamps the closed token; get_ParameterType
+re-enters the method image for owner lookups. Next walls from g86 census: WaitForSingleObject
+(2), InternalCreate 661, GetStubIfNeeded 4720, SetStart 15711, _Enum kind 0x14, task result.
+MEASURED (this commit, 514/4/25 suite 92/0/0): test-397 refused->same. MemberInfo-level
+GetCustomAttributes intercept extended to PropertyInfo/EventInfo handles (tags 9/10) with
+the (Type,bool) filter applied there too; CA enum-typed fixed arguments resolve their
+underlying integral via value__. Array.InternalCreate implemented (packed MT unwrap,
+lengths/bounds pointer reads, obj_new_mdarr). MetadataImport._GetSigOfMethodDef fills
+ConstArray from the image blob; _Enum gains the Event table (0x14); GetParentToken gains
+Field/Property/Event parents. CAS: CheckLinktimeDemands no-op. NOTE: type-token m_handle
+fill was tried and REVERTED same-day: it tips dtest-035/050 from timeout-refused to
+differ (binder priming completes into the pre-existing &&-conversion semantics bug);
+restore it together with that fix. Push/Pop SecurityContextFrame registrations removed
+(unneeded since the MemberInfo intercept; measured neutral).

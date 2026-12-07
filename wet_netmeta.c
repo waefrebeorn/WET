@@ -2464,6 +2464,51 @@ int wet_netmeta_parent_of_token(const uint8_t *buf, size_t len, uint32_t tok, ui
         *parent_tok = mt;
         return 1;
     }
+    if (table == 0x04u) {           /* FieldDef: declaring type by field range */
+        wet_netmeta_type *types = (wet_netmeta_type *)calloc(4096, sizeof *types);
+        if (!types) return 0;
+        int nt = wet_netmeta_types(buf, len, types, 4096);
+        int ok = 0;
+        for (int i = 0; i < nt; i++) {
+            if (!types[i].fields_first || row < types[i].fields_first ||
+                row > types[i].fields_last) continue;
+            *parent_tok = 0x02000000u | (uint32_t)(i + 1);
+            ok = 1;
+            break;
+        }
+        free(types);
+        return ok;
+    }
+    if (table == 0x17u) {           /* PropertyDef: declaring type via PropertyMap ranges */
+        wet_netmeta_type *types = (wet_netmeta_type *)calloc(4096, sizeof *types);
+        if (!types) return 0;
+        int nt = wet_netmeta_types(buf, len, types, 4096);
+        int ok = 0;
+        for (int i = 0; i < nt && !ok; i++) {
+            wet_netmeta_prop prs[64];
+            int npr = 0;
+            if (!wet_netmeta_props_of_type(buf, len, (uint32_t)(i + 1), prs, 64, &npr)) continue;
+            for (int q = 0; q < npr; q++)
+                if (prs[q].row == row) { *parent_tok = 0x02000000u | (uint32_t)(i + 1); ok = 1; break; }
+        }
+        free(types);
+        return ok;
+    }
+    if (table == 0x14u) {           /* EventDef: declaring type via EventMap ranges */
+        wet_netmeta_type *types = (wet_netmeta_type *)calloc(4096, sizeof *types);
+        if (!types) return 0;
+        int nt = wet_netmeta_types(buf, len, types, 4096);
+        int ok = 0;
+        for (int i = 0; i < nt && !ok; i++) {
+            wet_netmeta_event evs[64];
+            int nev = 0;
+            if (!wet_netmeta_events_of_type(buf, len, (uint32_t)(i + 1), evs, 64, &nev)) continue;
+            for (int q = 0; q < nev; q++)
+                if (evs[q].row == row) { *parent_tok = 0x02000000u | (uint32_t)(i + 1); ok = 1; break; }
+        }
+        free(types);
+        return ok;
+    }
     return 0;
 }
 
