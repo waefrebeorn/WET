@@ -9435,3 +9435,20 @@ answer came from bound_var_token pass 1 (no owner filter), mitigated at its sole
 (unbox) by owner-matched grec resolution. No literal image-index dispatch remains (one img==255
 runtime-raised sentinel, definitional). NET_CACHE_MAX full -> parse refusal (honest). Remaining:
 binder priming speed/pair-saturation (dtest-050), type_row_of_name intrinsic sites (legitimate).
+
+## UPDATE: priming works; predefined-method matching fails in SubstEqualTypes
+
+Measured end-to-end (probe-and2 = bool&&dynamic): priming completes through Expression's
+Lambda overloads (gpdbg GetParameters flood), single SymbolTable/BSYMMGR throughout, parents
+are the types' own namespace syms (/System, /System/Reflection, /System/Linq/Expressions...).
+The failure is downstream: PredefinedMembers.GetMethod(PM_EXPRESSION_LAMBDA=49) ->
+LoadMethod(936) -> LookupMethodWhileLoading(937): candidates ARE found (LookupAggMember
+chain walk visits primed Lambda method syms; access=5 PUBLIC, isStatic=1, slot30 methKind/
+isVirtual=0, typeVars.Size=1 all match) but SubstEqualTypes(1874) rejects every candidate on
+the RETURN type: candidate RetType._associatedSystemType = Expression`1 (row581) vs expected
+from signature [102,141,0,2,103,142,109] = PT102 aggSym + [stdMethTyVar0]. a2's
+_associatedSystemType slot is null for the constructed CType (expected). Next: dump
+SubstEqualTypes/EqualTypesInternal(1876) norm-8 path and TypeParameterType.Equals for
+primed-tyvar vs std-meth-tyvar (AssociatedSystemType of GetStdMethTypeVar(0) vs primed
+TDelegate tyvar). Also queued: priming speed (each prime ~0.3-1s interpreter time; pairs
+saturate but slow -- gate 30s budget).

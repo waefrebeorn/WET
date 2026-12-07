@@ -50,3 +50,20 @@ m_rootNamespace) are in play; on the CLR the priming parent is one stable object
 Next: print SymbolTable `this` + BSYMMGR ptr at 245 cnt9 vs cnt14 to confirm two instances;
 then find who creates the second BSYMMGR/SymbolTable (BinderState per bind is expected --
 the defect may be m_rootNamespace being re-read from a DIFFERENT BSYMMGR via fieldE3).
+
+## UPDATE: priming works; predefined-method matching fails in SubstEqualTypes
+
+Measured end-to-end (probe-and2 = bool&&dynamic): priming completes through Expression's
+Lambda overloads (gpdbg GetParameters flood), single SymbolTable/BSYMMGR throughout, parents
+are the types' own namespace syms (/System, /System/Reflection, /System/Linq/Expressions...).
+The failure is downstream: PredefinedMembers.GetMethod(PM_EXPRESSION_LAMBDA=49) ->
+LoadMethod(936) -> LookupMethodWhileLoading(937): candidates ARE found (LookupAggMember
+chain walk visits primed Lambda method syms; access=5 PUBLIC, isStatic=1, slot30 methKind/
+isVirtual=0, typeVars.Size=1 all match) but SubstEqualTypes(1874) rejects every candidate on
+the RETURN type: candidate RetType._associatedSystemType = Expression`1 (row581) vs expected
+from signature [102,141,0,2,103,142,109] = PT102 aggSym + [stdMethTyVar0]. a2's
+_associatedSystemType slot is null for the constructed CType (expected). Next: dump
+SubstEqualTypes/EqualTypesInternal(1876) norm-8 path and TypeParameterType.Equals for
+primed-tyvar vs std-meth-tyvar (AssociatedSystemType of GetStdMethTypeVar(0) vs primed
+TDelegate tyvar). Also queued: priming speed (each prime ~0.3-1s interpreter time; pairs
+saturate but slow -- gate 30s budget).
