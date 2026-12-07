@@ -624,7 +624,7 @@ typedef struct {
     int8_t   img[4];
 } objgen;
 
-enum { OBJGEN_MAX = 1024 };
+enum { OBJGEN_MAX = 8192 };
 static objgen g_objgen[OBJGEN_MAX];
 static int g_nobjgen = 0;
 static uint32_t g_objhid = 0;
@@ -3471,12 +3471,41 @@ static wobj *canon_type(wobj *mk) {
     return mk;
 }
 
-static wobj *mk_type_token(wet_ilvm *vm, wet_rt *rt, uint32_t row, int img) {
+/* A RuntimeType is a singleton per (row, image) on the CLR, and binder code compares type
+ * handles by REFERENCE (IsGenericallyEqual's ReferenceEquals on GetGenericTypeDefinition
+ * results is where this bit: two separately minted tokens for Expression made FindMethod-
+ * FromMemberInfo miss and duplicate every primed symbol). Plain type tokens are therefore
+ * interned; callers that mutate a token after minting (the array marker sites) use the
+ * fresh variant below. */
+typedef struct { wet_ilvm *vm; unsigned long gen; uint32_t row; int16_t img; wobj *tok; } tokcache_ent;
+#define TOKCACHE_N 8192
+static tokcache_ent g_tokcache[TOKCACHE_N];
+static wobj *mk_type_token_fresh(wet_ilvm *vm, wet_rt *rt, uint32_t row, int img) {
     /* ek 0xFF marks a type token; the slots are the ones every RuntimeType member touches. */
     wobj *tt = obj_new(vm, rt, WOBJ_BOX, row, (uint16_t)rtype_slots(vm), 0xFF);
     if (!tt) return NULL;
     tt->img = (uint8_t)img;
     tt->pri = 0;
+    return tt;
+}
+static wobj *mk_type_token(wet_ilvm *vm, wet_rt *rt, uint32_t row, int img) {
+    if (getenv("WET_NO_TOKCACHE")) return mk_type_token_fresh(vm, rt, row, img);
+    uint32_t h = (row * 2654435761u) ^ (uint32_t)(img + 0x9E37) * 97u;
+    uint32_t at = h & (TOKCACHE_N - 1);
+    for (int probe = 0; probe < TOKCACHE_N; probe++) {
+        tokcache_ent *e = &g_tokcache[(at + probe) & (TOKCACHE_N - 1)];
+        if (!e->tok) break;
+        if (e->vm == vm && e->gen == wet_cache_gen && e->row == row && e->img == img) return e->tok;
+    }
+    wobj *tt = mk_type_token_fresh(vm, rt, row, img);
+    if (!tt) return NULL;
+    for (int probe = 0; probe < TOKCACHE_N; probe++) {
+        tokcache_ent *e = &g_tokcache[(at + probe) & (TOKCACHE_N - 1)];
+        if (!e->tok) {
+            e->vm = vm; e->gen = wet_cache_gen; e->row = row; e->img = (int16_t)img; e->tok = tt;
+            break;
+        }
+    }
     return tt;
 }
 
@@ -3749,7 +3778,7 @@ static int i_obj_gettype(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *o
             erow = 0;
         }
         if (erow) {
-            wobj *tk9 = mk_type_token(vm, rt, erow, eimg);
+            wobj *tk9 = mk_type_token_fresh(vm, rt, erow, eimg);
             if (!tk9) { fail(vm, "out of memory"); return 0; }
             tk9->pri = 2;                    /* the array marker: IsArray/GetElementType read it */
             *out = ref_of(tk9);
@@ -6530,7 +6559,7 @@ static wobj *type_obj_of_sig(wet_ilvm *vm, wet_rt *rt, const uint8_t *b, size_t 
             for (uint32_t q2 = 0; q2 < nl2; q2++) if (!rd_cu(b, n, o, &z2)) return NULL;
         }
         /* the array-of marker: the element token with pri 2 (the ldtoken SZARRAY precedent) */
-        wobj *at9 = mk_type_token(vm, rt, el->type_row, (int)el->img);
+        wobj *at9 = mk_type_token_fresh(vm, rt, el->type_row, (int)el->img);
         if (!at9) return NULL;
         at9->pri = 2;
         at9->etok = el->type_row ? (int32_t)(0x02000000u | el->type_row) : el->etok;
@@ -7001,10 +7030,6 @@ static int i_param_ptype(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *o
             uint32_t ot[4];
             int8_t oi[4];
             int on2 = objgen_of(pp, ot, oi);
-            if (getenv("WET_PDBG"))
-                fprintf(stderr, "[ptype-sub] num=%u on=%d ot0=0x%08X oi0=%d gin=%d\n", (unsigned)num,
-                        on2, (unsigned)(on2 > 0 ? ot[0] : 0u), on2 > 0 ? (int)oi[0] : -1,
-                        (int)(pp ? pp->gin : 0));
             if (on2 > 0 && (int)num < on2 && ot[num]) {
                 uint32_t tr3 = 0;
                 int ti3 = (int)oi[num];
@@ -7292,6 +7317,7 @@ typedef struct dynpatch {
     size_t at;           /* offset of the operand in the IL stream */
     int64_t aux;         /* label id / numeric value / switch count */
     wobj *obj;           /* token handle / string object / Label[] array */
+    wobj *auxobj;        /* EmitCall generic type arguments (Label[]-shaped array of types) */
 } dynpatch;
 typedef struct dyneh {
     int flags;           /* EH clause flags: 0 catch, 1 filter, 2 finally, 4 fault */
@@ -7352,6 +7378,7 @@ static int dm_patch_add(dynmeth *d, int kind, size_t at, int64_t aux, wobj *obj)
     d->patch[d->npatch].at = at;
     d->patch[d->npatch].aux = aux;
     d->patch[d->npatch].obj = obj;
+    d->patch[d->npatch].auxobj = NULL;
     d->npatch++;
     return 1;
 }
@@ -7371,7 +7398,7 @@ static int dm_opcode_of(wet_ilvm *vm, wet_ilv v) {
 }
 static int dm_emit_opcode(dynmeth *d, int op) {
     if (op < 0x100) return dm_put(d, (uint8_t)op);
-    return dm_put(d, 0xFE) && dm_put(d, (uint8_t)(op >> 8));
+    return dm_put(d, 0xFE) && dm_put(d, (uint8_t)(op & 0xFF));
 }
 static dynmeth *dm_from(wet_ilv v) {
     wobj *o = obj_of(&v);
@@ -7491,6 +7518,10 @@ static int i_ilg_emit(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out)
     }
     /* a token operand: method/field/type handle */
     if (!dm_patch_add(d, 1, d->iln, 0, oo)) { fail(vm, "out of memory (IL patches)"); return 0; }
+    if (oo->ek == 0xFD && n >= 4) {
+        wobj *ta9 = obj_of(&a[3]);
+        if (ta9 && ta9->kind == WOBJ_ARR) d->patch[d->npatch - 1].auxobj = ta9;
+    }
     for (int i = 0; i < 4; i++) if (!dm_put(d, 0)) { fail(vm, "out of memory (IL stream)"); return 0; }
     return 1;
 }
@@ -7612,6 +7643,1065 @@ static int i_ilg_endexception(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_i
     if (d->ehst[idx].state == 0)
         dm_eh_clause(d, 0, (size_t)d->ehst[idx].tryoff, d->iln - (size_t)d->ehst[idx].tryoff,
                      d->iln, NULL);
+    return 1;
+}
+
+/* ===== DynamicMethod execution: compile the recorded IL into a synthetic image =====
+ * The CLR runs a DynamicMethod by JITting its recorded IL in the anonymous dynamic
+ * assembly's module. This runtime has no JIT and no module object, so CreateDelegate
+ * builds a minimal real PE image (ONE MethodDef whose body is the recorded IL, EH
+ * clauses and locals signature included) whose MemberRef/TypeRef/TypeSpec rows name the
+ * real types and methods the recorded operands referenced, registers it alongside the
+ * real images, and hands back a delegate over it. The token resolution machinery then
+ * works unchanged. The recorded stream's operands are placeholders of the widest form
+ * (8 bytes for numerics, 4 for tokens/labels/strings), so finalizing re-walks the stream
+ * and compacts each operand to the width its opcode demands, remapping label and EH
+ * offsets through the instruction-boundary map the walk builds. */
+#include "wet_cil_tables.h"
+
+static int tok_is_value_type(wet_ilvm *vm, uint32_t tok, int img);
+static int type_full_in(wet_ilvm *vm, int img, uint32_t row, char *out, size_t cap);
+
+typedef struct { uint8_t *b; size_t n, cap; } sbuf;
+static int sb_grow(sbuf *s, size_t add) {
+    if (s->n + add > s->cap) {
+        size_t nc = (s->n + add) * 2 + 64;
+        uint8_t *nb = (uint8_t *)realloc(s->b, nc);
+        if (!nb) return 0;
+        s->b = nb; s->cap = nc;
+    }
+    return 1;
+}
+static int sb_b(sbuf *s, uint8_t v) { if (!sb_grow(s, 1)) return 0; s->b[s->n++] = v; return 1; }
+static int sb_n(sbuf *s, const void *pp, size_t n) {
+    if (!sb_grow(s, n)) return 0;
+    memcpy(s->b + s->n, pp, n); s->n += n; return 1;
+}
+static int sb_u16(sbuf *s, uint16_t v) { uint8_t t[2] = {(uint8_t)v, (uint8_t)(v >> 8)}; return sb_n(s, t, 2); }
+static int sb_u32(sbuf *s, uint32_t v) {
+    uint8_t t[4] = {(uint8_t)v, (uint8_t)(v >> 8), (uint8_t)(v >> 16), (uint8_t)(v >> 24)};
+    return sb_n(s, t, 4);
+}
+static int sb_cu(sbuf *s, uint32_t v) {
+    if (v < 0x80) return sb_b(s, (uint8_t)v);
+    if (v < 0x4000) return sb_b(s, (uint8_t)(0x80 | (v >> 8))) && sb_b(s, (uint8_t)v);
+    return sb_b(s, (uint8_t)(0xC0 | (v >> 24))) && sb_b(s, (uint8_t)(v >> 16)) &&
+           sb_b(s, (uint8_t)(v >> 8)) && sb_b(s, (uint8_t)v);
+}
+static int sb_patch32(sbuf *s, size_t at, uint32_t v) {
+    if (at + 4 > s->n) return 0;
+    s->b[at] = (uint8_t)v; s->b[at + 1] = (uint8_t)(v >> 8);
+    s->b[at + 2] = (uint8_t)(v >> 16); s->b[at + 3] = (uint8_t)(v >> 24);
+    return 1;
+}
+static int sb_pad4(sbuf *s) { while (s->n & 3) if (!sb_b(s, 0)) return 0; return 1; }
+
+typedef struct {
+    wet_ilvm *vm;
+    sbuf strh, blobh, ush;
+    char **strs; uint32_t *sidx; int nstr, cstr;
+    uint8_t **blobs; size_t *blobsn; uint32_t *bidx; int nblob, cblob;
+    wobj **usobjs; uint32_t *uidx; int nus, cus;
+    char **asmrefs; int nasm, casm;
+    struct synth_tref { int img; uint32_t row; uint16_t scope; uint16_t nameidx; uint16_t nsidx; } *trefs;
+    int ntref, ctref;
+    struct synth_tspec { uint8_t *b; size_t n; } *tspecs; int ntspec, ctspec;
+    struct synth_mref { uint32_t clstok; uint32_t nameidx; uint32_t blobidx; } *mrefs; int nmref, cmref;
+    struct synth_mspec { uint32_t mref; uint8_t *b; size_t n; } *mspecs; int nmspec, cmspec;
+    uint32_t *sas; int nsas, csas;
+    const char *err;
+} synthb;
+
+static const uint8_t *synth_ibuf(wet_ilvm *vm, int img, size_t *len) {
+    if (img < 0 || img >= vm->nimg) { *len = 0; return NULL; }
+    if (img == (int)vm->cur) { *len = vm->len; return vm->buf; }
+    *len = vm->img[img].len;
+    return vm->img[img].buf;
+}
+static int synth_init(synthb *b, wet_ilvm *vm) {
+    memset(b, 0, sizeof *b);
+    b->vm = vm;
+    return sb_b(&b->strh, 0) && sb_b(&b->blobh, 0) && sb_b(&b->ush, 0);
+}
+static uint32_t synth_str(synthb *b, const char *s) {
+    if (!s) s = "";
+    for (int i = 0; i < b->nstr; i++) if (!strcmp(b->strs[i], s)) return b->sidx[i];
+    if (b->nstr >= b->cstr) {
+        int nc = b->cstr ? b->cstr * 2 : 32;
+        char **ns = (char **)realloc(b->strs, (size_t)nc * sizeof *ns);
+        uint32_t *ni = (uint32_t *)realloc(b->sidx, (size_t)nc * sizeof *ni);
+        if (!ns || !ni) { b->err = "out of memory (synthetic strings)"; return 0; }
+        b->strs = ns; b->sidx = ni; b->cstr = nc;
+    }
+    char *cp = strdup(s);
+    if (!cp) { b->err = "out of memory (synthetic strings)"; return 0; }
+    uint32_t idx = (uint32_t)b->strh.n;
+    if (!sb_n(&b->strh, s, strlen(s) + 1)) { b->err = "out of memory (synthetic strings)"; return 0; }
+    b->strs[b->nstr] = cp; b->sidx[b->nstr] = idx; b->nstr++;
+    return idx;
+}
+static uint32_t synth_blob(synthb *b, const uint8_t *pp, size_t n) {
+    for (int i = 0; i < b->nblob; i++)
+        if (b->blobsn[i] == n && (n == 0 || !memcmp(b->blobs[i], pp, n))) return b->bidx[i];
+    if (b->nblob >= b->cblob) {
+        int nc = b->cblob ? b->cblob * 2 : 32;
+        uint8_t **nb = (uint8_t **)realloc(b->blobs, (size_t)nc * sizeof *nb);
+        size_t *nn = (size_t *)realloc(b->blobsn, (size_t)nc * sizeof *nn);
+        uint32_t *ni = (uint32_t *)realloc(b->bidx, (size_t)nc * sizeof *ni);
+        if (!nb || !nn || !ni) { b->err = "out of memory (synthetic blobs)"; return 0; }
+        b->blobs = nb; b->blobsn = nn; b->bidx = ni; b->cblob = nc;
+    }
+    uint8_t *cp = (uint8_t *)malloc(n ? n : 1);
+    if (!cp) { b->err = "out of memory (synthetic blobs)"; return 0; }
+    memcpy(cp, pp, n);
+    uint32_t idx = (uint32_t)b->blobh.n;
+    if (!sb_cu(&b->blobh, (uint32_t)n) || !sb_n(&b->blobh, pp, n)) {
+        b->err = "out of memory (synthetic blobs)"; return 0;
+    }
+    b->blobs[b->nblob] = cp; b->blobsn[b->nblob] = n; b->bidx[b->nblob] = idx; b->nblob++;
+    return idx;
+}
+static uint32_t synth_us(synthb *b, wobj *str) {
+    for (int i = 0; i < b->nus; i++) {
+        wobj *o = b->usobjs[i];
+        if (o->n != str->n) continue;
+        int eq = 1;
+        for (int32_t k = 0; k < str->n; k++)
+            if ((o->v[k].i & 0xFFFF) != (str->v[k].i & 0xFFFF)) { eq = 0; break; }
+        if (eq) return b->uidx[i];
+    }
+    if (b->nus >= b->cus) {
+        int nc = b->cus ? b->cus * 2 : 16;
+        wobj **no = (wobj **)realloc(b->usobjs, (size_t)nc * sizeof *no);
+        uint32_t *ni = (uint32_t *)realloc(b->uidx, (size_t)nc * sizeof *ni);
+        if (!no || !ni) { b->err = "out of memory (synthetic strings)"; return 0; }
+        b->usobjs = no; b->uidx = ni; b->cus = nc;
+    }
+    uint32_t idx = (uint32_t)b->ush.n;
+    size_t bytes = (size_t)str->n * 2 + 1;
+    if (!sb_cu(&b->ush, (uint32_t)bytes)) { b->err = "out of memory (synthetic strings)"; return 0; }
+    for (int32_t k = 0; k < str->n; k++)
+        if (!sb_u16(&b->ush, (uint16_t)(str->v[k].i & 0xFFFF))) { b->err = "out of memory (synthetic strings)"; return 0; }
+    if (!sb_b(&b->ush, 0)) { b->err = "out of memory (synthetic strings)"; return 0; }
+    b->usobjs[b->nus] = str; b->uidx[b->nus] = idx; b->nus++;
+    return idx;
+}
+static uint32_t synth_asmref(synthb *b, const char *name) {
+    for (int i = 0; i < b->nasm; i++) if (!strcmp(b->asmrefs[i], name)) return (uint32_t)i + 1;
+    if (b->nasm >= b->casm) {
+        int nc = b->casm ? b->casm * 2 : 8;
+        char **na = (char **)realloc(b->asmrefs, (size_t)nc * sizeof *na);
+        if (!na) { b->err = "out of memory (synthetic scopes)"; return 0; }
+        b->asmrefs = na; b->casm = nc;
+    }
+    char *cp = strdup(name);
+    if (!cp) { b->err = "out of memory (synthetic scopes)"; return 0; }
+    b->asmrefs[b->nasm++] = cp;
+    return (uint32_t)b->nasm;
+}
+static uint32_t synth_typeref(synthb *b, int img, uint32_t row) {
+    for (int i = 0; i < b->ntref; i++)
+        if (b->trefs[i].img == img && b->trefs[i].row == row) return (uint32_t)i + 1;
+    size_t len = 0;
+    const uint8_t *buf = synth_ibuf(b->vm, img, &len);
+    wet_netmeta_type t;
+    if (!buf || !wet_netmeta_type_at(buf, len, row, &t)) {
+        b->err = "a recorded type token names no type in its image";
+        return 0;
+    }
+    uint32_t scope;
+    if (t.enclosing) {
+        uint32_t pr = synth_typeref(b, img, t.enclosing);
+        if (!pr) return 0;
+        scope = (pr << 2) | 3;
+    } else {
+        char an[128];
+        an[0] = 0;
+        wet_netmeta_assembly_name(buf, len, an, sizeof an);
+        if (!an[0]) snprintf(an, sizeof an, "mscorlib");
+        uint32_t ar = synth_asmref(b, an);
+        if (!ar) return 0;
+        scope = (ar << 2) | 2;
+    }
+    if (b->ntref >= b->ctref) {
+        int nc = b->ctref ? b->ctref * 2 : 32;
+        void *nt = realloc(b->trefs, (size_t)nc * sizeof *b->trefs);
+        if (!nt) { b->err = "out of memory (synthetic typerefs)"; return 0; }
+        b->trefs = (struct synth_tref *)nt; b->ctref = nc;
+    }
+    uint32_t nameidx = synth_str(b, t.name);
+    uint32_t nsidx = t.enclosing ? 0 : synth_str(b, t.ns);
+    if (!nameidx && strcmp(t.name, "")) { if (!b->err) b->err = "out of memory (synthetic typerefs)"; return 0; }
+    int at = b->ntref++;
+    b->trefs[at].img = img; b->trefs[at].row = row;
+    b->trefs[at].scope = (uint16_t)scope;
+    b->trefs[at].nameidx = (uint16_t)nameidx;
+    b->trefs[at].nsidx = (uint16_t)nsidx;
+    return (uint32_t)at + 1;
+}
+static uint32_t synth_typespec(synthb *b, const uint8_t *pp, size_t n) {
+    for (int i = 0; i < b->ntspec; i++)
+        if (b->tspecs[i].n == n && (n == 0 || !memcmp(b->tspecs[i].b, pp, n))) return (uint32_t)i + 1;
+    if (b->ntspec >= b->ctspec) {
+        int nc = b->ctspec ? b->ctspec * 2 : 16;
+        void *nt = realloc(b->tspecs, (size_t)nc * sizeof *b->tspecs);
+        if (!nt) { b->err = "out of memory (synthetic typespecs)"; return 0; }
+        b->tspecs = (struct synth_tspec *)nt; b->ctspec = nc;
+    }
+    uint8_t *cp = (uint8_t *)malloc(n ? n : 1);
+    if (!cp) { b->err = "out of memory (synthetic typespecs)"; return 0; }
+    memcpy(cp, pp, n);
+    int at = b->ntspec++;
+    b->tspecs[at].b = cp; b->tspecs[at].n = n;
+    return (uint32_t)at + 1;
+}
+
+/* ECMA-335 II.23.1.16 element codes for the elementary types, by full name. */
+static int synth_prim_elem(const char *full) {
+    static const struct { const char *n; uint8_t e; } tab[] = {
+        {"System.Boolean", 0x02}, {"System.Char", 0x03}, {"System.SByte", 0x04},
+        {"System.Byte", 0x05}, {"System.Int16", 0x06}, {"System.UInt16", 0x07},
+        {"System.Int32", 0x08}, {"System.UInt32", 0x09}, {"System.Int64", 0x0A},
+        {"System.UInt64", 0x0B}, {"System.Single", 0x0C}, {"System.Double", 0x0D},
+        {"System.String", 0x0E}, {"System.TypedReference", 0x16},
+        {"System.IntPtr", 0x18}, {"System.UIntPtr", 0x19}, {"System.Void", 0x01}, {NULL, 0}};
+    for (int i = 0; tab[i].n; i++) if (!strcmp(full, tab[i].n)) return tab[i].e;
+    return -1;
+}
+static int synth_is_prim(synthb *b, int img, uint32_t row, int *elem) {
+    char full[2 * WET_NET_NAME_MAX];
+    full[0] = 0;
+    if (!type_full_in(b->vm, img, row, full, sizeof full)) return 0;
+    int e = synth_prim_elem(full);
+    if (e < 0) return 0;
+    *elem = e;
+    return 1;
+}
+static int synth_elem_open(synthb *b, sbuf *out, int img, uint32_t row);
+static int synth_elem_token32(synthb *b, sbuf *out, uint32_t tok, int timg);
+static int synth_tr_elem(synthb *b, sbuf *out, int srcimg, const uint8_t *sb, size_t sl, size_t *pos);
+
+static int synth_elem_gparam(synthb *b, sbuf *out, uint32_t grow, int gimg) {
+    size_t len = 0;
+    const uint8_t *buf = synth_ibuf(b->vm, gimg, &len);
+    int kind = 0;
+    uint32_t orow = 0;
+    if (!buf || !wet_netmeta_gparam_owner(buf, len, grow, &kind, &orow)) {
+        b->err = "a recorded generic parameter has no owner";
+        return 0;
+    }
+    wet_netmeta_gparam gp[16];
+    int n = wet_netmeta_generic_params(buf, len, kind, orow, gp, 16);
+    uint32_t pos = 0;
+    int hit = 0;
+    for (int i = 0; i < n; i++) if (gp[i].row == grow) { pos = gp[i].number; hit = 1; break; }
+    if (!hit && n > 0) pos = 0;
+    return sb_b(out, kind ? 0x1E : 0x13) && sb_cu(out, pos);
+}
+static int synth_elem_inst_tokens(synthb *b, sbuf *out, uint32_t klass, int kimg,
+                                  const uint32_t *atoks, const int8_t *aimgs, int n) {
+    uint32_t krow = 0;
+    int kimg2 = kimg;
+    uint32_t ktbl = (klass >> 24) & 0xFF;
+    if (ktbl == 0x02) krow = klass & 0xFFFFFFu;
+    else if (ktbl == 0x01) {
+        int save = (int)b->vm->cur;
+        if (kimg != save && !img_switch(b->vm, kimg)) { b->err = "cannot switch to a recorded type's image"; return 0; }
+        int im2 = kimg;
+        int ok = open_type_of_token(b->vm, klass, &krow, &im2);
+        kimg2 = im2;
+        if (save != (int)b->vm->cur) img_switch(b->vm, save);
+        if (!ok || !krow) { b->err = "a recorded generic type does not resolve"; return 0; }
+    } else { b->err = "a recorded generic instantiation names no open type"; return 0; }
+    int isv = tok_is_value_type(b->vm, 0x02000000u | krow, kimg2);
+    uint32_t sr = synth_typeref(b, kimg2, krow);
+    if (!sr) return 0;
+    if (!sb_b(out, 0x15) || !sb_b(out, isv == 1 ? 0x11 : 0x12) || !sb_cu(out, (sr << 2) | 1) ||
+        !sb_cu(out, (uint32_t)n)) return 0;
+    for (int i = 0; i < n; i++)
+        if (!synth_elem_token32(b, out, atoks[i], (int)aimgs[i])) return 0;
+    return 1;
+}
+static int synth_elem_open(synthb *b, sbuf *out, int img, uint32_t row) {
+    int elem = 0;
+    if (synth_is_prim(b, img, row, &elem)) return sb_b(out, (uint8_t)elem);
+    int isv = tok_is_value_type(b->vm, 0x02000000u | row, img);
+    uint32_t sr = synth_typeref(b, img, row);
+    if (!sr) return 0;
+    return sb_b(out, isv == 1 ? 0x11 : 0x12) && sb_cu(out, (sr << 2) | 1);
+}
+static int synth_elem_token32(synthb *b, sbuf *out, uint32_t tok, int timg) {
+    uint32_t tbl = (tok >> 24) & 0xFF;
+    if (tbl == 0xFF) {
+        if ((tok & 0xFFFF00u) == 0xFF0100u) return synth_elem_gparam(b, out, tok & 0xFFFFFFu, timg);
+        return sb_b(out, (uint8_t)(tok & 0xFF));
+    }
+    if (tbl == 0xF0) {
+        uint32_t gi = tok & 0xFFFFFFu;
+        if (gi >= (uint32_t)g_ngrec) { b->err = "a recorded generic argument has no record"; return 0; }
+        return synth_elem_inst_tokens(b, out, g_grec[gi].klass, (int)g_grec[gi].kimg,
+                                      g_grec[gi].a, g_grec[gi].aimg, g_grec[gi].n);
+    }
+    if (tbl == 0x02) return synth_elem_open(b, out, timg, tok & 0xFFFFFFu);
+    if (tbl == 0x01) {
+        int save = (int)b->vm->cur;
+        if (timg != save && !img_switch(b->vm, timg)) { b->err = "cannot switch to a recorded type's image"; return 0; }
+        uint32_t r2 = 0;
+        int im2 = timg;
+        int ok = open_type_of_token(b->vm, tok, &r2, &im2);
+        if (save != (int)b->vm->cur) img_switch(b->vm, save);
+        if (!ok || !r2) { b->err = "a recorded type reference does not resolve"; return 0; }
+        return synth_elem_open(b, out, im2, r2);
+    }
+    if (tbl == 0x1B) {
+        size_t sl = 0;
+        const uint8_t *sb = NULL;
+        const uint8_t *buf = synth_ibuf(b->vm, timg, &sl);
+        if (!buf || !wet_netmeta_typespec_blob(buf, sl, tok & 0xFFFFFFu, &sb, &sl)) {
+            b->err = "a recorded type specification has no blob";
+            return 0;
+        }
+        size_t pos = 0;
+        return synth_tr_elem(b, out, timg, sb, sl, &pos);
+    }
+    b->err = "a recorded type argument has a shape this builder cannot encode";
+    return 0;
+}
+static int synth_elem_wobj(synthb *b, sbuf *out, wobj *tok) {
+    if (!tok || tok->ek != 0xFF) { b->err = "a recorded operand is not a type token"; return 0; }
+    if (!tok->type_row && tok->etok > 0) {
+        uint32_t grow = ((uint32_t)tok->etok >> 16) == 0xFF01u ? ((uint32_t)tok->etok & 0xFFFFFFu)
+                                                                : (uint32_t)tok->etok;
+        return synth_elem_gparam(b, out, grow, (int)tok->eimg);
+    }
+    if (tok->pri == 2) {
+        if (!sb_b(out, 0x1D)) return 0;
+        return synth_elem_open(b, out, (int)tok->img, tok->type_row);
+    }
+    if (tok->pri > 0) {
+        /* an instantiation TOKEN carries its argument tokens inline in doubled slots
+         * (mk_type_token_inst), unlike an object of an instantiation, whose objgen record
+         * carries them. */
+        uint32_t atoks[4];
+        int8_t aimgs[4];
+        int n = 0;
+        if (tok->gin > 0) n = objgen_of(tok, atoks, aimgs);
+        else {
+            n = (int)(tok->n / 2);
+            if (n > 4) n = 4;
+            for (int i = 0; i < n; i++) {
+                atoks[i] = (uint32_t)tok->v[2 * i].i;
+                aimgs[i] = (int8_t)tok->v[2 * i + 1].i;
+            }
+        }
+        if (n <= 0) { b->err = "a recorded generic type has no arguments"; return 0; }
+        return synth_elem_inst_tokens(b, out, 0x02000000u | tok->type_row, (int)tok->img, atoks, aimgs, n);
+    }
+    return synth_elem_open(b, out, (int)tok->img, tok->type_row);
+}
+
+/* Signature translation: a real method/field signature blob, re-emitted with every
+ * TypeDefOrRef coded index repointed at this synthetic image's TypeRef/TypeSpec rows.
+ * VAR/MVAR indexes are owner-relative and pass through verbatim. */
+static int synth_rd_cu(const uint8_t *sb, size_t sl, size_t *pos, uint32_t *v) {
+    if (*pos >= sl) return 0;
+    uint8_t b0 = sb[*pos];
+    if ((b0 & 0x80) == 0) { *v = b0; (*pos)++; return 1; }
+    if ((b0 & 0xC0) == 0x80 && *pos + 1 < sl) {
+        *v = ((uint32_t)(b0 & 0x3F) << 8) | sb[*pos + 1];
+        *pos += 2;
+        return 1;
+    }
+    if ((b0 & 0xE0) == 0xC0 && *pos + 3 < sl) {
+        *v = ((uint32_t)(b0 & 0x1F) << 24) | ((uint32_t)sb[*pos + 1] << 16) |
+             ((uint32_t)sb[*pos + 2] << 8) | sb[*pos + 3];
+        *pos += 4;
+        return 1;
+    }
+    return 0;
+}
+static int synth_coded_src(synthb *b, sbuf *out, int srcimg, uint32_t coded) {
+    uint32_t tag = coded & 3u, row = coded >> 2;
+    if (tag == 0) {
+        uint32_t sr = synth_typeref(b, srcimg, row);
+        return sr && sb_cu(out, (sr << 2) | 1);
+    }
+    if (tag == 1) {
+        int save = (int)b->vm->cur;
+        if (srcimg != save && !img_switch(b->vm, srcimg)) {
+            b->err = "cannot switch to a signature's image";
+            return 0;
+        }
+        uint32_t r2 = 0;
+        int im2 = srcimg;
+        int ok = open_type_of_token(b->vm, 0x01000000u | row, &r2, &im2);
+        if (save != (int)b->vm->cur) img_switch(b->vm, save);
+        if (!ok || !r2) { b->err = "a signature type reference does not resolve"; return 0; }
+        uint32_t sr = synth_typeref(b, im2, r2);
+        return sr && sb_cu(out, (sr << 2) | 1);
+    }
+    /* tag 2: a TypeSpec in the source image: translate its blob as one element. */
+    size_t sl = 0;
+    const uint8_t *buf = synth_ibuf(b->vm, srcimg, &sl);
+    const uint8_t *sb = NULL;
+    size_t sbl = 0;
+    if (!buf || !wet_netmeta_typespec_blob(buf, sl, row, &sb, &sbl)) {
+        b->err = "a signature type specification has no blob";
+        return 0;
+    }
+    sbuf tmp = {0};
+    size_t pos = 0;
+    if (!synth_tr_elem(b, &tmp, srcimg, sb, sbl, &pos)) { free(tmp.b); return 0; }
+    uint32_t ts = synth_typespec(b, tmp.b, tmp.n);
+    free(tmp.b);
+    return ts && sb_cu(out, (ts << 2) | 2);
+}
+static int synth_tr_sighead(synthb *b, sbuf *out, int srcimg, const uint8_t *sb, size_t sl, size_t *pos);
+static int synth_tr_elem(synthb *b, sbuf *out, int srcimg, const uint8_t *sb, size_t sl, size_t *pos) {
+    if (*pos >= sl) { b->err = "a signature blob ends mid-type"; return 0; }
+    uint8_t c = sb[(*pos)++];
+    switch (c) {
+    case 0x11: case 0x12: {
+        uint32_t coded = 0;
+        if (!sb_b(out, c) || !synth_rd_cu(sb, sl, pos, &coded)) { b->err = "a signature blob ends mid-type"; return 0; }
+        return synth_coded_src(b, out, srcimg, coded);
+    }
+    case 0x15: {
+        if (!sb_b(out, c)) return 0;
+        if (!synth_tr_elem(b, out, srcimg, sb, sl, pos)) return 0;
+        uint32_t n = 0;
+        if (!synth_rd_cu(sb, sl, pos, &n) || !sb_cu(out, n)) { b->err = "a signature blob ends mid-type"; return 0; }
+        for (uint32_t i = 0; i < n; i++)
+            if (!synth_tr_elem(b, out, srcimg, sb, sl, pos)) return 0;
+        return 1;
+    }
+    case 0x13: case 0x1E: {
+        uint32_t v = 0;
+        if (!synth_rd_cu(sb, sl, pos, &v)) { b->err = "a signature blob ends mid-type"; return 0; }
+        return sb_b(out, c) && sb_cu(out, v);
+    }
+    case 0x1D: case 0x0F: case 0x10:
+        return sb_b(out, c) && synth_tr_elem(b, out, srcimg, sb, sl, pos);
+    case 0x14: {
+        if (!sb_b(out, c) || !synth_tr_elem(b, out, srcimg, sb, sl, pos)) return 0;
+        uint32_t rank = 0;
+        if (!synth_rd_cu(sb, sl, pos, &rank) || !sb_cu(out, rank)) { b->err = "a signature blob ends mid-type"; return 0; }
+        for (uint32_t i = 0; i < rank; i++) {
+            uint32_t a1 = 0, a2 = 0;
+            if (!synth_rd_cu(sb, sl, pos, &a1) || !synth_rd_cu(sb, sl, pos, &a2) ||
+                !sb_cu(out, a1) || !sb_cu(out, a2)) { b->err = "a signature blob ends mid-type"; return 0; }
+        }
+        return 1;
+    }
+    case 0x1F: case 0x20: {
+        uint32_t coded = 0;
+        if (!sb_b(out, c) || !synth_rd_cu(sb, sl, pos, &coded)) { b->err = "a signature blob ends mid-type"; return 0; }
+        return synth_coded_src(b, out, srcimg, coded);
+    }
+    case 0x1B:
+        return sb_b(out, c) && synth_tr_sighead(b, out, srcimg, sb, sl, pos);
+    case 0x01: case 0x02: case 0x03: case 0x04: case 0x05: case 0x06: case 0x07:
+    case 0x08: case 0x09: case 0x0A: case 0x0B: case 0x0C: case 0x0D: case 0x0E:
+    case 0x16: case 0x18: case 0x19: case 0x1C:
+        return sb_b(out, c);
+    default:
+        b->err = "a signature element this builder cannot encode";
+        return 0;
+    }
+}
+static int synth_tr_sighead(synthb *b, sbuf *out, int srcimg, const uint8_t *sb, size_t sl, size_t *pos) {
+    if (*pos >= sl) { b->err = "a signature blob ends mid-signature"; return 0; }
+    uint8_t cc = sb[(*pos)++];
+    if (!sb_b(out, cc)) return 0;
+    uint32_t v = 0;
+    if (cc & 0x10) {   /* GENERIC: arity precedes the parameter count */
+        if (!synth_rd_cu(sb, sl, pos, &v) || !sb_cu(out, v)) { b->err = "a signature blob ends mid-signature"; return 0; }
+    }
+    uint32_t np = 0;
+    if (!synth_rd_cu(sb, sl, pos, &np) || !sb_cu(out, np)) { b->err = "a signature blob ends mid-signature"; return 0; }
+    if (!synth_tr_elem(b, out, srcimg, sb, sl, pos)) return 0;   /* return type */
+    for (uint32_t i = 0; i < np; i++)
+        if (!synth_tr_elem(b, out, srcimg, sb, sl, pos)) return 0;
+    return 1;
+}
+static uint32_t synth_memberref(synthb *b, uint32_t clstok, const char *name,
+                                const uint8_t *sig, size_t sign) {
+    uint32_t nameidx = synth_str(b, name);
+    uint32_t blobidx = synth_blob(b, sig, sign);
+    if (!nameidx || !blobidx) return 0;
+    for (int i = 0; i < b->nmref; i++)
+        if (b->mrefs[i].clstok == clstok && b->mrefs[i].nameidx == nameidx &&
+            b->mrefs[i].blobidx == blobidx) return (uint32_t)i + 1;
+    if (b->nmref >= b->cmref) {
+        int nc = b->cmref ? b->cmref * 2 : 32;
+        void *nm = realloc(b->mrefs, (size_t)nc * sizeof *b->mrefs);
+        if (!nm) { b->err = "out of memory (synthetic memberrefs)"; return 0; }
+        b->mrefs = (struct synth_mref *)nm; b->cmref = nc;
+    }
+    int at = b->nmref++;
+    b->mrefs[at].clstok = clstok; b->mrefs[at].nameidx = nameidx; b->mrefs[at].blobidx = blobidx;
+    return (uint32_t)at + 1;
+}
+static uint32_t synth_owner_token(synthb *b, int img, uint32_t row, int gin) {
+    if (gin > 0) {
+        wobj fake;
+        memset(&fake, 0, sizeof fake);
+        fake.gin = (int16_t)gin;
+        uint32_t atoks[4];
+        int8_t aimgs[4];
+        int n = objgen_of(&fake, atoks, aimgs);
+        if (n <= 0) {
+            b->err = "a recorded member's owner instantiation has no arguments"; return 0;
+        }
+        sbuf tmp = {0};
+        if (!synth_elem_inst_tokens(b, &tmp, 0x02000000u | row, img, atoks, aimgs, n)) {
+            free(tmp.b);
+            return 0;
+        }
+        uint32_t ts = synth_typespec(b, tmp.b, tmp.n);
+        free(tmp.b);
+        return ts ? (0x1B000000u | ts) : 0;
+    }
+    uint32_t sr = synth_typeref(b, img, row);
+    return sr ? (0x01000000u | sr) : 0;
+}
+static uint32_t synth_token_operand(synthb *b, dynpatch *pt) {
+    wet_ilvm *vm = b->vm;
+    wobj *o = pt->obj;
+    if (!o) { b->err = "a recorded operand is missing"; return 0; }
+    if (o->ek == 0xFF) {
+        if (o->pri > 0 || !o->type_row) {
+            sbuf tb = {0};
+            if (!synth_elem_wobj(b, &tb, o)) { free(tb.b); return 0; }
+            uint32_t ts = synth_typespec(b, tb.b, tb.n);
+            free(tb.b);
+            return ts ? (0x1B000000u | ts) : 0;
+        }
+        uint32_t sr = synth_typeref(b, (int)o->img, o->type_row);
+        return sr ? (0x01000000u | sr) : 0;
+    }
+    wet_ilv cell;
+    memset(&cell, 0, sizeof cell);
+    cell.kind = ILV_REF;
+    cell.i = (int64_t)(intptr_t)o;
+    if (o->ek == 0xFD) {
+        uint32_t mrow = 0;
+        int mimg = 0;
+        wobj *box = NULL;
+        if (!method_handle_row_img(vm, cell, &mrow, &mimg, &box, 0)) {
+            b->err = "a recorded method handle does not decode";
+            return 0;
+        }
+        int save = (int)vm->cur;
+        uint32_t orow = 0;
+        if (mimg != save && !img_switch(vm, mimg)) { b->err = "cannot switch to a recorded method's image"; return 0; }
+        wet_rt *rt2 = rt_get(vm);
+        if (rt2) orow = owner_type_of_method(vm, rt2, mrow);
+        if (save != (int)vm->cur) img_switch(vm, save);
+        if (!orow) { b->err = "a recorded method has no declaring type"; return 0; }
+        uint32_t parent = synth_owner_token(b, mimg, orow, box ? (int)box->gin : 0);
+        if (!parent) return 0;
+        size_t slen = 0;
+        const uint8_t *sbuf2 = synth_ibuf(vm, mimg, &slen);
+        wet_netmeta_method md;
+        const uint8_t *sb = NULL;
+        size_t sbl = 0;
+        if (!sbuf2 || !wet_netmeta_method_at(sbuf2, slen, mrow, &md) ||
+            !wet_netmeta_method_sig_blob(sbuf2, slen, 0x06000000u | mrow, &sb, &sbl)) {
+            b->err = "a recorded method has no readable signature";
+            return 0;
+        }
+        sbuf tsig = {0};
+        size_t pos = 0;
+        if (!synth_tr_sighead(b, &tsig, mimg, sb, sbl, &pos)) { free(tsig.b); return 0; }
+        uint32_t mref = synth_memberref(b, parent, md.name, tsig.b, tsig.n);
+        free(tsig.b);
+        if (!mref) return 0;
+        if (pt->auxobj) {
+            sbuf tb = {0};
+            int ok = sb_b(&tb, 0x0A) && sb_cu(&tb, (uint32_t)pt->auxobj->n);
+            for (int32_t i = 0; ok && i < pt->auxobj->n; i++) {
+                wet_ilv *c9 = &pt->auxobj->v[i];
+                wobj *ta = obj_of(c9);
+                ok = synth_elem_wobj(b, &tb, ta);
+            }
+            if (!ok) { free(tb.b); return 0; }
+            uint32_t ms = 0;
+            for (int i = 0; i < b->nmspec; i++)
+                if (b->mspecs[i].mref == mref && b->mspecs[i].n == tb.n &&
+                    !memcmp(b->mspecs[i].b, tb.b, tb.n)) { ms = (uint32_t)i + 1; break; }
+            if (!ms) {
+                if (b->nmspec >= b->cmspec) {
+                    int nc = b->cmspec ? b->cmspec * 2 : 16;
+                    void *nm = realloc(b->mspecs, (size_t)nc * sizeof *b->mspecs);
+                    if (!nm) { b->err = "out of memory (synthetic methodspecs)"; free(tb.b); return 0; }
+                    b->mspecs = (struct synth_mspec *)nm; b->cmspec = nc;
+                }
+                uint8_t *cp = (uint8_t *)malloc(tb.n ? tb.n : 1);
+                if (!cp) { b->err = "out of memory (synthetic methodspecs)"; free(tb.b); return 0; }
+                memcpy(cp, tb.b, tb.n);
+                int at = b->nmspec++;
+                b->mspecs[at].mref = mref; b->mspecs[at].b = cp; b->mspecs[at].n = tb.n;
+                ms = (uint32_t)at + 1;
+            }
+            free(tb.b);
+            return 0x2B000000u | ms;
+        }
+        return 0x0A000000u | mref;
+    }
+    if (o->ek == 0xFB) {
+        uint32_t frow = 0;
+        int fimg = 0;
+        wobj *box = NULL;
+        if (!field_handle_row_img(vm, cell, &frow, &fimg, 0)) {
+            b->err = "a recorded field handle does not decode";
+            return 0;
+        }
+        int save = (int)vm->cur;
+        uint32_t orow = 0;
+        if (fimg != save && !img_switch(vm, fimg)) { b->err = "cannot switch to a recorded field's image"; return 0; }
+        wet_rt *rt2 = rt_get(vm);
+        if (rt2) orow = owner_type_of_field(vm, rt2, frow);
+        if (save != (int)vm->cur) img_switch(vm, save);
+        if (!orow) { b->err = "a recorded field has no declaring type"; return 0; }
+        uint32_t parent = synth_owner_token(b, fimg, orow, box ? (int)box->gin : 0);
+        if (!parent) return 0;
+        size_t slen = 0;
+        const uint8_t *sbuf2 = synth_ibuf(vm, fimg, &slen);
+        const uint8_t *sb = NULL;
+        size_t sbl = 0;
+        char fname[WET_NET_NAME_MAX];
+        fname[0] = 0;
+        if (!sbuf2 || !wet_netmeta_field_sig_blob(sbuf2, slen, frow, &sb, &sbl) ||
+            !wet_netmeta_field_name(sbuf2, slen, frow, fname, sizeof fname)) {
+            b->err = "a recorded field has no readable signature";
+            return 0;
+        }
+        sbuf tsig = {0};
+        size_t pos = 0;
+        int ok = 1;
+        if (sbl < 1 || sb[0] != 0x06) ok = 0;
+        else {
+            pos = 1;
+            ok = sb_b(&tsig, 0x06) && synth_tr_elem(b, &tsig, fimg, sb, sbl, &pos);
+        }
+        if (!ok) { free(tsig.b); if (!b->err) b->err = "a recorded field signature does not decode"; return 0; }
+        uint32_t mref = synth_memberref(b, parent, fname, tsig.b, tsig.n);
+        free(tsig.b);
+        return mref ? (0x0A000000u | mref) : 0;
+    }
+    b->err = "a recorded operand is a handle shape this builder cannot encode";
+    return 0;
+}
+
+/* The compaction walk. Operand widths come from the opcode kind table; patch widths in
+ * the recorded stream are the widest forms phase 1 reserved (8 for numerics, 4 for
+ * tokens/labels/strings, 4+4n for switch). Two passes: the first builds the
+ * old-offset -> new-offset map (every width is value-independent), the second emits. */
+static int synth_kind_width(int kind, uint32_t switchcount) {
+    switch (kind) {
+    case 0: return 0;
+    case 1: case 7: case 11: return 1;
+    case 10: return 2;
+    case 2: case 4: case 6: case 8: return 4;
+    case 3: case 5: return 8;
+    case 9: return (int)(4 + 4 * switchcount);
+    default: return -1;
+    }
+}
+static int synth_compact(synthb *b, dynmeth *d, sbuf *out, int **mapout) {
+    int n = (int)d->iln;
+    int *map = (int *)malloc(((size_t)n + 1) * sizeof(int));
+    if (!map) { b->err = "out of memory (synthetic IL)"; return 0; }
+    for (int pass = 0; pass < 2; pass++) {
+        int emit = (pass == 1);
+        size_t old = 0, newn = 0;
+        int pi = 0;
+        while (old < (size_t)n) {
+            if (pass == 0) map[old] = (int)newn;
+            uint8_t op = d->il[old];
+            int two = (op == 0xFE);
+            if (two && old + 1 >= (size_t)n) { b->err = "the recorded IL stream ends inside an opcode"; goto bad; }
+            int kind = two ? CIL_OP_KIND_FE[d->il[old + 1]] : CIL_OP_KIND[op];
+            size_t opb = two ? 2 : 1;
+            if (emit && !sb_n(out, d->il + old, opb)) { b->err = "out of memory (synthetic IL)"; goto bad; }
+            old += opb;
+            newn += opb;
+            if (pi < d->npatch && d->patch[pi].at == old) {
+                dynpatch *pt = &d->patch[pi++];
+                size_t pwidth = (pt->kind == 4) ? 8 : (pt->kind == 5) ? (size_t)(4 + 4 * pt->aux) : 4;
+                size_t w = 0;
+                switch (pt->kind) {
+                case 1:
+                    w = 4;
+                    if (emit) {
+                        uint32_t tok = synth_token_operand(b, pt);
+                        if (!tok) goto bad;
+                        if (!sb_u32(out, tok)) { b->err = "out of memory (synthetic IL)"; goto bad; }
+                    }
+                    break;
+                case 2: {
+                    w = (kind == 7) ? 1 : 4;
+                    if (emit) {
+                        if (pt->aux < 0 || pt->aux >= d->nlabels || d->labels[pt->aux] < 0) {
+                            b->err = "a recorded branch names a label that was never marked";
+                            goto bad;
+                        }
+                        int32_t rel = (int32_t)map[d->labels[pt->aux]] - (int32_t)(newn + w);
+                        if (w == 1) { if (!sb_b(out, (uint8_t)rel)) { b->err = "out of memory (synthetic IL)"; goto bad; } }
+                        else if (!sb_u32(out, (uint32_t)rel)) { b->err = "out of memory (synthetic IL)"; goto bad; }
+                    }
+                    break;
+                }
+                case 3:
+                    w = 4;
+                    if (emit) {
+                        uint32_t ui = synth_us(b, pt->obj);
+                        if (!ui) goto bad;
+                        if (!sb_u32(out, 0x70000000u | ui)) { b->err = "out of memory (synthetic IL)"; goto bad; }
+                    }
+                    break;
+                case 4: {
+                    w = (size_t)synth_kind_width(kind, 0);
+                    if (kind == 9 || w == (size_t)-1) { b->err = "a recorded numeric operand's opcode takes no width this builder knows"; goto bad; }
+                    if (emit) {
+                        if (kind == 4) {
+                            double dv;
+                            memcpy(&dv, &pt->aux, 8);
+                            float fv = (float)dv;
+                            uint32_t bits;
+                            memcpy(&bits, &fv, 4);
+                            if (!sb_u32(out, bits)) { b->err = "out of memory (synthetic IL)"; goto bad; }
+                        } else {
+                            int64_t v = pt->aux;
+                            for (size_t i = 0; i < w; i++)
+                                if (!sb_b(out, (uint8_t)(v >> (8 * i)))) { b->err = "out of memory (synthetic IL)"; goto bad; }
+                        }
+                    }
+                    break;
+                }
+                case 5: {
+                    w = 4 + 4 * (size_t)pt->aux;
+                    if (emit) {
+                        if (!sb_u32(out, (uint32_t)pt->aux)) { b->err = "out of memory (synthetic IL)"; goto bad; }
+                        for (int64_t i = 0; i < pt->aux; i++) {
+                            wet_ilv *c9 = &pt->obj->v[i];
+                            wobj *lo = obj_of(c9);
+                            int64_t lid = (lo && lo->n > 0) ? lo->v[0].i : -1;
+                            if (lid < 0 || lid >= d->nlabels || d->labels[lid] < 0) {
+                                b->err = "a recorded switch names a label that was never marked";
+                                goto bad;
+                            }
+                            int32_t rel = (int32_t)map[d->labels[lid]] - (int32_t)(newn + 4 + 4 * (size_t)(i + 1));
+                            if (!sb_u32(out, (uint32_t)rel)) { b->err = "out of memory (synthetic IL)"; goto bad; }
+                        }
+                    }
+                    break;
+                }
+                default:
+                    b->err = "a recorded patch has an unknown kind";
+                    goto bad;
+                }
+                old += pwidth;
+                newn += w;
+            } else {
+                uint32_t sc = 0;
+                if (kind == 9) {
+                    if (old + 4 > (size_t)n) { b->err = "the recorded IL stream ends inside a switch"; goto bad; }
+                    sc = (uint32_t)d->il[old] | ((uint32_t)d->il[old + 1] << 8) |
+                         ((uint32_t)d->il[old + 2] << 16) | ((uint32_t)d->il[old + 3] << 24);
+                }
+                int w = synth_kind_width(kind, sc);
+                if (w < 0 || old + (size_t)w > (size_t)n) {
+                    b->err = "the recorded IL stream does not decode";
+                    goto bad;
+                }
+                if (emit && w > 0 && !sb_n(out, d->il + old, (size_t)w)) { b->err = "out of memory (synthetic IL)"; goto bad; }
+                old += (size_t)w;
+                newn += (size_t)w;
+            }
+        }
+        if (pi != d->npatch) { b->err = "the recorded IL stream does not match its patch list"; goto bad; }
+        if (pass == 0) {
+            map[n] = (int)newn;
+            out->n = 0;
+        }
+    }
+    *mapout = map;
+    return 1;
+bad:
+    free(map);
+    return 0;
+}
+
+static int synth_fail(synthb *b, wet_ilvm *vm) {
+    fail(vm, b->err ? b->err : "the recorded IL could not be compiled");
+    return 0;
+}
+/* Build the synthetic image for d; on success *imgout is its image index and 1 returned. */
+static int synth_build_image(synthb *b, dynmeth *d, int *imgout) {
+    wet_ilvm *vm = b->vm;
+    sbuf il = {0};
+    int *map = NULL;
+    if (!synth_compact(b, d, &il, &map)) return synth_fail(b, vm);
+    /* method signature */
+    int nparams = d->params ? (int)d->params->n : 0;
+    sbuf msig = {0};
+    int ok = sb_b(&msig, 0x00) && sb_cu(&msig, (uint32_t)nparams);
+    if (ok && d->rettype) ok = synth_elem_wobj(b, &msig, d->rettype);
+    else if (ok) ok = sb_b(&msig, 0x01);
+    for (int i = 0; ok && i < nparams; i++) {
+        wobj *ptok = obj_of(&d->params->v[i]);
+        ok = synth_elem_wobj(b, &msig, ptok);
+    }
+    uint32_t msigidx = ok ? synth_blob(b, msig.b, msig.n) : 0;
+    free(msig.b);
+    if (!msigidx) { free(il.b); free(map); return synth_fail(b, vm); }
+    /* locals signature */
+    uint32_t locals_tok = 0;
+    if (d->nlocals > 0) {
+        sbuf ls = {0};
+        ok = sb_b(&ls, 0x07) && sb_cu(&ls, (uint32_t)d->nlocals);
+        for (int i = 0; ok && i < d->nlocals; i++) {
+            if (d->ltypes[i]) ok = synth_elem_wobj(b, &ls, d->ltypes[i]);
+            else ok = synth_elem_open(b, &ls, 1, 1);   /* DeclareLocal() with no type: object */
+        }
+        uint32_t lsidx = ok ? synth_blob(b, ls.b, ls.n) : 0;
+        free(ls.b);
+        if (!lsidx) { free(il.b); free(map); return synth_fail(b, vm); }
+        int sarow = 0;
+        for (int i = 0; i < b->nsas; i++) if (b->sas[i] == lsidx) { sarow = i + 1; break; }
+        if (!sarow) {
+            if (b->nsas >= b->csas) {
+                int nc = b->csas ? b->csas * 2 : 8;
+                uint32_t *na = (uint32_t *)realloc(b->sas, (size_t)nc * sizeof *na);
+                if (!na) { free(il.b); free(map); b->err = "out of memory (synthetic locals)"; return synth_fail(b, vm); }
+                b->sas = na; b->csas = nc;
+            }
+            b->sas[b->nsas] = lsidx;
+            sarow = ++b->nsas;
+        }
+        locals_tok = 0x11000000u | (uint32_t)sarow;
+    }
+    /* EH section (fat clauses, 24 bytes each) */
+    sbuf eh = {0};
+    if (d->neh > 0) {
+        ok = sb_b(&eh, 0x45) && sb_u32(&eh, 0) && sb_u32(&eh, 0) && sb_u32(&eh, 0);
+        for (int i = 0; ok && i < d->neh; i++) {
+            dyneh *e = &d->eh[i];
+            uint32_t ct = 0;
+            if (e->flags == 0 && e->catchtype) {
+                dynpatch tmp;
+                memset(&tmp, 0, sizeof tmp);
+                tmp.kind = 1;
+                tmp.obj = e->catchtype;
+                ct = synth_token_operand(b, &tmp);
+                if (!ct) ok = 0;
+            } else if (e->flags == 1) {
+                ct = (uint32_t)map[e->filteroff];
+            }
+            ok = ok && sb_u32(&eh, (uint32_t)e->flags) &&
+                 sb_u32(&eh, (uint32_t)map[e->tryoff]) &&
+                 sb_u32(&eh, (uint32_t)(map[e->tryoff + e->trylen] - map[e->tryoff])) &&
+                 sb_u32(&eh, (uint32_t)map[e->handleroff]) &&
+                 sb_u32(&eh, (uint32_t)(map[e->handleroff + e->handlerlen] - map[e->handleroff])) &&
+                 sb_u32(&eh, ct);
+        }
+        if (ok) sb_patch32(&eh, 1, (uint32_t)eh.n);
+        if (!ok) { free(il.b); free(map); free(eh.b); return synth_fail(b, vm); }
+    }
+    /* body: fat header + code + pad + EH */
+    sbuf body = {0};
+    uint16_t hdrw = (uint16_t)((3 << 12) | 0x10 | (d->neh ? 0x08 : 0) | 3);
+    ok = sb_u16(&body, hdrw) && sb_u16(&body, 32) && sb_u32(&body, (uint32_t)il.n) &&
+         sb_u32(&body, locals_tok) && sb_n(&body, il.b, il.n);
+    if (ok) ok = sb_pad4(&body);
+    if (ok && eh.n) ok = sb_n(&body, eh.b, eh.n);
+    free(il.b); free(map); free(eh.b);
+    if (!ok) { free(body.b); b->err = "out of memory (synthetic body)"; return synth_fail(b, vm); }
+    /* type-spec + method-spec blobs join the blob heap before the tables are laid out */
+    uint32_t *tsblob = (uint32_t *)calloc((size_t)(b->ntspec > 0 ? b->ntspec : 1), sizeof(uint32_t));
+    uint32_t *msblob = (uint32_t *)calloc((size_t)(b->nmspec > 0 ? b->nmspec : 1), sizeof(uint32_t));
+    if (!tsblob || !msblob) { free(body.b); free(tsblob); free(msblob); b->err = "out of memory (synthetic blobs)"; return synth_fail(b, vm); }
+    for (int i = 0; i < b->ntspec; i++) tsblob[i] = synth_blob(b, b->tspecs[i].b, b->tspecs[i].n);
+    for (int i = 0; i < b->nmspec; i++) msblob[i] = synth_blob(b, b->mspecs[i].b, b->mspecs[i].n);
+    uint32_t modname = synth_str(b, "<Module>");
+    uint32_t objname = synth_str(b, "Object");
+    uint32_t objns = synth_str(b, "System");
+    uint32_t dynname = synth_str(b, "Dyn");
+    uint32_t mname = synth_str(b, "Target");
+    if (!objname || !objns || !dynname || !mname) {
+        free(body.b); free(tsblob); free(msblob);
+        return synth_fail(b, vm);
+    }
+    for (int i = 0; i < b->nasm; i++) synth_str(b, b->asmrefs[i]);
+    /* layout: CLI(72) | root | streams (#~ #Strings #US #Blob #GUID) | body */
+    int nvalid = 10;
+    size_t tblsz = 24 + (size_t)4 * nvalid + 10 + (size_t)6 * b->ntref + 28 + 14 +
+                   (size_t)6 * (nparams + 1) + (size_t)6 * b->nmref + (size_t)2 * b->nsas +
+                   (size_t)2 * b->ntspec + (size_t)20 * b->nasm + (size_t)4 * b->nmspec;
+    size_t rootsz = 16 + 12 + 4 + 12 + 20 + 12 + 16 + 16;
+    size_t off_tbl = rootsz;
+    size_t off_str = off_tbl + tblsz;
+    size_t off_us = (off_str + b->strh.n + 3) & ~(size_t)3;
+    size_t off_blob = (off_us + b->ush.n + 3) & ~(size_t)3;
+    size_t off_guid = (off_blob + b->blobh.n + 3) & ~(size_t)3;
+    size_t meta_total = off_guid + 32;
+    size_t body_rel = (meta_total + 3) & ~(size_t)3;
+    size_t cli_rel = 72;
+    uint32_t body_rva = 0x2000u + (uint32_t)(cli_rel + body_rel);
+    size_t sec_total = cli_rel + body_rel + body.n;
+    size_t rawsize = (sec_total + 511) & ~(size_t)511;
+    /* file */
+    sbuf f = {0};
+    ok = sb_n(&f, "MZ", 2);
+    while (ok && f.n < 0x3C) ok = sb_b(&f, 0);
+    if (ok) ok = sb_u32(&f, 0x80);
+    while (ok && f.n < 0x80) ok = sb_b(&f, 0);
+    if (ok) ok = sb_n(&f, "PE\0\0", 4) && sb_u16(&f, 0x14C) && sb_u16(&f, 1) &&
+              sb_u32(&f, 0) && sb_u32(&f, 0) && sb_u32(&f, 0) && sb_u16(&f, 224) && sb_u16(&f, 0x0102);
+    size_t opt_at = f.n;
+    if (ok) ok = sb_u16(&f, 0x10B);
+    while (ok && f.n < opt_at + 92) ok = sb_b(&f, 0);
+    if (ok) ok = sb_u32(&f, 16);
+    while (ok && f.n < opt_at + 96) ok = sb_b(&f, 0);
+    for (int i = 0; ok && i < 14; i++) ok = sb_u32(&f, 0) && sb_u32(&f, 0);
+    if (ok) ok = sb_u32(&f, 0x2000u) && sb_u32(&f, 72);
+    while (ok && f.n < opt_at + 224) ok = sb_b(&f, 0);
+    size_t sec_at = f.n;
+    if (ok) ok = sb_n(&f, ".text\0\0\0", 8) && sb_u32(&f, 0) && sb_u32(&f, 0x2000) &&
+              sb_u32(&f, 0) && sb_u32(&f, 0x200) && sb_u32(&f, 0) && sb_u16(&f, 0) &&
+              sb_u16(&f, 0) && sb_u16(&f, 0) && sb_u16(&f, 0) && sb_u32(&f, 0);
+    while (ok && f.n < 0x200) ok = sb_b(&f, 0);
+    /* CLI header */
+    if (ok) ok = sb_u32(&f, 72) && sb_u32(&f, 0) && sb_u32(&f, 0x2000u + (uint32_t)cli_rel) &&
+              sb_u32(&f, (uint32_t)meta_total);
+    while (ok && f.n < 0x200 + 72) ok = sb_b(&f, 0);
+    /* metadata root */
+    if (ok) ok = sb_u32(&f, 0x424A5342u) && sb_u16(&f, 1) && sb_u16(&f, 1) && sb_u32(&f, 0) &&
+              sb_u32(&f, 11) && sb_n(&f, "v4.0.30319", 11) && sb_b(&f, 0) &&
+              sb_u16(&f, 0) && sb_u16(&f, 5);
+    static const struct { const char *nm; } sdefs[5] = {{"#~"}, {"#Strings"}, {"#US"}, {"#Blob"}, {"#GUID"}};
+    size_t soffs[5] = {off_tbl, off_str, off_us, off_blob, off_guid};
+    size_t szs[5] = {tblsz, b->strh.n, b->ush.n, b->blobh.n, 32};
+    for (int i = 0; ok && i < 5; i++) {
+        size_t nl = strlen(sdefs[i].nm);
+        size_t field = (nl + 1 + 3) & ~(size_t)3;
+        ok = sb_u32(&f, (uint32_t)soffs[i]) && sb_u32(&f, (uint32_t)szs[i]) &&
+             sb_n(&f, sdefs[i].nm, nl) && sb_b(&f, 0);
+        for (size_t k = nl + 1; ok && k < field; k++) ok = sb_b(&f, 0);
+    }
+    /* table stream */
+    uint64_t validm = (1ull << 0) | (1ull << 1) | (1ull << 2) | (1ull << 6) | (1ull << 8) |
+                      (1ull << 10) | (1ull << 17) | (1ull << 27) | (1ull << 35) | (1ull << 43);
+    if (ok) {
+        /* Reserved(4) Major(1) Minor(1) HeapSizes(1) Reserved(1) Valid(8) Sorted(8) = 24 */
+        ok = sb_u32(&f, 0) && sb_b(&f, 2) && sb_b(&f, 0) && sb_b(&f, 0) && sb_b(&f, 1) &&
+             sb_u32(&f, (uint32_t)(validm & 0xFFFFFFFFu)) && sb_u32(&f, (uint32_t)(validm >> 32)) &&
+             sb_u32(&f, 0) && sb_u32(&f, 0);
+    }
+    uint32_t rowcounts[10] = {1, (uint32_t)b->ntref, 2, 1, (uint32_t)(nparams + 1),
+                              (uint32_t)b->nmref, (uint32_t)b->nsas, (uint32_t)b->ntspec,
+                              (uint32_t)b->nasm, (uint32_t)b->nmspec};
+    for (int i = 0; ok && i < nvalid; i++) ok = sb_u32(&f, rowcounts[i]);
+    /* Module */
+    if (ok) ok = sb_u16(&f, 0) && sb_u16(&f, (uint16_t)modname) && sb_u16(&f, 1) && sb_u16(&f, 0) && sb_u16(&f, 0);
+    /* TypeRef */
+    for (int i = 0; ok && i < b->ntref; i++)
+        ok = sb_u16(&f, b->trefs[i].scope) && sb_u16(&f, b->trefs[i].nameidx) && sb_u16(&f, b->trefs[i].nsidx);
+    /* TypeDef x2 */
+    if (ok) ok = sb_u32(&f, 0) && sb_u16(&f, (uint16_t)objname) && sb_u16(&f, (uint16_t)objns) &&
+              sb_u16(&f, 0) && sb_u16(&f, 1) && sb_u16(&f, 1);
+    if (ok) ok = sb_u32(&f, 0) && sb_u16(&f, (uint16_t)dynname) && sb_u16(&f, 0) &&
+              sb_u16(&f, 0) && sb_u16(&f, 1) && sb_u16(&f, 2);
+    /* MethodDef */
+    if (ok) ok = sb_u32(&f, body_rva) && sb_u16(&f, 0) && sb_u16(&f, 0x0096) &&
+              sb_u16(&f, (uint16_t)mname) && sb_u16(&f, (uint16_t)msigidx) && sb_u16(&f, 1);
+    /* Param */
+    for (int i = 0; ok && i <= nparams; i++)
+        ok = sb_u16(&f, 0) && sb_u16(&f, (uint16_t)i) && sb_u16(&f, 0);
+    /* MemberRef */
+    for (int i = 0; ok && i < b->nmref; i++) {
+        uint32_t ct = b->mrefs[i].clstok;
+        uint32_t tag = ((ct >> 24) & 0xFF) == 0x02 ? 0 : ((ct >> 24) & 0xFF) == 0x01 ? 1 : 4;
+        uint32_t coded = ((ct & 0xFFFFFFu) << 3) | tag;
+        ok = sb_u16(&f, (uint16_t)coded) && sb_u16(&f, (uint16_t)b->mrefs[i].nameidx) &&
+             sb_u16(&f, (uint16_t)b->mrefs[i].blobidx);
+    }
+    /* StandAloneSig */
+    for (int i = 0; ok && i < b->nsas; i++) ok = sb_u16(&f, (uint16_t)b->sas[i]);
+    /* TypeSpec */
+    for (int i = 0; ok && i < b->ntspec; i++) ok = sb_u16(&f, (uint16_t)tsblob[i]);
+    /* AssemblyRef */
+    for (int i = 0; ok && i < b->nasm; i++) {
+        uint32_t ni = synth_str(b, b->asmrefs[i]);   /* already registered above: cannot grow */
+        ok = sb_u16(&f, 0) && sb_u16(&f, 0) && sb_u16(&f, 0) && sb_u16(&f, 0) && sb_u32(&f, 0) &&
+             sb_u16(&f, 0) && sb_u16(&f, (uint16_t)ni) && sb_u16(&f, 0) && sb_u16(&f, 0);
+    }
+    /* MethodSpec */
+    for (int i = 0; ok && i < b->nmspec; i++)
+        ok = sb_u16(&f, (uint16_t)((b->mspecs[i].mref << 1) | 1)) && sb_u16(&f, (uint16_t)msblob[i]);
+    /* heaps + guid + body, padded to the computed offsets */
+    if (ok) ok = sb_n(&f, b->strh.b, b->strh.n);
+    while (ok && f.n < 0x200 + cli_rel + off_us) ok = sb_b(&f, 0);
+    if (ok) ok = sb_n(&f, b->ush.b, b->ush.n);
+    while (ok && f.n < 0x200 + cli_rel + off_blob) ok = sb_b(&f, 0);
+    if (ok) ok = sb_n(&f, b->blobh.b, b->blobh.n);
+    while (ok && f.n < 0x200 + cli_rel + off_guid) ok = sb_b(&f, 0);
+    for (int i = 0; ok && i < 32; i++) ok = sb_b(&f, 0);
+    while (ok && f.n < 0x200 + cli_rel + body_rel) ok = sb_b(&f, 0);
+    if (ok) ok = sb_n(&f, body.b, body.n);
+    free(body.b); free(tsblob); free(msblob);
+    if (!ok) { free(f.b); b->err = "out of memory (synthetic image)"; return synth_fail(b, vm); }
+    sb_patch32(&f, sec_at + 8, (uint32_t)sec_total);
+    sb_patch32(&f, sec_at + 16, (uint32_t)rawsize);
+    if (vm->nimg >= WET_ILVM_IMAGES) {
+        free(f.b);
+        fail(vm, "DynamicMethod.CreateDelegate: no image slot for the synthetic module");
+        return 0;
+    }
+    int idx = vm->nimg++;
+    vm->img[idx].buf = f.b;
+    vm->img[idx].len = f.n;
+    vm->img[idx].rt = NULL;
+    vm->img[idx].binder = 2;   /* synthetic: this VM owns the bytes (see wet_ilvm_free) */
+    *imgout = idx;
+    if (getenv("WET_DUMP_SYNTH")) {
+        static int sn9 = 0;
+        char path9[128];
+        snprintf(path9, sizeof path9, "build/synth%d.bin", sn9++);
+        FILE *fp9 = fopen(path9, "wb");
+        if (fp9) { fwrite(f.b, 1, f.n, fp9); fclose(fp9); }
+    }
+    return 1;
+}
+
+static int i_dyn_createdelegate(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    if (n < 2) { fail(vm, "DynamicMethod.CreateDelegate needs a delegate type"); return 0; }
+    dynmeth *d = dm_from(a[0]);
+    if (!d) { fail(vm, "DynamicMethod.CreateDelegate on a method this runtime did not create"); return 0; }
+    wobj *deltok = obj_of(&a[1]);
+    if (!deltok || deltok->ek != 0xFF) {
+        fail(vm, "DynamicMethod.CreateDelegate: the delegate type is not a type token");
+        return 0;
+    }
+    synthb b;
+    if (!synth_init(&b, vm)) { fail(vm, "out of memory (synthetic image)"); return 0; }
+    int sidx = -1;
+    if (!synth_build_image(&b, d, &sidx)) return 0;
+    wobj *del = obj_new(vm, rt, WOBJ_DELEGATE, 0, 1, 2);
+    if (!del) { fail(vm, "out of memory (delegate)"); return 0; }
+    /* Minted exactly like MethodInfo.CreateDelegate's delegate (type_row 0, img = the
+     * METHOD's image): the receiver-based dispatch reads type_row as its dispatch type,
+     * and a real delegate-type row there sends it looking up Invoke in the CURRENT image's
+     * type table -- measured here as method row 1 of the program. */
+    del->img = (uint8_t)sidx;
+    del->eimg = (uint8_t)sidx;
+    del->gin = deltok->gin;
+    del->stok = (int32_t)deltok->type_row;   /* the delegate TYPE, for unbox.any/castclass identity */
+    del->simg = deltok->img;
+    if (n >= 3) del->v[0] = a[2];
+    *out = ref_of(del);
     return 1;
 }
 
@@ -8323,17 +9413,21 @@ static int gm_collect(wet_ilvm *vm, wet_rt *rt, wobj *arr, int img, uint32_t tro
     int n = 0;
     if (trt && trow && trow <= (uint32_t)trt->ntypes) {
         wet_netmeta_method ms[256];
-        int nm = wet_netmeta_methods(vm->buf, vm->len, &trt->types[trow - 1], ms, 256);
+        wet_netmeta_method *msheap = NULL;
+        /* span-sized: Expression alone declares 399 methods, and a fixed 256 cap silently
+         * dropped its Lambda overloads from every enumeration (binder PM_EXPRESSION_LAMBDA). */
+        int nm = methods_of(vm, &trt->types[trow - 1], ms, &msheap);
+        wet_netmeta_method *msuse = msheap ? msheap : ms;
         for (int i2 = 0; i2 < nm; i2++) {
-            int is_static = (ms[i2].flags & 0x0010u) != 0;
-            uint32_t acc = ms[i2].flags & 0x0007u;
+            int is_static = (msuse[i2].flags & 0x0010u) != 0;
+            uint32_t acc = msuse[i2].flags & 0x0007u;
             int is_pub = acc == 0x0006u;
             if (is_pub ? !want_pub : !allow_nonpub) continue;
             if (depth > 0 && !is_pub && acc != 3u && acc != 4u && acc != 5u) continue;
             if (only_static && !is_static) continue;
             if (only_inst && is_static) continue;
             if (ms[i2].name[0] == '.' && ms[i2].name[1] == 'c') continue;
-            const char *mn = ms[i2].name;
+            const char *mn = msuse[i2].name;
             if (want[0]) {
                 size_t wl = strlen(want), ml = strlen(mn);
                 int hit = !strcmp(mn, want) ||
@@ -8341,13 +9435,14 @@ static int gm_collect(wet_ilvm *vm, wet_rt *rt, wobj *arr, int img, uint32_t tro
                 if (!hit) continue;
             }
             if (arr && at) {
-                wobj *m = mk_row_token(vm, rt, ms[i2].row, img, 0xFD);
+                wobj *m = mk_row_token(vm, rt, msuse[i2].row, img, 0xFD);
                 if (!m) { if (sw) img_switch(vm, save); fail(vm, "out of memory"); return 0; }
                 if (depth == 0) stamp_method_gin(vm, tt, m);
                 arr->v[(*at)++] = ref_of(m);
             }
             n++;
         }
+        if (msheap && msheap != ms) free(msheap);
     }
     if (!declared_only && depth < 15 && trow) {
         uint32_t nrow = wet_netmeta_type_extends(vm->buf, vm->len, trow);
@@ -11855,7 +12950,7 @@ static int i_type_getgenericargs(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, we
                     if (fn3) erow3 = prim_typedef_row(vm, fn3, &eimg3);
                     else if ((e3 >> 24) == 0x02u) erow3 = e3 & 0x00FFFFFFu;
                     if (erow3) {
-                        arg = mk_type_token(vm, rt, erow3, eimg3);
+                        arg = mk_type_token_fresh(vm, rt, erow3, eimg3);
                         if (arg) arg->pri = 2;
                     }
                 }
@@ -12544,7 +13639,6 @@ static void set_exc_name(wet_ilvm *vm, const char *name);
  * return 2, which the call site turns into an eh_throw in the CALLER's frame -- the same route a
  * callee that threw out takes. */
 static int intrin_raise(wet_ilvm *vm, wet_rt *rt, const char *name) {
-
     wobj *e = obj_new(vm, rt, WOBJ_OBJ, 0, 0, 0);
     if (!e) { fail(vm, "out of memory while raising an exception"); return 0; }
     /* The exception's type row is a FACT ABOUT THE OBJECT, not something to discover later.
@@ -26971,6 +28065,8 @@ static const wet_intrin g_intrin[] = {
     {"System.Reflection.Emit.DynamicMethod", ".ctor", 5, 1, i_dyn_ctor, 1},
     {"System.Reflection.Emit.DynamicMethod", "GetILGenerator", 0, 1, i_dyn_getilg, 1},
     {"System.Reflection.Emit.DynamicMethod", "GetILGenerator", 1, 1, i_dyn_getilg, 1},
+    {"System.Reflection.Emit.DynamicMethod", "CreateDelegate", 1, 1, i_dyn_createdelegate, 1},
+    {"System.Reflection.Emit.DynamicMethod", "CreateDelegate", 2, 1, i_dyn_createdelegate, 1},
     {"System.Reflection.Emit.ILGenerator", "Emit", 1, 1, i_ilg_emit, 1},
     {"System.Reflection.Emit.ILGenerator", "Emit", 2, 1, i_ilg_emit, 1},
     {"System.Reflection.Emit.ILGenerator", "EmitCall", 3, 1, i_ilg_emit, 1},
@@ -29141,6 +30237,13 @@ static int obj_fits_name(wet_ilvm *vm, wobj *o, const char *fq) {
      * (one convention for every delegate) rather than at each reader. */
     int img = (int)o->img;
     uint32_t r = o->type_row;
+    if (o->kind == WOBJ_DELEGATE && o->stok > 0) {
+        /* A DynamicMethod delegate records its delegate TYPE in stok/simg (its type_row is
+         * the dispatch sentinel 0): `unbox.any Func<...>` in Expression<T>.Compile and
+         * castclass to the delegate type both ask this walk, starting from the real type. */
+        img = (int)o->simg;
+        r = (uint32_t)o->stok;
+    }
     int answer = 0;
     /* A BOXED PRIMITIVE HAS NO TYPE ROW EITHER: `object o = 1; o is T` with T = int asked for
      * "System.Int32", the chain below started at row 0 and never ran, and the answer was False
@@ -32925,7 +34028,8 @@ static int mk_type_handle_from_name(wet_ilvm *vm, wet_rt *rt, const char *name, 
             }
         }
         wobj *tt = na > 0 ? mk_type_token_inst(vm, rt, drow, dimg, targs, timgs, na)
-                          : mk_type_token(vm, rt, drow, dimg);
+                          : (is_arr ? mk_type_token_fresh(vm, rt, drow, dimg)
+                                    : mk_type_token(vm, rt, drow, dimg));
         if (!tt) { fail(vm, "out of memory"); return 0; }
         if (is_arr) tt->pri = 2;
         wet_ilv rv = ref_of(tt);
@@ -32940,7 +34044,8 @@ static int mk_type_handle_from_name(wet_ilvm *vm, wet_rt *rt, const char *name, 
         fail(vm, g_msg);
         return 0;
     }
-    wobj *tb = mk_type_token(vm, rt, row, img);
+    wobj *tb = is_arr ? mk_type_token_fresh(vm, rt, row, img)
+                      : mk_type_token(vm, rt, row, img);
     if (!tb) { fail(vm, "out of memory"); return 0; }
     if (is_arr) tb->pri = 2;
     wet_ilv rv2 = ref_of(tb);
@@ -36276,8 +37381,12 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                 if (o && o->kind == WOBJ_BOX &&
                     (o->ek == 0xFB || o->ek == 0xFC || o->ek == 0xFD || o->ek == 0xFE) &&
                     np == 0 && !strcmp(c.name, "GetHashCode")) {
+                    /* Value-based, like the CLR's handle hash: identity (hid) here made equal
+                     * handles land in different Dictionary buckets, so binder symbol caches
+                     * keyed by MethodInfo missed and duplicated symbols. */
                     f.sp -= np + 1;
-                    push_i4(&f, (int32_t)o->hid);
+                    push_i4(&f, (int32_t)(o->type_row * 31u + (uint32_t)o->img * 7919u +
+                                         (uint32_t)(o->gin > 0 ? o->gin : 0) * 104729u));
                     break;
                 }
                 if (o && o->kind == WOBJ_BOX && (o->ek == 0xFB || o->ek == 0xFD ||
@@ -36700,6 +37809,29 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                         }
                     }
                 }
+                /* A method/field HANDLE's identity is its (row, image, instantiation), and the
+                 * runtime's Equals/GetHashCode on handles are exactly that comparison -- but a
+                 * handle's `type_row` is a METHOD row, so the named-type dispatch below reads it
+                 * as a type row and every handle compared unequal to itself (measured:
+                 * `a.Equals(a)` false, which made the binder's FindMethodFromMemberInfo miss
+                 * every primed method and duplicate its symbols). */
+                if ((o->ek == 0xFD || o->ek == 0xFB) &&
+                    (!strcmp(c.name, "Equals") || !strcmp(c.name, "GetHashCode"))) {
+                    if (!strcmp(c.name, "GetHashCode") && np == 0) {
+                        f.sp -= 1;
+                        push_i4(&f, (int32_t)(o->type_row * 31u + (uint32_t)o->img * 7919u +
+                                             (uint32_t)(o->gin > 0 ? o->gin : 0) * 104729u));
+                        break;
+                    }
+                    if (!strcmp(c.name, "Equals") && np == 1) {
+                        wobj *other = obj_of(&f.st[f.sp - 1]);
+                        int eq9 = (other && other->ek == o->ek && other->type_row == o->type_row &&
+                                   other->img == o->img && other->gin == o->gin) ? 1 : 0;
+                        f.sp -= 2;
+                        push_i4(&f, eq9);
+                        break;
+                    }
+                }
                 if (o->kind == WOBJ_STR || !o->type_row) {
                     /* A string's runtime type is String, so its overrides are what `callvirt` on a
                      * String virtual reaches -- `a.GetHashCode()` compiles to
@@ -36717,6 +37849,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                      * at the second attribute read. A generic parameter IS a System.Type, so its
                      * virtual targets are Type's. */
                     const char *sown = (o->ek == 0xE5) ? "System.Reflection.Emit.ILGenerator"
+                                     : (o->kind == WOBJ_BOX && o->ek == 0xE2) ? "System.AppDomain"
                                      : is_gparam_token(o) ? "System.Type" : "System.String";
                     int sid = intrin_find(sown, c.name, (int)c.sig.nparams);
                     if (!sid) {
@@ -39859,6 +40992,39 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                                    (b->type_row == (btok_v & 0x00FFFFFFu) ||
                                     is_a(rt, b->type_row, (btok_v & 0x00FFFFFFu)))) {
                             okv = 1;
+                        } else if (b->kind == WOBJ_DELEGATE) {
+                            /* A delegate unboxed to its own delegate type (Expression<T>.Compile's
+                             * `unbox.any TDelegate` -- a delegate is a reference type, so II.9.4 makes
+                             * this a castclass). The delegate's type_row is 0 by mint construction
+                             * (the receiver dispatch needs it so), so the recorded delegate type in
+                             * stok/simg is the identity to compare; a delegate minted without one is
+                             * accepted iff the target is a delegate type at all. */
+                            uint32_t trow9 = 0;
+                            int timg9 = bimg_v;
+                            if (open_type_of_token(vm, btok_v, &trow9, &timg9) && trow9) {
+                                if (b->stok > 0) {
+                                    okv = ((uint32_t)b->stok == trow9 && (int)b->simg == timg9) ? 1 : 0;
+                                } else {
+                                    static uint32_t delrow9 = 0;
+                                    if (!delrow9) {
+                                        char wy9[128];
+                                        type_row_of_name(vm, "System", "Delegate", &delrow9, &timg9, wy9, sizeof wy9);
+                                    }
+                                    uint32_t walk9 = trow9;
+                                    int wimg9 = timg9;
+                                    for (int dd9 = 0; dd9 < 8 && walk9; dd9++) {
+                                        if (walk9 == delrow9 && wimg9 == 1) { okv = 1; break; }
+                                        int sv9 = (int)vm->cur;
+                                        if (wimg9 != sv9 && !img_switch(vm, wimg9)) break;
+                                        uint32_t et9 = wet_netmeta_type_extends_token(vm->buf, vm->len, walk9);
+                                        if (sv9 != (int)vm->cur) img_switch(vm, sv9);
+                                        if (!et9) break;
+                                        int iw9 = wimg9;
+                                        if (!open_type_of_token(vm, et9, &walk9, &iw9)) break;
+                                        wimg9 = iw9;
+                                    }
+                                }
+                            }
                         } else {
                             /* A string (and any object this runtime builds without a type row of
                              * its own) has no row to compare, so the binding's NAME is the test --
@@ -40502,7 +41668,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                                 ok = 0;
                                 break;
                             }
-                            wobj *tt5 = mk_type_token(vm, rt, erow, eimg);
+                            wobj *tt5 = mk_type_token_fresh(vm, rt, erow, eimg);
                             if (!tt5) { fail(vm, "out of memory"); ok = 0; break; }
                             tt5->pri = 2;
                             f.st[f.sp++] = ref_of(tt5);
@@ -40963,12 +42129,28 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
 }
 
 void wet_ilvm_free(wet_ilvm *vm) {
-    if (!vm || !vm->rt) return;
+    if (!vm) return;
+    /* Instantiation records name rows of THIS vm's images; a batch process reuses the table
+     * across programs and filled it in ~24 fixtures, after which every generic binding
+     * silently became gin 0 (measured: test-async-20 Add_1 FAILED only in batch). */
+    g_nobjgen = 0;
+    if (!vm->rt) return;
     wet_rt *rt = (wet_rt *)vm->rt;
     /* The bytes of assemblies this VM fetched itself are the VM's to release; the images the host
      * handed over are the host's. */
     for (int i = 0; i < vm->nloaded; i++) free(vm->loaded[i]);
     vm->nloaded = 0;
+    /* Synthetic DynamicMethod images: their buffers are this VM's, and the metadata parse
+     * cache holds only NET_CACHE_MAX (8) entries keyed by buffer address -- leaked synth
+     * buffers filled it in a batch process until new assemblies could not be parsed at all
+     * (measured: test-async-20's Invoke returning null after four etree fixtures). */
+    for (int i = 0; i < vm->nimg; i++) {
+        if (vm->img[i].binder == 2) {
+            wet_netmeta_cache_forget(vm->img[i].buf);
+            free((void *)vm->img[i].buf);
+            vm->img[i].buf = NULL;
+        }
+    }
     /* The comparer singletons are process-wide (the CLR's are too, per instantiation) but their
      * objects live on THIS runtime's heap, so the cache cannot outlive it. */
     g_ndefcmp = 0;

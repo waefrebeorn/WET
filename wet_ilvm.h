@@ -35,7 +35,7 @@ typedef struct {
 /* On-demand assembly loading: the host hands the VM bytes for the assembly a TypeRef's
  * ResolutionScope names, when it was not already loaded. */
 typedef uint8_t *(*wet_asm_fetch)(void *ud, const char *asmname, size_t *len);
-#define WET_ILVM_IMAGES 16
+#define WET_ILVM_IMAGES 48   /* synthetic DynamicMethod images share the table with real ones */
 /* assemblies this VM loaded itself, on demand, from a TypeRef's scope; it owns their bytes */
 #define WET_ILVM_LOADED 16
 

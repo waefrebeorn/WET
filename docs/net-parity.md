@@ -9311,3 +9311,30 @@ DynamicMethod Name/IsStatic answers. dtest-050's binder now reaches Lambda compi
 binding && (RuntimeBinderException at SubmitError) before CreateDelegate -- candidate
 evaluation rejects the operators under our reflection answers; root not yet isolated.
 CreateDelegate execution (synthetic image from the recorded IL) is the next phase.
+
+## MEASURED (neutral, kept): DynamicMethod execution; FD identity; token interning
+
+Gate-neutral (508/4/31, suite 92/0/0, verdict diff empty vs 0c71378). Emit phase 2:
+CreateDelegate compiles the recorded IL into a synthetic PE image (one MethodDef, fat
+header, EH clauses, locals sig; MemberRef/TypeRef/TypeSpec/MethodSpec rows repointed at
+the real images the recorded operands named) and registers it as a normal image, so the
+existing delegate machinery runs it. A standalone dynamic `a && b` over operator-true/false
+struct runs end-to-end under it (probe). Supporting fixes found en route: dm_emit_opcode
+wrote the wrong second byte for two-byte opcodes (0xFE01 came out FE FE); a method/field
+handle's Equals was always false and GetHashCode was identity (hid), which made the binder's
+FindMethodFromMemberInfo miss every primed method -- handles now compare/hash by
+(row, image, instantiation); plain type tokens are interned per (row, image, cache gen)
+(a RuntimeType is a singleton on the CLR; binder ReferenceEquals comparisons on
+GetGenericTypeDefinition results depended on it), with fresh variants at the sites that
+mutate a token into an array marker; gm_collect read at most 256 methods per type, which
+silently dropped Expression's Lambda overloads (399 methods) from priming; the domain
+marker (ek 0xE2) now dispatches as System.AppDomain; objgen records reset per VM (they
+filled their 1024 cap in ~24 batch fixtures, after which generic bindings silently became
+gin 0 -- test-async-20 Add_1 FAILED in batch only); the metadata parse cache cap rose
+8 -> 64 and synthetic image buffers are forgotten/freed with their VM (leaked synth images
+filled the 8 slots in batch processes until new assemblies could not be parsed). dtest-050
+(binder `&&` over bool/dyn operands) still refuses: the binder now gets past Lambda
+loading and spins in priming (repeated NameTable hashing) -- TypeTable interning of
+aggregates by KeyPair(TypeArray, Type) misses because TypeArray hashes by identity, so
+Expression re-primes per lookup. Next: intern TypeArrays or key LookupAggregate by Type
+alone for open aggregates.

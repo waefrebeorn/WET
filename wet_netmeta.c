@@ -248,7 +248,7 @@ static int net_parse(const uint8_t *b, size_t n, netimg *img, const char **why);
  * alone collide when a caller frees one image and loads another at the same address, and a stale
  * table offset would then point into unrelated bytes.
  */
-#define NET_CACHE_MAX 8
+#define NET_CACHE_MAX 64
 static struct {
     const uint8_t *buf;
     size_t len;
