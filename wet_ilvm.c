@@ -610,6 +610,9 @@ static int32_t base_slots(wet_ilvm *vm, wet_rt *rt, int img, uint32_t t) {
         if (brow && brow <= rt->ntypes) total = rt->ninst[brow] + base_slots(vm, rt, img, brow);
     }
     rt->bslot[t] = total;
+    if (wet_env_flag("WET_PDBG") && img == 3 && (t == 216 || t == 230 || t == 158))
+        fprintf(stderr, "[bslot] t=%u total=%d ninst=%d tok=0x%08X\n", (unsigned)t, (int)total,
+                (int)rt->ninst[t], (unsigned)tok);
     if (img != save) img_switch(vm, save);
     return total;
 }
@@ -4360,6 +4363,54 @@ static int i_type_isprimitive_impl(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, 
 }
 
 
+static wet_ilv *qcall_out_slot(wet_ilvm *vm, wet_ilv *v);
+/* RuntimeTypeHandle.MakeByRef(handle, out Type): the EE's byref-type FCALL. A byref token
+ * is the element token with pri 3 (pri 1 instantiation, pri 2 array, pri 3 byref). */
+static int i_rth_makebyref(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)n;
+    memset(out, 0, sizeof *out);
+    wobj *src = obj_of(&a[0]);
+    wobj *nt = NULL;
+    if (src && src->ek == WET_EK_TYPEBOX && src->type_row) {
+        if (src->pri == 1 && src->n >= 2) {
+            uint32_t ta9[8];
+            int8_t ti9[8];
+            int na9 = src->n / 2;
+            if (na9 > 8) na9 = 8;
+            for (int q9 = 0; q9 < na9; q9++) {
+                ta9[q9] = (uint32_t)src->v[2 * q9].i;
+                ti9[q9] = (int8_t)src->v[2 * q9 + 1].i;
+            }
+            nt = mk_type_token_inst(vm, rt, src->type_row, (int)src->img, ta9, ti9, na9);
+        } else {
+            nt = mk_type_token_fresh(vm, rt, src->type_row, (int)src->img);
+        }
+        if (nt) nt->pri = 3;
+    } else {
+        wobj *uo = NULL;
+        uint32_t row9 = 0;
+        int img9 = -1;
+        if (type_handle_unwrap(vm, a[0], &uo, &row9, &img9, 0) && row9) {
+            nt = mk_type_token_fresh(vm, rt, row9, img9);
+            if (nt) nt->pri = 3;
+        }
+    }
+    if (!nt) { fail(vm, "RuntimeTypeHandle.MakeByRef on a handle this runtime cannot unwrap"); return 0; }
+    wet_ilv *cell = qcall_out_slot(vm, &a[1]);
+    if (!cell) { fail(vm, "RuntimeTypeHandle.MakeByRef: the out slot is not a cell"); return 0; }
+    *cell = ref_of(nt);
+    return 1;
+}
+
+static int i_type_getarrayrank(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)vm; (void)rt; (void)n;
+    wobj *tt = obj_of(&a[0]);
+    out->kind = ILV_I4;
+    out->i = (tt && tt->ek == WET_EK_TYPEBOX && tt->pri == 2) ? 1 : 0;
+    out->d = 0;
+    return 1;
+}
+
 static int i_type_isarray_impl(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     (void)vm; (void)rt;
     wobj *tt = (n >= 1) ? obj_of(&a[0]) : NULL;
@@ -4491,7 +4542,7 @@ static int i_type_shape(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *ou
             return 0;
         }
         out->kind = ILV_I4;
-        out->i = 0;
+        out->i = (which == 0 && tt->pri == 3) ? 1 : 0;
         out->d = 0;
         return 1;
     }
@@ -5899,6 +5950,37 @@ static int i_type_namespace(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv
     (void)n;
     wobj *tt = type_token(a[0], 0xFF);
     if (!tt) { fail(vm, "get_Namespace on a receiver that is not a type token"); return 0; }
+    if (!tt->type_row && tt->etok > 0) {
+        /* A generic PARAMETER's namespace is its declaring type's: for `Expression.Lambda<T>`
+         * the reference answers "System.Linq.Expressions" (measured), and the binder's
+         * declaration-chain walk starts from the namespace elements -- an empty answer
+         * there made it mint a duplicate aggregate under the root namespace and every
+         * symbol built from the return type failed identity downstream. */
+        int oimg = (int)tt->eimg;
+        if (oimg >= 0 && oimg < vm->nimg) {
+            uint32_t orow = 0;
+            int okind = 0;
+            wet_netmeta_gparam_owner(vm->img[oimg].buf, vm->img[oimg].len,
+                                     (uint32_t)tt->etok, &okind, &orow);
+            uint32_t trow9 = orow;
+            if (okind == 1 && orow) {
+                wet_rt *ort = rt_for(vm, oimg);
+                if (ort && orow <= (uint32_t)ort->nmethods) trow9 = ort->mtype[orow];
+            }
+            if (trow9) {
+                wet_netmeta_type ot9;
+                if (wet_netmeta_type_row(vm->img[oimg].buf, vm->img[oimg].len, trow9, &ot9)) {
+                    char ns9[WET_NET_NAME_MAX];
+                    snprintf(ns9, sizeof ns9, "%s", ot9.ns ? ot9.ns : "");
+                    int len9 = (int)strlen(ns9);
+                    int64_t u9[WET_NET_NAME_MAX];
+                    for (int i9 = 0; i9 < len9; i9++) u9[i9] = (unsigned char)ns9[i9];
+                    *out = mk_str(vm, rt, u9, len9);
+                    return 1;
+                }
+            }
+        }
+    }
     if (!tt->type_row) {
         /* an array or a constructed generic has no row of its own: an array's namespace is the
          * element's, and a constructed generic's is its definition's */
@@ -8698,7 +8780,7 @@ static int synth_elem_open(synthb *b, sbuf *out, int img, uint32_t row) {
 static int synth_elem_token32(synthb *b, sbuf *out, uint32_t tok, int timg) {
     uint32_t tbl = (tok >> 24) & 0xFF;
     if (tbl == 0xFF) {
-        if ((tok & 0xFFFF00u) == 0xFF0100u) return synth_elem_gparam(b, out, tok & 0xFFFFFFu, timg);
+        if ((tok & 0xFFFF00u) == 0xFF0100u) return synth_elem_gparam(b, out, tok & 0x0000FFFFu, timg);
         return sb_b(out, (uint8_t)(tok & 0xFF));
     }
     if (tbl == 0xF0) {
@@ -8735,7 +8817,7 @@ static int synth_elem_token32(synthb *b, sbuf *out, uint32_t tok, int timg) {
 static int synth_elem_wobj(synthb *b, sbuf *out, wobj *tok) {
     if (!tok || tok->ek != WET_EK_TYPEBOX) { b->err = "a recorded operand is not a type token"; return 0; }
     if (!tok->type_row && tok->etok > 0) {
-        uint32_t grow = ((uint32_t)tok->etok >> 16) == 0xFF01u ? ((uint32_t)tok->etok & 0xFFFFFFu)
+        uint32_t grow = ((uint32_t)tok->etok >> 16) == 0xFF01u ? ((uint32_t)tok->etok & 0x0000FFFFu)
                                                                 : (uint32_t)tok->etok;
         return synth_elem_gparam(b, out, grow, (int)tok->eimg);
     }
@@ -15309,7 +15391,9 @@ static int i_type_isgeneric(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv
         return 0;
     }
     out->kind = ILV_I4;
-    out->i = (tt->pri || np > 0);
+    /* pri 2 is an SZARRAY of the element type: arrays are never generic types, however
+     * generic the element -- counting pri itself made ParameterExpression[] answer true. */
+    out->i = (tt->pri == 2) ? 0 : (tt->pri == 1 || np > 0);
     out->d = 0;
     return 1;
 }
@@ -16020,6 +16104,10 @@ static int i_type_op_eq(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *ou
             return 0;
         }
         eq = (x->type_row == y->type_row && x->img == y->img);
+        if (eq && !x->type_row && (x->etok > 0 || y->etok > 0))
+            eq = (x->etok == y->etok && x->eimg == y->eimg);
+        if (eq)
+            eq = ((x->pri == 2) == (y->pri == 2)) && ((x->pri == 3) == (y->pri == 3));
         if (!eq && wet_tr())
             fprintf(stderr,
                     "[typeeq] x row=%u img=%d n=%d pri=%d etok=%d  y row=%u img=%d n=%d pri=%d "
@@ -16047,8 +16135,15 @@ static int i_type_equals(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *o
     if (n < 2) { fail(vm, "Type.Equals with fewer than two arguments"); return 0; }
     wobj *x = obj_of(&a[0]), *y = obj_of(&a[1]);
     int eq = 0;
-    if (x && y && x->ek == WET_EK_TYPEBOX && y->ek == WET_EK_TYPEBOX)
+    if (x && y && x->ek == WET_EK_TYPEBOX && y->ek == WET_EK_TYPEBOX) {
         eq = (x->type_row == y->type_row && x->img == y->img);
+        /* two generic PARAMETER tokens share row 0 in one image: identity is the
+         * GenericParam row (etok/eimg), or List<T> would equal Dictionary<K,V>'s T */
+        if (eq && !x->type_row && (x->etok > 0 || y->etok > 0))
+            eq = (x->etok == y->etok && x->eimg == y->eimg);
+        if (eq)
+            eq = ((x->pri == 2) == (y->pri == 2)) && ((x->pri == 3) == (y->pri == 3));
+    }
     /* `obj is RuntimeType` is false for a non-handle, which the CLR answers false -- not a failure. */
     out->kind = ILV_I4;
     out->i = eq;
@@ -16108,6 +16203,15 @@ static int i_type_name(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out
     const char *shortn = full;
     for (const char *p = full; *p; p++)
         if (*p == '.' || *p == '+') shortn = p + 1;
+    /* an array's Name carries the brackets (`ParameterExpression[]`): without them the
+     * binder's name lookup found the ELEMENT aggregate for the array type and threw
+     * ResetBindException on the mismatch. */
+    if (tt->pri == 2) {
+        char arr9[WET_NET_NAME_MAX * 2];
+        snprintf(arr9, sizeof arr9, "%s[]", shortn);
+        snprintf(full, sizeof full, "%s", arr9);
+        shortn = full;
+    }
     /* a generic instantiation's name carries the arity: List`1 */
     int len = (int)strlen(shortn);
     int64_t u[WET_NET_NAME_MAX * 2];
@@ -16230,6 +16334,10 @@ static int i_type_fullname(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv 
     if (!type_full_in(vm, (int)tt->img, tt->type_row, full, sizeof full)) {
         fail(vm, "get_FullName: the type's name is not in any loaded image's metadata");
         return 0;
+    }
+    if (tt->pri == 2) {
+        size_t fl9 = strlen(full);
+        if (fl9 + 2 < sizeof full) { full[fl9] = '['; full[fl9 + 1] = ']'; full[fl9 + 2] = 0; }
     }
     int len = (int)strlen(full);
     int64_t u[WET_NET_NAME_MAX * 2];
@@ -25506,6 +25614,49 @@ static int i_num_tostring_fmt2(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_
  * provider)` -- is the interface's own method, not the value's, so no per-type intrinsic covers it
  * and the call fell into mscorlib's dispatch. It is the same three decisions as a format field:
  * the value picks the formatter, the provider picks the culture. */
+/* Number.FormatInt32(int32, string, NumberFormatInfo): the FCALL at the bottom of every
+ * bodied Int32.ToString(format, provider), reached from StringBuilder.AppendFormatHelper's
+ * fast path for an int32 argument. The number formatting itself is num_format's. */
+static int i_num_formatN(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out, int mode) {
+    (void)n;
+    /* mode: 0=i32 1=u32 2=i64 3=u64 4=f32. The declared FCALL type decides the reading of the
+     * cell: a uint32 above INT_MAX arrives sign-extended in an I4 cell, so it is widened to a
+     * positive I8 before num_format reads it as a signed 64. */
+    wet_ilv v9 = a[0];
+    if (mode == 1 && v9.kind == ILV_I4) { v9.kind = ILV_I8; v9.i = (int64_t)(uint32_t)v9.i; }
+    if (mode == 4) v9.kind = ILV_R8;
+    char fspec[24];
+    fspec[0] = 0;
+    const wobj *fs = obj_of(&a[1]);
+    if (fs && fs->kind == WOBJ_STR) {
+        int sl = str_len(&a[1]);
+        if (sl > (int)sizeof fspec - 1) sl = (int)sizeof fspec - 1;
+        for (int i = 0; i < sl; i++) fspec[i] = (char)(fs->v[i].i & 0x7F);
+        fspec[sl] = 0;
+    }
+    wet_culture saved = vm->cul;
+    if (provider_is_invariant(vm, &a[2])) culture_invariant(&vm->cul);
+    int rc = num_format(vm, rt, &v9, fspec, 0, out);
+    vm->cul = saved;
+    return rc;
+}
+
+static int i_num_formatint32(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    return i_num_formatN(vm, rt, a, n, out, 0);
+}
+static int i_num_formatuint32(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    return i_num_formatN(vm, rt, a, n, out, 1);
+}
+static int i_num_formatint64(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    return i_num_formatN(vm, rt, a, n, out, 2);
+}
+static int i_num_formatuint64(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    return i_num_formatN(vm, rt, a, n, out, 3);
+}
+static int i_num_formatfloat(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    return i_num_formatN(vm, rt, a, n, out, 4);
+}
+
 static int i_iformattable_tostring(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     /* MEASURED: the call arrives with only (this) or (this, format) -- gtest-398 -- because the
      * omitted provider is a null reference in IL, not a missing argument. Fill it in rather than
@@ -26287,6 +26438,22 @@ static int type_full_in(wet_ilvm *vm, int img, uint32_t row, char *out, size_t c
  * (row, image) pair. */
 static int enc_type_name(wet_ilvm *vm, uint32_t tk, int im, char *out, size_t cap) {
     if ((tk >> 24) == 0xFFu) {
+        /* 0xFF01<GenericParam row>: an open generic argument (the unbound !!n encoding
+         * get_ReturnType mints). Naming it by element code read row garbage as a primitive
+         * and refused -- `Expression<T>.Lambda`'s ReturnType ToString, and with it every
+         * binder symbol built from that return type. */
+        if (((tk >> 16) & 0xFFu) == 0x01u) {
+            wet_netmeta_gparam gp9;
+            memset(&gp9, 0, sizeof gp9);
+            if (im < 0 || im >= vm->nimg) return 0;
+            if (!wet_netmeta_gparam_row(vm->img[im].buf, vm->img[im].len, tk & 0x0000FFFFu, &gp9)) {
+                if (wet_env_flag("WET_PDBG")) fprintf(stderr, "[encg] tk=0x%08X im=%d grow=%u len=%zu\n", tk, im, tk & 0x0000FFFFu, vm->img[im].len);
+                return 0;
+            }
+            if (!gp9.name[0]) return 0;
+            snprintf(out, cap, "%s", gp9.name);
+            return 1;
+        }
         const char *nm = elem_full_name(tk & 0xFFu);
         if (!nm) return 0;
         snprintf(out, cap, "%s", nm);
@@ -26395,6 +26562,13 @@ static int type_token_tostring(wet_ilvm *vm, wet_rt *rt, wobj *tt, wet_ilv *out)
             snprintf(full, sizeof full, "%s", both);
         }
     }
+    if (tt->pri == 2) {
+        /* an SZARRAY token: its row is the ELEMENT type, and both ToString and FullName
+         * carry the brackets (`System.String[]`). Measured missing: typeof(string[])
+         * printed "System.String" here while the reference prints "System.String[]". */
+        size_t fl9 = strlen(full);
+        if (fl9 + 2 < sizeof full) { full[fl9] = '['; full[fl9 + 1] = ']'; full[fl9 + 2] = 0; }
+    }
     int len = (int)strlen(full);
     int64_t u[WET_NET_NAME_MAX * 8];
     if (len > (int)(sizeof u / sizeof u[0])) return 0;
@@ -26492,7 +26666,12 @@ static int i_obj_tostring(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *
      * recurse: Object's own body calls GetType().ToString(), which lands back here and must then
      * take the type-name branch, or the two would loop. */
     if (o->kind != WOBJ_STR && o->type_row && !(o->kind == WOBJ_BOX && o->ek == WET_EK_TYPEBOX) &&
-        g_tostr_depth == 0) {
+        !(o->kind == WOBJ_BOX && o->pri) && g_tostr_depth == 0) {
+        /* A PRIMITIVE box skips the override search: its bodied ToString reads `this` as a
+         * managed pointer and ends in the Number.FormatInt32 FCALL, while fmt_prim below
+         * answers the same digits. The search only reached the body at all because
+         * GetType() had stamped the box's type_row (measured: boxed ints in String.Format
+         * refused at ldind.i4 inside Int32::ToString). */
         uint32_t orow = 0;
         if (own_method_in_image(vm, (int)o->img, o->type_row, "ToString", 0, &orow) && orow) {
             wet_ilv targv[1];
@@ -27844,7 +28023,45 @@ static int dl_run_now(wet_ilvm *vm, wet_rt *rt, wobj *d, wet_ilv *args, int narg
     wet_ilv da[17];
     int dn = 0;
     if (obj_of(&d->v[0])) da[dn++] = d->v[0];
-    for (int i = 0; i < nargs && dn < 17; i++) da[dn++] = args[i];
+    /* The dynamic call sites pass a literal where the delegate type wants `object`
+     * (measured bytes: `ldloc d; ldc.i4.2; callvirt Invoke` -- no box opcode): the CLR's
+     * JIT boxes the primitive at the call boundary, so an `int32` cell landing in an
+     * object-typed parameter here is boxed the same way. A primitive-typed parameter
+     * keeps the cell as it is, and an unresolved (generic) parameter name is not guessed. */
+    {
+        static const char *prim_names[] = { "int8", "uint8", "int16", "uint16", "int32", "uint32",
+                                            "int64", "uint64", "float32", "float64", "bool", "char",
+                                            "native int", "native uint" };
+        const uint8_t *sb9 = NULL;
+        size_t sl9 = 0;
+        wet_sig_method sg9;
+        int have_sg9 = 0;
+        if (vimg >= 0 && vimg < vm->nimg &&
+            wet_netmeta_method_sig_blob(vm->img[vimg].buf, vm->img[vimg].len,
+                                        0x06000000u | vrow, &sb9, &sl9) &&
+            wet_sig_parse_method(sb9, sl9, &sg9))
+            have_sg9 = 1;
+        for (int i = 0; i < nargs && dn < 17; i++) {
+            wet_ilv cv9 = args[i];
+            if (wet_env_flag("WET_NO_PBOX")) { da[dn++] = cv9; continue; }
+            if (have_sg9 && i < 8 && (cv9.kind == ILV_I4 || cv9.kind == ILV_I8 || cv9.kind == ILV_R8)) {
+                const char *pn9 = sg9.params[i];
+                int isprim9 = 0;
+                for (size_t q9 = 0; q9 < sizeof prim_names / sizeof prim_names[0]; q9++)
+                    if (!strcmp(pn9, prim_names[q9])) isprim9 = 1;
+                if (pn9[0] && pn9[0] != '?' && !isprim9) {
+                    uint8_t pt9 = (cv9.kind == ILV_I4) ? 0x08 : (cv9.kind == ILV_I8) ? 0x0A : 0x0D;
+                    wobj *bx9 = obj_new(vm, rt, WOBJ_BOX, 0, 1, pt9);
+                    if (bx9) {
+                        bx9->v[0] = cv9;
+                        bx9->pri = (uint8_t)pri_of_elem(pt9);
+                        cv9 = ref_of(bx9);
+                    }
+                }
+            }
+            da[dn++] = cv9;
+        }
+    }
     if (wet_env_flag("WET_MDDBG"))
         fprintf(stderr, "[dl] n=%u img=%d eimg=%d vimg=%d vrow=%u nargs=%d dn=%d cur=%d\n",
                 (unsigned)d->n, (int)d->img, (int)d->eimg, vimg, vrow, nargs, dn, (int)vm->cur);
@@ -31694,6 +31911,9 @@ static const wet_intrin g_intrin[] = {
     {"System.Type", "IsValueTypeImpl", 0, 1, i_type_isvaluetype_impl, 1},
     {"System.Type", "IsPrimitiveImpl", 0, 1, i_type_isprimitive_impl, 1},
     {"System.Type", "IsArrayImpl", 0, 0, i_type_isarray_impl, 1},
+    {"System.Type", "GetArrayRank", 0, 1, i_type_getarrayrank, 1},
+    {"System.RuntimeType", "GetArrayRank", 0, 1, i_type_getarrayrank, 1},
+    {"System.RuntimeTypeHandle", "MakeByRef", 2, 0, i_rth_makebyref, 1},
     {"System.Type", "get_IsArray", 0, 1, i_type_isarray_impl, 1},
     {"System.Type", "get_HasElementType", 0, 1, i_type_haselement, 1},
     {"System.Type", "GetEnumUnderlyingType", 0, 1, i_type_getenumunderlying, 1},
@@ -32010,6 +32230,11 @@ static const wet_intrin g_intrin[] = {
     {"System.Int64", "ToString", 1, 1, i_num_tostring_fmt, 1},
     {"System.Double", "ToString", 1, 1, i_num_tostring_fmt, 1},
     {"System.IFormattable", "ToString", 2, 1, i_iformattable_tostring, 1},
+    {"System.Number", "FormatInt32", 3, 0, i_num_formatint32, 1},
+    {"System.Number", "FormatUInt32", 3, 0, i_num_formatuint32, 1},
+    {"System.Number", "FormatInt64", 3, 0, i_num_formatint64, 1},
+    {"System.Number", "FormatUInt64", 3, 0, i_num_formatuint64, 1},
+    {"System.Number", "FormatSingle", 3, 0, i_num_formatfloat, 1},
     {"System.Double", "ToString", 2, 1, i_num_tostring_fmt2_d, 1},
     {"System.Single", "ToString", 2, 1, i_num_tostring_fmt2_f, 1},
     {"System.Int32", "ToString", 2, 1, i_num_tostring_fmt2_d, 1},
@@ -33467,6 +33692,7 @@ static int array_fits_iface(wet_ilvm *vm, const char *iname, uint32_t arg, int h
         /* Only a REFERENCE element and a REFERENCE target reach this: `int[] is IEnumerable<int>`
          * arrives with a kind pseudo-token (0xFF000008), which is the kind table's business --
          * comparing it as an identity answered "no" and made a valid cast throw InvalidCast. */
+        if (argimg < 0) argimg = (int)vm->cur;
         if (ek == ILV_REF && aetok > 0 &&
             ((arg >> 24) == 0x01u || (arg >> 24) == 0x02u) &&
             type_identity9(vm, aetok, aeimg, &er, &ei) &&
@@ -34438,8 +34664,9 @@ static uint32_t field_row_of_token_0(wet_ilvm *vm, wet_rt *rt, uint32_t token, i
     }
     char why[WET_NET_NAME_MAX * 2];
     snprintf(why, sizeof why, "field '%s' is not a FieldDef of a type in this image, and its "
-             "parent token (kind 0x%02X) is not a generic instantiation of one", nm,
-             (unsigned)((class_tok >> 24) & 0xFF));
+             "parent token (kind 0x%02X) is not a generic instantiation of one [tok=0x%08X class=0x%08X mrow=%u img=%d]",
+             nm, (unsigned)((class_tok >> 24) & 0xFF), token, class_tok,
+             (unsigned)vm->mrow, (int)vm->cur);
     fail(vm, why);
     *ok = 0;
     return 0;
@@ -39487,6 +39714,18 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
     }
     if (trace_on()) fprintf(stderr, "[enter] img=%d row=%u %s depth=%d ntarg=%d ngbind=%d\n",
                             vm->cur, row, m.name, vm->depth, vm->ntarg, vm->ngbind);
+    if (wet_env_flag("WET_PDBG") && vm->cur == 3 &&
+        (row == 933 || row == 935 || row == 937 || row == 938 || !strcmp(m.name, "AreTypeParametersEquivalent") || !strcmp(m.name, "FindMatchingMethod") || !strcmp(m.name, "IsEquivalentTo") || !strcmp(m.name, "ProcessMethodTypeParameter") || !strcmp(m.name, "LoadMethodTypeParameter") || !strcmp(m.name, "LookupSym") || !strcmp(m.name, "LookupAggMember") || !strcmp(m.name, "LookupNextSym") ||
+         !strcmp(m.name, "AddMethodToSymbolTable") || !strcmp(m.name, "AddPredefinedMethodToSymbolTable"))) {
+        fprintf(stderr, "[pm2] row=%u %s nargs=%d", row, m.name, nargs);
+        for (int q9 = 0; q9 < nargs && q9 < 10; q9++) {
+            wet_ilv *av = &((wet_ilv *)args)[q9];
+            wobj *oo9 = (av->kind == ILV_REF || av->kind == ILV_ADDR) ? obj_of(av) : NULL;
+            fprintf(stderr, " a%d[k%d i%lld tr%u et%u ei%d ek%02X img%d]", q9, (int)av->kind, (long long)av->i, (unsigned)(oo9 ? oo9->type_row : 0),
+                    oo9 ? (unsigned)oo9->etok : 0, oo9 ? (int)oo9->eimg : -1, oo9 ? (unsigned)oo9->ek : 0, oo9 ? (int)oo9->img : -1);
+        }
+        fprintf(stderr, "\n");
+    }
     if (wet_env_flag("WET_ARGS")) {
         /* The argument VALUES, for a method whose own body throws: `UNHANDLED: NotSupportedException`
          * with no message does not say which codepage was asked for. */
@@ -39562,6 +39801,65 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
     f.nargs = nargs;
     if (nargs > LOCALMAX) { fail(vm, "too many arguments"); vm->depth--; return 0; }
     for (int i = 0; i < nargs; i++) f.arg[i] = args[i];
+    /* A primitive cell in an `object` parameter is boxed by the CLR at the call boundary:
+     * the dynamic call sites pass a literal with NO box opcode (measured bytes:
+     * `ldloc d; ldc.i4.2; callvirt Invoke`), and the value then flows into object[] binder
+     * arguments as a raw int32. Boxing here, at the one choke point every bodied call
+     * passes through, answers that difference; an already-boxed argument is a REF cell and
+     * is untouched, and only the exact `System.Object` spelling is boxed so enum and
+     * Nullable parameters keep their flattened cells. */
+    if (!wet_env_flag("WET_NO_PBOX")) {
+        const uint8_t *sb9 = NULL;
+        size_t sl9 = 0;
+        wet_sig_method sg9;
+        if (wet_netmeta_method_sig_blob(vm->buf, vm->len, 0x06000000u | row, &sb9, &sl9) &&
+            wet_sig_parse_method(sb9, sl9, &sg9)) {
+            int off9 = (sg9.cc & 0x20) ? 1 : 0;
+            int lim9 = (int)sg9.nparams < 8 ? (int)sg9.nparams : 8;
+            for (int i9 = 0; i9 < lim9; i9++) {
+                int ai9 = i9 + off9;
+                if (ai9 >= nargs) break;
+                const char *pn9 = sg9.params[i9];
+                char pnbuf9[WET_NET_NAME_MAX * 2];
+                if (pn9[0] == '!') {
+                    /* `!!0` in a generic method's signature: the parameter is only as
+                     * object-typed as the instantiation says. UpdateAndExecuteVoid2<T0,T1>
+                     * is called with T0=T1=object from the dynamic sites, and its args must
+                     * box exactly as an object parameter's would. */
+                    const char *num9 = pn9;
+                    while (*num9 == '!') num9++;
+                    int midx9 = (int)strtol(num9, NULL, 10);
+                    uint32_t btok9 = 0;
+                    int bimg9 = (int)vm->cur;
+                    int ismeth9 = (pn9[1] == '!');
+                    for (int b9 = vm->ngbind - 1; b9 >= 0 && !btok9; b9--)
+                        if (ismeth9 && midx9 >= 0 && midx9 < vm->gbind[b9].n && vm->gbind[b9].t[midx9]) {
+                            btok9 = vm->gbind[b9].t[midx9];
+                            bimg9 = vm->gbind[b9].img[midx9];
+                        }
+                    for (int b9 = vm->ntarg - 1; b9 >= 0 && !btok9; b9--)
+                        if (!ismeth9 && midx9 >= 0 && midx9 < vm->targ[b9].n && vm->targ[b9].t[midx9]) {
+                            btok9 = vm->targ[b9].t[midx9];
+                            bimg9 = vm->targ[b9].img[midx9];
+                        }
+                    if (!btok9 || !name_in_image9(vm, btok9, bimg9, pnbuf9, sizeof pnbuf9)) continue;
+                    pn9 = pnbuf9;
+                }
+                if (strcmp(pn9, "object") && strcmp(pn9, "System.Object")) continue;
+                wet_ilv *cv9 = &f.arg[ai9];
+                if (cv9->kind != ILV_I4 && cv9->kind != ILV_I8 && cv9->kind != ILV_R8) continue;
+                uint8_t pt9 = (cv9->kind == ILV_I4) ? 0x08 : (cv9->kind == ILV_I8) ? 0x0A : 0x0D;
+                if (wet_env_flag("WET_PDBG"))
+                    fprintf(stderr, "[pbox] row=%u img=%d i=%d pn='%s' kind=%d\n", (unsigned)row,
+                            (int)vm->cur, i9, pn9, (int)cv9->kind);
+                wobj *bx9 = obj_new(vm, rt, WOBJ_BOX, 0, 1, pt9);
+                if (!bx9) continue;
+                bx9->v[0] = *cv9;
+                bx9->pri = (uint8_t)pri_of_elem(pt9);
+                *cv9 = ref_of(bx9);
+            }
+        }
+    }
     f.nloc = 0;
 
     /* locals beyond the arguments come from the LocalVarSig; the count is what matters */
@@ -39636,6 +39934,350 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
             fprintf(stderr, "\n");
         }
 
+        if (wet_env_flag("WET_PDBG") && vm->cur == 3 && row == 269 && (pc == 0x7C || pc == 0xA8 || pc == 0xBE || pc == 0xD1 || pc == 0xE7 || pc == 0x87 || pc == 0x92)) {
+            wobj *o19 = obj_of(&((wet_ilv *)args)[0]);
+            wobj *o29 = obj_of(&((wet_ilv *)args)[1]);
+            fprintf(stderr, "[iseq] pc=%02X top=%lld a0tr=%u a1tr=%u sp=%d\n", pc,
+                    f.sp>0?(long long)f.st[f.sp-1].i:-1,
+                    o19?(unsigned)o19->type_row:0, o29?(unsigned)o29->type_row:0, f.sp);
+        }
+        if (wet_env_flag("WET_PDBG") && vm->cur == 3 && row == 253 && (pc == 0x38 || pc == 0x3C)) {
+            wobj *o19 = obj_of(&((wet_ilv *)args)[1]);
+            fprintf(stderr, "[addm] pc=%02X tr=%u depth=%d\n", pc, o19?(unsigned)o19->type_row:0, vm->depth);
+        }
+        if (wet_env_flag("WET_PDBG") && vm->cur == 3 && row == 256 && pc == 0) {
+            wobj *agg9 = obj_of(&((wet_ilv *)args)[2]);
+            int sfc9 = agg9 ? type_field_slot_named(vm, agg9->type_row, (int)agg9->img, "firstChild") : -1;
+            wobj *fc9 = (agg9 && sfc9 >= 0 && sfc9 < agg9->n) ? obj_of(&agg9->v[sfc9]) : NULL;
+            fprintf(stderr, "[fmm0] agg=%p tr=%u n=%d sfc=%d fc=%p depth=%d\n",
+                    (void*)agg9, agg9?(unsigned)agg9->type_row:0, agg9?(int)agg9->n:-1, sfc9, (void*)fc9, vm->depth);
+            if (agg9) {
+                int sp9 = type_field_slot_named(vm, agg9->type_row, (int)agg9->img, "parent");
+                int sn9 = type_field_slot_named(vm, agg9->type_row, (int)agg9->img, "name");
+                wobj *pn9 = (sp9 >= 0 && sp9 < agg9->n) ? obj_of(&agg9->v[sp9]) : NULL;
+                wobj *nn9 = (sn9 >= 0 && sn9 < agg9->n) ? obj_of(&agg9->v[sn9]) : NULL;
+                fprintf(stderr, "  par=%p name=%p sp=%d sn=%d\n", (void*)pn9, (void*)nn9, sp9, sn9);
+                {
+                    int stv9 = type_field_slot_named(vm, agg9->type_row, (int)agg9->img, "typeVars");
+                    wobj *tva9 = (stv9 >= 0 && stv9 < agg9->n) ? obj_of(&agg9->v[stv9]) : NULL;
+                    int ssz9 = tva9 ? type_field_slot_named(vm, tva9->type_row, (int)tva9->img, "size") : -1;
+                    long long sz9 = (tva9 && ssz9 >= 0 && ssz9 < tva9->n) ? (long long)tva9->v[ssz9].i : -999;
+                    fprintf(stderr, "  tva=%p stv=%d ssz=%d sz=%lld\n", (void*)tva9, stv9, ssz9, sz9);
+                }
+            }
+        }
+        if (wet_env_flag("WET_PDBG") && vm->cur == 3 && row == 256 && pc == 0x34) {
+            wobj *o19 = obj_of(&((wet_ilv *)args)[1]);
+            fprintf(stderr, "[fmm] HIT tr=%u depth=%d\n", o19?(unsigned)o19->type_row:0, vm->depth);
+        }
+        if (wet_env_flag("WET_PDBG") && vm->cur == 3 && row == 237 && pc == 0) {
+            wobj *o19 = obj_of(&((wet_ilv *)args)[1]);
+            wobj *o29 = obj_of(&((wet_ilv *)args)[2]);
+            fprintf(stderr, "[pmt] meth tr=%u et=%u\n", o19?(unsigned)o19->type_row:0, o29?(unsigned)o29->etok:0);
+        }
+        if (wet_env_flag("WET_PDBG") && vm->cur == 3 && row == 232 && pc == 0x09) {
+            wobj *o19 = obj_of(&((wet_ilv *)args)[1]);
+            wobj *o29 = obj_of(&((wet_ilv *)args)[2]);
+            fprintf(stderr, "[eqtp] TRUE et=%u/%u ei=%d/%d tr=%u/%u\n",
+                    o19?(unsigned)o19->etok:0, o29?(unsigned)o29->etok:0,
+                    o19?(int)o19->eimg:-1, o29?(int)o29->eimg:-1,
+                    o19?(unsigned)o19->type_row:0, o29?(unsigned)o29->type_row:0);
+        }
+        if (wet_env_flag("WET_PDBG") && vm->cur == 3 && row == 1342 && (pc == 0x16 || pc == 0x1F)) {
+            wobj *nm9 = obj_of(&((wet_ilv *)args)[1]);
+            wobj *pa9 = obj_of(&((wet_ilv *)args)[2]);
+            int st9 = nm9 ? type_field_slot_named(vm, nm9->type_row, (int)nm9->img, "_text") : -1;
+            wobj *tx9 = (nm9 && st9 >= 0 && st9 < nm9->n) ? obj_of(&nm9->v[st9]) : NULL;
+            char tb9[40];
+            tb9[0] = 0;
+            if (tx9 && tx9->kind == WOBJ_STR) {
+                int ni9 = tx9->n < 36 ? (int)tx9->n : 36;
+                for (int q9 = 0; q9 < ni9; q9++) tb9[q9] = (char)(unsigned char)tx9->v[q9].i;
+                tb9[ni9] = 0;
+            }
+            fprintf(stderr, "[lsym] pc=%02X name='%s' nm=%p par=%p top=%lld\n", pc, tb9,
+                    (void*)nm9, (void*)pa9, f.sp>0?(long long)f.st[f.sp-1].i:-1);
+            if (pa9) {
+                int spn9 = type_field_slot_named(vm, pa9->type_row, (int)pa9->img, "name");
+                wobj *pn9 = (spn9 >= 0 && spn9 < pa9->n) ? obj_of(&pa9->v[spn9]) : NULL;
+                int stx9 = pn9 ? type_field_slot_named(vm, pn9->type_row, (int)pn9->img, "_text") : -1;
+                wobj *pt9 = (pn9 && stx9 >= 0 && stx9 < pn9->n) ? obj_of(&pn9->v[stx9]) : NULL;
+                char pb9[40];
+                pb9[0] = 0;
+                if (pt9 && pt9->kind == WOBJ_STR) {
+                    int ni9 = pt9->n < 36 ? (int)pt9->n : 36;
+                    for (int q9 = 0; q9 < ni9; q9++) pb9[q9] = (char)(unsigned char)pt9->v[q9].i;
+                    pb9[ni9] = 0;
+                }
+                fprintf(stderr, "  parname='%s' parkind=%lld\n", pb9,
+                        pa9->n > 0 ? (long long)pa9->v[0].i : -1);
+                if (!pb9[0] && !strcmp(tb9, "Expression")) {
+                    fprintf(stderr, "  caller:");
+                    for (int d9 = vm->depth; d9 > 0 && d9 > vm->depth - 6; d9--)
+                        fprintf(stderr, " %u(img%d)", (unsigned)vm->stkrow[d9], (int)vm->stkimg[d9]);
+                    fprintf(stderr, "\n");
+                }
+            }
+        }
+        if (wet_env_flag("WET_PDBG") && vm->cur == 3 && row == 335 && (pc == 0x3C || pc == 0x47)) {
+            wobj *ko9 = obj_of(&((wet_ilv *)args)[1]);
+            char kb9[48];
+            kb9[0] = 0;
+            if (ko9 && ko9->kind == WOBJ_STR) {
+                int ni9 = ko9->n < 40 ? (int)ko9->n : 40;
+                for (int q9 = 0; q9 < ni9; q9++) kb9[q9] = (char)(unsigned char)ko9->v[q9].i;
+                kb9[ni9] = 0;
+            }
+            fprintf(stderr, "[ntlk] pc=%02X key='%s' hashloc=%lld ret=%p\n", pc, kb9,
+                    (long long)(f.nloc > 0 ? f.loc[0].i : -1),
+                    (void*)(f.sp > 0 ? obj_of(&f.st[f.sp-1]) : NULL));
+        }
+        if (wet_env_flag("WET_PDBG") && vm->cur == 3 && row == 1132 && pc == 0) {
+            wobj *ty9 = obj_of(&args[1]);
+            wobj *ow9 = (ty9 && ty9->n > 9) ? obj_of(&ty9->v[9]) : NULL;
+            wobj *tk9 = (ow9 && ow9->n > 12) ? obj_of(&ow9->v[12]) : NULL;
+            fprintf(stderr, "[lset] typeobj=%p tr=%u own=%p owntok tr=%u\n", (void *)ty9,
+                    ty9?(unsigned)ty9->type_row:0, (void *)ow9, tk9?(unsigned)tk9->type_row:0);
+        }
+        if (wet_env_flag("WET_PDBG") && vm->cur == 3 && row == 178 && pc == 0x4D) {
+            wobj *el9 = obj_of(&f.loc[2]);
+            fprintf(stderr, "[clocx] loc2=%p tr=%u\n", (void *)el9, el9?(unsigned)el9->type_row:0);
+        }
+        if (wet_env_flag("WET_PDBG") && vm->cur == 3 && row == 178 && pc == 0) {
+            wobj *ty9 = obj_of(&args[1]);
+            fprintf(stderr, "[cloc] nargs=%d type tr=%u img=%d ek=%02X ptr=%p\n", nargs,
+                    ty9?(unsigned)ty9->type_row:0, ty9?(int)ty9->img:-1,
+                    ty9?(unsigned)ty9->ek:0, (void *)ty9);
+        }
+        if (wet_env_flag("WET_PDBG") && vm->cur == 3 && row == 238 && pc == 0) {
+            wobj *ty9 = obj_of(&args[1]);
+            wobj *ag9 = obj_of(&args[2]);
+            fprintf(stderr, "[gct] nargs=%d type tr=%u agg=%p aggtr=%u\n", nargs,
+                    ty9?(unsigned)ty9->type_row:0, (void *)ag9, ag9?(unsigned)ag9->type_row:0);
+        }
+        if (wet_env_flag("WET_PDBG") && vm->cur == 3 && row == 241 && pc == 0x19) {
+            wobj *sy9 = obj_of(&f.loc[0]);
+            wobj *ty9 = obj_of(&args[2]);
+            if (sy9) {
+                wobj *vo9 = sy9->n > 12 ? obj_of(&sy9->v[12]) : NULL;
+                fprintf(stderr, "[fsym] agg=%p kind=%lld sl12tr=%u typearg tr=%u\n", (void *)sy9,
+                        sy9->n > 0 ? (long long)sy9->v[0].i : -99LL,
+                        vo9?(unsigned)vo9->type_row:0, ty9?(unsigned)ty9->type_row:0);
+            }
+        }
+        if (wet_env_flag("WET_PDBG") && vm->cur == 3 && row == 1342 && (pc == 0 || pc == 0x1F || pc == 0x21)) {
+            wobj *nm9 = (pc == 0) ? obj_of(&args[1]) : obj_of(&f.st[f.sp - 1]);
+            wobj *cu9 = obj_of(&args[2]);
+            char tx9[128];
+            tx9[0] = 0;
+            if (nm9 && nm9->n > 0) str_ascii_of(nm9->v[0], tx9, sizeof tx9);
+            fprintf(stderr, "[lks] pc=%02X name='%s' curtr=%u res=%d/%u img=%d\n", pc, tx9,
+                    cu9?(unsigned)cu9->type_row:0, nm9?(int)nm9->kind:-1,
+                    nm9?(unsigned)nm9->type_row:0, nm9?(int)nm9->img:-1);
+        }
+        if (wet_env_flag("WET_PDBG") && vm->cur == 3 && row == 227 && pc == 0x2F) {
+            wobj *at9 = obj_of(&args[1]);
+            wobj *nm9 = obj_of(&f.st[f.sp - 1 < 0 ? 0 : f.sp - 1]);
+            if (at9 && at9->type_row == 252) {
+                char tx9[128];
+                tx9[0] = 0;
+                if (nm9 && nm9->n > 0) { str_ascii_of(nm9->v[0], tx9, sizeof tx9); }
+                fprintf(stderr, "[gname] nm=%p text='%s' tok=%p\n", (void *)nm9, tx9, (void *)at9);
+            }
+        }
+        if (wet_env_flag("WET_PDBG") && vm->cur == 3 && row == 245 && pc == 0x306) {
+            wobj *ag9 = obj_of(&f.loc[0]);
+            wobj *at9 = obj_of(&args[2]);
+            if (ag9 && ag9->n > 6) {
+                wobj *vo9 = obj_of(&ag9->v[6]);
+                if (at9 && at9->type_row == 252 && ag9->n > 15) {
+                    wobj *ct9 = obj_of(&ag9->v[15]);
+                    wobj *ow9 = (ct9 && ct9->n > 9) ? obj_of(&ct9->v[9]) : NULL;
+                    fprintf(stderr, "[aagg252b] agg=%p cached=%p owner=%p\n", (void *)ag9, (void *)ct9, (void *)ow9);
+                }
+                if (at9 && at9->type_row == 252) for (int qq9 = 0; qq9 < ag9->n && qq9 < 20; qq9++) {
+                    wobj *vo9 = obj_of(&ag9->v[qq9]);
+                    fprintf(stderr, "[aagg252] sl=%d k=%d vo=%d tr=%u img=%d ek=%02X\n", qq9,
+                            (int)ag9->v[qq9].kind, vo9?(int)vo9->kind:-1,
+                            vo9?(unsigned)vo9->type_row:0, vo9?(int)vo9->img:-1, vo9?(unsigned)vo9->ek:0);
+                }
+                fprintf(stderr, "[aaggx] agg=%p sl6 tr=%u img=%d ek=%02X | typearg tr=%u img=%d\n",
+                        (void *)ag9, vo9?(unsigned)vo9->type_row:0, vo9?(int)vo9->img:-1,
+                        vo9?(unsigned)vo9->ek:0, at9?(unsigned)at9->type_row:0,
+                        at9?(int)at9->img:-1);
+            }
+        }
+        if (wet_env_flag("WET_PDBG") && vm->cur == 3 && row == 246 && pc == 0) {
+            wobj *ag9 = obj_of(&args[1]);
+            wobj *at9 = obj_of(&args[2]);
+            if (ag9 && ag9->n > 6) {
+                wobj *vo9 = obj_of(&ag9->v[6]);
+                fprintf(stderr, "[siface] agg tr=%u sl6 tr=%u img=%d ek=%02X | typearg tr=%u img=%d\n",
+                        (unsigned)ag9->type_row, vo9?(unsigned)vo9->type_row:0,
+                        vo9?(int)vo9->img:-1, vo9?(unsigned)vo9->ek:0,
+                        at9?(unsigned)at9->type_row:0, at9?(int)at9->img:-1);
+            }
+        }
+        if (wet_env_flag("WET_PDBG") && vm->cur == 3 && row == 245 && pc == 0) {
+            wobj *at9 = obj_of(&args[2]);
+            wobj *ap9 = obj_of(&args[1]);
+            fprintf(stderr, "[aagg] nargs=%d par=%d/%u type tr=%u img=%d ek=%02X pri=%d gin=%d\n", nargs,
+                    ap9?(int)ap9->kind:-1, ap9?(unsigned)ap9->type_row:0,
+                    at9?(unsigned)at9->type_row:0, at9?(int)at9->img:-1,
+                    at9?(unsigned)at9->ek:0, at9?(int)at9->pri:-1, at9?(int)at9->gin:-1);
+        }
+        if (wet_env_flag("WET_PDBG") && vm->cur == 3 && row == 392 && pc == 0) {
+            wobj *ex9 = obj_of(&args[1]);
+            if (ex9 && ex9->n > 7) {
+                wobj *et9x = obj_of(&ex9->v[7]);
+                if (et9x && et9x->n > 9) {
+                    wobj *own9 = obj_of(&et9x->v[9]);
+                    if (own9) for (int q9 = 0; q9 < own9->n && q9 < 14; q9++) {
+                        wobj *vo9 = obj_of(&own9->v[q9]);
+                        fprintf(stderr, "[cex5] own=%p tr=%u sl=%d vo=%d tr=%u img=%d ek=%02X\n", (void *)own9,
+                                (unsigned)own9->type_row, q9, vo9?(int)vo9->kind:-1,
+                                vo9?(unsigned)vo9->type_row:0, vo9?(int)vo9->img:-1,
+                                vo9?(unsigned)vo9->ek:0);
+                    }
+                }
+            }
+            if (ex9 && ex9->n > 7) {
+                wobj *et9 = obj_of(&ex9->v[7]);
+                if (et9) for (int q9 = 0; q9 < et9->n && q9 < 12; q9++) {
+                    wobj *vo9 = obj_of(&et9->v[q9]);
+                    fprintf(stderr, "[cex4] etr=%u n=%d sl=%d k=%d vo=%d tr=%u img=%d ek=%02X\n",
+                            (unsigned)et9->type_row, (int)et9->n, q9, (int)et9->v[q9].kind,
+                            vo9?(int)vo9->kind:-1, vo9?(unsigned)vo9->type_row:0,
+                            vo9?(int)vo9->img:-1, vo9?(unsigned)vo9->ek:0);
+                }
+            }
+            wobj *tt9 = obj_of(&args[2]);
+            if (ex9) for (int q9 = 0; q9 < ex9->n && q9 < 10; q9++) {
+                wobj *vo9 = obj_of(&ex9->v[q9]);
+                fprintf(stderr, "[cex2] ex sl=%d vo=%d tr=%u img=%d ek=%02X\n", q9,
+                        vo9?(int)vo9->kind:-1, vo9?(unsigned)vo9->type_row:0,
+                        vo9?(int)vo9->img:-1, vo9?(unsigned)vo9->ek:0);
+            }
+            if (tt9) for (int q9 = 0; q9 < tt9->n && q9 < 10; q9++) {
+                wobj *vo9 = obj_of(&tt9->v[q9]);
+                fprintf(stderr, "[cex3] tt sl=%d vo=%d tr=%u img=%d ek=%02X\n", q9,
+                        vo9?(int)vo9->kind:-1, vo9?(unsigned)vo9->type_row:0,
+                        vo9?(int)vo9->img:-1, vo9?(unsigned)vo9->ek:0);
+            }
+        }
+        if (wet_env_flag("WET_PDBG") && vm->cur == 3 && row == 392 && pc == 0) {
+            for (int q9 = 0; q9 < nargs && q9 < 5; q9++) {
+                wobj *vo9 = obj_of(&args[q9]);
+                fprintf(stderr, "[cex] a=%d k=%d vo=%d tr=%u img=%d ek=%02X n=%d ptr=%p\n", q9,
+                        (int)args[q9].kind, vo9?(int)vo9->kind:-1,
+                        vo9?(unsigned)vo9->type_row:0, vo9?(int)vo9->img:-1,
+                        vo9?(unsigned)vo9->ek:0, vo9?(int)vo9->n:-1, (void *)vo9);
+            }
+        }
+        if (wet_env_flag("WET_PDBG") && vm->cur == 3 && row == 180 && pc == 0) {
+            wobj *wr9 = obj_of(&args[1]);
+            if (wr9) {
+                for (int q9 = 0; q9 < wr9->n && q9 < 6; q9++) {
+                    wobj *vo9 = obj_of(&wr9->v[q9]);
+                    fprintf(stderr, "[cae] sl=%d k=%d i=%lld vo=%d tr=%u img=%d ek=%02X pri=%d\n", q9,
+                            (int)wr9->v[q9].kind, (long long)wr9->v[q9].i, vo9?(int)vo9->kind:-1,
+                            vo9?(unsigned)vo9->type_row:0, vo9?(int)vo9->img:-1,
+                            vo9?(unsigned)vo9->ek:0, vo9?(int)vo9->pri:-1);
+                }
+            }
+        }
+        if (wet_env_flag("WET_PDBG") && vm->cur == 3 && row == 171 && pc == 0x0B) {
+            wobj *bo9 = obj_of(&f.st[f.sp - 1]);
+            fprintf(stderr, "[caa] recv tr=%u img=%d ek=%02X kind=%d tok=0x%08X\n",
+                    bo9?(unsigned)bo9->type_row:0, bo9?(int)bo9->img:-1,
+                    bo9?(unsigned)bo9->ek:0, bo9?(int)bo9->kind:-1, in.token);
+        }
+        if (wet_env_flag("WET_PDBG") && vm->cur == 3 && row == 236 && pc == 0xC4) {
+            wobj *t89 = obj_of(&f.loc[8]);
+            wobj *e89 = obj_of(&f.loc[10]);
+            wobj *n89 = obj_of(&f.loc[11]);
+            fprintf(stderr, "[rstb] t tr=%u img=%d pri=%d ek=%02X | exist tr=%u img=%d pri=%d | new tr=%u img=%d pri=%d depth=%d\n",
+                    t89?(unsigned)t89->type_row:0, t89?(int)t89->img:-1, t89?(int)t89->pri:0, t89?(unsigned)t89->ek:0,
+                    e89?(unsigned)e89->type_row:0, e89?(int)e89->img:-1, e89?(int)e89->pri:0,
+                    n89?(unsigned)n89->type_row:0, n89?(int)n89->img:-1, n89?(int)n89->pri:0, vm->depth);
+        }
+        if (wet_env_flag("WET_PDBG") && vm->cur == 3 && row == 937 && (pc == 0x94 || pc == 0x96)) {
+            fprintf(stderr, "[lkw] pc=%02X top=%lld depth=%d\n", pc,
+                    f.sp>0?(long long)f.st[f.sp-1].i:-1, vm->depth);
+        }
+        if (wet_env_flag("WET_PDBG") && vm->cur == 3 && row == 1875 && (pc == 0x20 || pc == 0x3F)) {
+            wobj *ta9 = obj_of(&((wet_ilv *)args)[1]);
+            wobj *tb9 = obj_of(&((wet_ilv *)args)[2]);
+            int sa9 = ta9 ? type_field_slot_named(vm, ta9->type_row, (int)ta9->img, "size") : -1;
+            int sb9 = tb9 ? type_field_slot_named(vm, tb9->type_row, (int)tb9->img, "size") : -1;
+            fprintf(stderr, "[eqarr] pc=%02X szA=%lld szB=%lld ta=%p tb=%p depth=%d trA=%u niA=%d v0=%lld v1=%lld trB=%u niB=%d w0=%lld w1=%lld\n", pc,
+                    (ta9 && sa9 >= 0 && sa9 < ta9->n) ? (long long)ta9->v[sa9].i : -999,
+                    (tb9 && sb9 >= 0 && sb9 < tb9->n) ? (long long)tb9->v[sb9].i : -999,
+                    (void*)ta9, (void*)tb9, vm->depth,
+                    ta9?(unsigned)ta9->type_row:0, ta9?(int)ta9->n:-1,
+                    ta9&&ta9->n>0?(long long)ta9->v[0].i:-1, ta9&&ta9->n>1?(long long)ta9->v[1].i:-1,
+                    tb9?(unsigned)tb9->type_row:0, tb9?(int)tb9->n:-1,
+                    tb9&&tb9->n>0?(long long)tb9->v[0].i:-1, tb9&&tb9->n>1?(long long)tb9->v[1].i:-1);
+            {
+                wobj *ia9 = (ta9 && ta9->n > 0) ? obj_of(&ta9->v[0]) : NULL;
+                wobj *ib9 = (tb9 && tb9->n > 0) ? obj_of(&tb9->v[0]) : NULL;
+                fprintf(stderr, "  lenA=%d lenB=%d\n", ia9?(int)ia9->n:-1, ib9?(int)ib9->n:-1);
+            }
+        }
+        if (wet_env_flag("WET_PDBG") && vm->cur == 3 && row == 1876 && (pc == 0x265 || pc == 0x285 || pc == 0x2B0)) {
+            wobj *od9 = obj_of(&((wet_ilv *)args)[1]);
+            wobj *os9 = obj_of(&((wet_ilv *)args)[2]);
+            fprintf(stderr, "[eqtv] pc=%02X dst=%p src=%p sp=%d top=%lld depth=%d\n", pc,
+                    (void*)od9, (void*)os9, f.sp, f.sp>0?(long long)f.st[f.sp-1].i:-1, vm->depth);
+            if (pc == 0x285 && od9 && args[3].kind == ILV_REF) {
+                wobj *ctx9 = obj_of(&((wet_ilv *)args)[3]);
+                int spm9 = ctx9 ? type_field_slot_named(vm, ctx9->type_row, (int)ctx9->img, "prgtypeMeth") : -1;
+                wobj *arr9 = (ctx9 && spm9 >= 0 && spm9 < ctx9->n) ? obj_of(&ctx9->v[spm9]) : NULL;
+                wobj *pm0 = (arr9 && arr9->n > 0) ? obj_of(&arr9->v[0]) : NULL;
+                int sps9 = type_field_slot_named(vm, od9->type_row, (int)od9->img, "m_pTypeParameterSymbol");
+                wobj *sym9 = (sps9 >= 0 && sps9 < od9->n) ? obj_of(&od9->v[sps9]) : NULL;
+                int spp9 = sym9 ? type_field_slot_named(vm, sym9->type_row, (int)sym9->img, "parent") : -1;
+                wobj *par9 = (sym9 && spp9 >= 0 && spp9 < sym9->n) ? obj_of(&sym9->v[spp9]) : NULL;
+                int spi9 = sym9 ? type_field_slot_named(vm, sym9->type_row, (int)sym9->img, "indexInOwnParameters") : -1;
+                fprintf(stderr, "  pm0=%p arr=%p sym=%p par=%p sps=%d spp=%d spi=%d symv0=%lld\n",
+                        (void*)pm0, (void*)arr9, (void*)sym9, (void*)par9, sps9, spp9, spi9,
+                        sym9 && sym9->n>0 ? (long long)sym9->v[0].i : -1);
+                if (pm0) {
+                    int sps0 = type_field_slot_named(vm, pm0->type_row, (int)pm0->img, "m_pTypeParameterSymbol");
+                    wobj *sym0 = (sps0 >= 0 && sps0 < pm0->n) ? obj_of(&pm0->v[sps0]) : NULL;
+                    int spp0 = sym0 ? type_field_slot_named(vm, sym0->type_row, (int)sym0->img, "parent") : -1;
+                    wobj *par0 = (sym0 && spp0 >= 0 && spp0 < sym0->n) ? obj_of(&sym0->v[spp0]) : NULL;
+                    fprintf(stderr, "  pm0sym=%p pm0par=%p sps0=%d\n", (void*)sym0, (void*)par0, sps0);
+                }
+            }
+        }
+        if (wet_env_flag("WET_PDBG") && vm->cur == 3 && row == 1876 && pc == 0) {
+            static int eqc9 = 0;
+            if (++eqc9 <= 3) fprintf(stderr, "[eqenter] nargs=%d depth=%d\n", nargs, vm->depth);
+        }
+        if (wet_env_flag("WET_PDBG") && vm->cur == 3 && row == 1874 && pc == 0x28) {
+            wet_ilv cv = f.loc[0];
+            wobj *co9 = obj_of(&cv);
+            int scls = co9 ? type_field_slot_named(vm, co9->type_row, (int)co9->img, "ctypeCls") : -1;
+            int smet = co9 ? type_field_slot_named(vm, co9->type_row, (int)co9->img, "ctypeMeth") : -1;
+            int sgrf = co9 ? type_field_slot_named(vm, co9->type_row, (int)co9->img, "grfst") : -1;
+            fprintf(stderr, "[fnop] ctx tr=%u n=%d ctypeCls=%lld ctypeMeth=%lld grfst=%lld slots=%d/%d/%d depth=%d\n",
+                    co9?(unsigned)co9->type_row:0, co9?(int)co9->n:-1,
+                    (scls>=0&&co9&&scls<co9->n)?(long long)co9->v[scls].i:-999,
+                    (smet>=0&&co9&&smet<co9->n)?(long long)co9->v[smet].i:-999,
+                    (sgrf>=0&&co9&&sgrf<co9->n)?(long long)co9->v[sgrf].i:-999,
+                    scls, smet, sgrf, vm->depth);
+        }
+        if (wet_env_flag("WET_PDBG") && vm->cur == 3 && row == 1876 && nargs >= 3 &&
+            (pc == 0x7E || pc == 0xAD || pc == 0xBD || pc == 0x58 || pc == 0x5A || pc == 0xDC || pc == 0xFA || pc == 0x121 || pc == 0x159 || pc == 0x195 || pc == 0x1A7 || pc == 0x1C2 || pc == 0x1DB || pc == 0x1ED || pc == 0x219 || pc == 0x265 || pc == 0x2AF)) {
+            wobj *od9 = obj_of(&((wet_ilv *)args)[1]);
+            wobj *os9 = obj_of(&((wet_ilv *)args)[2]);
+            fprintf(stderr, "[eqf] pc=%02X dst tr=%u n=%d [0]=%lld [1]=%lld src tr=%u n=%d [0]=%lld [1]=%lld depth=%d\n",
+                    pc, od9?(unsigned)od9->type_row:0, od9?(int)od9->n:-1,
+                    od9&&od9->n>0?(long long)od9->v[0].i:0, od9&&od9->n>1?(long long)od9->v[1].i:0,
+                    os9?(unsigned)os9->type_row:0, os9?(int)os9->n:-1,
+                    os9&&os9->n>0?(long long)os9->v[0].i:0, os9&&os9->n>1?(long long)os9->v[1].i:0, vm->depth);
+        }
         /* A stack-shape refusal must name the instruction that reports it: "stack underflow" alone
          * sent the reader back through a 4k-line call trace to find the opcode (measured on the C#
          * binder's first real call site). */
@@ -42888,8 +43530,23 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
             case 0x7D: {                                                       /* stfld */
                 NEED(2);
                 int fok = 1;
-                uint32_t frow = field_row_of_token(vm, rt, in.token, &fok, NULL);
+                uint64_t fkey0 = 0;
+                int fimg0 = (int)vm->cur;
+                uint32_t frow = field_row_any(vm, rt, in.token, &fok, &fkey0, &fimg0);
                 if (!fok) { ok = 0; break; }
+                int ldsave = (int)vm->cur;
+                int ldsw = 0;
+                wet_rt *ldrtsave = rt;
+                if (fimg0 != ldsave) {
+                    if (fimg0 < 0 || fimg0 >= vm->nimg || !img_switch(vm, fimg0)) {
+                        fail(vm, "stfld: the field's declaring image is not loaded");
+                        ok = 0;
+                        break;
+                    }
+                    ldsw = 1;
+                    rt = rt_get(vm);
+                }
+                do {
                 int slot = field_slot(vm, rt, frow);
                 if (fld_trace_on())
                     fprintf(stderr,
@@ -42942,7 +43599,17 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                     }
                 }
                 if (slot >= o->n) { fail(vm, "stfld outside the object's field slots"); ok = 0; break; }
+                if (wet_env_flag("WET_PDBG") && vm->cur == 3 && in.token == 0x0400066Du) {
+                    wobj *vo9 = obj_of(&val);
+                    wobj *ow9 = (vo9 && vo9->n > 9) ? obj_of(&vo9->v[9]) : NULL;
+                    wobj *tk9 = (ow9 && ow9->n > 12) ? obj_of(&ow9->v[12]) : NULL;
+                    fprintf(stderr, "[fst] mrow=%u recv=%p slot=%d valtr=%u owntok=%u\n",
+                            (unsigned)vm->mrow, (void *)o, slot, vo9?(unsigned)vo9->type_row:0,
+                            tk9?(unsigned)tk9->type_row:0);
+                }
                 o->v[slot] = copy_val(vm, rt, val);
+                } while (0);
+                if (ldsw) { img_switch(vm, ldsave); rt = ldrtsave; }
                 break;
             }
             case 0x7E: {                                                       /* ldsfld */
@@ -43208,6 +43875,14 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                     break;
                 }
                 wet_ilv *cell = cell_of(&f.st[f.sp - 1]);
+                if (!cell) {
+                    /* A boxed value type called virtually hands `this` as a managed pointer
+                     * INTO the box (what `unbox` yields): a REF to a BOX therefore addresses
+                     * its first slot. Int32::ToString on a boxed int reached exactly here
+                     * (ldarg.0; ldind.i4) once the IFormattable isinst answered true. */
+                    wobj *ov9 = obj_of(&f.st[f.sp - 1]);
+                    if (ov9 && ov9->kind == WOBJ_BOX && ov9->n > 0) cell = &ov9->v[0];
+                }
                 if (!cell) {
                     char w[220];
                     wobj *ov = obj_of(&f.st[f.sp - 1]);
@@ -43543,6 +44218,10 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                                  (int)bv.kind, bo ? "yes" : "no",
                                  bo ? (unsigned)bo->type_row : 0u, bo ? (int)bo->img : -1,
                                  (unsigned)r, (unsigned)pc);
+                        if (wet_env_flag("WET_PDBG"))
+                            fprintf(stderr, "[ccp] mrow=%u img=%d pc=%u tok=0x%08X bv.i=%lld\n",
+                                    (unsigned)vm->mrow, (int)vm->cur, pc,
+                                    (unsigned)in.token, (long long)bv.i);
                         fail(vm, w);
                         ok = 0;
                         break;
@@ -43889,6 +44568,10 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                                 fq2[0] = 0;
                         } else if (!type_name_of_token(vm, in.token, fq2, sizeof fq2)) fq2[0] = 0;
                         vf = -1;
+                        if (wet_env_flag("WET_PDBG") && vm->cur == 3 && vm->mrow == 171)
+                            fprintf(stderr, "[caa2] fq2='%s' botr=%u bimg=%d bek=%02X tbl=%02X\n", fq2,
+                                    bo?(unsigned)bo->type_row:0, bo?(int)bo->img:-1,
+                                    bo?(unsigned)bo->ek:0, (unsigned)tbl);
                         if (fq2[0]) {
                             /* Strip the generic argument list to compare the definition -- but a
                              * COMPILER-GENERATED name starts with '<' (`<>f__AnonymousType0`2`), so
@@ -44070,7 +44753,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                                     aimg5 = ai5[0];
                                 int fit = array_fits_iface(vm, cn4, ar4, ar4 != 0, bo->ek, varidx4,
                                                            (uint32_t)bo->etok, (int)bo->eimg,
-                                                           aimg5);
+                                                           aimg5 >= 0 ? aimg5 : bimg4);
                                 if (fit < 0 && !strncmp(cn4, "System.Collections.", 18) &&
                                     !strstr(cn4, "Generic"))
                                     fit = 1;                    /* the erased interfaces */
@@ -44450,6 +45133,16 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                 wet_ilv v = f.st[f.sp - 1];
                 wobj *o = obj_of(&v);
                 int fits = o && o->img == (uint8_t)vm->cur && is_a(rt, o->type_row, r);
+                /* `is_a` walks class bases only, so an INTERFACE target in this image
+                 * answered NO for every implementor: the binder's CreateArgumentArray
+                 * `payload is ICSharpInvokeOrInvokeMemberBinder` then fell through to its
+                 * unexpected-exception throw. The name walk checks InterfaceImpl rows. */
+                if (!fits && o && r && r <= rt->ntypes) {
+                    char tq4[2 * WET_NET_NAME_MAX + 2];
+                    tq4[0] = 0;
+                    if (type_full_in(vm, (int)vm->cur, r, tq4, sizeof tq4) && tq4[0])
+                        fits = obj_fits_name(vm, o, tq4);
+                }
                 /* A STRING carries no type row -- row 0 is how this runtime spells `string` --
                  * so `is_a` answered NO for every string question, and mscorlib's own
                  * `__Filters.FilterName` threw InvalidFilterCriteriaException on a criteria that
@@ -45650,6 +46343,10 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                  * values, and boxing them on the way in would be a different model. A zero-valued
                  * I4 written here must stay an I4: turning it into a null reference made
                  * `Queue<int>.Dequeue()` answer null for the element 0 and print nothing. */
+                if (wet_env_flag("WET_PDBG") && arr->ek == ILV_REF && v.kind == ILV_I4)
+                    fprintf(stderr, "[st4] mrow=%u img=%d pc=%u v=%lld arrn=%d etok=0x%08X\n",
+                            (unsigned)vm->mrow, (int)vm->cur, pc, (long long)v.i, (int)arr->n,
+                            (unsigned)arr->etok);
                 arr->v[idx] = v;
                 break;
             }
@@ -46175,6 +46872,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                                         uint8_t ek5 = (uint8_t)(tk5 & 0xFFu);
                                         if (ek5 == 0x0A) *cell = (wet_ilv){ILV_I8, 0, 0};
                                         else if (ek5 == 0x0C || ek5 == 0x0D) *cell = (wet_ilv){ILV_R8, 0, 0};
+                                        else if (ek5 == 0x0E || ek5 == 0x1Cu) *cell = (wet_ilv){ILV_REF, 0, 0};
                                         else *cell = (wet_ilv){ILV_I4, 0, 0};
                                         cellset = 1;
                                         break;

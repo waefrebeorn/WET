@@ -9470,7 +9470,8 @@ interned per (row,image,table,instantiation) like type tokens (MethodInfo.op_Equ
 short-circuits false for distinct RuntimeMethodInfo boxes; desktop handles are canonical).
 GetMethodFromHandle(handle, declaringType) stamps the closed token; get_ParameterType
 re-enters the method image for owner lookups. Next walls from g86 census: WaitForSingleObject
-(2), InternalCreate 661, GetStubIfNeeded 4720, SetStart 15711, _Enum kind 0x14, task result.
+(2), InternalCreate 661, GetStubIfNeeded 4720, SetStart 15711, _Enum kind 0x14, task result.
+
 MEASURED (this commit, 514/4/25 suite 92/0/0): test-397 refused->same. MemberInfo-level
 GetCustomAttributes intercept extended to PropertyInfo/EventInfo handles (tags 9/10) with
 the (Type,bool) filter applied there too; CA enum-typed fixed arguments resolve their
@@ -9659,3 +9660,33 @@ formatting here). dtest-007 stays differ (5 of 13 subtests: binder priming paths
 still diverge); a gin-klass delegate-identity fallback for unbox.any was tried and
 reverted same-day -- accepting delegates on klass alone broke binder priming
 (test-async-20 Add_1 timeout), measured.
+
+MEASURED (this commit, gate-neutral 534/1/8 suite 92/0/0; vs the 533 gate only
+gtest-349 refused->same): SZARRAY type predicates fixed at the root -- Type.Name
+carries `[]` (without it the binder's name lookup found the ELEMENT aggregate for
+`ParameterExpression[]` and threw ResetBindException), IsGenericType excludes the
+pri==2 array marker (it counted every array as generic), GetArrayRank registered,
+RuntimeTypeHandle.MakeByRef FCALL with a pri==3 byref token + IsByRef + equality
+discriminating pri2/pri3, 0xFF01 generic-param tokens decoded with a 16-bit mask
+at all four sites. stfld now crosses images like ldfld does (field_row_any +
+switch), which binder-generated IL writing program fields needed. TypeDef-target
+isinst falls back to obj_fits_name so interface targets in the same image answer
+(bool binder payloads: `payload is ICSharpInvokeOrInvokeMemberBinder`).
+array_fits_iface falls back to the blob image when the recorded arg image misses.
+Prim->object boxing at bodied-call entry (the dynamic call sites pass a literal
+with NO box opcode -- measured bytes `ldloc d; ldc.i4.2; callvirt Invoke` -- and
+the CLR boxes at the boundary), including MVAR params resolved through the
+in-flight bindings (UpdateAndExecuteVoid2<T0,T1> with T=object). initobj's
+prim-marker arm now writes a null reference for STRING/OBJECT bindings instead of
+an I4 zero (which the boxing then turned into a boxed 0 where the CLR prints
+null). ldind accepts a REF-to-BOX as a pointer into box storage (what unbox
+yields and what a value-type `this` is when called on a box), and
+i_obj_tostring skips the bodied-override search for primitive boxes (fmt_prim
+answers the same digits; the bodied Int32.ToString ends in the FormatInt32
+FCALL). Number.FormatInt32/UInt32/Int64/UInt64/Single registered over num_format
+(StringBuilder.AppendFormatHelper's fast path). dtest-046 advances past
+Missing-Lambda (name/`IsGenericType`) and ResetBind and the binder ICE to the
+Expression.Compile wall; probe-dyn (minimal `dynamic d = 40; d + 2`) still stops
+in the binder's mustCast with the argument EXPRLOCAL typed as System.Type --
+the LocalVariableSymbol for the argument carries the wrong CType, source not yet
+isolated (PopulateLocalScope's SetType never fires during the bind).
