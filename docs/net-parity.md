@@ -9452,3 +9452,16 @@ SubstEqualTypes/EqualTypesInternal(1876) norm-8 path and TypeParameterType.Equal
 primed-tyvar vs std-meth-tyvar (AssociatedSystemType of GetStdMethTypeVar(0) vs primed
 TDelegate tyvar). Also queued: priming speed (each prime ~0.3-1s interpreter time; pairs
 saturate but slow -- gate 30s budget).
+
+MEASURED (ec31f55, gate-neutral 512/4/27 suite 92/0/0, verdict diff vs g80 EMPTY):
+gtest-186 (BinaryFormatter round-trip) advanced through ~15 walls to the Decoder.GetChars
+pointer-form refusal; still REFUSED (neutral). Kernel: CreateFile/ReadFile/GetFileSize are
+real kernel32 calls; InternalDispose/ReleaseHandle/CloseHandle now close OS handles (the
+registry-only InternalDispose leaked every file: serialize/Close/reopen failed sharing).
+handle_fits_name factored from the TypeRef castclass branch and wired into the TypeDef
+fallback (member-is-FieldInfo answered false on TypeDef tokens). FieldType decodes
+GENERICINST + TypeSpec + VAR via the handle's stamped gin. GetCustomAttributes(Type,bool)
+filters by assignability including cross-image extends walks. Resolve now refuses
+undecodable generic args (open VAR preserved as parameter tokens; ARRAY parents no longer
+misread as GENERICINST). Encoding guard: modeled encodings keep DECODE intrinsics only.
+Remaining refused census: see gate /tmp/g84.txt (27).

@@ -2760,6 +2760,7 @@ static int mname_in_image(wet_ilvm *vm, uint32_t row, int img, char *out, size_t
  * alignment. No object header is counted -- `SizeOf` never counts one.
  */
 static wobj *type_token(wet_ilv v, uint8_t ek);   /* defined below; a type handle is its receiver */
+static wobj *stamp_method_gin(wet_ilvm *vm, const wobj *tt, wobj *m);
 static int marshalled_struct_size(wet_ilvm *vm, wobj *o, uint32_t *out);   /* defined below */
 static uint8_t g_sizeof_img;      /* the image whose object the last SizeOfHelper measured */
 
@@ -6072,6 +6073,45 @@ static int method_row_in_img(wet_ilvm *vm, int img, uint32_t row) {
     return okv;
 }
 
+/* Member handles are INTERNED per (vm, generation, row, image, instantiation, table): the
+ * desktop's RuntimeMethodInfo/RuntimeFieldInfo are canonical instances, and framework code
+ * relies on it -- MethodInfo.op_Equality returns false for two DISTINCT RuntimeMethodInfo
+ * boxes without asking Equals, so a fresh box per GetMethod made `set1 == set2` false for
+ * the same method (measured on gtest-etree-27's Expression.GetProperty). Keyed exactly like
+ * the type-token cache above; generation bumps invalidate across batch programs. */
+typedef struct { wet_ilvm *vm; unsigned long gen; uint32_t row; int16_t img; int16_t gin; uint8_t ek; wobj *tok; } hcache_ent;
+#define HCACHE_N 8192
+static hcache_ent g_hcache[HCACHE_N];
+static wobj *hcache_find(wet_ilvm *vm, uint32_t row, int img, int gin, uint8_t ek) {
+    if (!row || wet_env_flag("WET_NO_HCACHE")) return NULL;
+    uint32_t h = (row * 2654435761u) ^ (uint32_t)(img + 0x9E37) * 97u ^ ((uint32_t)gin * 131u) ^ ((uint32_t)ek << 8);
+    uint32_t at = h & (HCACHE_N - 1);
+    for (int probe = 0; probe < HCACHE_N; probe++) {
+        hcache_ent *e = &g_hcache[(at + probe) & (HCACHE_N - 1)];
+        if (!e->tok) return NULL;
+        if (e->vm == vm && e->gen == wet_cache_gen && e->row == row && e->img == img &&
+            e->gin == gin && e->ek == ek)
+            return e->tok;
+    }
+    return NULL;
+}
+static void hcache_insert(wet_ilvm *vm, uint32_t row, int img, int gin, uint8_t ek, wobj *tok) {
+    if (!row || !tok || wet_env_flag("WET_NO_HCACHE")) return;
+    uint32_t h = (row * 2654435761u) ^ (uint32_t)(img + 0x9E37) * 97u ^ ((uint32_t)gin * 131u) ^ ((uint32_t)ek << 8);
+    uint32_t at = h & (HCACHE_N - 1);
+    for (int probe = 0; probe < HCACHE_N; probe++) {
+        hcache_ent *e = &g_hcache[(at + probe) & (HCACHE_N - 1)];
+        if (!e->tok) {
+            e->vm = vm; e->gen = wet_cache_gen; e->row = row; e->img = (int16_t)img;
+            e->gin = (int16_t)gin; e->ek = ek; e->tok = tok;
+            return;
+        }
+        if (e->vm == vm && e->gen == wet_cache_gen && e->row == row && e->img == img &&
+            e->gin == gin && e->ek == ek)
+            return;
+    }
+}
+
 static wobj *mk_row_token(wet_ilvm *vm, wet_rt *rt, uint32_t row, int img, uint8_t ek) {
     /* A METHOD handle: the row must be a MethodDef of the image it is paired with. If the caller's
      * image cannot name it, the image follows the row (never the other way round). */
@@ -6081,6 +6121,10 @@ static wobj *mk_row_token(wet_ilvm *vm, wet_rt *rt, uint32_t row, int img, uint8
     }
     if (wet_env_flag("WET_MDDBG") && ek == WET_EK_METHHANDLE)
         fprintf(stderr, "[mk] method handle row=%u img=%d cur=%d\n", row, img, (int)vm->cur);
+    {
+        wobj *hit9 = hcache_find(vm, row, img, 0, ek);
+        if (hit9) return hit9;
+    }
     int32_t ns = handle_slots_for(vm, img, ek);
     wobj *m = obj_new(vm, rt, WOBJ_BOX, row, ns, ek);
     if (!m) return NULL;
@@ -6111,6 +6155,7 @@ static wobj *mk_row_token(wet_ilvm *vm, wet_rt *rt, uint32_t row, int img, uint8
      * does not have, and it is now answered by an intrinsic from `vm->mrow`. The slot COUNT is kept
      * because it did move both programs past the bounds refusal (test-562 now asks for
      * `RuntimeMethodBase.GetSignature`, row 4819). */
+    hcache_insert(vm, row, img, 0, ek, m);
     return m;
 }
 /* An ASCII view of a string value, for matching a NAME against metadata. Names in metadata are
@@ -6380,7 +6425,15 @@ static int i_getmethodfromhandle(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, we
         fail(vm, "GetMethodFromHandle on a value that is not a method handle");
         return 0;
     }
-    *out = a[0];
+    if (n >= 2) {
+        /* The (handle, declaringType) form csc emits for collection-init methods: the
+         * declaring token is the CLOSED instantiation, and the MethodInfo inherits it --
+         * GetParameters must answer int, not the open !0 (measured on gtest-etree-27:
+         * List<int>.Add's parameter came back as the generic parameter itself). */
+        wobj *tv = type_token(a[1], WET_EK_TYPEBOX);
+        if (tv) h = stamp_method_gin(vm, tv, h);
+    }
+    *out = ref_of(h);
     return 1;
 }
 
@@ -7097,6 +7150,15 @@ static int i_param_ptype(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *o
      * whose IsGenericParameter is true) -- not an error. Refusing here turned a correct owner fix
      * into a wall on six programs. */
     if (oks && nm[0] == '!') {
+        /* The owner/generic-param lookups below read vm->buf, but the switch to the method's
+         * image was already undone above: a parameter of an mscorlib method queried from a
+         * program frame looked its owner up in the PROGRAM's tables and refused (measured on
+         * gtest-etree-27, `!0` on a framework method). Re-enter the method's image; the
+         * restore after this block (keyed on the outer `sw`) puts it back. */
+        if (pgimg != (int)vm->cur) {
+            vm->img[(int)vm->cur].rt = vm->rt;
+            img_switch(vm, pgimg);
+        }
         int ism = (nm[1] == '!');
         uint32_t num = (uint32_t)strtoul(nm + (ism ? 2 : 1), NULL, 10);
         uint32_t trow = 0, owner = 0;
@@ -9497,8 +9559,8 @@ static int type_arity_declared(wet_ilvm *vm, uint32_t trow, int timg) {
  * signatures answer the OPEN parameters (`Func<CallSite>.Invoke`'s return type came back as an
  * unnameable `!0`). The arguments live as (token, image) pairs in the closed handle's slots,
  * arity-clamped to what the type DECLARES (see the GetMethod stamp). */
-static void stamp_method_gin(wet_ilvm *vm, const wobj *tt, wobj *m) {
-    if (!tt || !m || !tt->pri || tt->n < 2) return;
+static wobj *stamp_method_gin(wet_ilvm *vm, const wobj *tt, wobj *m) {
+    if (!tt || !m || !tt->pri || tt->n < 2) return m;
     int ar = type_arity_declared(vm, tt->type_row, (int)tt->img);
     uint32_t gt[4];
     int8_t gi[4];
@@ -9511,7 +9573,17 @@ static void stamp_method_gin(wet_ilvm *vm, const wobj *tt, wobj *m) {
         gi[j] = (int8_t)tt->v[2 * j + 1].i;
         if (!gt[j]) all = 0;
     }
-    if (all) m->gin = (int16_t)objgen_record_class(tt->type_row, (int8_t)tt->img, gt, gi, gn);
+    if (!all) return m;
+    int16_t gin9 = (int16_t)objgen_record_class(tt->type_row, (int8_t)tt->img, gt, gi, gn);
+    if (!gin9) return m;
+    /* Interned by (row, image, instantiation): the same closed method asked twice is the
+     * SAME handle object on the desktop (MethodInfo.op_Equality relies on it). Return the
+     * canonical box for this instantiation when one exists. */
+    wobj *hit9 = hcache_find(vm, m->type_row, (int)m->img, (int)gin9, m->ek);
+    if (hit9) return hit9;
+    m->gin = gin9;
+    hcache_insert(vm, m->type_row, (int)m->img, (int)gin9, m->ek, m);
+    return m;
 }
 
 static int gm_collect(wet_ilvm *vm, wet_rt *rt, wobj *arr, int img, uint32_t trow,
@@ -9552,7 +9624,7 @@ static int gm_collect(wet_ilvm *vm, wet_rt *rt, wobj *arr, int img, uint32_t tro
             if (arr && at) {
                 wobj *m = mk_row_token(vm, rt, msuse[i2].row, img, 0xFD);
                 if (!m) { if (sw) img_switch(vm, save); fail(vm, "out of memory"); return 0; }
-                if (depth == 0) stamp_method_gin(vm, tt, m);
+                if (depth == 0) m = stamp_method_gin(vm, tt, m);
                 arr->v[(*at)++] = ref_of(m);
             }
             n++;
@@ -10130,7 +10202,7 @@ static int gmem_fields(wet_ilvm *vm, wet_rt *rt, wobj *arr, int img, uint32_t tr
             if (!b) { if (sw) img_switch(vm, save); return -1; }
             b->img = (uint8_t)img;
             field_handle_fill(vm, rt, b, trow, img, (uint16_t)fs[i].flags);
-            stamp_method_gin(vm, tt, b);
+            b = stamp_method_gin(vm, tt, b);
             arr->v[(*at)++] = ref_of(b);
         }
         n++;
@@ -10465,7 +10537,7 @@ static int i_type_getfields(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv
         if (!b) { if (sw) img_switch(vm, save_cur); fail(vm, "out of memory"); return 0; }
         b->img = (uint8_t)timg;
         field_handle_fill(vm, rt, b, trow, (int)timg, (uint16_t)fs[i2].flags);
-        stamp_method_gin(vm, tt, b);
+        b = stamp_method_gin(vm, tt, b);
         arr->v[at++] = ref_of(b);
     }
     if (sw) img_switch(vm, save_cur);
@@ -28993,6 +29065,8 @@ static const wet_intrin g_intrin[] = {
     {"System.RuntimeType", "get_IsGenericTypeDefinition", 0, 1, i_type_isgenericdef, 1},
     {"System.RuntimeType", "ContainsGenericVariables", 0, 1, i_type_containsgvars, 1},
     {"System.Type", "ContainsGenericVariables", 0, 1, i_type_containsgvars, 1},
+    {"System.RuntimeType", "get_ContainsGenericParameters", 0, 1, i_type_containsgvars, 1},
+    {"System.Type", "get_ContainsGenericParameters", 0, 1, i_type_containsgvars, 1},
     {"System.RuntimeTypeHandle", "ContainsGenericVariables", 1, 0, i_rth_containsgvars, 1},
     {"System.RuntimeTypeHandle", "ContainsGenericVariables", 0, 1, i_rth_containsgvars, 1},
     {"System.RuntimeType", "get_IsGenericType", 0, 1, i_type_isgeneric, 1},
@@ -29004,6 +29078,7 @@ static const wet_intrin g_intrin[] = {
     /* nargs is the DECLARED parameter count and hasthis is separate: written as (0,1) this entry
      * never matched a real call and the reference-source body ran instead. */
     {"System.Reflection.MethodBase", "GetMethodFromHandle", 1, 0, i_getmethodfromhandle, 1},
+    {"System.Reflection.MethodBase", "GetMethodFromHandle", 2, 0, i_getmethodfromhandle, 1},
     /* The two-argument form names the declaring type explicitly; expression trees use THIS one. */
     {"System.Reflection.MethodBase", "GetMethodFromHandle", 2, 0, i_getmethodfromhandle, 1},
     {"System.Reflection.FieldInfo", "GetFieldFromHandle", 1, 0, i_getfieldfromhandle, 1},
