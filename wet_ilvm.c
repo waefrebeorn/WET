@@ -731,12 +731,17 @@ static wobj *obj_new(wet_ilvm *vm, wet_rt *rt, int kind, uint32_t type_row, int3
      * `"" .Length` was 1, `new int[0].Length` was 1, and `"" + "0"` was two characters with a
      * NUL in front. Allocation size and length are different questions. */
     int32_t alloc_n = n < 1 ? 1 : n;
+    /* A delegate's `n` is its METHOD ROW (dl_run_now reads it there), but its field
+     * layout (Delegate + MulticastDelegate) needs 6 slots: allocate the wider shape
+     * and record the allocation in pri, which field guards honour for delegates. */
+    if (kind == WOBJ_DELEGATE && alloc_n < 8) alloc_n = 8;
     size_t bytes = sizeof(wobj) + ((size_t)alloc_n - 1) * sizeof(wet_ilv);
     wet_g_nobj++;
     wet_g_nbytes += bytes;
     wobj *o = (wobj *)calloc(1, bytes);
     if (!o) return NULL;
     o->kind = (uint8_t)kind;
+    if (kind == WOBJ_DELEGATE) o->pri = (uint8_t)(alloc_n > 255 ? 255 : alloc_n);
     o->hid = ++g_objhid;
     o->ek = ek;
     o->type_row = type_row;
@@ -7848,10 +7853,18 @@ static int i_dyn_ctor(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out)
     if (n >= 2 && a[1].kind == ILV_REF) str_ascii_of(a[1], nm, sizeof nm);
     dynmeth *d = dynmeth_new(nm);
     if (!d) { fail(vm, "out of memory (DynamicMethod)"); return 0; }
-    if (n >= 3) d->rettype = obj_of(&a[2]);
-    if (n >= 4) d->params = obj_of(&a[3]);
-    if (n >= 6) d->module = obj_of(&a[4]);
-    d->isstatic = !(n >= 6 && obj_of(&a[4]) && obj_of(&a[4])->ek == WET_EK_TYPEBOX);
+    if (n >= 7) {
+        /* (name, attrs, callingConv, returnType, paramTypes, owner[, skipVisibility]) */
+        d->rettype = obj_of(&a[4]);
+        d->params = obj_of(&a[5]);
+        d->module = obj_of(&a[6]);
+        d->isstatic = !(obj_of(&a[6]) && obj_of(&a[6])->ek == WET_EK_TYPEBOX);
+    } else {
+        if (n >= 3) d->rettype = obj_of(&a[2]);
+        if (n >= 4) d->params = obj_of(&a[3]);
+        if (n >= 6) d->module = obj_of(&a[4]);
+        d->isstatic = !(n >= 6 && obj_of(&a[4]) && obj_of(&a[4])->ek == WET_EK_TYPEBOX);
+    }
     if (self->n > 0) {
         self->v[0].kind = ILV_I8;
         self->v[0].i = (int64_t)(intptr_t)d;
@@ -8651,11 +8664,15 @@ static uint32_t synth_token_operand(synthb *b, dynpatch *pt) {
     memset(&cell, 0, sizeof cell);
     cell.kind = ILV_REF;
     cell.i = (int64_t)(intptr_t)o;
-    if (o->ek == WET_EK_METHHANDLE) {
+    {
         uint32_t mrow = 0;
         int mimg = 0;
         wobj *box = NULL;
-        if (!method_handle_row_img(vm, cell, &mrow, &mimg, &box, 0)) {
+        int ismeth = (o->ek == WET_EK_METHHANDLE) ||
+                     method_handle_row_img(vm, cell, &mrow, &mimg, &box, 0);
+        if (ismeth) {
+        if (o->ek == WET_EK_METHHANDLE && !mrow &&
+            !method_handle_row_img(vm, cell, &mrow, &mimg, &box, 0)) {
             b->err = "a recorded method handle does not decode";
             return 0;
         }
@@ -8715,6 +8732,7 @@ static uint32_t synth_token_operand(synthb *b, dynpatch *pt) {
             return 0x2B000000u | ms;
         }
         return 0x0A000000u | mref;
+        }
     }
     if (o->ek == WET_EK_FLDHANDLE) {
         uint32_t frow = 0;
@@ -10145,10 +10163,21 @@ static int i_type_attributes(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_il
  * so that case refuses by name. */
 static int i_method_createdelegate(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     if (n < 1) { fail(vm, "CreateDelegate with no receiver"); return 0; }
+    if (dm_from(a[0])) return i_dyn_createdelegate(vm, rt, a, n, out);
+    if (n >= 2 && obj_of(&a[0]) && obj_of(&a[0])->type_row && dm_from(a[0])) return i_dyn_createdelegate(vm, rt, a, n, out);
     wobj *m = obj_of(&a[0]);
     if (!m || m->ek != WET_EK_METHHANDLE || !m->type_row) {
-        fail(vm, "CreateDelegate on a record that is not a method handle");
-        return 0;
+        /* A framework-shaped RuntimeMethodInfo copy lost the ek: unwrap its handle. */
+        uint32_t mrow9 = 0;
+        int mimg9 = -1;
+        wobj *mbox9 = NULL;
+        if (method_handle_row_img(vm, a[0], &mrow9, &mimg9, &mbox9, 0) && mrow9) {
+            m = mbox9 ? mbox9 : mk_row_token(vm, rt, mrow9, mimg9, WET_EK_METHHANDLE);
+            if (!m) { fail(vm, "CreateDelegate on a record that is not a method handle"); return 0; }
+        } else {
+            fail(vm, "CreateDelegate on a record that is not a method handle");
+            return 0;
+        }
     }
     wet_netmeta_method mm;
     int save = vm->cur, sw = ((int)m->img != save);
@@ -13167,6 +13196,21 @@ static int i_module_getattrs(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_il
     return 1;
 }
 
+static int i_rth_getassembly(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    /* RuntimeTypeHandle.GetAssembly(): the assembly the handle's image belongs to. */
+    wobj *in = NULL;
+    uint32_t row = 0;
+    int img = -1;
+    if (n < 1 || !type_handle_unwrap(vm, a[0], &in, &row, &img, 0) || img < 0) {
+        fail(vm, "RuntimeTypeHandle.GetAssembly: the handle does not unwrap");
+        return 0;
+    }
+    wobj *ao = asm_obj_for_image(vm, rt, img);
+    if (!ao) { fail(vm, "RuntimeTypeHandle.GetAssembly: no assembly object for the image"); return 0; }
+    *out = ref_of(ao);
+    return 1;
+}
+
 static int i_modhandle_gettoken(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     (void)vm; (void)rt; (void)a; (void)n;
     /* ModuleHandle.GetToken(module): a module's own metadata token is 0 (there is no
@@ -13174,6 +13218,39 @@ static int i_modhandle_gettoken(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet
     out->kind = ILV_I4;
     out->i = 0;
     out->d = 0;
+    return 1;
+}
+
+static int i_delegate_findmethodhandle(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    /* Delegate.FindMethodHandle(): the method handle of the delegate's target method
+     * (for an ldftn delegate `n` IS the row; for a bound delegate `n` is the row too
+     * by every mint's convention). */
+    (void)n;
+    wobj *d = obj_of(&a[0]);
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_REF;
+    if (!d || d->kind != WOBJ_DELEGATE || d->ek == 1 || d->n <= 0) return 1;
+    wobj *h = mk_row_token(vm, rt, (uint32_t)d->n, (int)d->eimg, WET_EK_METHHANDLE);
+    if (h) *out = ref_of(h);
+    return 1;
+}
+
+static int i_rth_hasinst(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    /* RuntimeTypeHandle.HasInstantiation(): the handle names a closed generic
+     * instantiation (pri inline args or a gin record). */
+    (void)rt; (void)n;
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_I4;
+    wobj *tt = obj_of(&a[0]);
+    if (tt && tt->ek == WET_EK_TYPEBOX)
+        out->i = (tt->pri == 1 || tt->gin > 0) ? 1 : 0;
+    else {
+        uint32_t row = 0;
+        int img = -1;
+        wobj *in = NULL;
+        if (type_handle_unwrap(vm, a[0], &in, &row, &img, 0) && in)
+            out->i = (in->pri == 1 || in->gin > 0) ? 1 : 0;
+    }
     return 1;
 }
 
@@ -29934,7 +30011,7 @@ static const wet_intrin g_intrin[] = {
     {"System.Threading.Interlocked", "Exchange", 2, 0, i_interlocked_exchange, 0},
     {"System.Threading.Interlocked", "CompareExchange", 0, 0, i_interlocked_compareexchange, 0},
     {"System.RuntimeMethodHandle", "IsDynamicMethod", 0, 0, i_rmh_isdynamic, 0},
-    {"System.RuntimeMethodHandle", "GetCallerType", 0, 0, i_rmh_getcallertype, 0},
+    {"System.RuntimeMethodHandle", "GetCallerType", 1, 1, i_rmh_getcallertype, 1},
     {"System.RuntimeMethodHandle", "GetDeclaringType", 0, 0, i_rmh_getdeclaringtype, 0},
     {"System.RuntimeTypeHandle", "_GetMetadataImport", 1, 0, i_rth_getmetadataimport, 0},
     {"System.Reflection.MetadataImport", "_Enum", 4, 0, i_mdimport_enum, 0},
@@ -30265,7 +30342,11 @@ static const wet_intrin g_intrin[] = {
     {"System.Object", "MemberwiseClone", 0, 1, i_obj_clone, 1},
     {"System.RuntimeType", "GetHashCode", 0, 1, i_obj_hash, 1},
     {"System.RuntimeType", "CheckValue", 4, 1, i_type_checkvalue, 1},
+    {"System.Delegate", "FindMethodHandle", 0, 0, i_delegate_findmethodhandle, 1},
+    {"System.RuntimeTypeHandle", "IsGenericTypeDefinition", 1, 1, i_type_isgenericdef, 1},
+    {"System.RuntimeTypeHandle", "HasInstantiation", 1, 1, i_rth_hasinst, 1},
     {"System.ModuleHandle", "GetToken", 1, 1, i_modhandle_gettoken, 1},
+    {"System.RuntimeTypeHandle", "GetAssembly", 1, 1, i_rth_getassembly, 1},
     {"System.Reflection.Module", "GetCustomAttributes", 1, 0, i_module_getattrs, 1},
     {"System.Reflection.Module", "GetCustomAttributes", 2, 0, i_module_getattrs, 1},
     {"System.Reflection.RuntimeModule", "GetCustomAttributes", 1, 0, i_module_getattrs, 1},
@@ -30363,6 +30444,8 @@ static const wet_intrin g_intrin[] = {
     {"System.Reflection.Emit.DynamicMethod", ".ctor", 3, 1, i_dyn_ctor, 1},
     {"System.Reflection.Emit.DynamicMethod", ".ctor", 4, 1, i_dyn_ctor, 1},
     {"System.Reflection.Emit.DynamicMethod", ".ctor", 5, 1, i_dyn_ctor, 1},
+    {"System.Reflection.Emit.DynamicMethod", ".ctor", 6, 1, i_dyn_ctor, 1},
+    {"System.Reflection.Emit.DynamicMethod", ".ctor", 7, 1, i_dyn_ctor, 1},
     {"System.Reflection.Emit.DynamicMethod", "GetILGenerator", 0, 1, i_dyn_getilg, 1},
     {"System.Reflection.Emit.DynamicMethod", "GetILGenerator", 1, 1, i_dyn_getilg, 1},
     {"System.Reflection.Emit.DynamicMethod", "CreateDelegate", 1, 1, i_dyn_createdelegate, 1},
@@ -41467,7 +41550,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                         }
                     }
                 }
-                if (slot >= o->n) {
+                if (slot >= ((o->kind == WOBJ_DELEGATE && o->pri > o->n) ? (int)o->pri : o->n)) {
                     char whyf[224];
                     snprintf(whyf, sizeof whyf,
                              "ldfld of field slot %d on an object of kind 0x%02X with %d slot(s): "

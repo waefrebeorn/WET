@@ -9569,3 +9569,14 @@ no-ops; type tokens carry RuntimeTypeHandle.m_handle again (retried after the
 earlier revert: gate-neutral this time, dtest-035/050 unchanged);
 Module.GetCustomAttributes answered from the Module row's custom attributes
 (HasCustomAttribute tag 7) with (Type,bool) filtering. test-230 refused->same.
+MEASURED (this commit, 521/4/18 suite 92/0/0): Reflection.Emit DynamicMethod path --
+RuntimeMethodHandle.GetCallerType registered at its true arity (1) with replace;
+RuntimeTypeHandle.GetAssembly answered from the handle's image;
+System.Reflection.Emit.DynamicMethod 6/7-parameter ctors modelled (owner-based
+staticness); delegate objects allocate the full Delegate+MulticastDelegate field
+shape (allocation recorded in pri; the logical `n` stays the method row dl_run_now
+reads there); Delegate.FindMethodHandle and RuntimeTypeHandle.HasInstantiation /
+IsGenericTypeDefinition intrinsics; MethodInfo.CreateDelegate unwraps
+framework copies and routes DynamicMethod receivers to the dynmeth builder;
+synthetic-image operand encoding accepts a RuntimeMethodInfo copy as a method
+operand. test-anon-172 refused->same.
