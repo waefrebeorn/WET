@@ -9338,3 +9338,22 @@ loading and spins in priming (repeated NameTable hashing) -- TypeTable interning
 aggregates by KeyPair(TypeArray, Type) misses because TypeArray hashes by identity, so
 Expression re-primes per lookup. Next: intern TypeArrays or key LookupAggregate by Type
 alone for open aggregates.
+
+## MEASURED (docs only): binder priming spin is AggregateSymbol churn
+
+probe-and2 (`Return(false) && d`, d dynamic int) spins in priming: AddAggregateToSymbolTable
+(245) ran >20 times in 15s with LookupAggregate (1927) MISSing every time (InsertAggregate
+1928 follows each). Measured key parts: LookupAggregate's Name is stable/interned; the
+AggregateSymbol argument is a NEW instance every call (SymFactory.CreateAggregate makes one
+per prime, keyed Dictionary<KeyPair<Name,AggregateSymbol>> can never hit on a fresh second
+component -- on the CLR the same code terminates because LoadAggregateType/priming guard
+(ProcessSpecialTypeInChain 239 / GetCTypeFromType 244) returns the already-primed aggregate
+before re-CreateAggregate). NS-chain lookups (LookupGlobalSymCore/SYMTBL.LookupSym for
+System/Linq/Expressions) are stable (same Name+parent ptrs, FindCorrectKind hits) -- so the
+break is in the per-type primed guard inside 236/239, not namespace resolution. Depth grows
+slowly (~+6/level over nested-type/member priming: Expression -> LambdaExpression -> params).
+At 8s budget the run dies later with RuntimeBinderException 'Missing compiler required member
+Expression.Lambda' (priming never finished). Next: dump 239's IsEquivalentTo (268) call and
+236's loc5/loc12 guard flow against CLR behavior; the guard likely keys on AggregateType
+identity reachable via aggSym.GetThisType() field594, which our priming may leave null
+(getThisType 1047 stores into field 0x594=1436 only via the 1851 path).
