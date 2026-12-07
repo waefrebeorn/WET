@@ -168,8 +168,21 @@ static int methods_of(wet_ilvm *vm, const wet_netmeta_type *ty, wet_netmeta_meth
  * inside the dispatch path -- several times per call. Measured: dtest-005 resolved 21,273
  * dispatches in 30 seconds (about 1.4 ms each) with the environment consulted on every candidate.
  * Read once, here, and never again. */
-static int wet_tr(void)  { static int v = -1; if (v < 0) v = getenv("WET_TRACE") ? 1 : 0; return v; }
-static int wet_pil(void) { static int v = -1; if (v < 0) v = getenv("WET_PREFER_IL") ? 1 : 0; return v; }
+/* Every WET_* debug switch goes through here: getenv() rescans the whole environment block on
+ * Windows, and several of these were consulted per dispatch / per allocation / per scope decode.
+ * One cached table, parsed on first use per name. (Value-carrying knobs -- WET_OP_TRACE,
+ * WET_BUDGET, WET_TIMEOUT_MS -- keep plain getenv at their single parse sites.) */
+static int wet_env_flag(const char *name) {
+    static struct { const char *name; int val; } tab[64];
+    static int ntab;
+    for (int i = 0; i < ntab; i++)
+        if (!strcmp(tab[i].name, name)) return tab[i].val;
+    int v = getenv(name) != NULL;
+    if (ntab < 64) { tab[ntab].name = name; tab[ntab].val = v; ntab++; }
+    return v;
+}
+static int wet_tr(void)  { static int v = -1; if (v < 0) v = wet_env_flag("WET_TRACE") ? 1 : 0; return v; }
+static int wet_pil(void) { static int v = -1; if (v < 0) v = wet_env_flag("WET_PREFER_IL") ? 1 : 0; return v; }
 
 volatile unsigned long wet_g_ndisp = 0, wet_g_nenter = 0, wet_g_nins = 0, wet_g_nobj = 0;
 volatile unsigned long wet_g_mbrhit = 0, wet_g_mbrfull = 0;
@@ -500,7 +513,7 @@ static wet_rt *rt_for(wet_ilvm *vm, int img);
  * lookup -- cost 56x: gtest-etree-05 went 146ms -> 8,241ms when the trace was added. */
 static int ts_trace_on(void) {
     static int v = -1;
-    if (v < 0) v = getenv("WET_TS") != NULL;
+    if (v < 0) v = wet_env_flag("WET_TS") != NULL;
     return v;
 }
 
@@ -1232,7 +1245,7 @@ static int field_var_kind(wet_ilvm *vm, const wobj *o, uint32_t vi, uint32_t dro
     int8_t ai[8];
     int n = objgen_of(o, a, ai);
     if (n > 8) n = 8;
-    int fvk_tr = getenv("WET_FVK") != NULL;
+    int fvk_tr = wet_env_flag("WET_FVK") != NULL;
     for (int depth = 0; depth < 16 && t; depth++) {
         if (t == drow && img == dimg) {
             if (fvk_tr)
@@ -2659,7 +2672,7 @@ static void arr_elem_type(wet_ilvm *vm, wobj *a, const char *ns, const char *nm)
         a->etok = (int32_t)(0x02000000u | row);
         a->eimg = (uint8_t)img;
     }
-    if (getenv("WET_TRACE_ARR") && !(got && row))
+    if (wet_env_flag("WET_TRACE_ARR") && !(got && row))
         fprintf(stderr, "[stamp] %s.%s unresolved: '%s'\n", ns, nm, why);
 }
 
@@ -3301,7 +3314,7 @@ static int i_env_resstring(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv 
             *out = mk_str(vm, rt, u, len);
             return 1;
         }
-        if (getenv("WET_RSTR"))
+        if (wet_env_flag("WET_RSTR"))
             fprintf(stderr, "[rstr] key='%s' img=%d r=%d\n", key, k, r);
         if (r < 0) unreadable = 1;
     }
@@ -3316,7 +3329,7 @@ static int i_env_resstring(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv 
      * default message. MEASURED: mscorlib.resources does not contain "Arg_OutOfMemoryException"
      * at all (the string is absent from the 353031-byte blob), so a refusal here would refuse a
      * question the BCL answers with null. */
-    if (getenv("WET_RSTR"))
+    if (wet_env_flag("WET_RSTR"))
         fprintf(stderr, "[rstr] key='%s' missing in every image -> null\n", key);
     memset(out, 0, sizeof *out);
     out->kind = ILV_REF;
@@ -3501,7 +3514,7 @@ static wobj *mk_type_token_fresh(wet_ilvm *vm, wet_rt *rt, uint32_t row, int img
     return tt;
 }
 static wobj *mk_type_token(wet_ilvm *vm, wet_rt *rt, uint32_t row, int img) {
-    if (getenv("WET_NO_TOKCACHE")) return mk_type_token_fresh(vm, rt, row, img);
+    if (wet_env_flag("WET_NO_TOKCACHE")) return mk_type_token_fresh(vm, rt, row, img);
     uint32_t h = (row * 2654435761u) ^ (uint32_t)(img + 0x9E37) * 97u;
     uint32_t at = h & (TOKCACHE_N - 1);
     for (int probe = 0; probe < TOKCACHE_N; probe++) {
@@ -6014,7 +6027,7 @@ static wobj *mk_row_token(wet_ilvm *vm, wet_rt *rt, uint32_t row, int img, uint8
         for (int k = 0; k < vm->nimg; k++)
             if (k != img && method_row_in_img(vm, k, row)) { img = k; break; }
     }
-    if (getenv("WET_MDDBG") && ek == WET_EK_METHHANDLE)
+    if (wet_env_flag("WET_MDDBG") && ek == WET_EK_METHHANDLE)
         fprintf(stderr, "[mk] method handle row=%u img=%d cur=%d\n", row, img, (int)vm->cur);
     int32_t ns = handle_slots_for(vm, img, ek);
     wobj *m = obj_new(vm, rt, WOBJ_BOX, row, ns, ek);
@@ -6468,7 +6481,7 @@ static int field_var_kind_of_sig(wet_ilvm *vm, wet_rt *rt, const wobj *o, uint32
     size_t fn = 0;
     if (!wet_netmeta_blob(vm->buf, vm->len, rt->fsig[frow], &fb, &fn) || !fb) return 0;
     if (fn < 3 || fb[0] != 0x06 || (fb[1] != 0x13 && fb[1] != 0x1E)) return 0;
-    if (getenv("WET_FVK"))
+    if (wet_env_flag("WET_FVK"))
         fprintf(stderr, "[fvksig] frow=%u fsig=%u bytes=%02X %02X %02X len=%u fdecl=%u otype=%u\n",
                 frow, (unsigned)rt->fsig[frow], fb[0], fn > 1 ? fb[1] : 0, fn > 2 ? fb[2] : 0,
                 (unsigned)fn, (unsigned)rt->fdecl[frow], (unsigned)o->type_row);
@@ -6803,7 +6816,7 @@ static size_t frames_text(wet_ilvm *vm, char *txt, size_t cap) {
         }
         if (sw) {
             vm->img[(int)vm->cur].rt = vm->rt;
-            if (!img_switch(vm, cur) && getenv("WET_TRACE"))
+            if (!img_switch(vm, cur) && wet_env_flag("WET_TRACE"))
                 fprintf(stderr, "[stamp] cannot switch back to image %d\n", cur);
         }
         at += (size_t)snprintf(txt + at, cap - at, "   at %s.%s(%s)\n", tn[0] ? tn : "?",
@@ -8716,7 +8729,7 @@ static int synth_build_image(synthb *b, dynmeth *d, int *imgout) {
     vm->img[idx].rt = NULL;
     vm->img[idx].binder = 2;   /* synthetic: this VM owns the bytes (see wet_ilvm_free) */
     *imgout = idx;
-    if (getenv("WET_DUMP_SYNTH")) {
+    if (wet_env_flag("WET_DUMP_SYNTH")) {
         static int sn9 = 0;
         char path9[128];
         snprintf(path9, sizeof path9, "build/synth%d.bin", sn9++);
@@ -8917,7 +8930,7 @@ static int struct_field_off_by_row(wet_ilvm *vm, wet_rt *rt, uint32_t trow, uint
         if (!wet_layout_field(vm->buf, vm->len, fs[i].row, &fl) || fl.refused) return 0;
         int a = fl.align > 0 ? fl.align : 1;
         base = (base + a - 1) / a * a;
-        if (getenv("WET_LAYOUT")) {
+        if (wet_env_flag("WET_LAYOUT")) {
             const uint8_t *sgd = NULL;
             size_t sgn2 = 0;
             unsigned ek2 = 0xFF;
@@ -9068,7 +9081,7 @@ static int ldfld_native_read(wet_ilvm *vm, wet_rt *rt, uint32_t frow, wet_ilv *s
     }
     }
     *slot = r;
-    if (getenv("WET_NATFLD"))
+    if (wet_env_flag("WET_NATFLD"))
         fprintf(stderr, "[natfld] row=%u ek=0x%02X off=%d size=%d addr=%p -> kind=%d val=%lld\n",
                 (unsigned)frow, (unsigned)ek, off, sz, (void *)(uintptr_t)addr, (int)r.kind,
                 (long long)r.i);
@@ -9345,7 +9358,7 @@ static int i_type_getmethodimpl(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet
         fprintf(stderr, "[getm] type=%s row=%u img=%d want='%s' found row=%u name='%s' npar=%d\n",
                 own, (unsigned)trow, timg, want, (unsigned)ms[found].row, ms[found].name, npnames);
     }
-    if (getenv("WET_PDBG"))
+    if (wet_env_flag("WET_PDBG"))
         fprintf(stderr, "[getm-tt] row=%u img=%d ek=0x%02X gin=%d n=%d pri=%d cur=%d\n",
                 (unsigned)tt->type_row, (int)tt->img, (unsigned)tt->ek, (int)tt->gin, (int)tt->n, (int)tt->pri,
                 (int)vm->cur);
@@ -9378,7 +9391,7 @@ static int i_type_getmethodimpl(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet
             if (!gt[j]) all = 0;
         }
         if (all) m->gin = (int16_t)objgen_record_class(tt->type_row, (int8_t)tt->img, gt, gi, gn);
-        if (getenv("WET_PDBG"))
+        if (wet_env_flag("WET_PDBG"))
             fprintf(stderr, "[getm-stamp] row=%u gn=%d all=%d gin=%d gt0=0x%08X\n",
                     (unsigned)ms[found].row, gn, all, (int)m->gin, gn > 0 ? gt[0] : 0u);
     }
@@ -10485,7 +10498,7 @@ static int i_method_getparameters(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, w
     int save = vm->cur, sw = (mimg != save);
     if (sw && !img_switch(vm, mimg)) { fail(vm, "GetParameters: cannot switch image"); return 0; }
     int okm = wet_netmeta_method_at(vm->buf, vm->len, mrow, &md);
-    if (getenv("WET_PDBG"))
+    if (wet_env_flag("WET_PDBG"))
         fprintf(stderr, "[gpdbg] mrow=%u mimg=%d okm=%d name='%s' params=%u..%u sig=%u gin=%d\n",
                 (unsigned)mrow, mimg, okm, okm ? md.name : "-",
                 okm ? (unsigned)md.param_first : 0u, okm ? (unsigned)md.param_last : 0u,
@@ -10991,7 +11004,7 @@ static int i_mdimport_enumcattrs(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, we
     }
     uint32_t rows[32];
     int cnt = wet_netmeta_parent_attrs(b, l, (uint32_t)tag, prow, rows, 32);
-    if (getenv("WET_MDDBG"))
+    if (wet_env_flag("WET_MDDBG"))
         fprintf(stderr, "[ecattrs] parent=0x%08X tag=%d prow=%u img=%d nca=%u cnt=%d\n", tok, tag, prow,
                 b == vm->buf ? (int)vm->cur : -1, wet_netmeta_ca_rows(b, l), cnt);
     wobj *arr = obj_new(vm, rt, WOBJ_ARR, 0, (uint8_t)(cnt ? cnt : 1), ILV_I4);
@@ -11242,7 +11255,7 @@ static int i_modhandle_resolvetype(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, 
         if (!resolve_obj(vm, mrt2 ? mrt2 : rt, &a[0], mrow, &mh, &direct)) mh = deref_obj(a[0]);
         wet_ilv mv;
         int got = (mh && mh->type_row == mrow) ? struct_field_of(vm, mh, mrow, mimg, "m_ptr", &mv) : -1;
-        if (getenv("WET_MDDBG")) {
+        if (wet_env_flag("WET_MDDBG")) {
             fprintf(stderr,
                     "[rt] mrow=%u mimg=%d mh=%s n=%d ak=%d got=%d mvk=%d mvi=%lld "
                     "mhrow=%u mhek=0x%02X mhimg=%d mhpri=%d\n",
@@ -11261,7 +11274,7 @@ static int i_modhandle_resolvetype(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, 
         if (mh && got == 1) {
             wobj *mod = obj_of(&mv);
             if (!mod && mv.kind == ILV_I8 && mv.i) mod = md_module_obj(vm, (intptr_t)mv.i);
-            if (getenv("WET_MDDBG"))
+            if (wet_env_flag("WET_MDDBG"))
                 fprintf(stderr, "[rt] mod=%s kind=%d pri=%d img=%d\n", mod ? "y" : "n",
                         mod ? (int)mod->kind : -1, mod ? (int)mod->pri : -1, mod ? (int)mod->img : -1);
             if (mod) img = (int)mod->pri;        /* pri = the image the module IS (see md_buf) */
@@ -11380,7 +11393,7 @@ static int i_mdimport_memberrefprops(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n
         fail(vm, "GetMemberRefProps: ConstArray has no m_length/m_constArray field");
         return 0;
     }
-    if (getenv("WET_MDDBG"))
+    if (wet_env_flag("WET_MDDBG"))
         fprintf(stderr, "[mref] trow=%u timg=%d ca=%p n=%d ak=%d blen=%zu cell=%p objof=%p\n",
                 trow, timg, (void *)ca, (int)ca->n, (int)a[2].kind, blen,
                 (void *)cell_of(&a[2]), (void *)obj_of(&a[2]));
@@ -11418,7 +11431,7 @@ static int i_mdimport_cattrprops(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, we
     if (n < 4) { fail(vm, "GetCustomAttributeProps with too few arguments"); return 0; }
     uint32_t row = (uint32_t)as_i(&a[1]) & 0x00FFFFFFu;
     uint32_t ctor = 0, bidx = 0;
-    if (getenv("WET_MDDBG"))
+    if (wet_env_flag("WET_MDDBG"))
         fprintf(stderr, "[cattrprops] row=%u bcur=%d\n", row, b == vm->buf ? (int)vm->cur : -1);
     if (!wet_netmeta_cattr_at(b, l, row, &ctor, &bidx)) {
         char wz[120];
@@ -11449,7 +11462,7 @@ static int i_mdimport_cattrprops(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, we
         return 0;
     }
     if (!ca->img) ca->img = (uint8_t)timg;
-    if (getenv("WET_MDDBG")) {
+    if (wet_env_flag("WET_MDDBG")) {
         wet_ilv *cc = cell_of(&a[3]);
         fprintf(stderr, "[cap] ca=%p cell=%p cellk=%d cellobj=%p\n", (void *)ca, (void *)cc,
                 cc ? (int)cc->kind : -1, cc ? (void *)obj_of(cc) : NULL);
@@ -11457,7 +11470,7 @@ static int i_mdimport_cattrprops(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, we
     wet_ilv lv, pv;
     memset(&lv, 0, sizeof lv); lv.kind = ILV_I4; lv.i = (int64_t)blen;
     memset(&pv, 0, sizeof pv); pv.kind = ILV_I8; pv.i = (int64_t)(intptr_t)blob;
-    if (getenv("WET_MDDBG"))
+    if (wet_env_flag("WET_MDDBG"))
         fprintf(stderr, "[cap2] after fill n=%d v0k=%d v0i=%lld v1k=%d v1i=%llX\n", (int)ca->n,
                 (int)ca->v[0].kind, (long long)ca->v[0].i, (int)ca->v[1].kind,
                 (unsigned long long)(uint64_t)ca->v[1].i);
@@ -15465,7 +15478,7 @@ static int enc_delegate_to_framework(wet_ilvm *vm, wet_ilv *a, int n, wet_ilv *o
         fail(vm, "encoding delegation recursed: the same call answered by the same body twice");
         return 0;
     }
-    if (getenv("WET_ENC")) {
+    if (wet_env_flag("WET_ENC")) {
         fprintf(stderr, "[enc] %s delegated to the framework's own row=%u  args:", name,
                 (unsigned)row);
         for (int q = 0; q < n; q++)
@@ -15478,7 +15491,7 @@ static int enc_delegate_to_framework(wet_ilvm *vm, wet_ilv *a, int n, wet_ilv *o
     int ok = run(vm, row, a, n, &res);
     depth--;
     if (!ok) return 0;
-    if (getenv("WET_ENC"))
+    if (wet_env_flag("WET_ENC"))
         fprintf(stderr, "[enc]   %s returned kind=%d i=%lld\n", name, (int)res.kind,
                 (long long)res.i);
     *out = res;
@@ -19814,7 +19827,7 @@ static int i_win32_getfiletype(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_
     int64_t hv = wait_handle_value(vm, &a[0]);
     DWORD t = GetFileType((HANDLE)(intptr_t)hv);
     out->i = (int64_t)(uint32_t)t;
-    if (getenv("WET_FTYPE"))
+    if (wet_env_flag("WET_FTYPE"))
         fprintf(stderr, "[ftype] handle=%lld -> %lu (err=%lu)\n", (long long)hv,
                 (unsigned long)t, (unsigned long)GetLastError());
     return 1;
@@ -19910,7 +19923,7 @@ static int i_win32_writefile(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_il
         cell->d = 0;
     }
     out->i = ok ? 1 : 0;
-    if (!ok && getenv("WET_TRACE"))
+    if (!ok && wet_env_flag("WET_TRACE"))
         fprintf(stderr, "[writefile] handle=%lld bytes=%lld failed (%lu)\n", (long long)wait_handle_value(vm, &a[0]),
                 (long long)nb, (unsigned long)GetLastError());
     return 1;
@@ -24310,7 +24323,7 @@ static wobj *task_through_refs(wet_ilvm *vm, const wet_ilv *v) {
     const wet_ilv *c = v;
     for (int i = 0; i < 6 && c; i++) {
         wobj *o = obj_of(c);
-        if (getenv("WET_TASK"))
+        if (wet_env_flag("WET_TASK"))
             fprintf(stderr, "[task-walk] %d kind=%d o=%p ok=%d n=%d ek=0x%02X tr=%u\n", i,
                     (int)c->kind, (void *)o, o ? (int)o->kind : -1, o ? (int)o->n : -1,
                     o ? (unsigned)o->ek : 0u, o ? (unsigned)o->type_row : 0u);
@@ -24481,7 +24494,7 @@ static int i_task_iscompleted(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_i
                  a[0].kind, (unsigned long long)a[0].i, c9 ? 1 : 0,
                  q2 ? q2->kind : -1, q2 ? (unsigned)q2->ek : 0u, q2 ? (int)q2->n : -1,
                  (unsigned)vm->mrow, (int)vm->mimg);
-        if (getenv("WET_TASK")) {
+        if (wet_env_flag("WET_TASK")) {
                     wobj *o9 = c9 ? obj_of(c9) : NULL;
                     fprintf(stderr, "[task] recv k=%d i=0x%llX o=%p", (int)a[0].kind,
                             (unsigned long long)a[0].i, (void *)o9);
@@ -24665,7 +24678,7 @@ static int dl_run_now(wet_ilvm *vm, wet_rt *rt, wobj *d, wet_ilv *args, int narg
     int dn = 0;
     if (obj_of(&d->v[0])) da[dn++] = d->v[0];
     for (int i = 0; i < nargs && dn < 17; i++) da[dn++] = args[i];
-    if (getenv("WET_MDDBG"))
+    if (wet_env_flag("WET_MDDBG"))
         fprintf(stderr, "[dl] n=%u img=%d eimg=%d vimg=%d vrow=%u nargs=%d dn=%d cur=%d\n",
                 (unsigned)d->n, (int)d->img, (int)d->eimg, vimg, vrow, nargs, dn, (int)vm->cur);
     int depushed2 = 0;
@@ -26402,7 +26415,7 @@ static int i_delegate_createdelegate(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n
                  "the method a handle names, and a delegate built from a string name has no body");
         return 0;
     }
-    if (getenv("WET_MDDBG")) {
+    if (wet_env_flag("WET_MDDBG")) {
         fprintf(stderr, "[cdargs] n=%d mi=%d:", n, mi);
         for (int q = 0; q < n && q < 4; q++) {
             wobj *qo = obj_of(&a[q]);
@@ -26433,7 +26446,7 @@ static int i_delegate_createdelegate(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n
             is_static = (md.flags & 0x0010u) != 0;
         if ((int)mh->img != save) img_switch(vm, save);
     }
-    if (getenv("WET_MDDBG")) {
+    if (wet_env_flag("WET_MDDBG")) {
         wet_netmeta_method md3;
         char nm3[WET_NET_NAME_MAX] = "?";
         int save3 = (int)vm->cur;
@@ -27102,7 +27115,7 @@ static int i_native_createopenfilemapping(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, 
      * `ldloc.2 != 0` test a code instead of a pointer. */
     if (!h) {
         out->i = 0;
-        if (getenv("WET_MEMMAP"))
+        if (wet_env_flag("WET_MEMMAP"))
             fprintf(stderr, "[memmap] CreateFileMappingW('%ls', %lu) failed err=%lu -> 0\n", wname,
                     (unsigned long)sz, (unsigned long)GetLastError());
         return 1;
@@ -27122,7 +27135,7 @@ static int i_native_createopenfilemapping(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, 
     memset(dst, 0, sizeof *dst);
     dst->kind = ILV_I8;
     dst->i = (int64_t)(uintptr_t)v;
-    if (getenv("WET_MEMMAP"))
+    if (wet_env_flag("WET_MEMMAP"))
         fprintf(stderr, "[memmap] '%ls' size=%lu -> %p ret=%lld slot_kind=%d slot_i=%lld\n", wname,
                 (unsigned long)sz, v, (long long)out->i, (int)dst->kind, (long long)dst->i);
     return 1;
@@ -28527,7 +28540,7 @@ static int intrin_find(const char *type, const char *method, int nparams) {
         if (g_intrin[i].nargs != nparams) continue;
         return (int)i + 2;                     /* 0 = none, 1 = Object::.ctor no-op */
     }
-    if (getenv("WET_TRACE_INTRIN") && method)
+    if (wet_env_flag("WET_TRACE_INTRIN") && method)
         fprintf(stderr, "[intrin] miss type='%s' method='%s' nparams=%d\n", type, method, nparams);
     return 0;
 }
@@ -30178,7 +30191,7 @@ static int open_type_of_token(wet_ilvm *vm, uint32_t tok, uint32_t *row, int *im
         int okt = type_row_of_name(vm, ns, nm, row, img, why, sizeof why);
         if (!okt && g_allow_asm_load && asm_load_once(vm, r))
             okt = type_row_of_name(vm, ns, nm, row, img, why, sizeof why);
-        if (!okt && getenv("WET_TS")) {
+        if (!okt && wet_env_flag("WET_TS")) {
             fprintf(stderr, "[ts-ref] fail ns='%s' nm='%s' why='%s' img=%d cur=%d row=%u\n", ns, nm,
                     why, *img, (int)vm->cur, (unsigned)r);
             /* WHICH images were searched and what each one actually holds: "not defined in any
@@ -30203,12 +30216,12 @@ static int open_type_of_token(wet_ilvm *vm, uint32_t tok, uint32_t *row, int *im
         const uint8_t *sb = NULL;
         size_t sl = 0;
         if (!wet_netmeta_typespec_blob(vm->buf, vm->len, r, &sb, &sl) || sl < 2) {
-            if (getenv("WET_TS"))
+            if (wet_env_flag("WET_TS"))
                 fprintf(stderr, "[ts-blob] row=%u got=%d sl=%d cur=%d\n", (unsigned)r,
                         sb != NULL, (int)sl, (int)vm->cur);
             return 0;
         }
-        if (getenv("WET_TS")) {
+        if (wet_env_flag("WET_TS")) {
             fprintf(stderr, "[ts-bytes] row=%u sl=%d:", (unsigned)r, (int)sl);
             for (size_t z = 0; z < sl && z < 10; z++) fprintf(stderr, " %02X", sb[z]);
             fprintf(stderr, "\n");
@@ -30238,7 +30251,7 @@ static int open_type_of_token(wet_ilvm *vm, uint32_t tok, uint32_t *row, int *im
         size_t o = 0;
         if (sb[o] == 0x15) o++;
         if (o >= sl || (sb[o] != 0x11 && sb[o] != 0x12)) {
-            if (getenv("WET_TS")) fprintf(stderr, "[ts-elem] o=%d sl=%d b=%02X\n", (int)o, (int)sl, sb[o]);
+            if (wet_env_flag("WET_TS")) fprintf(stderr, "[ts-elem] o=%d sl=%d b=%02X\n", (int)o, (int)sl, sb[o]);
             return 0;
         }
         o++;
@@ -30251,7 +30264,7 @@ static int open_type_of_token(wet_ilvm *vm, uint32_t tok, uint32_t *row, int *im
                     ((uint32_t)sb[o + 2] << 8) | sb[o + 3];
         else return 0;
         uint32_t ck = coded & 3u, cr = coded >> 2;
-        if (getenv("WET_TS"))
+        if (wet_env_flag("WET_TS"))
             fprintf(stderr, "[ts-open] row=%u coded=%u ck=%u cr=%u cur=%d\n", (unsigned)r,
                     (unsigned)coded, (unsigned)ck, (unsigned)cr, (int)vm->cur);
         /* TypeDefOrRefEncoded tags (II.23.1.16): 0 TypeDef, 1 TypeRef, 2 TypeSpec. The old
@@ -30329,7 +30342,7 @@ static int obj_fits_name(wet_ilvm *vm, wobj *o, const char *fq) {
         if (img < 0 || img >= vm->nimg || !img_switch(vm, img)) break;
         char nm[2 * WET_NET_NAME_MAX + 2];
         if (!wet_netmeta_token_name(vm->buf, vm->len, 0x02000000u | r, nm, sizeof nm)) break;
-        if (getenv("WET_UBX"))
+        if (wet_env_flag("WET_UBX"))
             fprintf(stderr, "[ofn] img=%d r=%u nm='%s' fq='%s'\n", img, r, nm, fq);
         if (!strcmp(nm, fq) || name_is_open_form(nm, fq)) { answer = 1; break; }
         if (type_implements(vm, img, r, fq)) { answer = 1; break; }
@@ -30841,7 +30854,7 @@ static uint32_t field_row_of_token_0(wet_ilvm *vm, wet_rt *rt, uint32_t token, i
  * from the load makes `ldlen` see NULL -- the exact failure inside `Stack`1::Push`. */
 static int fld_trace_on(void) {
     static int v = -1;
-    if (v < 0) v = getenv("WET_FVK") != NULL;
+    if (v < 0) v = wet_env_flag("WET_FVK") != NULL;
     return v;
 }
 static uint32_t field_row_of_token(wet_ilvm *vm, wet_rt *rt, uint32_t token, int *ok,
@@ -31019,7 +31032,7 @@ static int run_in_image(wet_ilvm *vm, int idx, uint32_t row, const wet_ilv *argv
      * corpus, a differing answer is a WORK ITEM. The road stays closed only on request
      * (WET_REFUSE_BINDER=1), so the sweep counts these programs as differ and they can be worked
      * to same. */
-    if (idx >= 0 && idx < vm->nimg && vm->img[idx].binder && getenv("WET_REFUSE_BINDER")) {
+    if (idx >= 0 && idx < vm->nimg && vm->img[idx].binder && wet_env_flag("WET_REFUSE_BINDER")) {
         fail(vm, "dynamic dispatch: this program needs Microsoft.CSharp's C# binder, which builds "
                  "a symbol table for every type in mscorlib before it dispatches anything; "
                  "refused by name on request (WET_REFUSE_BINDER)");
@@ -31665,7 +31678,7 @@ static int resolve_call_raw(wet_ilvm *vm, wet_rt *rt, uint32_t token, call_t *ou
             return 0;
         }
         memcpy(out->name, nm, sizeof out->name);
-        if (getenv("WET_MDDBG") && !strcmp(nm, "Invoke"))
+        if (wet_env_flag("WET_MDDBG") && !strcmp(nm, "Invoke"))
             fprintf(stderr, "[mr2] row=%u parent=0x%08X sixtag=%u\n", row, (unsigned)class_tok,
                     (unsigned)((class_tok >> 24) & 0xFF));
         char why[160];                    /* why the name was found but not usable */
@@ -31683,7 +31696,7 @@ static int resolve_call_raw(wet_ilvm *vm, wet_rt *rt, uint32_t token, call_t *ou
             uint32_t kt = 0;
             int kimg = (int)vm->cur;
             int okts = open_type_of_token(vm, class_tok, &kt, &kimg);
-            if (getenv("WET_MDDBG"))
+            if (wet_env_flag("WET_MDDBG"))
                 fprintf(stderr, "[ts] tok=0x%08X ok=%d row=%u img=%d err=%s\n", (unsigned)class_tok,
                         okts, kt, kimg, vm->error ? vm->error : "-");
             if (okts && kt && kimg >= 0 && kimg < vm->nimg) {
@@ -32348,7 +32361,7 @@ static int resolve_call(wet_ilvm *vm, wet_rt *rt, uint32_t token, call_t *out) {
      * `Invoke`) made the corpus drop 505 -> 460 same and the suite 92 -> 70, because a call that
      * legitimately dispatches by name on the receiver's runtime type was instead pinned to the
      * static parent. The parent is restored where it is USED, not where it is resolved. */
-    if (getenv("WET_MDDBG") && ((token >> 24) & 0xFF) == 0x0Au)
+    if (wet_env_flag("WET_MDDBG") && ((token >> 24) & 0xFF) == 0x0Au)
         fprintf(stderr, "[rc] tok=0x%08X name='%s' row=%u img=%d owner=%u nparams=%d cur=%d\n",
                 (unsigned)token, out->name, out->row, (int)out->img, out->owner,
                 (int)out->sig.nparams, (int)vm->cur);
@@ -33433,7 +33446,7 @@ static int cctor_run_once(wet_ilvm *vm, wet_rt *rt, uint32_t trow) {
             for (int i = 0; i < nn; i++) { tt[i] = vm->key_targ[i]; ti[i] = vm->key_targ_img[i]; }
             tpushed = targ_push_owned(vm, tt, ti, nn, trow, (int)vm->cur);
         }
-        if (getenv("WET_CCTOR")) {
+        if (wet_env_flag("WET_CCTOR")) {
             fprintf(stderr, "[cctor] trow=%u pushed=%d ntarg=%d key_decl=%u nkey=%d owners=", (unsigned)trow,
                     tpushed, vm->ntarg, (unsigned)vm->key_decl, vm->nkey_targ);
             for (int q = 0; q < vm->ntarg; q++) {
@@ -35046,7 +35059,7 @@ static int do_call(wet_ilvm *vm, frame *f, uint32_t token, wet_ilv *out) {
     /* A call that resolved to NO row and NO owner still has a receiver on the stack. Print what it is
      * before deciding anything: `Invoke` on the DLR rule's `Func`2` arrives here with owner named and
      * row 0, and the receiver's kind says whether the delegate can be run directly. */
-    if (getenv("WET_MDDBG") && c.name[0] && !strcmp(c.name, "Invoke")) {
+    if (wet_env_flag("WET_MDDBG") && c.name[0] && !strcmp(c.name, "Invoke")) {
         int np0 = (int)c.sig.nparams;
         int ri0 = f->sp - 1 - np0;
         wobj *rc0 = ri0 >= 0 ? obj_of(&f->st[ri0]) : NULL;
@@ -35146,7 +35159,7 @@ static int do_call(wet_ilvm *vm, frame *f, uint32_t token, wet_ilv *out) {
                 (int)c.prim, row, c.intrin, np, (int)argv[0].kind, (void *)obj_of(&argv[0]), c.name);
     if (c.intrin >= 2) {                       /* a native method the runtime owns */
         const wet_intrin *it = &g_intrin[c.intrin - 2];
-        if (getenv("WET_ENC"))
+        if (wet_env_flag("WET_ENC"))
             fprintf(stderr, "[enccall] %s.%s np=%d recv_type_row=%u\n", it->type, it->method, np,
                     (obj_of(&argv[0]) && obj_of(&argv[0])->type_row)
                         ? (unsigned)obj_of(&argv[0])->type_row : 0u);
@@ -35219,7 +35232,7 @@ static int do_call(wet_ilvm *vm, frame *f, uint32_t token, wet_ilv *out) {
             }
             if (row) { if (c.nta > 0) { /* the instantiation is carried below */ } goto have_row; }
         }
-        if (getenv("WET_MDDBG"))
+        if (wet_env_flag("WET_MDDBG"))
             fprintf(stderr, "[noname] name='%s' owner=%u np=%d ro=%p rk=%d rrow=%u rimg=%d "
                     "mrow=%u mimg=%d\n", c.name ? c.name : "(none)", (unsigned)c.owner, np,
                     (void *)ro, ro ? (int)ro->kind : -1, ro ? ro->type_row : 0u,
@@ -35236,7 +35249,7 @@ static int do_call(wet_ilvm *vm, frame *f, uint32_t token, wet_ilv *out) {
         int drimg = (int)ro->img;
         recv_runtime_type(vm, ro, &drtype, &drimg);
         if (!dispatch_in_image(vm, &c, drtype, drimg, &row, &dimg)) return 0;
-        if (getenv("WET_MDDBG"))
+        if (wet_env_flag("WET_MDDBG"))
             fprintf(stderr, "[disp] name=%s recv=(%u,%d) asked=(%u,%d) -> row=%u img=%d\n",
                     c.name, ro->type_row, (int)ro->img, drtype, drimg, row, dimg);
     }
@@ -35458,7 +35471,7 @@ static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_i
      * body one parameter short is a wrong value, not a refusal, so it is refused here: only when the
      * call supplies MORE arguments than the body declares (fewer is legitimate for optional and
      * default parameters, which the call site itself supplies). */
-    if (getenv("WET_MDDBG")) {
+    if (wet_env_flag("WET_MDDBG")) {
         int inst = 1;
         int pc = method_param_count(vm, row, &inst);
         wet_netmeta_method mm2;
@@ -35605,7 +35618,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
     }
     if (trace_on()) fprintf(stderr, "[enter] img=%d row=%u %s depth=%d ntarg=%d ngbind=%d\n",
                             vm->cur, row, m.name, vm->depth, vm->ntarg, vm->ngbind);
-    if (getenv("WET_ARGS")) {
+    if (wet_env_flag("WET_ARGS")) {
         /* The argument VALUES, for a method whose own body throws: `UNHANDLED: NotSupportedException`
          * with no message does not say which codepage was asked for. */
         fprintf(stderr, "[args] %s row=%u nargs=%d:", m.name ? m.name : "?", (unsigned)row, nargs);
@@ -35614,7 +35627,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                     args[q].d);
         fprintf(stderr, "\n");
     }
-    if (getenv("WET_ESRC") && m.name && strstr(m.name, "EventSource")) {
+    if (wet_env_flag("WET_ESRC") && m.name && strstr(m.name, "EventSource")) {
         fprintf(stderr, "[esrc] enter %s row=%u img=%d ring:", m.name, row, (int)vm->cur);
         for (int ci = 1; ci < 128 && ci <= vm->callringn; ci++) {
             int k = (vm->callringn - ci) % WET_CRING;
@@ -35627,7 +35640,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
         }
         fprintf(stderr, "\n");
     };
-    if (trace_on() && getenv("WET_ARGS_TRACE")) {
+    if (trace_on() && wet_env_flag("WET_ARGS_TRACE")) {
         fprintf(stderr, "[args] row=%u nargs=%d:", row, nargs);
         for (int i = 0; i < nargs && i < 8; i++) {
             wobj *so = obj_of(&args[i]);
@@ -35985,7 +35998,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
             case 0x2A:                                                         /* ret      */
                 if (f.sp > 0) ret = f.st[f.sp - 1];
                 else { ret.kind = ILV_VOID; ret.i = 0; ret.d = 0; }
-                if (getenv("WET_RET")) {
+                if (wet_env_flag("WET_RET")) {
                     fprintf(stderr, "[ret] img=%d row=%u kind=%d i=0x%llX loc:",
                             (int)vm->cur, (unsigned)row, (int)ret.kind,
                             (unsigned long long)(uint64_t)ret.i);
@@ -37341,7 +37354,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                     uint32_t vrow = (o->ek == 2)
                                   ? dro
                                   : delegate_virtual_row(vm, vimg, dro, recv_o, &vimg);
-                    if (getenv("WET_DLG")) {
+                    if (wet_env_flag("WET_DLG")) {
                         wobj *t0 = obj_of(&o->v[0]);
                         fprintf(stderr,
                                 "[dlg] row=%u img=%d ek=%d nargs=%d sig='%s' np=%d name='%s' tgt(k=%d tr=%u ti=%d) rcv(k=%d tr=%u ti=%d)\n",
@@ -37521,7 +37534,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                  * had already prepared (measured on test-358). A marker encoding has no declaration
                  * of its own -- ownrow == the resolved row -- so the module stays in charge of it. */
                 if (c.intrin >= 2) {                        /* a native method on any receiver */
-                    if (getenv("WET_ENC"))
+                    if (wet_env_flag("WET_ENC"))
                         fprintf(stderr, "[enc] %s.%s np=%d recv_type_row=%u\n",
                                 g_intrin[c.intrin - 2].type, g_intrin[c.intrin - 2].method, np,
                                 (o && o->type_row) ? (unsigned)o->type_row : 0u);
@@ -38662,7 +38675,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                 int n = wet_netmeta_us_string(vm->buf, vm->len, in.token & 0x00FFFFFFu, u16, 1024);
                 if (n < 0) { fail(vm, "ldstr with an unreadable #US index"); ok = 0; break; }
                 if (n == 1024) { fail(vm, "ldstr literal longer than the 1024-character buffer"); ok = 0; break; }
-                if (getenv("WET_LDSTR")) {
+                if (wet_env_flag("WET_LDSTR")) {
                     char asc[64];
                     int k = 0;
                     for (int q = 0; q < n && k < 63; q++) asc[k++] = (u16[q] < 128) ? (char)u16[q] : '?';
@@ -38774,7 +38787,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                 }
                 if (direct) {
                     wet_ilv dv = copy_val(vm, rt, *direct);
-                    if (getenv("WET_FLDDBG"))
+                    if (wet_env_flag("WET_FLDDBG"))
                         fprintf(stderr,
                                 "[ldfldd] frow=%u cellkind=%d fkind=%u sig0=%02X sig1=%02X vk=%d "
                                 "otype=%u objimg=%u cur=%d\n",
@@ -38844,7 +38857,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                      * next three-argument Concat was refused for "too few arguments", two lines
                      * after the real mistake. The `direct` path above already did this. */
                     wet_ilv dv;
-                    if (getenv("WET_FLDDBG"))
+                    if (wet_env_flag("WET_FLDDBG"))
                         fprintf(stderr,
                                 "[ldfldb] frow=%u slot=%d nslots=%d cellkind=%d fkind=%u fsig=%u "
                                 "fdecl=%u otype=%u objimg=%u cur=%d\n",
@@ -38863,7 +38876,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                         /* `!n` has no kind of its own: ask the DECLARING type's instantiation. */
                         {
                             int vk = field_var_kind_of_sig(vm, rt, o, frow);
-                            if (getenv("WET_FLDDBG"))
+                            if (wet_env_flag("WET_FLDDBG"))
                                 fprintf(stderr, "[ldfldz] frow=%u vk=%d kind_before=%d fkind=%u\n",
                                         frow, vk, (int)dv.kind, (unsigned)rt->fkind[frow]);
                             if (vk) dv.kind = (uint8_t)vk;
@@ -38872,11 +38885,11 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                     } else
                         dv = copy_val(vm, rt, o->v[slot]);
                     if (dv.kind == ILV_VOID) dv.kind = (uint8_t)rt->fkind[frow];
-                    if (getenv("WET_FLDDBG"))
+                    if (wet_env_flag("WET_FLDDBG"))
                         fprintf(stderr, "[ldfldf] frow=%u slot=%d final_kind=%d\n", frow, (int)slot,
                                 (int)dv.kind);
                     f.st[f.sp - 1] = dv;
-                    if (getenv("WET_LDV")) {
+                    if (wet_env_flag("WET_LDV")) {
                         wobj *vo2 = obj_of(&dv);
                         fprintf(stderr, "[ldv] row=%u obj=%u kind=%d i=%lld arrlen=%d\n",
                                 (unsigned)frow, o ? (unsigned)o->type_row : 0u, (int)dv.kind,
@@ -39633,7 +39646,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                             uint32_t tr2 = 0;
                             int ti2 = (int)vm->cur;
                             int ok2 = open_type_of_token(vm, in.token, &tr2, &ti2);
-                            if (getenv("WET_TS"))
+                            if (wet_env_flag("WET_TS"))
                                 fprintf(stderr, "[ts2] tok=0x%08X ok=%d tr=%u ti=%d cur=%d\n",
                                         (unsigned)in.token, ok2, tr2, ti2, (int)vm->cur);
                             if (ok2 && tr2) {
@@ -39653,7 +39666,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                                     if (tr2 >= 1 && (int)tr2 <= nt3)
                                         snprintf(fq2, sizeof fq2, "%s%s%s", t3s[tr2 - 1].ns,
                                                  t3s[tr2 - 1].ns[0] ? "." : "", t3s[tr2 - 1].name);
-                                    if (getenv("WET_TS"))
+                                    if (wet_env_flag("WET_TS"))
                                         fprintf(stderr, "[ts3] tr=%u nt=%d fq='%s'\n",
                                                 (unsigned)tr2, nt3, fq2);
                                 }
@@ -39673,7 +39686,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                                     int okb4 = wet_netmeta_typespec_blob(vm->buf, vm->len,
                                                                         in.token & 0x00FFFFFFu, &sb4,
                                                                         &sl4);
-                                    if (getenv("WET_TS"))
+                                    if (wet_env_flag("WET_TS"))
                                         fprintf(stderr, "[ts] tok=0x%08X tbl=0x%02X r=%u ok=%d len=%zu b0=0x%02X cur=%d\n",
                                                 (unsigned)in.token, tbl, r, okb4, sl4,
                                                 okb4 && sl4 ? sb4[0] : 0, (int)vm->cur);
@@ -40814,7 +40827,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                  * `GetUpdateDelegate` (row 2613) is exactly this test, and boxing an empty value
                  * there answered "not null" for a field that is null. */
                 if (v.kind == ILV_REF && !obj_of(&v)) { f.st[f.sp++] = v; break; }
-                if (getenv("WET_BOXDBG")) {
+                if (wet_env_flag("WET_BOXDBG")) {
                     unsigned bt = ((unsigned)in.token >> 24) & 0xFF;
                     fprintf(stderr, "[boxdbg] tok=0x%08X table=0x%02X row=%u vkind=%d vrow=%u cur=%d mrow=%u\n",
                             (unsigned)in.token, bt, (unsigned)in.token & 0x00FFFFFFu, (int)v.kind,
@@ -40960,7 +40973,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                 break;
             case 0xA5: {                                                       /* unbox.any */
                 NEED(1);
-                if (getenv("WET_UBX") && (in.token >> 24) == 0x1Bu) {
+                if (wet_env_flag("WET_UBX") && (in.token >> 24) == 0x1Bu) {
                     wobj *ub = obj_of(&f.st[f.sp - 1]);
                     uint32_t nt0 = 0;
                     int8_t ni0 = 0;
@@ -41041,7 +41054,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                 {
                     int bimg_v = 0;
                     uint32_t btok_v = b ? bound_var_token(vm, rt, in.token, &bimg_v) : 0;
-                    if (getenv("WET_UBX") && (in.token >> 24) == 0x1Bu)
+                    if (wet_env_flag("WET_UBX") && (in.token >> 24) == 0x1Bu)
                         fprintf(stderr, "[ubx] tok=0x%08X bt=0x%08X bimg=%d obj kind=%d ek=0x%02X "
                                 "tr=%u img=%d gin=%d\n", (unsigned)in.token, (unsigned)btok_v, bimg_v,
                                 b ? b->kind : -1, b ? (unsigned)b->ek : 0, b ? (unsigned)b->type_row : 0,
@@ -41151,12 +41164,12 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                              * `CallSite`1::MakeUpdateDelegate`, where bt=0 meant no branch below
                              * could accept anything and every dynamic call died with an ICE. */
                             okv = 1;
-                            if (getenv("WET_UBX")) fprintf(stderr, "[ubx-guard] il=%u\n", (unsigned)pc);
+                            if (wet_env_flag("WET_UBX")) fprintf(stderr, "[ubx-guard] il=%u\n", (unsigned)pc);
                         }
                     ubx_delegate_done9: ;
                         if (okv) break;
-                        if (getenv("WET_UBX")) fprintf(stderr, "[ubx-ice] A at il=%u\n", (unsigned)pc);
-                        if (getenv("WET_UBX")) fprintf(stderr, "[ide] A tok=0x%08X pc=%u bt=0x%08X\n",
+                        if (wet_env_flag("WET_UBX")) fprintf(stderr, "[ubx-ice] A at il=%u\n", (unsigned)pc);
+                        if (wet_env_flag("WET_UBX")) fprintf(stderr, "[ide] A tok=0x%08X pc=%u bt=0x%08X\n",
                                                     (unsigned)in.token, (unsigned)pc, (unsigned)btok_v);
                         int rzv = raise_bcl(vm, rt, &f, (b && as_i(&uv) != 0)
                                                           ? "System.InvalidCastException"
@@ -41271,7 +41284,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                  * reference that is not of the type is InvalidCast. */
                 const char *exn = (!b && as_i(&uv) == 0) ? "System.NullReferenceException"
                                                          : "System.InvalidCastException";
-                if (getenv("WET_UBX")) fprintf(stderr, "[ide] B exn=%s pc=%u op=0x%02X tok=0x%08X\n",
+                if (wet_env_flag("WET_UBX")) fprintf(stderr, "[ide] B exn=%s pc=%u op=0x%02X tok=0x%08X\n",
                                             exn, (unsigned)pc, (unsigned)in.op, (unsigned)in.token);
                 int rz = raise_bcl(vm, rt, &f, exn, "", &pc, &esc);
                 if (rz < 0) { ok = 0; break; }

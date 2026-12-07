@@ -9422,3 +9422,16 @@ remaining ->v[0] reads are our own representations (boxes, string chars, surroga
 definitional; framework-struct slot reads were already converted to by-name in earlier passes.
 No hardcoded method-row dispatch remains in code (mtype[] reads only). Next: targ push/pop
 pairing audit (leaked frame answered unbox in etree), getenv consolidation.
+
+## MEASURED (neutral cleanup): env switches cached; targ pairing audited
+
+Pass 4 (gate-neutral 512/4/27, suite 92/0/0, empty diff): all 75 boolean `getenv("WET_*")` sites
+now go through one cached table (`wet_env_flag`, parsed once per name -- getenv rescans the
+environment block on Windows and several switches sat in dispatch/allocation paths); value knobs
+(WET_OP_TRACE/WET_BUDGET/WET_TIMEOUT_MS) keep plain getenv at their single parse sites. Targ
+push/pop audit: every targ_push_owned/gbind_push_owned site pops on all exits (run_in_image
+returns are popped unconditionally); no leak found in current code -- the etree stale-frame
+answer came from bound_var_token pass 1 (no owner filter), mitigated at its sole consumer
+(unbox) by owner-matched grec resolution. No literal image-index dispatch remains (one img==255
+runtime-raised sentinel, definitional). NET_CACHE_MAX full -> parse refusal (honest). Remaining:
+binder priming speed/pair-saturation (dtest-050), type_row_of_name intrinsic sites (legitimate).
