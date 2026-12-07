@@ -42600,10 +42600,34 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                 f.st[f.sp++] = addr_of(&arr->v[idx]);
                 break;
             }
-            case 0xC2:                                                        /* refanyval */
-                fail(vm, "typed references (refanyval/mkrefany) are not modelled");
-                ok = 0;
-                break;
+            case 0xC2: {                                                      /* refanyval */
+                NEED(1);
+                int save9 = (int)vm->cur;
+                wet_ilv trv = f.st[f.sp - 1];
+                wobj *tro = obj_of(&trv);
+                if (!tro || tro->kind != WOBJ_VAL) {
+                    uint32_t trow9 = 0;
+                    int timg9 = -1;
+                    type_row_of_name(vm, "System", "TypedReference", &trow9, &timg9, NULL, 0);
+                    tro = struct_obj_of(vm, &trv, trow9, timg9);
+                }
+                if (!tro) { fail(vm, "refanyval/refanytype: the TypedReference names no storage"); ok = 0; break; }
+                {
+                    int32_t vs9 = type_field_slot_named(vm, tro->type_row, (int)tro->img, "Value");
+                    if (vs9 < 0) vs9 = 0;
+                    if (vs9 >= tro->n) { fail(vm, "refanyval: the TypedReference has no value slot"); ok = 0; break; }
+                    wet_ilv *cell9 = NULL;
+                    if (tro->v[vs9].kind == ILV_ADDR) cell9 = cell_of(&tro->v[vs9]);
+                    else if (tro->v[vs9].kind == ILV_REF && !wobj_at(vm, (intptr_t)tro->v[vs9].i))
+                        cell9 = (wet_ilv *)(intptr_t)tro->v[vs9].i;
+                    if (!cell9) { f.st[f.sp - 1] = tro->v[vs9]; break; }
+                    /* refanyval yields the ADDRESS of the value; the following ldind.* does the read. */
+                    f.st[f.sp - 1] = addr_of(cell9);
+                    vm->img[vm->cur].rt = vm->rt;
+                    if ((int)vm->cur != save9 && img_switch(vm, save9)) rt = rt_for(vm, save9);
+                    break;
+                }
+            }
             /* ldind.* / stind.*: the pointee is the value, so these are a typed load/store. */
             /* ldind.i1 46, u1 47, i2 48, u2 49, i4 4A, u4 4B, i8 4C, i 4D, r4 4E, r8 4F, ref 50
              * (0x51 starts stind: getting one byte of that table wrong executes stind.i4 as
@@ -45391,10 +45415,41 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                 f.st[f.sp++] = (wet_ilv){ILV_R8, 0, d};
                 break;
             }
-            case 0xC6:                                                        /* mkrefany */
-                fail(vm, "typed references (mkrefany) are not modelled");
-                ok = 0;
+            case 0xC6: {                                                      /* mkrefany */
+                NEED(1);
+                int save9 = (int)vm->cur;
+                wet_ilv *tc9 = cell_of(&f.st[f.sp - 1]);
+                if (!tc9) { fail(vm, "mkrefany: the address names no cell"); ok = 0; break; }
+                uint32_t trow9 = 0;
+                int timg9 = -1;
+                type_row_of_name(vm, "System", "TypedReference", &trow9, &timg9, NULL, 0);
+                wet_rt *trt9 = rt_for(vm, timg9);
+                wobj *ttok9 = type_obj_from_arg_token(vm, rt, in.token, (int)vm->cur);
+                if (!trow9 || !trt9 || !ttok9) {
+                    fail(vm, "mkrefany: the TypedReference type or the value type cannot be named");
+                    ok = 0;
+                    break;
+                }
+                int32_t nn9 = trow9 <= (uint32_t)trt9->ntypes ? trt9->ninst[trow9] : 2;
+                if (nn9 < 2) nn9 = 2;
+                wobj *tr9 = obj_new(vm, trt9, WOBJ_VAL, trow9, nn9, 0);
+                if (!tr9) { fail(vm, "out of memory building TypedReference"); ok = 0; break; }
+                tr9->img = (uint8_t)timg9;
+                int32_t vs9 = type_field_slot_named(vm, trow9, timg9, "Value");
+                if (vs9 < 0) vs9 = 0;
+                int32_t ts9 = type_field_slot_named(vm, trow9, timg9, "TypeHandle");
+                if (ts9 < 0) ts9 = 1;
+                if (vs9 < tr9->n) {
+                    tr9->v[vs9].kind = ILV_REF;
+                    tr9->v[vs9].i = (int64_t)(intptr_t)tc9;
+                    tr9->v[vs9].d = 0;
+                }
+                if (ts9 < tr9->n && ts9 != vs9) tr9->v[ts9] = ref_of(ttok9);
+                f.st[f.sp - 1] = ref_of(tr9);
+                vm->img[vm->cur].rt = vm->rt;
+                if ((int)vm->cur != save9 && img_switch(vm, save9)) rt = rt_for(vm, save9);
                 break;
+            }
             default:
                 snprintf(g_msg, sizeof g_msg, "unsupported opcode 0x%02X at il offset %u", op, pc);
                 fail(vm, g_msg);
@@ -45694,6 +45749,36 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                 f.st[f.sp].i = (int64_t)(intptr_t)q;
                 f.st[f.sp].d = 0;
                 f.sp++;
+                break;
+            }
+            case 0x1D: {                                                      /* refanytype (FE 1D) */
+                NEED(1);
+                int save9 = (int)vm->cur;
+                wet_ilv trv = f.st[f.sp - 1];
+                wobj *tro = obj_of(&trv);
+                if (!tro || tro->kind != WOBJ_VAL) {
+                    uint32_t trow9 = 0;
+                    int timg9 = -1;
+                    type_row_of_name(vm, "System", "TypedReference", &trow9, &timg9, NULL, 0);
+                    tro = struct_obj_of(vm, &trv, trow9, timg9);
+                }
+                if (!tro) { fail(vm, "refanytype: the TypedReference names no storage"); ok = 0; break; }
+                int32_t ts9 = type_field_slot_named(vm, tro->type_row, (int)tro->img, "TypeHandle");
+                if (ts9 < 0) ts9 = 1;
+                if (ts9 >= tro->n || tro->v[ts9].kind == ILV_I8) {
+                    uint32_t rr9 = 0;
+                    int ri9 = -1;
+                    if (ts9 < tro->n && handle_ptr_unpack(tro->v[ts9].i, &rr9, &ri9) && rr9) {
+                        wobj *tt9 = mk_type_token(vm, rt, rr9, ri9);
+                        if (tt9) { f.st[f.sp - 1] = ref_of(tt9); break; }
+                    }
+                    fail(vm, "refanytype: the TypedReference carries no type handle");
+                    ok = 0;
+                    break;
+                }
+                f.st[f.sp - 1] = tro->v[ts9];
+                vm->img[vm->cur].rt = vm->rt;
+                if ((int)vm->cur != save9 && img_switch(vm, save9)) rt = rt_for(vm, save9);
                 break;
             }
             case 0x00:                                                        /* arglist */

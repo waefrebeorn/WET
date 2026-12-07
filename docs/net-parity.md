@@ -9630,3 +9630,8 @@ nativeGetUninitializedObject (zeroed, correctly sized slots);
 RuntimeFieldHandle.SetValue (unboxing field store). gtest-186 and test-74
 refused->same. NOTE: a stale CLR reference cache masked the cwd fix for one run
 (test-74 differ) until build/cache/ref/test-74.txt was regenerated.
+MEASURED (this commit, 532/3/8 suite 92/0/0): typed references modelled -- mkrefany
+mints a TypedReference (Value = the target cell, TypeHandle = the operand's type
+token), refanyval (0xC2) yields the value cell's address for the following ldind,
+refanytype is the FE-prefixed 0x1D (not single-byte 0xC3: measured from the emitted
+bytes). test-811 refused->same.
