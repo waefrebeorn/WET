@@ -9777,3 +9777,5 @@ isolated (PopulateLocalScope's SetType never fires during the bind).
   LoadSymbolsFromType's LookupSym(name,parent) returning the wrong child symbol, or
   the IsEquivalentTo guard accepting a wrong-name hit. TYPEBOX Equals/GetHashCode
   dispatch itself verified (System.Type fallback reaches i_type_equals).
+
+MEASURED (name_key fix, gate pending): name_key stripped each type-arg name at its LAST dot, collapsing every closed generic name to its final argument (`Func`4[CallSite,Int32,Object,Object]` and the all-object Func`4 both hashed "Object]"), so generic-type statics (CallSite`1._CachedUpdate, LambdaSignature`1._instance) were shared across instantiations. Fix: canonicalize only primitive short spellings, hash the full name otherwise. dtest-035 advances from BadOp (row208) to InvalidCastException (row617); spots unchanged (test-async-20 OK, gtest-349 OK, dtest-046 row1688 wall, dtest-005 row208 wall).

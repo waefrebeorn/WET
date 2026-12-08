@@ -35399,8 +35399,23 @@ static uint64_t name_key(uint32_t decl, char args[][WET_SIG_NAME_MAX], int n) {
     for (int i = 0; i < hn; i++) { h ^= (uint8_t)hdr[i]; h *= 1099511628211ull; }
     for (int a = 0; a < n && a < 4; a++) {
         const char *s = args[a];
-        const char *dot = strrchr(s, '.');
-        if (dot && dot[1]) s = dot + 1;
+        /* Canonicalize only the primitive SHORT spellings (`int32` vs `System.Int32`).
+         * Stripping at the LAST dot (the old rule) collapsed every closed generic name to
+         * its final argument: `Func`4[CallSite,Int32,Object,Object]` and the all-object
+         * Func`4 both hashed as "Object]", so CallSite`1's statics were shared between
+         * instantiations and dtest-035 bound through the wrong LambdaSignature. */
+        static const struct { const char *sh, *full; } primcanon[] = {
+            { "boolean", "System.Boolean" }, { "char", "System.Char" },
+            { "sbyte", "System.SByte" }, { "byte", "System.Byte" },
+            { "int16", "System.Int16" }, { "uint16", "System.UInt16" },
+            { "int32", "System.Int32" }, { "uint32", "System.UInt32" },
+            { "int64", "System.Int64" }, { "uint64", "System.UInt64" },
+            { "single", "System.Single" }, { "double", "System.Double" },
+            { "string", "System.String" }, { "object", "System.Object" },
+            { "intptr", "System.IntPtr" }, { "uintptr", "System.UIntPtr" },
+        };
+        for (size_t pi = 0; pi < sizeof primcanon / sizeof primcanon[0]; pi++)
+            if (!strcmp(s, primcanon[pi].sh)) { s = primcanon[pi].full; break; }
         for (const char *q = s; *q; q++) { h ^= (uint8_t)*q; h *= 1099511628211ull; }
         h ^= '|'; h *= 1099511628211ull;
     }
@@ -41067,34 +41082,6 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                 fprintf(stderr, "[popm2] pc=%02X l17=%lld l18=%lld l19=%lld l20=%lld l21=%lld l14=%lld\n", pc,
                         (long long)f.loc[17].i, (long long)f.loc[18].i, (long long)f.loc[19].i,
                         (long long)f.loc[20].i, (long long)f.loc[21].i, (long long)f.loc[14].i);
-        }
-        if (wet_env_flag("WET_PDBG") && vm->cur == 1 && row == 29145 && (pc == 0 || pc == 0x90)) {
-            char nm9[64];
-            nm9[0] = 0;
-            if (pc == 0 && nargs > 1) str_ascii_of(args[1], nm9, sizeof nm9);
-            wobj *lr9 = (pc == 0x90 && f.sp > 0) ? obj_of(&f.st[f.sp - 1]) : NULL;
-            fprintf(stderr, "[glbn] pc=%02X nargs=%d a3='%s' a6=%lld loc1kind=%d loc1n=%d\n", pc, nargs,
-                    nm9, nargs > 6 ? (long long)as_i(&args[6]) : -99LL,
-                    lr9?(int)lr9->kind:-1, lr9?(int)lr9->n:-1);
-        }
-        if (wet_env_flag("WET_PDBG") && vm->cur == 1 && row == 29146 && pc == 0) {
-            char nm9[64];
-            nm9[0] = 0;
-            str_ascii_of(args[2], nm9, sizeof nm9);
-            fprintf(stderr, "[ins] name='%s'\n", nm9);
-        }
-        if (wet_env_flag("WET_PDBG") && vm->cur == 1 && row == 27184 && pc == 0x0F) {
-            wobj *ar9 = obj_of(&f.st[f.sp - 1]);
-            fprintf(stderr, "[gml] arr=%p kind=%d n=%d\n", (void *)ar9,
-                    ar9?(int)ar9->kind:-1, ar9?(int)ar9->n:-1);
-            if (ar9 && ar9->n > 0) {
-                wobj *mi9 = obj_of(&ar9->v[0]);
-                char nm9[64];
-                nm9[0] = 0;
-                if (mi9 && mi9->n > 2) str_ascii_of(mi9->v[2], nm9, sizeof nm9);
-                fprintf(stderr, "[gml] first kind=%d tr=%u name='%s'\n", mi9?(int)mi9->kind:-1,
-                        mi9?(unsigned)mi9->type_row:0, nm9);
-            }
         }
         if (wet_env_flag("WET_PDBG") && vm->cur == 2 && row == 6834 && pc == 0x24) {
             wobj *mi9 = obj_of(&f.loc[3]);
