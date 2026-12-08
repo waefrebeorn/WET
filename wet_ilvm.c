@@ -728,6 +728,12 @@ static int push_receiver_bindings(wet_ilvm *vm, wet_rt *rt, int body_img, uint32
 static int fld_trace_on(void);
 static wobj *obj_new(wet_ilvm *vm, wet_rt *rt, int kind, uint32_t type_row, int32_t n,
                      uint8_t ek) {
+    if (wet_env_flag("WET_PDBG") && type_row == 355 && kind == WOBJ_VAL) {
+        fprintf(stderr, "[mint355] cur=%d mrow=%u depth=%d ek=0x%02X chain=", (int)vm->cur, (unsigned)vm->mrow, vm->depth, ek);
+        for (int d9 = vm->depth; d9 >= 0 && d9 > vm->depth - 6; d9--)
+            fprintf(stderr, "%u(%d),", (unsigned)vm->stkrow[d9], (int)vm->stkimg[d9]);
+        fprintf(stderr, "\n");
+    }
     /* The object's LAST member is a flexible array, so the allocation needs at least one slot --
      * but the LOGICAL length may be zero, and `n` is what Length and ldlen answer. Writing `n`
      * back as 1 made every empty string and every zero-length array report a length of one:
@@ -758,6 +764,29 @@ static wobj *obj_new(wet_ilvm *vm, wet_rt *rt, int kind, uint32_t type_row, int3
         rt->capheap = cap;
     }
     rt->heap[rt->nheap++] = o;
+    /* A struct minted for a closed instantiation in flight carries that instantiation.
+     * Every mint path (resolve_obj materialisation, struct_obj_of, initobj) used to
+     * leave gin 0, and IsInstanceOfType then answered false for the closed type's own
+     * instances (Expression.Constant threw "Argument types do not match" on dtest-035).
+     * The innermost targ frame for this type is the witness; newobj handlers stamp
+     * their own record afterwards when the call site names one. */
+    if (kind == WOBJ_VAL && type_row && vm && vm->ntarg > 0) {
+        int oimg9 = -1;
+        for (int im9 = 0; im9 < vm->nimg; im9++)
+            if (vm->img[im9].buf == rt->for_buf) { oimg9 = im9; break; }
+        if (oimg9 >= 0) {
+            for (int k9 = vm->ntarg - 1; k9 >= 0; k9--) {
+                if (vm->targ[k9].owner == type_row &&
+                    ((int)vm->targ[k9].owner_img == oimg9 || (int)vm->targ[k9].owner_img == (int)vm->cur) &&
+                    vm->targ[k9].n > 0) {
+                    o->gin = (int16_t)objgen_record_class(type_row, (int8_t)oimg9,
+                                                           vm->targ[k9].t, vm->targ[k9].img,
+                                                           vm->targ[k9].n);
+                    break;
+                }
+            }
+        }
+    }
     if (fld_trace_on())
         fprintf(stderr, "[objnew] ptr=%lld kind=%d row=%u n=%d ek=%u mrow=%u depth=%d ra=%p self=%p\n",
                 (long long)o, kind, (unsigned)type_row, (int)n, (unsigned)ek, (unsigned)vm->mrow,
@@ -1060,6 +1089,26 @@ static int resolve_obj(wet_ilvm *vm, wet_rt *rt, wet_ilv *v, uint32_t owner, wob
              * .MoveNext comparing a real handle against IntPtr.Zero read both as 0). */
             if ((cell->kind == ILV_I4 || cell->kind == ILV_I8 || cell->kind == ILV_R8) && z->n > 0)
                 z->v[0] = *cell;
+            /* A struct materialised for a CLOSED instantiation in flight carries that
+             * instantiation: an unrecorded gin made IsInstanceOfType(Nullable<bool>)
+             * answer false for a Nullable<bool> value and Expression.Constant threw
+             * "Argument types do not match" (measured on dtest-035). */
+            {
+                int oimg9 = -1;
+                for (int im9 = 0; im9 < vm->nimg; im9++)
+                    if (vm->img[im9].buf == rt->for_buf) { oimg9 = im9; break; }
+                if (oimg9 >= 0) {
+                    for (int k9 = vm->ntarg - 1; k9 >= 0; k9--) {
+                        if (vm->targ[k9].owner == owner &&
+                            (int)vm->targ[k9].owner_img == oimg9 && vm->targ[k9].n > 0) {
+                            z->gin = (int16_t)objgen_record_class(owner, (int8_t)oimg9,
+                                                                   vm->targ[k9].t, vm->targ[k9].img,
+                                                                   vm->targ[k9].n);
+                            break;
+                        }
+                    }
+                }
+            }
             *cell = ref_of(z);
         }
         *o = z;
@@ -10271,7 +10320,15 @@ static int i_type_getctors(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv 
     synth[0] = a[0];
     if (!mk_str_u8(vm, rt, ".ctor", &synth[1])) return 0;
     if (n >= 2) synth[2] = a[1];
-    if (!i_type_getmethods(vm, rt, synth, n >= 2 ? 3 : 2, out)) return 0;
+    else {
+        /* GetConstructors() with no flags: Public|Instance|DeclaredOnly -- constructors
+         * are never inherited, and walking to Object collected its .ctor for every type
+         * (measured: a static class reported a constructor). */
+        synth[2].kind = ILV_I4;
+        synth[2].i = 0x16;
+        synth[2].d = 0;
+    }
+    if (!i_type_getmethods(vm, rt, synth, n >= 2 ? 3 : 3, out)) return 0;
     wobj *arr = obj_of(out);
     if (arr) arr_elem_type(vm, arr, "System.Reflection", "ConstructorInfo");
     return 1;
@@ -10392,17 +10449,35 @@ static int i_type_getmethodimpl(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet
                         char an9[WET_NET_NAME_MAX * 2];
                         an9[0] = 0;
                         int have9 = 0;
-                        if (tt->pri && vk9 >= 0 && 2 * vk9 + 1 < tt->n) {
-                            int ai9 = (int)tt->v[2 * vk9 + 1].i;
-                            int sv9 = (int)vm->cur;
-                            if (ai9 >= 0 && ai9 < vm->nimg && ai9 != sv9) {
-                                vm->img[sv9].rt = vm->rt;
-                                if (img_switch(vm, ai9)) {
-                                    if (type_name_of_token(vm, (uint32_t)tt->v[2 * vk9].i, an9, sizeof an9) && an9[0]) have9 = 1;
-                                    vm->img[ai9].rt = vm->rt;
-                                    img_switch(vm, sv9);
+                        {
+                            /* The argument can ride inline (pri) or in the receiver's gin
+                             * record (a closed MakeGenericType token carries pri 0). */
+                            uint32_t atok9 = 0;
+                            int aimg9 = -1;
+                            int have_arg9 = 0;
+                            if (tt->pri && vk9 >= 0 && 2 * vk9 + 1 < tt->n) {
+                                atok9 = (uint32_t)tt->v[2 * vk9].i;
+                                aimg9 = (int)tt->v[2 * vk9 + 1].i;
+                                have_arg9 = 1;
+                            } else if (tt->gin > 0 && tt->gin <= g_nobjgen) {
+                                objgen *gr9 = &g_objgen[tt->gin - 1];
+                                if (vk9 >= 0 && vk9 < gr9->n) {
+                                    atok9 = gr9->t[vk9];
+                                    aimg9 = gr9->img[vk9];
+                                    have_arg9 = 1;
                                 }
-                            } else if (type_name_of_token(vm, (uint32_t)tt->v[2 * vk9].i, an9, sizeof an9) && an9[0]) have9 = 1;
+                            }
+                            if (have_arg9) {
+                                int sv9 = (int)vm->cur;
+                                if (aimg9 >= 0 && aimg9 < vm->nimg && aimg9 != sv9) {
+                                    vm->img[sv9].rt = vm->rt;
+                                    if (img_switch(vm, aimg9)) {
+                                        if (type_name_of_token(vm, atok9, an9, sizeof an9) && an9[0]) have9 = 1;
+                                        vm->img[aimg9].rt = vm->rt;
+                                        img_switch(vm, sv9);
+                                    }
+                                } else if (type_name_of_token(vm, atok9, an9, sizeof an9) && an9[0]) have9 = 1;
+                            }
                         }
                         if (have9 && !strcmp(sig_name_norm(an9), pnames[q])) continue;
                     }
@@ -10602,7 +10677,10 @@ static int gm_collect(wet_ilvm *vm, wet_rt *rt, wobj *arr, int img, uint32_t tro
             if (depth > 0 && !is_pub && acc != 3u && acc != 4u && acc != 5u) continue;
             if (only_static && !is_static) continue;
             if (only_inst && is_static) continue;
-            if (ms[i2].name[0] == '.' && ms[i2].name[1] == 'c') continue;
+            /* Constructors are not methods for a plain GetMethods() walk -- but GetConstructors
+             * routes through here WITH the name ".ctor", and skipping unconditionally returned
+             * an empty array for every type (measured: the binder's Nullable..ctor lookup). */
+            if (!want[0] && msuse[i2].name[0] == '.' && msuse[i2].name[1] == 'c') continue;
             const char *mn = msuse[i2].name;
             if (want[0]) {
                 size_t wl = strlen(want), ml = strlen(mn);
@@ -16146,6 +16224,10 @@ static int i_type_isinstance(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_il
             return 0;
         }
         if (to->type_row == frow && to->img == (uint8_t)fimg && !to->pri) {
+            rc = 1;
+        } else if (to->type_row == frow && to->img == (uint8_t)fimg && to->pri == 1 &&
+                   o->gin > 0 && o->gin <= g_nobjgen && g_objgen[o->gin - 1].klass == to->type_row &&
+                   g_objgen[o->gin - 1].kimg == (int8_t)to->img) {
             rc = 1;
         } else if (to->type_row == frow && to->img == (uint8_t)fimg && to->pri == 1 &&
                    o->gin > 0 && o->gin <= g_nobjgen && g_objgen[o->gin - 1].klass == to->type_row &&
@@ -39380,7 +39462,7 @@ static int param_skip_elem(const uint8_t *b, size_t bn, size_t *at) {
         }
         case 0x13: case 0x1E:                           /* VAR / MVAR */
             return cmod_read_uint(b, bn, at, &v);
-        case 0x10: case 0x1B: case 0x1D:                /* BYREF / PTR / SZARRAY */
+        case 0x0F: case 0x10: case 0x1D:                /* PTR / BYREF / SZARRAY */
             return param_skip_elem(b, bn, at);
         case 0x14: {                                    /* ARRAY */
             if (!param_skip_elem(b, bn, at)) return 0;
@@ -39392,7 +39474,7 @@ static int param_skip_elem(const uint8_t *b, size_t bn, size_t *at) {
             for (uint32_t q = 0; q < ns; q++) { uint32_t z = 0; if (!cmod_read_uint(b, bn, at, &z)) return 0; }
             return 1;
         }
-        case 0x1C: {                                    /* FNPTR */
+        case 0x1B: {                                    /* FNPTR (0x1C is OBJECT, a primitive) */
             if (*at >= bn) return 0;
             uint8_t fcc = b[(*at)++];
             uint32_t fv = 0;
@@ -39459,7 +39541,13 @@ static int i_param_getmods(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv 
                 if ((kind == 0x1F) == (want_opt == 0) && nt < 16) toks[nt++] = tok;
             }
         }
-        if (!param_skip_elem(sb, sn, &at)) { fail(vm, "GetModifiers: a parameter type does not decode"); return 0; }
+        if (!param_skip_elem(sb, sn, &at)) {
+            char w9[220];
+            snprintf(w9, sizeof w9, "GetModifiers: a parameter type does not decode [mrow=%u timg=%d prow=%u seq=%d pi=%u np=%u at=%zu sn=%zu cc=0x%02X blob=%02X %02X %02X %02X %02X %02X]", mrow, timg, b->type_row, seq, pi, np, at, sn, cc,
+                     sn > 0 ? sb[0] : 0, sn > 1 ? sb[1] : 0, sn > 2 ? sb[2] : 0, sn > 3 ? sb[3] : 0, sn > 4 ? sb[4] : 0, sn > 5 ? sb[5] : 0);
+            fail(vm, w9);
+            return 0;
+        }
     }
     wobj *arr = obj_new(vm, rt, WOBJ_ARR, 0, nt, 0x1C);
     if (!arr) { fail(vm, "out of memory"); return 0; }
@@ -40712,6 +40800,55 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
             fprintf(stderr, "[ntlk] pc=%02X key='%s' hashloc=%lld ret=%p\n", pc, kb9,
                     (long long)(f.nloc > 0 ? f.loc[0].i : -1),
                     (void*)(f.sp > 0 ? obj_of(&f.st[f.sp-1]) : NULL));
+        }
+        if (wet_env_flag("WET_PDBG") && vm->cur == 2 && row == 4414 && pc == 0 && nargs >= 2) {
+            wobj *vv9 = obj_of(&args[0]);
+            wobj *tt9 = obj_of(&args[1]);
+            fprintf(stderr, "[const] ak=%d vk=%d vtr=%u vek=%02X vgin=%d vimg=%d tkk=%d ttr=%u tpri=%d tgin=%d timg=%d tn=%d tv0=%lld tv1=%lld\n",
+                    (int)args[0].kind, vv9 ? (int)vv9->kind : -1, vv9 ? (unsigned)vv9->type_row : 0,
+                    vv9 ? (unsigned)vv9->ek : 0, vv9 ? (int)vv9->gin : -1, vv9 ? (int)vv9->img : -1,
+                    tt9 ? (int)tt9->kind : -1, tt9 ? (unsigned)tt9->type_row : 0,
+                    tt9 ? (int)tt9->pri : -1, tt9 ? (int)tt9->gin : -1, tt9 ? (int)tt9->img : -1,
+                    tt9 ? (int)tt9->n : -1, tt9 && tt9->n > 0 ? (long long)tt9->v[0].i : 0LL,
+                    tt9 && tt9->n > 1 ? (long long)tt9->v[1].i : 0LL);
+        }
+        if (wet_env_flag("WET_PDBG") && row == 4414) {
+            fprintf(stderr, "[gprop] hit pc=%02X cur=%d sp=%d\n", (unsigned)pc, (int)vm->cur, f.sp);
+        }
+        if (wet_env_flag("WET_PDBG") && vm->cur == 1 && (row == 4414 && (pc == 0 || pc == 0x29 || pc == 0x53))) {
+            wobj *lp9 = obj_of(&f.loc[1]);
+            fprintf(stderr, "[gprop] loc0kind=%d loc1tr=%u loc1n=%d arg4k=%d arg5k=%d\n",
+                    f.loc[0].kind, lp9 ? (unsigned)lp9->type_row : 0, lp9 ? (int)lp9->n : -1,
+                    nargs > 4 ? (int)args[4].kind : -1, nargs > 5 ? (int)args[5].kind : -1);
+            if (lp9) {
+                wobj *ar9 = obj_of(&lp9->v[0]);
+                fprintf(stderr, "[gprop]   items kind=%d n=%d\n", ar9 ? (int)ar9->kind : -1, ar9 ? (int)ar9->n : -1);
+                if (ar9) for (int i9 = 0; i9 < ar9->n && i9 < 6; i9++) {
+                    wobj *pi9 = obj_of(&ar9->v[i9]);
+                    char nm9[64];
+                    nm9[0] = 0;
+                    if (pi9 && pi9->n > 2) str_ascii_of(pi9->v[2], nm9, sizeof nm9);
+                    fprintf(stderr, "[gprop]   i=%d kind=%d tr=%u name='%s' ek=%02X\n", i9,
+                            pi9 ? (int)pi9->kind : -1, pi9 ? (unsigned)pi9->type_row : 0, nm9,
+                            pi9 ? (unsigned)pi9->ek : 0);
+                }
+            }
+        }
+        if (wet_env_flag("WET_PDBG") && vm->cur == 1 && row == 29149 && pc == 0) {
+            fprintf(stderr, "[popc] entered depth=%d\n", vm->depth);
+        }
+        if (wet_env_flag("WET_PDBG") && vm->cur == 1 && (row == 4398 || row == 4413) && pc == 0) {
+            fprintf(stderr, "[ccand] enter row=%d depth=%d\n", row, vm->depth);
+        }
+        if (wet_env_flag("WET_PDBG") && vm->cur == 1 && row == 4398 && pc == 0x66) {
+            wobj *ar9 = obj_of(&f.st[f.sp - 1]);
+            fprintf(stderr, "[ccand] arr=%p n=%d\n", (void *)ar9, ar9 ? (int)ar9->n : -1);
+            if (ar9) for (int i9 = 0; i9 < ar9->n; i9++) {
+                wobj *mi9 = obj_of(&ar9->v[i9]);
+                fprintf(stderr, "[ccand]   i=%d kind=%d tr=%u ek=0x%02X\n", i9,
+                        mi9 ? (int)mi9->kind : -1, mi9 ? (unsigned)mi9->type_row : 0,
+                        mi9 ? (unsigned)mi9->ek : 0);
+            }
         }
         if (wet_env_flag("WET_PDBG") && vm->cur == 1 && row == 4397 && pc == 0x66) {
             wobj *ar9 = obj_of(&f.st[f.sp - 1]);
@@ -44041,6 +44178,34 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                 if (c.nta > 0)
                     o->gin = (int16_t)objgen_record_class(c.owner, (int8_t)c.img, c.ta, c.taimg,
                                                           c.nta);
+                else {
+                    /* The call token names the OPEN type (`new Nullable<T>(v)` inside binder
+                     * code): its arguments live only in the in-flight targ frame for this
+                     * type. Without this the instance carried no instantiation and
+                     * Expression.Constant rejected it as the wrong type. */
+                    for (int k9 = vm->ntarg - 1; k9 >= 0; k9--) {
+                        if (vm->targ[k9].owner == c.owner && vm->targ[k9].n > 0) {
+                            o->gin = (int16_t)objgen_record_class(c.owner, (int8_t)c.img,
+                                                                   vm->targ[k9].t, vm->targ[k9].img,
+                                                                   vm->targ[k9].n);
+                            break;
+                        }
+                    }
+                    if (!o->gin && f.nloc > 0) {
+                        /* The method's own receiver may carry this instantiation (binder code
+                         * running on the Nullable<bool> aggregate: `new Nullable<T>(v)` where
+                         * T is the aggregate's argument, nowhere on the targ stack). */
+                        wobj *rcv9 = obj_of(&f.loc[0]);
+                        if (rcv9 && objgen_klass_of(rcv9) == c.owner) {
+                            uint32_t ot9[4];
+                            int8_t oi9[4];
+                            int on9 = objgen_of(rcv9, ot9, oi9);
+                            if (on9 > 0)
+                                o->gin = (int16_t)objgen_record_class(c.owner, (int8_t)c.img, ot9, oi9, on9);
+                        }
+                    }
+                }
+                if (0) {}
                 else if (c.nmv > 0 && (c.ctok >> 24) == 0x2Bu) {
                     /* A generic TYPE's constructor arrives as a MethodSpec whose Instantiation IS
                      * the type's arguments -- `newobj Bar`1<int32>::.ctor()` -- and ta stays empty

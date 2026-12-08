@@ -9705,3 +9705,13 @@ isolated (PopulateLocalScope's SetType never fires during the bind).
   targ-owner-filtered ldtoken !T. dtest-005 advances from priming through TryGetMember
   override detection into Expression.Compile (ParameterExpression type resolution); dtest-035
   to the Nullable..ctor predefined-member lookup. Neither flips yet.
+
+- MEASURED (this commit, gate-neutral 534/1/8 suite 92/0/0): gm_collect no longer skips
+  .ctor unconditionally (GetConstructors returned empty for every type; the binder's
+  Nullable..ctor lookup died on it) -- the skip now applies only to plain GetMethods
+  walks, and GetConstructors() defaults to DeclaredOnly (constructors are not inherited;
+  test-287/test-partial-11 caught the base walk). FNPTR element code corrected in
+  param_skip_elem (0x1B fnptr, 0x1C object, 0x0F ptr: GetModifiers refused object params).
+  gin stamps: obj_new stamps the innermost targ frame for VAL mints; newobj falls back
+  to the targ frame / receiver record when the call token names the open type. dtest-035
+  advances to Expression.Constant type validation (a gin-less Nullable value).
