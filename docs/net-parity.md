@@ -9754,3 +9754,14 @@ isolated (PopulateLocalScope's SetType never fires during the bind).
   klass-less recorder reused class-stamped records, so gin indices crossed
   identities. dtest-046 advances to LambdaCompiler.EmitDynamicExpression
   (CallSite.Create returns a zero cell there -- open).
+
+- MEASURED (this commit, gate-neutral 535/2/6 suite 92/0/0): delegate image convention
+  normalized. Two mint sites recorded (img,eimg) in opposite orders (bodied ldftn:
+  img=type image, eimg=method image; Delegate.CreateDelegate intrinsic: swapped), so
+  delegate_method_image's tie-break picked the delegate TYPE's image half the time and
+  ran whatever method shares the row there (CallSite`1::Create 2611 ran as an unrelated
+  mscorlib method returning a zero cell). Both mints now record img=type image /
+  eimg=method image. Exception objects minted by raise paths are also sized to their
+  type's field table (0-slot mints refused bodied catch handlers reading _message).
+  dtest-046 advances to DynamicMetaObjectBinder.Bind receiving a null args array from
+  the compiled UpdateAndExecute body.
