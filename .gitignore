@@ -7,3 +7,5 @@
 *.a
 build/
 *.bin
+hosted/mono/data.xml
+data.xml

@@ -17,6 +17,7 @@
 
 #include "wet_cil.h"
 #include "wet_netmeta.h"
+#include "externals/wubuhive/wb_tagheap.h"
 
 #include <stddef.h>
 #include <stdint.h>
@@ -33,15 +34,13 @@ typedef struct {
 /* On-demand assembly loading: the host hands the VM bytes for the assembly a TypeRef's
  * ResolutionScope names, when it was not already loaded. */
 typedef uint8_t *(*wet_asm_fetch)(void *ud, const char *asmname, size_t *len);
-#define WET_ILVM_IMAGES 1024 /* synthetic DynamicMethod images share the table with real ones:
-                            * binder priming loads many framework assemblies and every
-                            * Expression.Compile mints one, none reclaimable while its
-                            * delegate is cached in a CallSite (measured: 48 exhausted,
-                            * then 120 on dtest-collectioninit-01). Image indices are
-                            * int16_t throughout (targ/gbind/objgen/grec/wobj), so the cap
-                            * is a memory budget, not a storage-width accident. */
+/* Image and loaded-buffer tables are GROWABLE pointer arrays (imgcap/loadedcap beside them):
+ * binder priming loads many framework assemblies and every Expression.Compile mints a
+ * synthetic image, none reclaimable while its delegate is cached in a CallSite (measured:
+ * 48 exhausted, then 120 on dtest-collectioninit-01). A fixed inline array also charged the
+ * full table to every VM struct including stack copies. Image indices are int16_t throughout
+ * (targ/gbind/objgen/grec/wobj). */
 /* assemblies this VM loaded itself, on demand, from a TypeRef's scope; it owns their bytes */
-#define WET_ILVM_LOADED 256
 
 /* The ambient culture's NUMBER FORMATTING, filled by the host from the OS locale -- the same
  * source the CLR reads through GetLocaleInfoEx. `got` false means the host supplied none, and
@@ -153,12 +152,12 @@ typedef struct {
     char exc_name[96];      /* full type name of a runtime-raised exception ("System.OverflowException") */
     char exc_msg[128];      /* what the runtime said when it raised it */
     wet_ilv exc_value;
-    wet_ilvm_image img[WET_ILVM_IMAGES];
-    int nimg;
+    wet_ilvm_image *img;          /* growable: one slot per loaded/synthetic image */
+    int nimg, imgcap;
     wet_asm_fetch asm_fetch;
     void *asm_ud;
-    uint8_t *loaded[WET_ILVM_LOADED];
-    int nloaded;
+    uint8_t **loaded;               /* growable: buffers this VM fetched itself */
+    int nloaded, loadedcap;
     /* `localloc` buffers: raw byte memory that lives until the frame that asked for it returns
      * (see run()). ILV_RAW is a real address into one of these, which is the one place this
      * runtime addresses bytes rather than wet_ilv slots. */
@@ -256,6 +255,15 @@ typedef struct {
      * struct's VALUE would let a copy complete a task nobody is waiting for. */
     void    **bld;
     int      nbld, bldcap;
+    /* The object arena: every wobj this VM mints bump-allocates from ONE WuBuHIVE tagheap
+     * instead of its own calloc (measured baseline: dtest-035 peaked at 818MB working set /
+     * 4GB private commit on per-object malloc; binder priming mints millions of small
+     * objects). Oversize allocations (more than half a block) fall back to calloc and are
+     * tracked in `big`. Freed wholesale in wet_ilvm_free. */
+    wb_tagheap arena;
+    int        arena_up;
+    void     **big;
+    int        nbig, bigcap;
 } wet_ilvm;
 
 /* Register another assembly whose types and methods calls may resolve into. Image 0 is the
@@ -272,7 +280,6 @@ int wet_ilvm_add_image(wet_ilvm *vm, const uint8_t *buf, size_t len);
  * VM owns and frees it) and NULL when the assembly cannot be found. */
 typedef uint8_t *(*wet_asm_fetch)(void *ud, const char *asmname, size_t *len);
 void wet_ilvm_set_asm_loader(wet_ilvm *vm, wet_asm_fetch fn, void *ud);
-#define WET_ILVM_LOADED 256
 
 /* Execute a MethodDef row with the given arguments. Returns 1 on success; on failure
  * `vm->error` names the reason ("unsupported opcode 0x..", "budget", ...). */

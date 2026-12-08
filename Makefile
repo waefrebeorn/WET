@@ -93,8 +93,11 @@ build/test_wet_sig$(EXE): hosted/wet_sig_test.c wet_sig.c wet_netmeta.c | build
 build/test_wet_cil_stack$(EXE): hosted/wet_cil_stack_test.c wet_cil.c wet_sig.c wet_netmeta.c | build
 	$(CC) $(CFLAGS) -I. $^ $(LDLIBS) -o $@
 
+# WuBuHIVE (vendored): wet_ilvm's object arena is a wb_tagheap over wb_hive blocks.
+HIVE_SRC := externals/wubuhive/wb_hive.c externals/wubuhive/wb_tagheap.c externals/wubuhive/wb_tls.c
+
 # The IL interpreter: real methods executed, results compared with the CLR.
-build/test_wet_ilvm$(EXE): hosted/wet_ilvm_test.c wet_ilvm.c wet_cil.c wet_sig.c wet_netmeta.c wet_clilayout.c | build
+build/test_wet_ilvm$(EXE): hosted/wet_ilvm_test.c wet_ilvm.c wet_cil.c wet_sig.c wet_netmeta.c wet_clilayout.c $(HIVE_SRC) | build
 	$(CC) $(CFLAGS) -I. $^ $(LDLIBS) -o $@
 
 # A fixture assembly the interpreter and the CLR both run. csc is resolved from the
@@ -135,7 +138,7 @@ build/ildump$(EXE): tools/ildump.c wet_netmeta.c wet_cil.c wet_sig.c | build
 # The differential gate: every probe, the CLR's answer against the interpreter's. The expected
 # values are produced by the CLR at run time -- they are not written down anywhere.
 probe-run: build/probe_run$(EXE) | build
-build/probe_run$(EXE): tools/probe_run.c wet_ilvm.c wet_cil.c wet_sig.c wet_netmeta.c wet_clilayout.c | build
+build/probe_run$(EXE): tools/probe_run.c wet_ilvm.c wet_cil.c wet_sig.c wet_netmeta.c wet_clilayout.c $(HIVE_SRC) | build
 	$(CC) $(CFLAGS) -I. $^ $(LDLIBS) -o $@
 
 # tools/gate.c is the gate itself, in C: it asks the CLR for every expected value at run time and
@@ -154,7 +157,7 @@ probe-matrix: probe-run fixture build/gate$(EXE)
 # and MSYS paths break native tools.
 CSC     ?= C:/Windows/Microsoft.NET/Framework64/v4.0.30319/csc.exe
 runmain: build/runmain$(EXE)
-build/runmain$(EXE): tools/runmain.c wet_ilvm.c wet_cil.c wet_sig.c wet_netmeta.c wet_clilayout.c | build
+build/runmain$(EXE): tools/runmain.c wet_ilvm.c wet_cil.c wet_sig.c wet_netmeta.c wet_clilayout.c $(HIVE_SRC) | build
 	$(CC) $(CFLAGS) -I. $^ $(LDLIBS) -o $@
 
 program-check: build/runmain$(EXE) | build
@@ -187,7 +190,7 @@ layout-check: build/layoutdump$(EXE) | build
 # Not a gate: the honest coverage measurement. Reports how many method bodies in a real
 # assembly the interpreter can run, and which opcodes block the rest.
 dotnet-coverage: | build
-	$(CC) $(CFLAGS) -I. tools/dotnet_coverage.c wet_ilvm.c wet_cil.c wet_sig.c wet_netmeta.c wet_clilayout.c \
+	$(CC) $(CFLAGS) -I. tools/dotnet_coverage.c wet_ilvm.c wet_cil.c wet_sig.c wet_netmeta.c wet_clilayout.c $(HIVE_SRC) \
 	      $(LDLIBS) -o build/dotnet_coverage$(EXE)
 	./build/dotnet_coverage$(EXE)
 
