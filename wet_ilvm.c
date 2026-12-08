@@ -3156,7 +3156,7 @@ static void arr_elem_type(wet_ilvm *vm, wobj *a, const char *ns, const char *nm)
     int got = type_row_of_name(vm, ns, nm, &row, &img, why, sizeof why);
     if (got && row) {
         a->etok = (int32_t)(0x02000000u | row);
-        a->eimg = (uint8_t)img;
+        a->eimg = (int16_t)img;
     }
     if (wet_env_flag("WET_TRACE_ARR") && !(got && row))
         fprintf(stderr, "[stamp] %s.%s unresolved: '%s'\n", ns, nm, why);
@@ -4116,7 +4116,7 @@ static wobj *mk_type_token_fresh(wet_ilvm *vm, wet_rt *rt, uint32_t row, int img
     /* ek 0xFF marks a type token; the slots are the ones every RuntimeType member touches. */
     wobj *tt = obj_new(vm, rt, WOBJ_BOX, row, (uint16_t)rtype_slots(vm), 0xFF);
     if (!tt) return NULL;
-    tt->img = (uint8_t)img;
+    tt->img = (int16_t)img;
     tt->pri = 0;
     fill_type_token_handle(vm, rt, tt);
     return tt;
@@ -4155,7 +4155,7 @@ static wobj *mk_type_token_inst(wet_ilvm *vm, wet_rt *rt, uint32_t row, int img,
     }
     wobj *tt = obj_new(vm, rt, WOBJ_BOX, row, (uint8_t)(nargs > 0 ? 2 * nargs : 0), 0xFF);
     if (!tt) return NULL;
-    tt->img = (uint8_t)img;
+    tt->img = (int16_t)img;
     tt->pri = 1;
     for (int i = 0; i < nargs; i++) {
         wet_ilv tk;
@@ -4370,7 +4370,7 @@ static int i_obj_gettype(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *o
         int img2 = (int)vm->cur;
         if (full && type_row_by_fullname(vm, full, &row2, &img2)) {
             o->type_row = row2;
-            o->img = (uint8_t)img2;
+            o->img = (int16_t)img2;
         }
     }
     /* A TYPE HANDLE is an instance of System.RuntimeType on the desktop CLR (measured:
@@ -4415,7 +4415,7 @@ static int i_obj_gettype(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *o
         int img3 = (int)vm->cur;
         if (type_row_by_fullname(vm, "System.String", &row3, &img3)) {
             o->type_row = row3;
-            o->img = (uint8_t)img3;
+            o->img = (int16_t)img3;
         }
     }
     /* A MEMBER handle's `type_row` is a METADATA row -- Field, Param, Method, Property, Event -- and
@@ -5317,7 +5317,7 @@ static int i_type_declaringtype(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet
         memset(out, 0, sizeof *out);              /* top-level: no declaring type */
         return 1;
     }
-    wobj *mk = mk_type_token(vm, rt_get(vm), enc, (uint8_t)here);
+    wobj *mk = mk_type_token(vm, rt_get(vm), enc, (int16_t)here);
     type_marker_done(vm, save, sw);
     if (!mk) { fail(vm, "out of memory"); return 0; }
     *out = ref_of(mk);
@@ -6727,7 +6727,7 @@ static int i_mod_getmoduletype(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_
     }
     if (!mo) { fail(vm, "GetModuleType: none of the arguments is a module of a loaded image"); return 0; }
     int img = (int)mo->pri;
-    wobj *t = mk_type_token(vm, rt, 1u, (uint8_t)img);
+    wobj *t = mk_type_token(vm, rt, 1u, (int16_t)img);
     if (!t) { fail(vm, "out of memory"); return 0; }
     *out = ref_of(t);
     return 1;
@@ -7210,7 +7210,7 @@ static wobj *mk_row_token(wet_ilvm *vm, wet_rt *rt, uint32_t row, int img, uint8
     int32_t ns = handle_slots_for(vm, img, ek);
     wobj *m = obj_new(vm, rt, WOBJ_BOX, row, ns, ek);
     if (!m) return NULL;
-    m->img = (uint8_t)img;
+    m->img = (int16_t)img;
     m->pri = 0;
     if (ek == WET_EK_METHHANDLE) {
         /* Framework IL reads this box's `m_handle` IntPtr slot by name over the
@@ -7614,10 +7614,10 @@ static wobj *mk_gparam_token(wet_ilvm *vm, wet_rt *rt, uint32_t gpr, int img) {
                 (unsigned)gpr, img, (unsigned)vm->mrow, (int)vm->mimg, vm->ntarg, vm->ngbind);
     wobj *tt = obj_new(vm, rt, WOBJ_BOX, 0, 0, 0xFF);
     if (!tt) return NULL;
-    tt->img = (uint8_t)img;
+    tt->img = (int16_t)img;
     tt->pri = 0;
     tt->etok = (int32_t)gpr;
-    tt->eimg = (uint8_t)img;
+    tt->eimg = (int16_t)img;
     return tt;
 }
 
@@ -7776,7 +7776,7 @@ static wobj *type_obj_of_sig(wet_ilvm *vm, wet_rt *rt, const uint8_t *b, size_t 
     if (e == 0x11 || e == 0x12) {                        /* valuetype / class */
         if (!rd_cu(b, n, o, &cu)) return NULL;
         uint32_t kind = cu & 3, row = cu >> 2;
-        if (kind == 0) return row ? mk_type_token(vm, rt, row, (uint8_t)img) : NULL;
+        if (kind == 0) return row ? mk_type_token(vm, rt, row, (int16_t)img) : NULL;
         if (kind == 1) {
             uint32_t r2 = 0;
             int i2 = img;
@@ -7869,7 +7869,7 @@ static wobj *type_obj_of_sig(wet_ilvm *vm, wet_rt *rt, const uint8_t *b, size_t 
         }
         uint32_t row = prim_typedef_row(vm, full, &img);
         if (!row) return NULL;
-        return mk_type_token(vm, rt, row, (uint8_t)img);
+        return mk_type_token(vm, rt, row, (int16_t)img);
     }
 }
 
@@ -10241,8 +10241,8 @@ static int i_dyn_createdelegate(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet
      * METHOD's image): the receiver-based dispatch reads type_row as its dispatch type,
      * and a real delegate-type row there sends it looking up Invoke in the CURRENT image's
      * type table -- measured here as method row 1 of the program. */
-    del->img = (uint8_t)sidx;
-    del->eimg = (uint8_t)sidx;
+    del->img = (int16_t)sidx;
+    del->eimg = (int16_t)sidx;
     del->gin = deltok->gin;
     if (!del->gin && deltok->pri && deltok->n >= 2) {
         int ar9 = type_arity_declared(vm, deltok->type_row, (int)deltok->img);
@@ -10254,7 +10254,7 @@ static int i_dyn_createdelegate(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet
         int all9 = gn9 > 0;
         for (int j9 = 0; j9 < gn9; j9++) {
             gt9[j9] = (uint32_t)deltok->v[2 * j9].i;
-            gi9[j9] = (int8_t)deltok->v[2 * j9 + 1].i;
+            gi9[j9] = (int16_t)deltok->v[2 * j9 + 1].i;
             if (!gt9[j9]) all9 = 0;
         }
         if (all9) del->gin = (int16_t)objgen_record_class(deltok->type_row, (int16_t)deltok->img, gt9, gi9, gn9);
@@ -11748,7 +11748,7 @@ static int gmem_fields(wet_ilvm *vm, wet_rt *rt, wobj *arr, int img, uint32_t tr
             wobj *b = obj_new(vm, rt, WOBJ_BOX, fs[i].row,
                               handle_slots_for(vm, (int)vm->cur, 0xFB), 0xFB);
             if (!b) { if (sw) img_switch(vm, save); return -1; }
-            b->img = (uint8_t)img;
+            b->img = (int16_t)img;
             field_handle_fill(vm, rt, b, trow, img, (uint16_t)fs[i].flags);
             b = stamp_method_gin(vm, tt, b);
             arr->v[(*at)++] = ref_of(b);
@@ -11774,7 +11774,7 @@ static void set_exc_name(wet_ilvm *vm, const char *name);
 static wobj *type_token_of_tok(wet_ilvm *vm, wet_rt *rt, uint32_t tok, int img) {
     uint8_t tk = (uint8_t)(tok >> 24);
     uint32_t row = tok & 0x00FFFFFFu;
-    if (tk == 0x02u) return row ? mk_type_token(vm, rt, row, (uint8_t)img) : NULL;
+    if (tk == 0x02u) return row ? mk_type_token(vm, rt, row, (int16_t)img) : NULL;
     if (tk == 0x01u) {
         uint32_t r2 = 0;
         int i2 = img;
@@ -12413,7 +12413,7 @@ static wobj *mdresult_of(wet_ilvm *vm, wet_rt *rt, wet_ilv v) {
     wobj *o = NULL;
     wet_ilv *direct = NULL;
     if (!resolve_obj(vm, r2 ? r2 : rt, &v, row, &o, &direct)) return NULL;
-    if (o && !o->img) o->img = (uint8_t)img;
+    if (o && !o->img) o->img = (int16_t)img;
     return o;
 }
 
@@ -19351,7 +19351,7 @@ static int i_timespan_parse(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv
         }
         wobj *tv = obj_new(vm, rt, WOBJ_VAL, row, 1, 0);
         if (!tv) { fail(vm, "out of memory"); return 0; }
-        tv->img = (uint8_t)img;
+        tv->img = (int16_t)img;
         tv->v[0].kind = ILV_I8;
         tv->v[0].i = ticks;
         tv->v[0].d = 0;
@@ -20915,7 +20915,7 @@ static int guid_val(wet_ilvm *vm, wet_rt *rt, uint32_t a, uint32_t bc, uint32_t 
     int32_t nslots = base_slots(vm, r2, img, row) + r2->ninst[row];
     wobj *o = obj_new(vm, r2, WOBJ_VAL, row, nslots, 0);
     if (!o) { fail(vm, "out of memory"); return 0; }
-    o->img = (uint8_t)img;
+    o->img = (int16_t)img;
     {
         static const char *const gfn[11] = {"_a", "_b", "_c", "_d", "_e", "_f", "_g", "_h", "_i", "_j", "_k"};
         const int32_t gval[11] = {
@@ -21332,7 +21332,7 @@ static int dto_val(wet_ilvm *vm, wet_rt *rt, int64_t clock, int offmin, wet_ilv 
     int32_t nslots = base_slots(vm, r2, img, row) + r2->ninst[row];
     wobj *o = obj_new(vm, r2, WOBJ_VAL, row, nslots, 0);
     if (!o) { fail(vm, "out of memory"); return 0; }
-    o->img = (uint8_t)img;
+    o->img = (int16_t)img;
     {
         int32_t sdt = type_field_slot_named(vm, row, img, "m_dateTime");
         int32_t som = type_field_slot_named(vm, row, img, "m_offsetMinutes");
@@ -21361,7 +21361,7 @@ static int ts_val(wet_ilvm *vm, wet_rt *rt, int64_t ticks, wet_ilv *out) {
     if (img != vm->cur) { wet_rt *rr = rt_for(vm, img); if (rr) r2 = rr; }
     wobj *o = obj_new(vm, r2, WOBJ_VAL, row, 1, 0);
     if (!o) { fail(vm, "out of memory"); return 0; }
-    o->img = (uint8_t)img;
+    o->img = (int16_t)img;
     o->n = 1;
     o->v[0].kind = ILV_I8;
     o->v[0].i = ticks;
@@ -22396,7 +22396,7 @@ static int dt_make(wet_ilvm *vm, wet_rt *rt, uint64_t dateData, wet_ilv *out) {
     }
     wobj *o = obj_new(vm, r2, WOBJ_VAL, row, 1, 0);
     if (!o) { fail(vm, "out of memory"); return 0; }
-    o->img = (uint8_t)img;
+    o->img = (int16_t)img;
     o->n = 1;
     o->v[0].kind = ILV_I8;
     o->v[0].i = (int64_t)dateData;
@@ -22684,7 +22684,7 @@ static int i_ci_compareinfo(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv
     if (!r2) r2 = rt;
     wobj *o = obj_new(vm, r2, WOBJ_OBJ, row, 1, 0);
     if (!o) { fail(vm, "out of memory"); return 0; }
-    o->img = (uint8_t)img;
+    o->img = (int16_t)img;
     memset(out, 0, sizeof *out);
     out->kind = ILV_REF;
     out->i = (int64_t)(intptr_t)o;
@@ -22731,7 +22731,7 @@ static int ci_host_obj(wet_ilvm *vm, wet_rt *rt, const char *full, wet_ilv *out)
     if (!r2) r2 = rt;
     wobj *o = obj_new(vm, r2, WOBJ_OBJ, row, 1, 0);
     if (!o) { fail(vm, "out of memory"); return 0; }
-    o->img = (uint8_t)img;
+    o->img = (int16_t)img;
     memset(out, 0, sizeof *out);
     out->kind = ILV_REF;
     out->i = (int64_t)(intptr_t)o;
@@ -23152,7 +23152,7 @@ static int i_culture_getbyname(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_
     }
     wobj *o = obj_new(vm, r2, WOBJ_OBJ, row, 2, 0);
     if (!o) { fail(vm, "out of memory"); return 0; }
-    o->img = (uint8_t)img;
+    o->img = (int16_t)img;
     o->v[0] = a[0];
     o->v[1].kind = ILV_I4;
     o->v[1].i = idx;
@@ -23177,7 +23177,7 @@ static int i_culture_invariant(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_
     }
     wobj *o = obj_new(vm, r2, WOBJ_OBJ, row, 1, 0);
     if (!o) { fail(vm, "out of memory"); return 0; }
-    o->img = (uint8_t)img;
+    o->img = (int16_t)img;
     int64_t empty = 0;
     o->n = 1;
     o->v[0] = mk_str(vm, rt, &empty, 0);
@@ -23323,7 +23323,7 @@ static int i_ci_currentculture(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_
     if (img != vm->cur) { wet_rt *rr = rt_for(vm, img); if (rr) r2 = rr; }
     wobj *o = obj_new(vm, r2, WOBJ_OBJ, row, 1, 0);
     if (!o) { fail(vm, "out of memory"); return 0; }
-    o->img = (uint8_t)img;
+    o->img = (int16_t)img;
     o->n = 1;
     char nm[64];
     nm[0] = 0;
@@ -23361,7 +23361,7 @@ static int i_ci_numberformat(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_il
     if (img != vm->cur) { wet_rt *rr = rt_for(vm, img); if (rr) r2 = rr; }
     wobj *o = obj_new(vm, r2, WOBJ_OBJ, row, 1, 0);
     if (!o) { fail(vm, "out of memory"); return 0; }
-    o->img = (uint8_t)img;
+    o->img = (int16_t)img;
     o->n = 1;
     int64_t empty = 0;
     /* slot 0 is the culture's NAME: empty means invariant, which is how every provider test here
@@ -23394,7 +23394,7 @@ static int dec_make(wet_ilvm *vm, wet_rt *rt, wetdec d, wet_ilv *out) {
     }
     wobj *o = obj_new(vm, r2, WOBJ_VAL, row, 4, 0);
     if (!o) { fail(vm, "out of memory"); return 0; }
-    o->img = (uint8_t)img;
+    o->img = (int16_t)img;
     wetdec_store(vm, o, d);
     memset(out, 0, sizeof *out);
     out->kind = ILV_REF;
@@ -26575,7 +26575,7 @@ static int make_instance_of_row(wet_ilvm *vm, wet_rt *rt, uint32_t row, int img,
     wobj *o = obj_new(vm, rtx, WOBJ_OBJ, row, nsl, 0);
     if (img != save) {  img_switch(vm, save); }
     if (!o) { fail(vm, "out of memory"); return 0; }
-    o->img = (uint8_t)img;
+    o->img = (int16_t)img;
     *out = ref_of(o);
     return 1;
 }
@@ -30476,7 +30476,7 @@ static wobj *bcl_obj_make(wet_ilvm *vm, wet_rt *rt, const char *full, const char
     if (nslots < 1) nslots = 1;
     wobj *o = obj_new(vm, trt, WOBJ_OBJ, row, nslots, 0);
     if (o) {
-        o->img = (uint8_t)img;
+        o->img = (int16_t)img;
         for (int v = 0; v < nv; v++) {
             if (!names[v]) continue;
             int slot = type_field_slot_named(vm, row, img, names[v]);
@@ -31303,7 +31303,7 @@ static wobj *zero_value(wet_ilvm *vm, wet_rt *rt, uint32_t row, int img, int dep
     if (!row || depth > 4) return NULL;
     wet_rt *r2 = rt;
     if (img >= 0 && img != (int)vm->cur) {
-        wet_rt *rr = rt_for(vm, (uint8_t)img);
+        wet_rt *rr = rt_for(vm, (int16_t)img);
         if (rr) r2 = rr;
     }
     if (!r2 || row > (uint32_t)r2->ntypes || !r2->isval[row]) return NULL;
@@ -31311,7 +31311,7 @@ static wobj *zero_value(wet_ilvm *vm, wet_rt *rt, uint32_t row, int img, int dep
     if (n <= 0) n = 1;
     wobj *z = obj_new(vm, r2, WOBJ_VAL, row, n, 0);
     if (!z) return NULL;
-    z->img = (uint8_t)img;
+    z->img = (int16_t)img;
     z->n = n;
     /* The ROW belongs to `img`, but vm->buf is whatever image is CURRENT: reading mscorlib row 355
      * through the guest's buffer found no type, the field loop ran zero times, and every slot stayed
@@ -31664,7 +31664,7 @@ static int i_delegate_createdelegate(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n
      * CallSite`1::Create in System.Core vs an unrelated mscorlib method) the type image
      * won and the wrong body ran (measured on dtest-046). */
     d->img = (uint8_t)dt->img;              /* the image the delegate TYPE row lives in */
-    d->eimg = (uint8_t)mh->img;             /* the image the METHOD row lives in */
+    d->eimg = (int16_t)mh->img;             /* the image the METHOD row lives in */
 
     d->gin = dt->gin;
     if (dt->pri && dt->n >= 2) {
@@ -31824,7 +31824,7 @@ static int i_param_defaultvalue(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet
             if (type_row_of_name(vm, "System", "DBNull", &dbr, &dbi, dbw, sizeof dbw) && dbr) {
                 wobj *d2 = obj_new(vm, rt, WOBJ_OBJ, dbr, 0, 0);
                 if (fld_trace_on()) fprintf(stderr, "[objmk] 22240 row=%u ptr=%lld\n", dbr, (long long)d2);
-                if (d2) { d2->img = (uint8_t)dbi; g_dbnull = d2; }
+                if (d2) { d2->img = (int16_t)dbi; g_dbnull = d2; }
             } else if (wet_tr()) {
                 fprintf(stderr, "[dbnull] not found: '%s'\n", dbw);
             }
@@ -42241,12 +42241,12 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                 dn[0] ? dn : "?", (int)vm->cur);
     }
     vm->callring[vm->callringn % WET_CRING] = row;
-    vm->callringimg[vm->callringn % WET_CRING] = (uint8_t)(vm ? vm->cur : 0);
+    vm->callringimg[vm->callringn % WET_CRING] = (int16_t)(vm ? vm->cur : 0);
     vm->callringn++;
     vm->depth++;
     if (vm->depth < WET_CRING) {
         vm->stkrow[vm->depth] = row;
-        vm->stkimg[vm->depth] = (uint8_t)(vm->cur);
+        vm->stkimg[vm->depth] = (int16_t)(vm->cur);
     }
     wet_rt *rt = rt_get(vm);
     if (!rt) { char w9[200]; snprintf(w9, sizeof w9, "cannot build the field/type table for this assembly [cur=%d nimg=%d len=%zu binder=%d mrow=%u why=%s]", (int)vm->cur, vm->nimg, vm->cur >= 0 && vm->cur < vm->nimg ? vm->img[vm->cur].len : 0, vm->cur >= 0 && vm->cur < vm->nimg ? (int)vm->img[vm->cur].binder : -1, (unsigned)vm->mrow, g_rtb_why); fail(vm, w9); vm->depth--; return 0; }
@@ -45649,7 +45649,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                             orow = 0;
                         wobj *oo = obj_new(vm, rt, WOBJ_OBJ, orow, 0, 0);
                         if (!oo) { fail(vm, "out of memory"); ok = 0; break; }
-                        oo->img = (uint8_t)(orow ? oimg : (int)vm->cur);
+                        oo->img = (int16_t)(orow ? oimg : (int)vm->cur);
                         f.st[f.sp++] = ref_of(oo);
                         break;
                     }
