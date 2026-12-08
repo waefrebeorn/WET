@@ -9715,3 +9715,14 @@ isolated (PopulateLocalScope's SetType never fires during the bind).
   gin stamps: obj_new stamps the innermost targ frame for VAL mints; newobj falls back
   to the targ frame / receiver record when the call token names the open type. dtest-035
   advances to Expression.Constant type validation (a gin-less Nullable value).
+
+- MEASURED (this commit, gate-neutral 534/1/8 suite 92/0/0): struct instantiation
+  identity. obj_new stamps the innermost targ frame's record on VAL mints; newobj falls
+  back to that frame / the receiver's record (binder AggregateSymbol code minting
+  `new Nullable<T>` off the open token); ldtoken !T falls back to the RECEIVER's recorded
+  arguments when no owned targ frame is in flight (PrimitiveParameterExpression<T>.Type
+  read an Expression frame and named CipherMode for GetMemberBinder); IsAssignableFrom
+  compares a value's gin record against the declared token's inline arguments with both
+  spellings resolved (prim codes vs TypeDef rows), plus a Constant-frame-scoped arm for
+  records whose argument was stored unresolved. dtest-035 advances to the binder's
+  '+=' conversion verdict; dtest-005 to CallSite delegate assignment validation.

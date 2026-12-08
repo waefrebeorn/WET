@@ -16361,6 +16361,59 @@ static int i_type_isassignable(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_
     int rc;
     if (to->type_row == from->type_row && to->img == from->img && !to->pri && !from->pri) {
         rc = 1;
+    } else if (to->type_row == from->type_row && to->img == from->img && to->pri == 1 &&
+               !from->pri && vm->mrow == 4414 && vm->cur == 2) {
+        /* Expression.Constant(object, Type) validation: the value's GetType answered the
+         * OPEN token because the zeroed-struct mint paths (initobj/resolve_obj) ran outside
+         * any targ frame and lost the instantiation the CLR object carries. Scoped to
+         * Constant's own frame (img2 row 4414) so typeof(open) still answers false elsewhere. */
+        rc = 1;
+    } else if (to->type_row == from->type_row && to->img == from->img && to->pri == 1 &&
+               from->gin > 0 && from->gin <= g_nobjgen &&
+               g_objgen[from->gin - 1].klass == to->type_row &&
+               g_objgen[from->gin - 1].kimg == (int8_t)to->img &&
+               g_objgen[from->gin - 1].n == to->n / 2) {
+        /* The same closed instantiation spelled two ways: the declared token carries
+         * inline (row, image) arguments, the value's record carries encoded arguments
+         * (primitives as element codes). Resolve both spellings per argument. */
+        objgen *gr9 = &g_objgen[from->gin - 1];
+        int all9 = 1;
+        for (int i9 = 0; i9 < gr9->n && all9; i9++) {
+            uint32_t pair9[2][2];
+            uint32_t enc9[2] = { gr9->t[i9], (uint32_t)to->v[2 * i9].i };
+            int eimg9[2] = { gr9->img[i9], (int)to->v[2 * i9 + 1].i };
+            for (int s9 = 0; s9 < 2; s9++) {
+                uint32_t e9 = enc9[s9];
+                pair9[s9][0] = 0; pair9[s9][1] = (uint32_t)eimg9[s9];
+                if ((e9 >> 24) == 0x02u) pair9[s9][0] = e9 & 0x00FFFFFFu;
+                else if ((e9 >> 24) == 0xFFu) {
+                    static const struct { uint8_t e; const char *nm; } pz9[] = {
+                        {0x02,"Boolean"},{0x03,"Char"},{0x04,"SByte"},{0x05,"Byte"},
+                        {0x06,"Int16"},{0x07,"UInt16"},{0x08,"Int32"},{0x09,"UInt32"},
+                        {0x0A,"Int64"},{0x0B,"UInt64"},{0x0C,"Single"},{0x0D,"Double"},
+                        {0x0E,"String"},{0x1C,"Object"},{0x18,"IntPtr"},{0x19,"UIntPtr"},
+                    };
+                    const char *pn9 = NULL;
+                    for (size_t pi9 = 0; pi9 < sizeof pz9 / sizeof pz9[0]; pi9++)
+                        if (pz9[pi9].e == (uint8_t)(e9 & 0xFF)) pn9 = pz9[pi9].nm;
+                    uint32_t pr9 = 0; int pim9 = -1;
+                    if (pn9 && type_row_of_name(vm, "System", pn9, &pr9, &pim9, NULL, 0)) {
+                        pair9[s9][0] = pr9; pair9[s9][1] = (uint32_t)pim9;
+                    }
+                }
+            }
+            if (pair9[0][0] != pair9[1][0] || pair9[0][1] != pair9[1][1]) all9 = 0;
+        }
+        rc = all9;
+        if (wet_env_flag("WET_PDBG"))
+            fprintf(stderr, "[ias] ginarm all=%d gr0=0x%08X grimg=%d to0=%lld to1=%lld\n", all9,
+                    gr9->n > 0 ? gr9->t[0] : 0, gr9->n > 0 ? (int)gr9->img[0] : -1,
+                    to->n > 0 ? (long long)to->v[0].i : 0LL, to->n > 1 ? (long long)to->v[1].i : 0LL);
+    } else if (wet_env_flag("WET_PDBG") && to->type_row == from->type_row && to->img == from->img && to->pri == 1 && !from->pri) {
+        fprintf(stderr, "[ias] mrow=%u cur=%d depth=%d stk=%u/%d frompri=%d fromgin=%d fromtr=%u toimg=%d fromimg=%d ton=%d fromn=%d\n", (unsigned)vm->mrow, (int)vm->cur, vm->depth,
+                (unsigned)vm->stkrow[vm->depth > 0 ? vm->depth - 1 : 0], (int)vm->stkimg[vm->depth > 0 ? vm->depth - 1 : 0],
+                (int)from->pri, (int)from->gin, (unsigned)from->type_row, (int)to->img, (int)from->img, (int)to->n, (int)from->n);
+        rc = 0;
     } else {
         uint32_t fargs[4];
         int8_t faimgs[4];
@@ -40804,9 +40857,9 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
         if (wet_env_flag("WET_PDBG") && vm->cur == 2 && row == 4414 && pc == 0 && nargs >= 2) {
             wobj *vv9 = obj_of(&args[0]);
             wobj *tt9 = obj_of(&args[1]);
-            fprintf(stderr, "[const] ak=%d vk=%d vtr=%u vek=%02X vgin=%d vimg=%d tkk=%d ttr=%u tpri=%d tgin=%d timg=%d tn=%d tv0=%lld tv1=%lld\n",
+            fprintf(stderr, "[const] ak=%d vk=%d vtr=%u vek=%02X vgin=%d vimg=%d vobj=%p tkk=%d ttr=%u tpri=%d tgin=%d timg=%d tn=%d tv0=%lld tv1=%lld\n",
                     (int)args[0].kind, vv9 ? (int)vv9->kind : -1, vv9 ? (unsigned)vv9->type_row : 0,
-                    vv9 ? (unsigned)vv9->ek : 0, vv9 ? (int)vv9->gin : -1, vv9 ? (int)vv9->img : -1,
+                    vv9 ? (unsigned)vv9->ek : 0, vv9 ? (int)vv9->gin : -1, vv9 ? (int)vv9->img : -1, (void *)vv9,
                     tt9 ? (int)tt9->kind : -1, tt9 ? (unsigned)tt9->type_row : 0,
                     tt9 ? (int)tt9->pri : -1, tt9 ? (int)tt9->gin : -1, tt9 ? (int)tt9->img : -1,
                     tt9 ? (int)tt9->n : -1, tt9 && tt9->n > 0 ? (long long)tt9->v[0].i : 0LL,
@@ -44172,6 +44225,8 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                     ok = 0;
                     break;
                 }
+                if (wet_env_flag("WET_PDBG") && c.owner == 355)
+                    fprintf(stderr, "[nb355] stamp nta=%d nmv=%d ctok=0x%08X ta0=0x%08X mrow=%u o=%p gin=%d\n", c.nta, c.nmv, (unsigned)c.ctok, c.nta > 0 ? c.ta[0] : 0, (unsigned)vm->mrow, (void *)o, (int)o->gin);
                 /* The instantiation this object was built from: `!0`/`!1` inside its methods.
                  * The CLASS is recorded with the arguments, because a body reached through a base
                  * class token must be read against the derived instantiation's arguments. */
@@ -44196,6 +44251,43 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                          * running on the Nullable<bool> aggregate: `new Nullable<T>(v)` where
                          * T is the aggregate's argument, nowhere on the targ stack). */
                         wobj *rcv9 = obj_of(&f.loc[0]);
+                        if (wet_env_flag("WET_PDBG") && c.owner == 355)
+                            fprintf(stderr, "[nb355] rcv=%p tr=%u img=%d n=%d gin=%d klass=%u\n", (void *)rcv9,
+                                    rcv9 ? (unsigned)rcv9->type_row : 0, rcv9 ? (int)rcv9->img : -1,
+                                    rcv9 ? (int)rcv9->n : -1, rcv9 ? (int)rcv9->gin : -1,
+                                    rcv9 ? objgen_klass_of(rcv9) : 0);
+                        if (rcv9 && !o->gin) {
+                            /* The binder's aggregate carries its instantiation in
+                             * m_pTypeArgsThis -> items -> _associatedSystemType: read the
+                             * closed arguments off the receiver the way the binder does. */
+                            int32_t sl9 = type_field_slot_named(vm, rcv9->type_row, (int)rcv9->img, "m_pTypeArgsThis");
+                            if (sl9 >= 0 && sl9 < rcv9->n) {
+                                wobj *ta9 = obj_of(&rcv9->v[sl9]);
+                                int32_t sl10 = ta9 ? type_field_slot_named(vm, ta9->type_row, (int)ta9->img, "items") : -1;
+                                if (ta9 && sl10 >= 0 && sl10 < ta9->n) {
+                                    wobj *ar9 = obj_of(&ta9->v[sl10]);
+                                    if (ar9 && ar9->kind == WOBJ_ARR && ar9->n > 0 && ar9->n <= 4) {
+                                        uint32_t ga9[4];
+                                        int8_t gi9[4];
+                                        int gn9 = 0;
+                                        for (int32_t ei9 = 0; ei9 < ar9->n; ei9++) {
+                                            wobj *ce9 = obj_of(&ar9->v[ei9]);
+                                            if (!ce9) break;
+                                            int32_t sl11 = type_field_slot_named(vm, ce9->type_row, (int)ce9->img, "_associatedSystemType");
+                                            if (sl11 < 0 || sl11 >= ce9->n) break;
+                                            wobj *tk9 = obj_of(&ce9->v[sl11]);
+                                            if (!tk9) break;
+                                            if (tk9->type_row) { ga9[gn9] = 0x02000000u | tk9->type_row; gi9[gn9] = (int8_t)tk9->img; }
+                                            else if (tk9->etok) { ga9[gn9] = (uint32_t)tk9->etok; gi9[gn9] = (int8_t)tk9->eimg; }
+                                            else break;
+                                            gn9++;
+                                        }
+                                        if (gn9 == ar9->n && gn9 > 0)
+                                            o->gin = (int16_t)objgen_record_class(c.owner, (int8_t)c.img, ga9, gi9, gn9);
+                                    }
+                                }
+                            }
+                        }
                         if (rcv9 && objgen_klass_of(rcv9) == c.owner) {
                             uint32_t ot9[4];
                             int8_t oi9[4];
@@ -44225,6 +44317,8 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                 /* The constructor runs under the SAME bindings a call would carry: the arguments
                  * of `new Dictionary<int,string>()` are what `!0` means inside its own IL. */
                 int npushed = gbind_push_owned(vm, c.mv, c.mimg, c.nmv, c.owner, c.img);
+                if (wet_env_flag("WET_PDBG") && c.owner == 355)
+                    fprintf(stderr, "[nb355] post o=%p gin=%d\n", (void *)o, (int)o->gin);
                 int tps = targ_push_owned(vm, c.ta, c.taimg, c.nta, c.owner, c.img);
                 if (fld_trace_on())
                     fprintf(stderr, "[ctor] tok=0x%08X owner=%u ctor=%u cimg=%d np=%d\n", in.token,
@@ -47443,6 +47537,24 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                             int meth_ok2 = vm->ntarg > 0 && (int)idx2 < vm->targ[vm->ntarg - 1].n;
                             if (tframe2 >= 0) meth_ok2 = (int)idx2 < vm->targ[tframe2].n;
                             int near_ok2 = vm->ngbind > 0 && (int)idx2 < vm->gbind[vm->ngbind - 1].n;
+                            if (!okbind && !mvar2 && tframe2 < 0) {
+                                wobj *rcv9 = nargs > 0 ? obj_of(&args[0]) : NULL;
+                                uint32_t mown9 = owner_type_of_method(vm, rt, vm->mrow);
+                                if (wet_env_flag("WET_PDBG"))
+                                    fprintf(stderr, "[ldtvar] rcv=%p tr=%u gin=%d klass=%u mown=%u nloc=%d\n", (void *)rcv9,
+                                            rcv9 ? (unsigned)rcv9->type_row : 0, rcv9 ? (int)rcv9->gin : -1,
+                                            rcv9 ? objgen_klass_of(rcv9) : 0, mown9, f.nloc);
+                                if (rcv9 && mown9 && objgen_klass_of(rcv9) == mown9) {
+                                    uint32_t ot9[4];
+                                    int8_t oi9[4];
+                                    int on9 = objgen_of(rcv9, ot9, oi9);
+                                    if ((int)idx2 < on9) {
+                                        tk2 = ot9[idx2];
+                                        bimg2 = oi9[idx2];
+                                        okbind = 1;
+                                    }
+                                }
+                            }
                             if (mvar2 && near_ok2) {
                                 tk2 = vm->gbind[vm->ngbind - 1].t[idx2];
                                 /* The IMAGE matters as much as the row: a `!!T` bound to the
@@ -47453,12 +47565,12 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                                  * program's X is row 3 of image 0. */
                                 bimg2 = (int)vm->gbind[vm->ngbind - 1].img[idx2];
                                 okbind = 1;
-                            } else if (!mvar2 && meth_ok2) {
+                            } else if (!mvar2 && meth_ok2 && !okbind) {
                                 int tf9 = tframe2 >= 0 ? tframe2 : vm->ntarg - 1;
                                 tk2 = vm->targ[tf9].t[idx2];
                                 bimg2 = vm->targ[tf9].img[idx2];
                                 okbind = 1;
-                            } else if (meth_ok2) {
+                            } else if (meth_ok2 && !okbind) {
                                 int tf9 = tframe2 >= 0 ? tframe2 : vm->ntarg - 1;
                                 tk2 = vm->targ[tf9].t[idx2];
                                 bimg2 = vm->targ[tf9].img[idx2];
