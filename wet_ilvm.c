@@ -16842,6 +16842,8 @@ static int intrin_raise(wet_ilvm *vm, wet_rt *rt, const char *name) {
         }
     }
     set_exc_name(vm, name);
+    if (wet_env_flag("WET_PDBG"))
+        fprintf(stderr, "[raise] %s (intrin_raise mrow=%u img=%d depth=%d)\n", name, (unsigned)vm->mrow, (int)vm->cur, vm->depth);
     vm->exc_value = ref_of(e);
     return 2;
 }
@@ -38526,6 +38528,7 @@ static int eh_advance(wet_ilvm *vm, wet_rt *rt, frame *f, uint32_t *pc) {
     }
 }
 
+static int exc_text_of(wet_ilvm *vm, wet_rt *rt, wobj *xo, char *out, size_t cap);
 static int eh_throw(wet_ilvm *vm, wet_rt *rt, frame *f, uint32_t from, wet_ilv exc,
                     uint32_t *pc) {
     /* The SAME exception leaving the SAME instruction twice in one frame means the previous
@@ -38536,6 +38539,12 @@ static int eh_throw(wet_ilvm *vm, wet_rt *rt, frame *f, uint32_t from, wet_ilv e
             fprintf(stderr, "[eh] il_%04X raised twice in this frame with no handler: escaping\n",
                     from);
         return 0;
+    }
+    if (wet_env_flag("WET_PDBG")) {
+        char xn[160];
+        xn[0] = 0;
+        exc_text_of(vm, rt, obj_of(&exc), xn, sizeof xn);
+        fprintf(stderr, "[eh] exc='%s' name='%s' from=%u depth=%d mrow=%u\n", xn, vm->exc_name ? vm->exc_name : "?", (unsigned)from, vm->depth, (unsigned)vm->mrow);
     }
     f->uw_active = 1;
     f->uw_kind = 1;
@@ -38671,7 +38680,7 @@ static int raise_bcl(wet_ilvm *vm, wet_rt *rt, frame *f, const char *name, const
     e->type_row = 0;
     e->img = 255;
     set_exc_name(vm, name);
-    if (wet_tr())
+    if (wet_tr() || wet_env_flag("WET_PDBG"))
     {
         /* A raise outside a dispatched method (a runtime check, or a throw whose frame the VM never
          * entered) used to print `method=0 img=0`, which names nothing -- the same defect the call
@@ -41481,7 +41490,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                         snprintf(vm->exc_msg, sizeof vm->exc_msg, "%s", xm);
                 }
                 stamp_stack(vm, exc);
-                if (wet_tr()) {
+                if (wet_tr() || wet_env_flag("WET_PDBG")) {
                     fprintf(stderr, "[throw] %s from method row=%u il=%u img=%d exc=%s; callers:",
                             vm->error ? vm->error : "?", m.row, (unsigned)(pc - 1), (int)vm->cur,
                             vm->exc_name[0] ? vm->exc_name : "?");
