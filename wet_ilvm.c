@@ -35077,6 +35077,12 @@ static int obj_fits_name(wet_ilvm *vm, wobj *o, const char *fq) {
         img = (int)o->simg;
         r = (uint32_t)o->stok;
     }
+    else if (o->kind == WOBJ_DELEGATE && o->gin > 0 && o->gin <= g_nobjgen) {
+        /* A CreateDelegate delegate records no stok: its gin record's klass IS its type
+         * (the stamps at obj_new/newobj now record the instantiation it was built from). */
+        img = (int)g_objgen[o->gin - 1].kimg;
+        r = g_objgen[o->gin - 1].klass;
+    }
     int answer = 0;
     /* A BOXED PRIMITIVE HAS NO TYPE ROW EITHER: `object o = 1; o is T` with T = int asked for
      * "System.Int32", the chain below started at row 0 and never ran, and the answer was False
