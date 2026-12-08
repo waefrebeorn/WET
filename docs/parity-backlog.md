@@ -94,3 +94,31 @@ A cluster is one wall, not one program: fix the top row and re-run before readin
 | 1 | method row 13060 (get_IsAttached) has no body |
 | 1 | generic method instantiation forwards !T but the type in flight has no binding for it (call 'Cre |
 | 1 | call |
+
+## Known infinite loop (manual note — not one of the rows above; the generated tables are stale)
+
+`dtest-collectioninit-01` spins forever (runmain watchdog: "interpreter is spinning", exit 3, at
+30 s and at 90 s). It is a **runtime-binder** bug, **not** a `GetHashCode` cycle. The trigger is
+the collection-initializer-on-a-`dynamic`-property object initializer
+`new Wrap { Numbers = { 3, 9 } }` where `Numbers` is `dynamic`; the binder loops in type
+resolution (`type_key_of` → `type_name_of_token` → `wet_netmeta_type_full_name` / `type_implements`
+→ `wet_netmeta_interfaces` → `rd_idx`, stack via gdb). Minimized reproducer (prints `A ok` under
+the CLR, never under WET):
+
+```csharp
+using System; using System.Collections.Generic;
+class Wrap { List<short> numbers = new List<short>();
+  public dynamic Numbers { get { return numbers; } } }
+class P { static int Main() { var a = new Wrap() { Numbers = { 3, 9 } }; Console.WriteLine("A ok"); return 0; } }
+```
+
+A non-dynamic property with the same shape works; a dynamic *index* (`a.Numbers[1]`) instead
+refuses on the InternalCall `_GetPropertyProps`. So the hang is specifically collection-init on a
+dynamic property.
+
+**The earlier "pd8 is a parent-walking GetHashCode cycle" diagnosis is not supported.** A
+reentrancy guard in `run_body` (fire only on a same-(method,receiver) `GetHashCode` re-entry) was
+built, A/B'd, and **reverted**: it fixed zero mono hangs (the only mono hang is this one, which it
+does not touch) and changed no terminating result — so no mono hang is a `GetHashCode` re-entry.
+The backlog's `test-anon-124.cs` (TIMEOUT) and `gtest-anontype-11.cs` (VALUE) rows are also stale —
+both now pass (`OK` / the CLR hash).
