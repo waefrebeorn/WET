@@ -2061,11 +2061,13 @@ typedef struct {
     uint32_t n;
 } nested_cache;
 
-static nested_cache g_nested[8];
+#define NESTEDCACHE_N 64
+static nested_cache g_nested[NESTEDCACHE_N];
+static int g_nested_rr;
 
 static uint32_t nested_of(const netimg *img, uint32_t row) {
     const deftables *d = &img->d;
-    for (int i = 0; i < 8; i++)
+    for (int i = 0; i < NESTEDCACHE_N; i++)
         if (g_nested[i].img == img) {
             if (!g_nested[i].encl || row > g_nested[i].n) return 0;
             return g_nested[i].encl[row];
@@ -2086,8 +2088,8 @@ static uint32_t nested_of(const netimg *img, uint32_t row) {
         }
     }
     int slot = -1;
-    for (int i = 0; i < 8; i++) if (!g_nested[i].img) { slot = i; break; }
-    if (slot < 0) { slot = 0; free(g_nested[0].encl); }
+    for (int i = 0; i < NESTEDCACHE_N; i++) if (!g_nested[i].img) { slot = i; break; }
+    if (slot < 0) { slot = (g_nested_rr++) & (NESTEDCACHE_N - 1); free(g_nested[slot].encl); }
     g_nested[slot].img = img;
     g_nested[slot].encl = encl;
     g_nested[slot].n = n;
@@ -2157,14 +2159,38 @@ typedef struct {
     size_t len;
     wet_netmeta_type *ts;
     int n;
+    int *index;                   /* (ns,name) -> ts row slots+1, open addressing; built with the table */
+    int index_n;                  /* power of two */
 } wet_typecache;
 
-static wet_typecache g_typecache[8];
+static uint32_t type_name_hash(const char *ns, const char *nm) {
+    uint32_t h = 2166136261u;
+    for (const char *p = ns; p && *p; p++) { h ^= (uint8_t)*p; h *= 16777619u; }
+    h ^= 0x1fu; h *= 16777619u;
+    for (const char *p = nm; p && *p; p++) { h ^= (uint8_t)*p; h *= 16777619u; }
+    return h;
+}
+static void typecache_build_index(wet_typecache *e) {
+    int sz = 16;
+    while (sz < 2 * e->n + 16) sz <<= 1;
+    e->index = (int *)calloc((size_t)sz, sizeof(int));
+    e->index_n = e->index ? sz : 0;
+    if (!e->index) return;
+    for (int i = 0; i < e->n; i++) {
+        uint32_t h = type_name_hash(e->ts[i].ns, e->ts[i].name) & (uint32_t)(sz - 1);
+        while (e->index[h]) h = (h + 1) & (uint32_t)(sz - 1);
+        e->index[h] = i + 1;
+    }
+}
+
+#define TYPECACHE_N 64
+static wet_typecache g_typecache[TYPECACHE_N];
+static int g_typecache_rr;
 
 int wet_netmeta_types_cached(const uint8_t *buf, size_t len, const wet_netmeta_type **outunused) {
     (void)outunused;
     if (!buf) return -1;
-    for (int i = 0; i < 8; i++)
+    for (int i = 0; i < TYPECACHE_N; i++)
         if (g_typecache[i].buf == buf && g_typecache[i].len == len) return g_typecache[i].n;
     wet_netmeta m;
     if (!wet_netmeta_parse(buf, len, &m)) return -1;
@@ -2174,12 +2200,15 @@ int wet_netmeta_types_cached(const uint8_t *buf, size_t len, const wet_netmeta_t
     int n = wet_netmeta_types(buf, len, ts, cap);
     if (n < 0) { free(ts); return -1; }
     int slot = -1;
-    for (int i = 0; i < 8; i++) if (!g_typecache[i].buf) { slot = i; break; }
-    if (slot < 0) { slot = 0; free(g_typecache[0].ts); }
+    for (int i = 0; i < TYPECACHE_N; i++) if (!g_typecache[i].buf) { slot = i; break; }
+    if (slot < 0) { slot = (g_typecache_rr++) & (TYPECACHE_N - 1); free(g_typecache[slot].ts); free(g_typecache[slot].index); g_typecache[slot].index = NULL; }
     g_typecache[slot].buf = buf;
     g_typecache[slot].len = len;
     g_typecache[slot].ts = ts;
     g_typecache[slot].n = n;
+    g_typecache[slot].index = NULL;
+    g_typecache[slot].index_n = 0;
+    typecache_build_index(&g_typecache[slot]);
     return n;
 }
 
@@ -2187,8 +2216,11 @@ int wet_netmeta_types_cached(const uint8_t *buf, size_t len, const wet_netmeta_t
  * batch runner reuses addresses across programs, and a table kept across that boundary answered
  * the next program out of the last one's metadata. */
 void wet_netmeta_reset_caches(void) {
-    for (int i = 0; i < 8; i++) {
+    for (int i = 0; i < TYPECACHE_N; i++) {
         free(g_typecache[i].ts);
+        free(g_typecache[i].index);
+        g_typecache[i].index = NULL;
+        g_typecache[i].index_n = 0;
         g_typecache[i].buf = NULL;
         g_typecache[i].len = 0;
         g_typecache[i].ts = NULL;
@@ -2200,9 +2232,33 @@ void wet_netmeta_reset_caches(void) {
     }
 }
 
+/* How many TypeDefs in this image carry (ns, name); *row_out gets the first one's row.
+ * The per-image name index replaces a full table scan per lookup (binder priming resolves
+ * the same names against every loaded image, millions of times). */
+int wet_netmeta_find_type(const uint8_t *buf, size_t len, const char *ns, const char *nm, uint32_t *row_out) {
+    if (wet_netmeta_types_cached(buf, len, NULL) < 0) return 0;
+    for (int i = 0; i < TYPECACHE_N; i++) {
+        wet_typecache *e = &g_typecache[i];
+        if (e->buf != buf || e->len != len) continue;
+        if (!e->index) return 0;
+        uint32_t h = type_name_hash(ns, nm) & (uint32_t)(e->index_n - 1);
+        int count = 0;
+        while (e->index[h]) {
+            const wet_netmeta_type *t = &e->ts[e->index[h] - 1];
+            if (!strcmp(t->ns, ns) && !strcmp(t->name, nm)) {
+                if (!count && row_out) *row_out = t->row;
+                count++;
+            }
+            h = (h + 1) & (uint32_t)(e->index_n - 1);
+        }
+        return count;
+    }
+    return 0;
+}
+
 const wet_netmeta_type *wet_netmeta_types_get(const uint8_t *buf, size_t len) {
     if (wet_netmeta_types_cached(buf, len, NULL) < 0) return NULL;
-    for (int i = 0; i < 8; i++)
+    for (int i = 0; i < TYPECACHE_N; i++)
         if (g_typecache[i].buf == buf && g_typecache[i].len == len) return g_typecache[i].ts;
     return NULL;
 }
@@ -2431,9 +2487,9 @@ int wet_netmeta_parent_of_token(const uint8_t *buf, size_t len, uint32_t tok, ui
     uint32_t table = tok >> 24, row = tok & 0x00FFFFFFu;
     if (!row) return 0;
     if (table == 0x06u) {
-        wet_netmeta_type *types = (wet_netmeta_type *)calloc(4096, sizeof *types);
+        const wet_netmeta_type *types = wet_netmeta_types_get(buf, len);
         if (!types) return 0;
-        int nt = wet_netmeta_types(buf, len, types, 4096);
+        int nt = wet_netmeta_types_cached(buf, len, NULL);
         int ok = 0;
         for (int i = 0; i < nt; i++) {
             if (row < types[i].methods_first || row > types[i].methods_last) continue;
@@ -2441,7 +2497,6 @@ int wet_netmeta_parent_of_token(const uint8_t *buf, size_t len, uint32_t tok, ui
             ok = 1;
             break;
         }
-        free(types);
         return ok;
     }
     if (table == 0x0Au) {
@@ -2467,9 +2522,9 @@ int wet_netmeta_parent_of_token(const uint8_t *buf, size_t len, uint32_t tok, ui
         return 1;
     }
     if (table == 0x04u) {           /* FieldDef: declaring type by field range */
-        wet_netmeta_type *types = (wet_netmeta_type *)calloc(4096, sizeof *types);
+        const wet_netmeta_type *types = wet_netmeta_types_get(buf, len);
         if (!types) return 0;
-        int nt = wet_netmeta_types(buf, len, types, 4096);
+        int nt = wet_netmeta_types_cached(buf, len, NULL);
         int ok = 0;
         for (int i = 0; i < nt; i++) {
             if (!types[i].fields_first || row < types[i].fields_first ||
@@ -2478,13 +2533,12 @@ int wet_netmeta_parent_of_token(const uint8_t *buf, size_t len, uint32_t tok, ui
             ok = 1;
             break;
         }
-        free(types);
         return ok;
     }
     if (table == 0x17u) {           /* PropertyDef: declaring type via PropertyMap ranges */
-        wet_netmeta_type *types = (wet_netmeta_type *)calloc(4096, sizeof *types);
+        const wet_netmeta_type *types = wet_netmeta_types_get(buf, len);
         if (!types) return 0;
-        int nt = wet_netmeta_types(buf, len, types, 4096);
+        int nt = wet_netmeta_types_cached(buf, len, NULL);
         int ok = 0;
         for (int i = 0; i < nt && !ok; i++) {
             wet_netmeta_prop prs[64];
@@ -2493,13 +2547,12 @@ int wet_netmeta_parent_of_token(const uint8_t *buf, size_t len, uint32_t tok, ui
             for (int q = 0; q < npr; q++)
                 if (prs[q].row == row) { *parent_tok = 0x02000000u | (uint32_t)(i + 1); ok = 1; break; }
         }
-        free(types);
         return ok;
     }
     if (table == 0x14u) {           /* EventDef: declaring type via EventMap ranges */
-        wet_netmeta_type *types = (wet_netmeta_type *)calloc(4096, sizeof *types);
+        const wet_netmeta_type *types = wet_netmeta_types_get(buf, len);
         if (!types) return 0;
-        int nt = wet_netmeta_types(buf, len, types, 4096);
+        int nt = wet_netmeta_types_cached(buf, len, NULL);
         int ok = 0;
         for (int i = 0; i < nt && !ok; i++) {
             wet_netmeta_event evs[64];
@@ -2508,7 +2561,6 @@ int wet_netmeta_parent_of_token(const uint8_t *buf, size_t len, uint32_t tok, ui
             for (int q = 0; q < nev; q++)
                 if (evs[q].row == row) { *parent_tok = 0x02000000u | (uint32_t)(i + 1); ok = 1; break; }
         }
-        free(types);
         return ok;
     }
     return 0;

@@ -175,10 +175,15 @@ static int methods_of(wet_ilvm *vm, const wet_netmeta_type *ty, wet_netmeta_meth
 static int wet_env_flag(const char *name) {
     static struct { const char *name; int val; } tab[64];
     static int ntab;
+    static const char *last_name;
+    static int last_val;
+    if (name == last_name) return last_val;    /* hot switches repeat the same literal consecutively */
     for (int i = 0; i < ntab; i++)
-        if (!strcmp(tab[i].name, name)) return tab[i].val;
+        if (!strcmp(tab[i].name, name)) { last_name = tab[i].name; last_val = tab[i].val; return tab[i].val; }
     int v = getenv(name) != NULL;
     if (ntab < 64) { tab[ntab].name = name; tab[ntab].val = v; ntab++; }
+    last_name = name;
+    last_val = v;
     return v;
 }
 static int wet_tr(void)  { static int v = -1; if (v < 0) v = wet_env_flag("WET_TRACE") ? 1 : 0; return v; }
@@ -3001,8 +3006,8 @@ static int mname_in_image(wet_ilvm *vm, uint32_t row, int img, char *out, size_t
     const uint8_t *b = (img == (int)vm->cur) ? vm->buf : vm->img[img].buf;
     size_t l = (img == (int)vm->cur) ? vm->len : vm->img[img].len;
     if (!b || !l) return 0;
-    static wet_netmeta_type ts[4096];
-    int nt = wet_netmeta_types(b, l, ts, 4096);
+    const wet_netmeta_type *ts = wet_netmeta_types_get(b, l);
+    int nt = ts ? wet_netmeta_types_cached(b, l, NULL) : 0;
     for (int i = 0; i < nt; i++) {
         if (!ts[i].methods_last || row < ts[i].methods_first || row > ts[i].methods_last) continue;
         static wet_netmeta_method ms[256];
@@ -3957,43 +3962,22 @@ static wobj *mk_type_token_inst(wet_ilvm *vm, wet_rt *rt, uint32_t row, int img,
  * refused rather than guessed at -- nested types share their own name with their cousins. */
 static int type_row_of_name(wet_ilvm *vm, const char *tns, const char *tnm, uint32_t *row_out,
                            int *img_out, char *why, size_t whycap) {
+    /* Per-image (ns,name) hash index: no image switch and no table scan per lookup. The
+     * ambiguity rule is unchanged -- hits are counted across every loaded image and only a
+     * unique hit answers. */
     int hits = 0;
     for (int k = 0; k < vm->nimg; k++) {
         if (vm->img[k].binder == 2) continue;   /* synthetic DynamicMethod image: its placeholder
                                                    * "System.Object" TypeDef must not make every
                                                    * real lookup ambiguous */
-        int save = vm->cur;
-        if (k != save) {
-            vm->img[save].rt = vm->rt;
-            if (!img_switch(vm, k)) continue;
-        }
-        wet_netmeta m;
-        if (wet_netmeta_parse(vm->buf, vm->len, &m)) {
-            const wet_netmeta_type *ts = wet_netmeta_types_get(vm->buf, vm->len);
-            int nt = ts ? wet_netmeta_types_cached(vm->buf, vm->len, NULL) : 0;
-            for (int i = 0; i < nt; i++) {
-                if (ts_trace_on() && k == 1 && !strcmp(ts[i].ns, "System.Collections.Generic"))
-                    fprintf(stderr, "[ts-gen] i=%d name='%s' row=%u\n", i, ts[i].name, (unsigned)ts[i].row);
-                if (ts_trace_on() && k == 1 && !strncmp(ts[i].ns, "System.Collections.Generic", 26) && !strcmp(ts[i].ns, "System.Collections.Generic") && !ts[i].name[0])
-                    fprintf(stderr, "[ts-noname] i=%d row=%u\n", i, (unsigned)ts[i].row);
-                if (ts_trace_on() && k == 1 && i >= 2985 && i <= 2996)
-                    fprintf(stderr, "[ts-near] i=%d ns='%s' name='%s' row=%u\n", i, ts[i].ns,
-                            ts[i].name, (unsigned)ts[i].row);
-                if (ts_trace_on() && !strncmp(ts[i].name, "Stack", 5))
-                    fprintf(stderr, "[ts-scan] img=%d i=%d ns='%s' name='%s' row=%u\n", k, i,
-                            ts[i].ns, ts[i].name, (unsigned)ts[i].row);
-                if (strcmp(ts[i].name, tnm) || strcmp(ts[i].ns, tns)) continue;
-                hits++;
-                if (wet_tr())
-                    fprintf(stderr, "[typename] '%s.%s' hit img=%d row=%u flags=0x%08X\n", tns, tnm,
-                            k, ts[i].row, ts[i].flags);
-                *row_out = ts[i].row;
-                *img_out = k;
-            }
-        }
-        if (k != save) {
-            img_switch(vm, save);
-        }
+        uint32_t r = 0;
+        int c = wet_netmeta_find_type(vm->img[k].buf, vm->img[k].len, tns, tnm, &r);
+        if (!c) continue;
+        hits += c;
+        *row_out = r;
+        *img_out = k;
+        if (wet_tr())
+            fprintf(stderr, "[typename] '%s.%s' hit img=%d row=%u\n", tns, tnm, k, r);
     }
     if (hits == 1) return 1;
     if (why && whycap)
@@ -7674,8 +7658,8 @@ static int sig_skip_type(const uint8_t *b, size_t n, size_t *o) {
 
 /* The TypeDef row that declares a MethodDef row, from the method range it falls in. */
 static int type_of_method(const uint8_t *buf, size_t len, uint32_t mrow, uint32_t *trow) {
-    static wet_netmeta_type ts[4096];
-    int nt = wet_netmeta_types(buf, len, ts, 4096);
+    const wet_netmeta_type *ts = wet_netmeta_types_get(buf, len);
+    int nt = ts ? wet_netmeta_types_cached(buf, len, NULL) : 0;
     for (int i = 0; i < nt; i++)
         if (ts[i].methods_last && mrow >= ts[i].methods_first && mrow <= ts[i].methods_last) {
             if (trow) *trow = (uint32_t)(i + 1);
@@ -17301,13 +17285,43 @@ static int write_object_tostring(wet_ilvm *vm, wet_rt *rt, wet_ilv v);
 /* "System.Decimal" -> the row and image of that TypeDef, trying each dot as the namespace
  * boundary (nested types are found the same way). Used where a MemberRef's parent could not give
  * the owner -- an intrinsic constructor reached through a TypeRef in another image. */
+/* Positive-result cache for type_row_by_fullname: binder priming resolves the same names
+ * millions of times, each a scan over every loaded image's type table (gdb-sampled).
+ * Validated by wet_cache_gen (bumped on every add_image) and the defining image's buffer
+ * identity, so a stale entry can never answer for a different program in a batch process. */
+#define FULLNAME_CACHE_N 4096
+static struct { char name[192]; uint32_t row; int img; unsigned long gen; const uint8_t *buf; }
+    g_fullname_cache[FULLNAME_CACHE_N];
 static int type_row_by_fullname(wet_ilvm *vm, const char *full, uint32_t *row, int *img) {
+    size_t flen = strlen(full);
+    int slot = -1;
+    if (flen < sizeof g_fullname_cache[0].name) {
+        uint32_t h = 2166136261u;
+        for (const char *p9 = full; *p9; p9++) { h ^= (uint8_t)*p9; h *= 16777619u; }
+        slot = (int)(h & (FULLNAME_CACHE_N - 1));
+        for (int probe = 0; probe < 64; probe++) {
+            int si = (slot + probe) & (FULLNAME_CACHE_N - 1);
+            if (!g_fullname_cache[si].name[0]) { slot = si; break; }
+            if (!strcmp(g_fullname_cache[si].name, full)) {
+                slot = si;
+                if (g_fullname_cache[si].gen == wet_cache_gen &&
+                    g_fullname_cache[si].img >= 0 && g_fullname_cache[si].img < vm->nimg &&
+                    vm->img[g_fullname_cache[si].img].buf == g_fullname_cache[si].buf) {
+                    *row = g_fullname_cache[si].row;
+                    *img = g_fullname_cache[si].img;
+                    return 1;
+                }
+                break;
+            }
+            if (probe == 63) slot = -1;
+        }
+    }
     /* A type in the GLOBAL namespace has no dot at all: `Foo` in the program under test is
      * namespace "" + name "Foo", and splitting only at '.' could therefore never find it --
      * `get_ParameterType` answered "not a type any loaded image declares" for the program's own
      * class while holding its exact name. */
-    if (type_row_of_name(vm, "", full, row, img, NULL, 0)) return 1;
-    for (const char *p2 = full; *p2; p2++) {
+    int ok = type_row_of_name(vm, "", full, row, img, NULL, 0);
+    if (!ok) for (const char *p2 = full; *p2 && !ok; p2++) {
         if (*p2 != '.') continue;
         char ns[WET_NET_NAME_MAX], nm[WET_NET_NAME_MAX];
         size_t nl = (size_t)(p2 - full);
@@ -17315,9 +17329,16 @@ static int type_row_by_fullname(wet_ilvm *vm, const char *full, uint32_t *row, i
         memcpy(ns, full, nl);
         ns[nl] = 0;
         snprintf(nm, sizeof nm, "%s", p2 + 1);
-        if (type_row_of_name(vm, ns, nm, row, img, NULL, 0)) return 1;
+        ok = type_row_of_name(vm, ns, nm, row, img, NULL, 0);
     }
-    return 0;
+    if (ok && slot >= 0 && *img >= 0 && *img < vm->nimg) {
+        memcpy(g_fullname_cache[slot].name, full, flen + 1);
+        g_fullname_cache[slot].row = *row;
+        g_fullname_cache[slot].img = *img;
+        g_fullname_cache[slot].gen = wet_cache_gen;
+        g_fullname_cache[slot].buf = vm->img[*img].buf;
+    }
+    return ok;
 }
 
 static int type_name_of_token(wet_ilvm *vm, uint32_t tok, char *out, size_t cap);
@@ -33423,22 +33444,77 @@ static int intrin_self_contained(const wet_intrin *e) {
  * declaration's: `System.Environment::GetVersion` (0 parameters) arrived with nargs=1, so an exact
  * arity match failed and the intrinsic was skipped although one entry names that type and method.
  * When exactly ONE entry carries a (type, method) pair, the arity cannot disambiguate anything. */
-static int intrin_find_loose(const char *type, const char *method) {
-    int found = 0, idx = 0;
+/* Hash indexes over g_intrin (1047 entries): the linear scans below ran on every callvirt
+ * sid3 lookup, which gdb sampling on dtest-035 showed dominating binder-heavy runs.
+ * Built once on first use; registration strings are literals and never move. First
+ * registration wins an exact key, exactly as the linear scan answered. */
+#define INTRIN_HASH_N 4096
+typedef struct { const char *type, *method; int nargs; int idx; } intrin_ent;
+typedef struct { const char *type, *method; int first, count; } intrin_name_ent;
+static intrin_ent g_intrin_exact[INTRIN_HASH_N];
+static intrin_name_ent g_intrin_name[INTRIN_HASH_N];
+static int g_intrin_idx_built;
+static uint32_t intrin_hash_of(const char *type, const char *method, int nargs) {
+    uint32_t h = 2166136261u;
+    if (type) for (const char *p = type; *p; p++) { h ^= (uint8_t)*p; h *= 16777619u; }
+    h ^= 0x9eu; h *= 16777619u;
+    if (method) for (const char *p = method; *p; p++) { h ^= (uint8_t)*p; h *= 16777619u; }
+    h ^= (uint32_t)(nargs + 0x100);
+    h *= 2654435761u;
+    return h;
+}
+static void intrin_idx_build(void) {
+    if (g_intrin_idx_built) return;
+    g_intrin_idx_built = 1;
     for (size_t i = 0; i < sizeof g_intrin / sizeof g_intrin[0]; i++) {
-        if (strcmp(g_intrin[i].type, type) || strcmp(g_intrin[i].method, method)) continue;
-        if (found) return 0;                    /* more than one: arity was the discriminator */
-        found = 1;
-        idx = (int)i + 2;
+        const wet_intrin *r = &g_intrin[i];
+        uint32_t h = intrin_hash_of(r->type, r->method, r->nargs) & (INTRIN_HASH_N - 1);
+        while (g_intrin_exact[h].idx &&
+               !(g_intrin_exact[h].nargs == r->nargs &&
+                 !strcmp(g_intrin_exact[h].type, r->type) &&
+                 !strcmp(g_intrin_exact[h].method, r->method)))
+            h = (h + 1) & (INTRIN_HASH_N - 1);
+        if (!g_intrin_exact[h].idx) {
+            g_intrin_exact[h].type = r->type;
+            g_intrin_exact[h].method = r->method;
+            g_intrin_exact[h].nargs = r->nargs;
+            g_intrin_exact[h].idx = (int)i + 2;
+        }
+        uint32_t hn = intrin_hash_of(r->type, r->method, -1) & (INTRIN_HASH_N - 1);
+        while (g_intrin_name[hn].count &&
+               !(g_intrin_name[hn].type == r->type && g_intrin_name[hn].method == r->method) &&
+               !(g_intrin_name[hn].type && g_intrin_name[hn].method &&
+                 !strcmp(g_intrin_name[hn].type, r->type) &&
+                 !strcmp(g_intrin_name[hn].method, r->method)))
+            hn = (hn + 1) & (INTRIN_HASH_N - 1);
+        if (!g_intrin_name[hn].count) {
+            g_intrin_name[hn].type = r->type;
+            g_intrin_name[hn].method = r->method;
+            g_intrin_name[hn].first = (int)i + 2;
+        }
+        g_intrin_name[hn].count++;
     }
-    return idx;
+}
+static int intrin_find_loose(const char *type, const char *method) {
+    intrin_idx_build();
+    uint32_t h = intrin_hash_of(type, method, -1) & (INTRIN_HASH_N - 1);
+    while (g_intrin_name[h].count) {
+        if (!strcmp(g_intrin_name[h].type, type) && !strcmp(g_intrin_name[h].method, method))
+            return g_intrin_name[h].count == 1 ? g_intrin_name[h].first : 0;
+        h = (h + 1) & (INTRIN_HASH_N - 1);
+    }
+    return 0;
 }
 
 static int intrin_find(const char *type, const char *method, int nparams) {
-    for (size_t i = 0; i < sizeof g_intrin / sizeof g_intrin[0]; i++) {
-        if (strcmp(g_intrin[i].type, type) || strcmp(g_intrin[i].method, method)) continue;
-        if (g_intrin[i].nargs != nparams) continue;
-        return (int)i + 2;                     /* 0 = none, 1 = Object::.ctor no-op */
+    intrin_idx_build();
+    uint32_t h = intrin_hash_of(type, method, nparams) & (INTRIN_HASH_N - 1);
+    while (g_intrin_exact[h].idx) {
+        if (g_intrin_exact[h].nargs == nparams &&
+            !strcmp(g_intrin_exact[h].type, type) &&
+            !strcmp(g_intrin_exact[h].method, method))
+            return g_intrin_exact[h].idx;      /* 0 = none, 1 = Object::.ctor no-op */
+        h = (h + 1) & (INTRIN_HASH_N - 1);
     }
     if (wet_env_flag("WET_TRACE_INTRIN") && method)
         fprintf(stderr, "[intrin] miss type='%s' method='%s' nparams=%d\n", type, method, nparams);
@@ -33449,8 +33525,13 @@ static int intrin_find(const char *type, const char *method, int nparams) {
  * BeginInvoke/EndInvoke): the parameter count varies with the delegate's own signature, so
  * intrin_find's exact-arity match could never find them. */
 static int intrin_find_any(const char *type, const char *method) {
-    for (size_t i = 0; i < sizeof g_intrin / sizeof g_intrin[0]; i++)
-        if (!strcmp(g_intrin[i].type, type) && !strcmp(g_intrin[i].method, method)) return (int)i + 2;
+    intrin_idx_build();
+    uint32_t h = intrin_hash_of(type, method, -1) & (INTRIN_HASH_N - 1);
+    while (g_intrin_name[h].count) {
+        if (!strcmp(g_intrin_name[h].type, type) && !strcmp(g_intrin_name[h].method, method))
+            return g_intrin_name[h].first;
+        h = (h + 1) & (INTRIN_HASH_N - 1);
+    }
     return 0;
 }
 
@@ -33736,9 +33817,13 @@ int wet_ilvm_add_image(wet_ilvm *vm, const uint8_t *buf, size_t len) {
     if (!vm || !buf || !len) return -1;
     img_seed(vm);
     /* A new image means new bytes, possibly at an address a previous program's bytes had: every
-     * pointer-keyed cache in this file and in wet_netmeta is stale from here. */
+     * pointer-keyed cache in this file is stale from here (wet_cache_gen). wet_netmeta's
+     * buffer-keyed tables are NOT reset here any more: within one VM every buffer stays alive
+     * in vm->img/vm->loaded until wet_ilvm_free, so the entries remain valid, and wiping them
+     * on every assembly load forced binder priming to rebuild mscorlib's 3,360-row type table
+     * per synth image (gdb-sampled). The reset belongs at the program boundary: run_one in
+     * the batch runner and wet_ilvm_free below. */
     wet_cache_gen++;
-    wet_netmeta_reset_caches();
     /* g_ngrec is NOT reset here (was): generic records name this VM's image indices, which
      * add_image only appends to -- but LIVE 0xF0 tokens in targ/objgen records minted before
      * an assembly load dangle the moment the table resets under them (measured on
@@ -33818,9 +33903,9 @@ static int method_by_row(wet_ilvm *vm, uint32_t row, wet_netmeta_method *m) {
     wet_netmeta meta;
     if (!wet_netmeta_parse(vm->buf, vm->len, &meta)) return 0;
     int cap = (int)meta.nrows_typedef + 8;
-    wet_netmeta_type *types = (wet_netmeta_type *)malloc((size_t)cap * sizeof *types);
+    const wet_netmeta_type *types = wet_netmeta_types_get(vm->buf, vm->len);
     if (!types) return 0;
-    int nt = wet_netmeta_types(vm->buf, vm->len, types, cap);
+    int nt = wet_netmeta_types_cached(vm->buf, vm->len, NULL);
     int found = 0;
     for (int i = 0; i < nt && !found; i++) {
         if (!types[i].methods_last) continue;
@@ -33841,7 +33926,6 @@ static int method_by_row(wet_ilvm *vm, uint32_t row, wet_netmeta_method *m) {
             if (ms[k].row == row) { *m = ms[k]; found = 1; break; }
         if (ms != small) free(ms);
     }
-    free(types);
     wet_g_mbrfull++;
     return found;
 }
@@ -45790,8 +45874,8 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                                     /* `wet_netmeta_token_name` answers nothing for a compiler-
                                      * generated name (`<>f__AnonymousType0`2`), so read the type
                                      * row directly -- through the same table ildump prints. */
-                                    static wet_netmeta_type t3s[2048];
-                                    int nt3 = wet_netmeta_types(vm->buf, vm->len, t3s, 2048);
+                                    const wet_netmeta_type *t3s = wet_netmeta_types_get(vm->buf, vm->len);
+                                    int nt3 = t3s ? wet_netmeta_types_cached(vm->buf, vm->len, NULL) : 0;
                                     if (tr2 >= 1 && (int)tr2 <= nt3)
                                         snprintf(fq2, sizeof fq2, "%s%s%s", t3s[tr2 - 1].ns,
                                                  t3s[tr2 - 1].ns[0] ? "." : "", t3s[tr2 - 1].name);
@@ -48583,6 +48667,7 @@ void wet_ilvm_free(wet_ilvm *vm) {
      * silently became gin 0 (measured: test-async-20 Add_1 FAILED only in batch). */
     g_nobjgen = 0;
     g_ngrec = 0;
+    wet_netmeta_reset_caches();   /* this VM's image buffers die below; cached tables keyed by them must not outlive it */
     if (!vm->rt) return;
     wet_rt *rt = (wet_rt *)vm->rt;
     /* The bytes of assemblies this VM fetched itself are the VM's to release; the images the host
