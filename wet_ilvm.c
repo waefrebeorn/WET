@@ -11499,6 +11499,8 @@ static int i_rth_getinterfaces(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_
     return 1;
 }
 
+static wobj *mk_prop_handle(wet_ilvm *vm, wet_rt *rt, uint32_t prow, int pimg, uint32_t trow, const wet_netmeta_prop *pr, const wobj *tt);
+static wobj *mk_event_handle(wet_ilvm *vm, wet_rt *rt, uint32_t erow, int eimg);
 static int i_type_getmembers(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     if (n < 1) { fail(vm, "GetMembers with no receiver"); return 0; }
     wobj *tt = type_token(a[0], 0xFF);
@@ -11518,7 +11520,27 @@ static int i_type_getmembers(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_il
     if (!gm_collect(vm, rt, NULL, timg, trow, want, bf, 0, &k, &at0, tt)) return 0;
     int nf = gmem_fields(vm, rt, NULL, timg, trow, want, bf, NULL, tt);
     if (nf < 0) return 0;
-    int total = k + nf;
+    /* Properties and events are members too (Type.GetMember("Prop") indexes [0] into
+     * this array -- dtest-001): the method/field walks never named them, so a
+     * property lookup answered an empty array. Declared on this type, name-filtered;
+     * with no BindingFlags (or Public) every declared one matches. */
+    wet_netmeta_prop ps9[128];
+    int nprops9 = 0;
+    wet_netmeta_event ev9[64];
+    int nevents9 = 0;
+    int wantprops9 = (bf == 0 || (bf & 0x10u) != 0);
+    if (wantprops9 && timg >= 0 && timg < vm->nimg) {
+        if (wet_netmeta_props_of_type(vm->img[timg].buf, vm->img[timg].len, trow, ps9, 128, &nprops9))
+            for (int i9 = 0; i9 < nprops9; i9++)
+                if (want[0] && strcmp(ps9[i9].name, want)) ps9[i9].row = 0;
+        if (wet_netmeta_events_of_type(vm->img[timg].buf, vm->img[timg].len, trow, ev9, 64, &nevents9))
+            for (int i9 = 0; i9 < nevents9; i9++)
+                if (want[0] && strcmp(ev9[i9].name, want)) ev9[i9].row = 0;
+    }
+    int npr9 = 0, nev9 = 0;
+    for (int i9 = 0; i9 < nprops9; i9++) if (ps9[i9].row) npr9++;
+    for (int i9 = 0; i9 < nevents9; i9++) if (ev9[i9].row) nev9++;
+    int total = k + nf + npr9 + nev9;
     wobj *arr = obj_new(vm, rt, WOBJ_ARR, 0, total, 0x1C);   /* 0x1C ELEMENT_TYPE_OBJECT */
     if (!arr) { fail(vm, "out of memory"); return 0; }
     arr_elem_type(vm, arr, "System.Reflection", "MemberInfo");
@@ -11526,6 +11548,18 @@ static int i_type_getmembers(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_il
     if (!gm_collect(vm, rt, arr, timg, trow, want, bf, 0, &k2, &at, tt)) return 0;
     int nf2 = gmem_fields(vm, rt, arr, timg, trow, want, bf, &at, tt);
     if (nf2 < 0) return 0;
+    for (int i9 = 0; i9 < nprops9; i9++) {
+        if (!ps9[i9].row) continue;
+        wobj *pb9 = mk_prop_handle(vm, rt, ps9[i9].row, timg, trow, &ps9[i9], tt);
+        if (!pb9) { fail(vm, "out of memory"); return 0; }
+        arr->v[at++] = ref_of(pb9);
+    }
+    for (int i9 = 0; i9 < nevents9; i9++) {
+        if (!ev9[i9].row) continue;
+        wobj *eb9 = mk_event_handle(vm, rt, ev9[i9].row, timg);
+        if (!eb9) { fail(vm, "out of memory"); return 0; }
+        arr->v[at++] = ref_of(eb9);
+    }
     if (k2 != k || nf2 != nf || at != total) {
         {
             char why[192];
@@ -11825,6 +11859,43 @@ static int i_method_invoke(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv 
         bx->ek = pk;
     }
     *out = ref_of(bx);
+    return 1;
+}
+/* MethodBase.ReturnParameter: the sequence-0 ParameterInfo (the return value's
+ * attributes -- DynamicAttribute sits there on a `dynamic` property getter, and
+ * mscorlib's own bodied getter mints a framework RuntimeParameterInfo whose
+ * attribute slot this runtime never fills, answering an empty array). Mint the
+ * same ek0xFC handle GetParameters mints, for the seq-0 Param row when the
+ * metadata carries one. */
+static int i_method_getreturnparameter(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)n;
+    uint32_t mrow = 0; int mimg = -1; wobj *mbox = NULL;
+    if (!method_handle_row_img(vm, a[0], &mrow, &mimg, &mbox, 0)) {
+        fail(vm, "get_ReturnParameter on a receiver that is not a method this runtime produced");
+        return 0;
+    }
+    wet_rt *mrt = rt_for(vm, mimg);
+    if (!mrt || !mrow) { fail(vm, "get_ReturnParameter: the method row is not in a loaded image"); return 0; }
+    wet_netmeta_method md;
+    int save = vm->cur, sw = (mimg != save);
+    if (sw && !img_switch(vm, mimg)) { fail(vm, "get_ReturnParameter: cannot switch image"); return 0; }
+    int okm = wet_netmeta_method_at(vm->buf, vm->len, mrow, &md);
+    uint32_t seq0 = 0;
+    if (okm) {
+        for (uint32_t r = md.param_first; md.param_first && r <= md.param_last; r++) {
+            uint32_t sq = 1;
+            if (wet_netmeta_param_at(vm->buf, vm->len, r, NULL, 0, NULL, &sq) && sq == 0) { seq0 = r; break; }
+        }
+    }
+    if (wet_env_flag("WET_PDBG"))
+        fprintf(stderr, "[retpar] mrow=%u mimg=%d okm=%d first=%u last=%u seq0=%u\n", (unsigned)mrow, mimg, okm,
+                okm ? (unsigned)md.param_first : 0u, okm ? (unsigned)md.param_last : 0u, (unsigned)seq0);
+    if (sw) img_switch(vm, save);
+    if (!okm) { fail(vm, "get_ReturnParameter: method row missing"); return 0; }
+    wobj *p9 = mk_row_token(vm, rt, seq0 ? seq0 : 0xFFFFFFFFu, mimg, 0xFC);
+    if (!p9) { fail(vm, "out of memory"); return 0; }
+    p9->gin = mbox ? mbox->gin : 0;
+    *out = ref_of(p9);
     return 1;
 }
 static int i_method_getparameters(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
@@ -33001,6 +33072,8 @@ static const wet_intrin g_intrin[] = {
     {"System.Reflection.MethodBase", "MakeGenericMethod", 1, 1, i_method_makegeneric, 1},
     {"System.Reflection.RuntimeMethodInfo", "MakeGenericMethod", 1, 1, i_method_makegeneric, 1},
     {"System.Reflection.MethodBase", "get_ReturnType", 0, 1, i_method_returntype, 1},
+    {"System.Reflection.MethodBase", "get_ReturnParameter", 0, 0, i_method_getreturnparameter, 1},
+    {"System.Reflection.RuntimeMethodInfo", "get_ReturnParameter", 0, 0, i_method_getreturnparameter, 1},
     {"System.Reflection.RuntimeMethodInfo", "get_ReturnType", 0, 1, i_method_returntype, 1},
     {"System.Reflection.RuntimeAssembly", "get_FullName", 0, 1, i_asm_fullname, 1},
     {"System.RuntimeType", "CreateInstanceDefaultCtor", 4, 1, i_rtype_newdefault, 1},
@@ -39473,7 +39546,7 @@ static int i_field_getattrs(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv
     wobj *b = obj_of(&a[0]);
     if (!b || b->kind != WOBJ_BOX || !b->type_row ||
         (b->ek != WET_EK_FLDHANDLE && b->ek != WET_EK_METHHANDLE && b->ek != WET_EK_PROPHANDLE &&
-         b->ek != WET_EK_EVTHANDLE)) {
+         b->ek != WET_EK_PARAMHANDLE && b->ek != WET_EK_EVTHANDLE)) {
         fail(vm, "GetCustomAttributes on a receiver this runtime did not produce as a member "
                  "handle");
         return 0;
@@ -39482,7 +39555,7 @@ static int i_field_getattrs(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv
      * 0xFD MethodInfo -> MethodDef (tag 0), 0xFE PropertyInfo -> PropertyDef (tag 9, II.24.2.6).
      * Same walk, different parent. The (Type, bool) overload's filter applies here too. */
     const uint32_t ptag0 = (b->ek == WET_EK_FLDHANDLE) ? 1u : (b->ek == WET_EK_PROPHANDLE) ? 9u
-                       : (b->ek == WET_EK_EVTHANDLE) ? 10u : 0u;
+                       : (b->ek == WET_EK_EVTHANDLE) ? 10u : (b->ek == WET_EK_PARAMHANDLE) ? 4u : 0u;
     {
         wobj *flt9 = (n >= 2) ? type_token(a[1], WET_EK_TYPEBOX) : NULL;
         if (!attrs_build_f(vm, rt, ptag0, b->type_row, (int)b->img, flt9, out)) return 0;
@@ -43087,7 +43160,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                 }
                 if (o && o->kind == WOBJ_BOX && (o->ek == WET_EK_FLDHANDLE || o->ek == WET_EK_METHHANDLE ||
                     o->ek == WET_EK_PROPHANDLE || o->ek == WET_EK_EVTHANDLE ||
-                    (o->ek == WET_EK_PARAMHANDLE && strcmp(c.name, "GetCustomAttributes"))) &&
+                    o->ek == WET_EK_PARAMHANDLE) &&
                     (!strcmp(c.name, "GetCustomAttributes") ||
                      !strcmp(c.name, "GetRequiredCustomModifiers") ||
                      !strcmp(c.name, "GetOptionalCustomModifiers"))) {
@@ -43649,6 +43722,16 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                         img_switch(vm, save3);
                     }
                     int sid3 = named3 ? intrin_find(fq3, c.name, np) : 0;
+                    if (!sid3 && o->ek == WET_EK_METHHANDLE) {
+                        /* A method handle's type_row is a MethodDef row, so the fq3 above named
+                         * garbage and every MethodBase intrinsic missed: the bodied override ran
+                         * instead (get_ReturnParameter answered mscorlib's framework mint, whose
+                         * attribute slot is never filled here). The handle's class IS the
+                         * RuntimeMethodInfo chain. */
+                        sid3 = intrin_find("System.Reflection.MethodBase", c.name, np);
+                        if (!sid3) sid3 = intrin_find("System.Reflection.RuntimeMethodInfo", c.name, np);
+                        if (!sid3) sid3 = intrin_find("System.Reflection.MethodInfo", c.name, np);
+                    }
                     if (!sid3 && o->ek == WET_EK_TYPEBOX) {
                         /* a TYPE TOKEN is a RuntimeType instance here: Type/RuntimeType
                          * intrinsics are its members however the token's own chain is spelled

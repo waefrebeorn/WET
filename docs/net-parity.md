@@ -9736,3 +9736,11 @@ isolated (PopulateLocalScope's SetType never fires during the bind).
   dtest-008 refused->differ is the same fixture progressing to a spin: binder
   priming loops on a cyclic owning-aggregate chain (A->B->C->A measured in the
   trace) -- open.
+
+- MEASURED (this commit, 535/2/6 suite 92/0/0): dtest-001 refused->same. GetMembers
+  now appends declared properties and events (the method/field walks never named
+  them, so GetMember("Prop") answered an empty array); ParameterInfo handles join
+  the GetCustomAttributes dispatch (ParamDef tag 4); MethodBase.get_ReturnParameter
+  minted as the seq-0 ek0xFC handle; callvirt on a method handle looks intrinsics
+  up on the MethodBase chain (its type_row is a MethodDef row, so the receiver-name
+  lookup spelled garbage and the bodied override ran instead).
