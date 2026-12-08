@@ -9744,3 +9744,13 @@ isolated (PopulateLocalScope's SetType never fires during the bind).
   minted as the seq-0 ek0xFC handle; callvirt on a method handle looks intrinsics
   up on the MethodBase chain (its type_row is a MethodDef row, so the receiver-name
   lookup spelled garbage and the bodied override ran instead).
+
+- MEASURED (this commit, gate-neutral 535/2/6 suite 92/0/0): two identity-namespace
+  fixes found via dtest-046. (1) ldtoken !T: the gbind fallback branch lacked the
+  !okbind guard the targ branches carry, so a receiver-gin answer was overwritten
+  by an unrelated gbind frame (PrimitiveParameterExpression<int>.Type answered the
+  enclosing Func`4 instantiation, and Expression.Constant rejected the binder's
+  literal restriction). (2) objgen dedupe: record_class ignored the image and the
+  klass-less recorder reused class-stamped records, so gin indices crossed
+  identities. dtest-046 advances to LambdaCompiler.EmitDynamicExpression
+  (CallSite.Create returns a zero cell there -- open).
