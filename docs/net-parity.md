@@ -9765,3 +9765,15 @@ isolated (PopulateLocalScope's SetType never fires during the bind).
   type's field table (0-slot mints refused bodied catch handlers reading _message).
   dtest-046 advances to DynamicMetaObjectBinder.Bind receiving a null args array from
   the compiled UpdateAndExecute body.
+
+- MEASURED (docs only, HEAD 1b03ae0, gate 535/2/6): dtest-035 root narrowed. Binder
+  priming is correct (InitializePredefinedType stamps object agg pt=15, int agg pt=2,
+  distinct pointers), and BindCore args/metaobjects are correct (null metaobject
+  Value=null, Expression=plain ParameterExpression). The failure is CType identity at
+  bind time: the object EXPRLOCAL's CType wraps the INT AggregateSymbol
+  (m_pOwningAggregate points at int's agg, m_iPredef=2), so BinOpArgInfo.pt1=PT_INT
+  for an object operand and no binop signature matches, ending in
+  BadOperatorTypesError ('object' and 'int'). Suspects, in order:
+  LoadSymbolsFromType's LookupSym(name,parent) returning the wrong child symbol, or
+  the IsEquivalentTo guard accepting a wrong-name hit. TYPEBOX Equals/GetHashCode
+  dispatch itself verified (System.Type fallback reaches i_type_equals).
