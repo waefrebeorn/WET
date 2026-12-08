@@ -394,9 +394,13 @@ static int is_explicit_layout(wet_ilvm *vm, uint32_t trow) {
     return (ty.flags & 0x10u) != 0;            /* TypeAttributes.ExplicitLayout */
 }
 
+static const char *g_rtb_why = "?";
 static int rt_build(wet_ilvm *vm, wet_rt *rt) {
     wet_netmeta m;
-    if (!wet_netmeta_parse(vm->buf, vm->len, &m)) return 0;
+    if (!wet_netmeta_parse(vm->buf, vm->len, &m)) {
+        g_rtb_why = "parse";
+        return 0;
+    }
     rt->ntypes = m.nrows_typedef;
     rt->nfields = m.nrows_field;
     rt->nmethods = m.nrows_methoddef;
@@ -420,12 +424,14 @@ static int rt_build(wet_ilvm *vm, wet_rt *rt) {
     rt->statics = (wet_ilv **)calloc(nt, sizeof *rt->statics);
     if (!rt->types || !rt->ext || !rt->ninst || !rt->nstat || !rt->bslot || !rt->fslot ||
         !rt->fdecl || !rt->mtype || !rt->fstatic || !rt->fkind || !rt->finst || !rt->isval || !rt->statics ||
-        !rt->cinited || !rt->cinit_busy)
-        return 0;
+        !rt->cinited || !rt->cinit_busy) { g_rtb_why = "oom"; return 0; }
     for (size_t i = 0; i < nt; i++) rt->bslot[i] = -1;
 
     int got = wet_netmeta_types(vm->buf, vm->len, rt->types, (int)rt->ntypes);
-    if (got <= 0) return 0;
+    if (got <= 0) {
+        g_rtb_why = "types";
+        return 0;
+    }
 
     for (int i = 0; i < got; i++) {
         uint32_t row = rt->types[i].row;
@@ -5104,6 +5110,35 @@ static void arr_elem_type(wet_ilvm *vm, wobj *arr, const char *ns, const char *n
 
 /* `Assembly.GetModules()`: one module, the one this image IS. The module object is built by
  * module_obj_for_image -- the same object `Module.Assembly` points back at. */
+/* Assembly.GetTypes (mscorlib RuntimeAssembly FCALL): every TypeDef of the
+ * receiver's image as a Type token array, nested types included (measured on the
+ * CLR oracle: a GetTypes() walk visits nested types). The Exception[] out slot
+ * stays null: every type here "loads". */
+static int i_asm_gettypes(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    if (n < 1) { fail(vm, "GetTypes without a receiver"); return 0; }
+    wobj *as = obj_of(&a[0]);
+    if (!as || as->kind != WOBJ_OBJ) { fail(vm, "GetTypes on a reference that is not an Assembly"); return 0; }
+    int img = (int)as->pri;
+    if (img < 0 || img >= vm->nimg) { fail(vm, "GetTypes: assembly image out of range"); return 0; }
+    int save = vm->cur;
+    int sw = (img != save);
+    if (sw && !img_switch(vm, (uint8_t)img)) { fail(vm, "GetTypes: image switch failed"); return 0; }
+    wet_rt *irt = rt_get(vm);
+    uint32_t nt9 = irt ? irt->ntypes : 0;
+    wobj *arr = obj_new(vm, rt, WOBJ_ARR, 0, (int)nt9, ILV_REF);
+    if (arr) {
+        arr->ek = WET_EK_TYPEBOX;
+        for (uint32_t r9 = 1; r9 <= nt9; r9++) {
+            wobj *tk9 = mk_type_token(vm, rt, r9, img);
+            arr->v[r9 - 1] = tk9 ? ref_of(tk9) : (wet_ilv){ILV_REF, 0, 0};
+        }
+    }
+    if (sw) { vm->img[img].rt = vm->rt; img_switch(vm, (uint8_t)save); }
+    if (!arr) { fail(vm, "GetTypes: out of memory"); return 0; }
+    *out = ref_of(arr);
+    return 1;
+}
+
 static int i_asm_getmodules(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     if (n < 1) { fail(vm, "GetModules without a receiver"); return 0; }
     wobj *as = obj_of(&a[0]);
@@ -6222,7 +6257,7 @@ static int i_type_namespace(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv
     if (row) {
         if (!wet_netmeta_type_row(vm->buf, vm->len, row, &t)) {
             if (sw) { vm->img[tt->img].rt = vm->rt; img_switch(vm, save); }
-            { char w9[200]; snprintf(w9, sizeof w9, "get_Namespace: the type's row is not in this image's metadata [row=%u ttimg=%d cur=%d pri=%d gin=%d etok=0x%08X mrow=%u]", row, (int)tt->img, save, (int)tt->pri, (int)tt->gin, (unsigned)tt->etok, (unsigned)vm->mrow); fail(vm, w9); }
+            { char w9[200]; snprintf(w9, sizeof w9, "get_Namespace: the type's row is not in this image's metadata [row=%u ttimg=%d cur=%d pri=%d gin=%d etok=0x%08X mrow=%u]", row, (int)tt->img, save, (int)tt->pri, (int)tt->gin, (unsigned)tt->etok, (unsigned)vm->mrow, g_rtb_why); fail(vm, w9); }
             return 0;
         }
         snprintf(ns, sizeof ns, "%s", t.ns ? t.ns : "");
@@ -16551,6 +16586,7 @@ static int i_type_name(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out
     if (mo0 && mo0->kind == WOBJ_BOX && mo0->ek == WET_EK_EVTHANDLE) return i_event_name(vm, rt, a, n, out);
     (void)n;
     wobj *tt = type_token(a[0], 0xFF);
+    if (!tt) { wobj *hin9; uint32_t hr9; int hi9; if (type_handle_unwrap(vm, a[0], &hin9, &hr9, &hi9, 0)) tt = hin9; }
     if (!tt) { fail(vm, "get_Name on a receiver that is not a type token from GetType"); return 0; }
     char full[WET_NET_NAME_MAX * 2];
     if (!full_name_of(vm, tt, full, sizeof full)) {
@@ -16660,7 +16696,8 @@ static int aq_name_of_object(wet_ilvm *vm, wet_rt *rt, wobj *tt, char *out, size
 static int i_type_fullname(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     (void)n;
     wobj *tt = type_token(a[0], 0xFF);
-    if (!tt) { fail(vm, "get_FullName on a receiver that is not a type token from GetType"); return 0; }
+    if (!tt) { wobj *hin9; uint32_t hr9; int hi9; if (type_handle_unwrap(vm, a[0], &hin9, &hr9, &hi9, 0)) tt = hin9; }
+    if (!tt) { wobj *ro9 = obj_of(&a[0]); char dm9[200]; snprintf(dm9, sizeof dm9, "get_FullName on a receiver that is not a type token from GetType [kind=%d ek=0x%02X tr=%u img=%d ak=%d]", ro9 ? (int)ro9->kind : -1, ro9 ? (unsigned)ro9->ek : 0u, ro9 ? (unsigned)ro9->type_row : 0u, ro9 ? (int)ro9->img : -1, (int)a[0].kind); fail(vm, dm9); return 0; }
     if (tt->pri == 1) {
         /* The CLR spells an instantiation's full name as
          * "System.Collections.Generic.List`1[[System.Int32, ...]]": open name plus each
@@ -32757,6 +32794,8 @@ static const wet_intrin g_intrin[] = {
     {"System.Reflection.RuntimeAssembly", "IsReflectionOnly", 0, 0, i_asm_isreflectiononly, 0},
     {"System.Reflection.Assembly", "GetModules", 1, 0, i_asm_getmodules, 0},
     {"System.Reflection.RuntimeAssembly", "GetModules", 1, 0, i_asm_getmodules, 0},
+    {"System.Reflection.Module", "GetTypes", 1, 0, i_asm_gettypes, 0},
+    {"System.Reflection.RuntimeModule", "GetTypes", 1, 0, i_asm_gettypes, 0},
     /* MEASURED on the desktop: `RuntimeAssembly.IsAllSecurityTransparent()` answers False for a
      * plain csc-built assembly AND for mscorlib (probe-sec2.exe invoked the internal method by
      * reflection). This runtime has no security system, which is the same "nothing is marked
@@ -39896,7 +39935,18 @@ static int i_type_getattrs(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv 
 
 static int do_call(wet_ilvm *vm, frame *f, uint32_t token, wet_ilv *out) {
     wet_rt *rt = rt_get(vm);
-    if (!rt) { fail(vm, "cannot build the field/type table for this assembly"); return 0; }
+    if (!rt) {
+        if (wet_env_flag("WET_PDBG"))
+            fprintf(stderr, "[dca] cur=%d nimg=%d len=%zu magic=%02X %02X %02X %02X binder=%d mrow=%u\n", (int)vm->cur, vm->nimg,
+                    vm->cur >= 0 && vm->cur < vm->nimg ? vm->img[vm->cur].len : 0,
+                    vm->cur >= 0 && vm->cur < vm->nimg && vm->img[vm->cur].len > 3 ? vm->img[vm->cur].buf[0] : 0,
+                    vm->cur >= 0 && vm->cur < vm->nimg && vm->img[vm->cur].len > 3 ? vm->img[vm->cur].buf[1] : 0,
+                    vm->cur >= 0 && vm->cur < vm->nimg && vm->img[vm->cur].len > 3 ? vm->img[vm->cur].buf[2] : 0,
+                    vm->cur >= 0 && vm->cur < vm->nimg && vm->img[vm->cur].len > 3 ? vm->img[vm->cur].buf[3] : 0,
+                    vm->cur >= 0 && vm->cur < vm->nimg ? (int)vm->img[vm->cur].binder : -1, (unsigned)vm->mrow);
+        { char w9[200]; snprintf(w9, sizeof w9, "cannot build the field/type table for this assembly [cur=%d nimg=%d len=%zu binder=%d mrow=%u why=%s]", (int)vm->cur, vm->nimg, vm->cur >= 0 && vm->cur < vm->nimg ? vm->img[vm->cur].len : 0, vm->cur >= 0 && vm->cur < vm->nimg ? (int)vm->img[vm->cur].binder : -1, (unsigned)vm->mrow, g_rtb_why); fail(vm, w9); }
+        return 0;
+    }
     call_t c;
     if (!resolve_call(vm, rt, token, &c)) return 0;
     /* `call` is non-virtual: a MethodDef row is the target itself; a MemberRef names a type
@@ -40463,7 +40513,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
         vm->stkimg[vm->depth] = (uint8_t)(vm->cur);
     }
     wet_rt *rt = rt_get(vm);
-    if (!rt) { fail(vm, "cannot build the field/type table for this assembly"); vm->depth--; return 0; }
+    if (!rt) { char w9[200]; snprintf(w9, sizeof w9, "cannot build the field/type table for this assembly [cur=%d nimg=%d len=%zu binder=%d mrow=%u why=%s]", (int)vm->cur, vm->nimg, vm->cur >= 0 && vm->cur < vm->nimg ? vm->img[vm->cur].len : 0, vm->cur >= 0 && vm->cur < vm->nimg ? (int)vm->img[vm->cur].binder : -1, (unsigned)vm->mrow, g_rtb_why); fail(vm, w9); vm->depth--; return 0; }
 
     wet_netmeta_method m;
     if (!method_by_row(vm, row, &m)) { fail(vm, "method row not found"); vm->depth--; return 0; }

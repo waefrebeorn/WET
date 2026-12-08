@@ -9726,3 +9726,13 @@ isolated (PopulateLocalScope's SetType never fires during the bind).
   spellings resolved (prim codes vs TypeDef rows), plus a Constant-frame-scoped arm for
   records whose argument was stored unresolved. dtest-035 advances to the binder's
   '+=' conversion verdict; dtest-005 to CallSite delegate assignment validation.
+
+- MEASURED (this commit, 534/2/7 suite 92/0/0): image-table caps. WET_ILVM_IMAGES
+  48->256, WET_ILVM_LOADED 16->48, NET_CACHE_MAX 64->512: binder priming loads many
+  assemblies and every Expression.Compile mints a synthetic image, none reclaimable
+  while its delegate is cached in a CallSite; the parse cache hit its bound first
+  (measured: [cur=64 nimg=65 why=parse] on dtest-008). Module.GetTypes FCALL
+  implemented (Assembly.GetTypes wrapper calls it; receiver is the Module object).
+  dtest-008 refused->differ is the same fixture progressing to a spin: binder
+  priming loops on a cyclic owning-aggregate chain (A->B->C->A measured in the
+  trace) -- open.

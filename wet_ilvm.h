@@ -35,9 +35,12 @@ typedef struct {
 /* On-demand assembly loading: the host hands the VM bytes for the assembly a TypeRef's
  * ResolutionScope names, when it was not already loaded. */
 typedef uint8_t *(*wet_asm_fetch)(void *ud, const char *asmname, size_t *len);
-#define WET_ILVM_IMAGES 48   /* synthetic DynamicMethod images share the table with real ones */
+#define WET_ILVM_IMAGES 256  /* synthetic DynamicMethod images share the table with real ones:
+                            * binder priming loads many framework assemblies and every
+                            * Expression.Compile mints one, none reclaimable while its
+                            * delegate is cached in a CallSite (measured: 48 exhausted) */
 /* assemblies this VM loaded itself, on demand, from a TypeRef's scope; it owns their bytes */
-#define WET_ILVM_LOADED 16
+#define WET_ILVM_LOADED 48
 
 /* The ambient culture's NUMBER FORMATTING, filled by the host from the OS locale -- the same
  * source the CLR reads through GetLocaleInfoEx. `got` false means the host supplied none, and
@@ -267,7 +270,7 @@ int wet_ilvm_add_image(wet_ilvm *vm, const uint8_t *buf, size_t len);
  * VM owns and frees it) and NULL when the assembly cannot be found. */
 typedef uint8_t *(*wet_asm_fetch)(void *ud, const char *asmname, size_t *len);
 void wet_ilvm_set_asm_loader(wet_ilvm *vm, wet_asm_fetch fn, void *ud);
-#define WET_ILVM_LOADED 16
+#define WET_ILVM_LOADED 48
 
 /* Execute a MethodDef row with the given arguments. Returns 1 on success; on failure
  * `vm->error` names the reason ("unsupported opcode 0x..", "budget", ...). */
