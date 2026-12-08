@@ -11,11 +11,9 @@
 #ifndef WET_ILVM_H
 #define WET_ILVM_H
 
-/* How many suspended continuations one run may hold. A state machine that suspends and is never
- * resumed is a deadlock the reference would share, so the queue only has to be deep enough for the
- * corpus's widest fan-out; overflowing it is a refusal, never a silent drop. */
-#define WET_ILVM_PENDING 256
-#define WET_ILVM_BUILDERS 64
+/* The run queue and builder table GROW: how many continuations a run suspends is a fact about
+ * the program (binder priming alone mints builders past any fixed count), never a limit to
+ * refuse at. Capacity fields live beside each table in wet_ilvm. */
 
 #include "wet_cil.h"
 #include "wet_netmeta.h"
@@ -35,14 +33,15 @@ typedef struct {
 /* On-demand assembly loading: the host hands the VM bytes for the assembly a TypeRef's
  * ResolutionScope names, when it was not already loaded. */
 typedef uint8_t *(*wet_asm_fetch)(void *ud, const char *asmname, size_t *len);
-#define WET_ILVM_IMAGES 120  /* synthetic DynamicMethod images share the table with real ones:
+#define WET_ILVM_IMAGES 1024 /* synthetic DynamicMethod images share the table with real ones:
                             * binder priming loads many framework assemblies and every
                             * Expression.Compile mints one, none reclaimable while its
-                            * delegate is cached in a CallSite (measured: 48 exhausted);
-                            * 120 keeps indices inside the int8_t image fields
-                            * (targ/gbind/objgen) */
+                            * delegate is cached in a CallSite (measured: 48 exhausted,
+                            * then 120 on dtest-collectioninit-01). Image indices are
+                            * int16_t throughout (targ/gbind/objgen/grec/wobj), so the cap
+                            * is a memory budget, not a storage-width accident. */
 /* assemblies this VM loaded itself, on demand, from a TypeRef's scope; it owns their bytes */
-#define WET_ILVM_LOADED 48
+#define WET_ILVM_LOADED 256
 
 /* The ambient culture's NUMBER FORMATTING, filled by the host from the OS locale -- the same
  * source the CLR reads through GetLocaleInfoEx. `got` false means the host supplied none, and
@@ -129,20 +128,20 @@ typedef struct {
      * exception-construction frames -- the caller that STARTED the construction was cut off. */
 #define WET_CRING 128
     uint32_t callring[WET_CRING];
-    uint8_t callringimg[WET_CRING];
+    int16_t callringimg[WET_CRING];
     int callringn;
     /* The real stack, indexed by DEPTH: entering depth D writes slot D, and a return needs no pop
      * because the next call at that depth overwrites it. `callring` is a log of entries and must
      * not be read as a stack (it keeps bodies that already returned). */
     uint32_t stkrow[WET_CRING];
-    uint8_t stkimg[WET_CRING];
+    int16_t stkimg[WET_CRING];
     /* The guest assembly's own path. `AppDomain.SetupInformation.ApplicationBase` is its directory,
      * so the VM has to be told it: the loader receives a buffer and the path was never handed on. */
     char asm_path[512];
     /* The stack AS IT WAS WHEN AN EXCEPTION LEFT: by the time the run unwinds, `depth` is 0 and the
      * depth stack has been popped, so the frames that name the throw are gone. */
     uint32_t exc_stkrow[64];
-    uint8_t exc_stkimg[64];
+    int16_t exc_stkimg[64];
     int exc_depth;
     uint32_t exc_row;      /* the method the escaping exception was RAISED in, named exactly */
     uint32_t exc_pc;
@@ -163,8 +162,8 @@ typedef struct {
     /* `localloc` buffers: raw byte memory that lives until the frame that asked for it returns
      * (see run()). ILV_RAW is a real address into one of these, which is the one place this
      * runtime addresses bytes rather than wet_ilv slots. */
-    void *raw[64];
-    int nraw;
+    void **raw;
+    int nraw, rawcap;
     int cur;
     wet_culture cul;        /* the host's number formatting, filled on first use */
     /* Named cultures read from the OS by name. A CultureInfo object here is a host object whose
@@ -172,9 +171,9 @@ typedef struct {
      * table, so a `new CultureInfo("de-DE")` formats with ITS decimal separator rather than the
      * host's. The data is read from GetLocaleInfoEx by locale NAME -- the same source the host
      * culture comes from -- never invented. */
-    wet_culture named[4];
-    char named_name[4][32];
-    int nnamed;
+    wet_culture *named;
+    char (*named_name)[32];
+    int nnamed, namedcap;
     /* Generic method instantiations in flight, outermost first. A MethodSpec call binds the
      * callee's `!!T`s here; the callee's `constrained. !!T` reads the top frame's binding.
      * A stack, not a field on the frame, because run_in_image recurses in C: the binding is
@@ -183,21 +182,21 @@ typedef struct {
      * only means something in the image that wrote it: `Array.Sort<Color>` is a MethodSpec in the
      * program, and mscorlib forwarding that `!!0` into `Comparer<T>.Default` must not re-tag Color
      * as mscorlib row 2 (an anonymous type). */
-    struct { uint32_t t[4]; int8_t img[4]; int n; } gbind[WET_ILVM_GENSTACK];
+    struct { uint32_t t[4]; int16_t img[4]; int n; } gbind[WET_ILVM_GENSTACK];
     int ngbind;
     /* A call on a generic TYPE's instantiation (`Dictionary<int,string>::Add`): the type's
      * ARGUMENTS, which is what `!0` means inside a method that declares none of its own. Kept
      * apart from gbind because `!0` and `!!0` are different parameters and must not alias. */
     struct {
         uint32_t t[4];
-        int8_t img[4];
+        int16_t img[4];
         int n;
         /* WHICH type this frame instantiates. `!0` is relative to the type a method is declared
          * in, and a nested `Q<A,B>` inside `C<X,Y>` pushes its own frame: without the owner,
          * resolving `!T` in C's method picked the nested type's arguments (measured on
          * gtest-203: float where the CLR answers int). */
         uint32_t owner;
-        int8_t owner_img;
+        int16_t owner_img;
     } targ[WET_ILVM_GENSTACK];
     int ntarg;
     /* The CLOSED argument list of the generic instantiation that a keyed static read is about to
@@ -207,7 +206,7 @@ typedef struct {
      * (measured: the same FieldDef with key 5424715753015577427 written and 9165206787610363357
      * read, which is why `new ArrayList().Add` saw a null `_items`). */
     uint32_t key_targ[4];
-    int8_t key_targ_img[4];
+    int16_t key_targ_img[4];
     int nkey_targ;
     uint32_t key_decl;
     int resolving_mspec; /* set while a MethodSpec's own MemberRef is being resolved */
@@ -233,29 +232,30 @@ typedef struct {
      * instruction that left it -- and reading the surrounding IL is what turns "a string is here"
      * into "this opcode put it there". Set on every frame entry, restored on exit. */
     uint32_t mrow;
-    int8_t   mimg;
+    int16_t   mimg;
     /* The run queue: continuations of suspended state machines, drained when the program blocks
      * on a task. Opaque here (wobj lives in the .c), so the array is void *. */
-    void    *pending[WET_ILVM_PENDING];
+    void    **pending;
+    int      pendcap;
     void    *sync_ctx;              /* SynchronizationContext.Current, as set */
-    uint32_t tid_keys[8192];        /* (row<<8 | img) -> EE type id, assigned in first-hash touch order */
-    uint32_t tid_vals[8192];
-    int      n_tid;
+    uint32_t *tid_keys;             /* (row<<8 | img) -> EE type id, assigned in first-hash touch order */
+    uint32_t *tid_vals;
+    int      n_tid, tidcap;
     uint32_t next_type_id;          /* 0 until first assignment (which is 3), then += 2 */
     int      cur_tid;               /* ManagedThreadId of the code running now (0 = main, 1) */
     int      next_tid;              /* next pool thread id to hand a queued item (0 = start at 3) */
-    int8_t   pkind[WET_ILVM_PENDING];   /* 0 = suspended continuation, 1 = StartNew work */
-    void    *pdel[WET_ILVM_PENDING];    /* kind 1: the delegate to run */
-    void    *ptask[WET_ILVM_PENDING];   /* kind 1: the task it completes */
-    uint32_t prow[WET_ILVM_PENDING];   /* the MoveNext row each continuation resumes */
-    int8_t   pimg[WET_ILVM_PENDING];
+    int8_t   *pkind;                /* 0 = suspended continuation, 1 = StartNew work */
+    void    **pdel;                 /* kind 1: the delegate to run */
+    void    **ptask;                /* kind 1: the task it completes */
+    uint32_t *prow;                 /* the MoveNext row each continuation resumes */
+    int16_t   *pimg;
     int      npending;
     /* The async builders this run created, by identity. A builder is a struct the compiler keeps
      * as a local and passes by managed pointer, so `<address> == builder object` is how SetResult
      * and get_Task find the ONE builder the state machine writes through -- matching on the
      * struct's VALUE would let a copy complete a task nobody is waiting for. */
-    void    *bld[WET_ILVM_BUILDERS];
-    int      nbld;
+    void    **bld;
+    int      nbld, bldcap;
 } wet_ilvm;
 
 /* Register another assembly whose types and methods calls may resolve into. Image 0 is the
@@ -272,7 +272,7 @@ int wet_ilvm_add_image(wet_ilvm *vm, const uint8_t *buf, size_t len);
  * VM owns and frees it) and NULL when the assembly cannot be found. */
 typedef uint8_t *(*wet_asm_fetch)(void *ud, const char *asmname, size_t *len);
 void wet_ilvm_set_asm_loader(wet_ilvm *vm, wet_asm_fetch fn, void *ud);
-#define WET_ILVM_LOADED 48
+#define WET_ILVM_LOADED 256
 
 /* Execute a MethodDef row with the given arguments. Returns 1 on success; on failure
  * `vm->error` names the reason ("unsupported opcode 0x..", "budget", ...). */

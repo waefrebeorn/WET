@@ -248,16 +248,18 @@ static int net_parse(const uint8_t *b, size_t n, netimg *img, const char **why);
  * alone collide when a caller frees one image and loads another at the same address, and a stale
  * table offset would then point into unrelated bytes.
  */
-#define NET_CACHE_MAX 512  /* binder priming loads many assemblies and every
-                          * Expression.Compile mints a synthetic image; 64 was
-                          * exhausted by dtest-008's foreach-dynamic compiles */
-static struct {
+typedef struct {
     const uint8_t *buf;
     size_t len;
     uint8_t head[64];
     netimg img;
-} g_netcache[NET_CACHE_MAX];
-static int g_netcache_n;
+} netcache_ent;
+/* Entries are allocated INDIVIDUALLY and never move: net_load hands out &entry->img and
+ * nested_of caches that pointer, so a realloc of a flat array would dangle both. The pointer
+ * array grows; a forgotten entry is reused in place. Capacity is memory, not a count a
+ * program can exhaust (binder priming + every Expression.Compile synth image). */
+static netcache_ent **g_netcache;
+static int g_netcache_n, g_netcache_cap;
 unsigned long g_net_parses, g_net_hits;
 
 /* A 64-byte memcmp, not a 256-byte hash: the hash cost as much as the parse it was meant to
@@ -280,27 +282,32 @@ static const netimg *net_load(const uint8_t *b, size_t n, const char **why) {
 #endif
     int dead = -1;
     for (int i = 0; i < g_netcache_n; i++) {
-        if (!g_netcache[i].buf) { if (dead < 0) dead = i; continue; }
-        if (g_netcache[i].buf == b && g_netcache[i].len == n &&
-            net_same_head(b, n, g_netcache[i].head)) {
+        if (!g_netcache[i]->buf) { if (dead < 0) dead = i; continue; }
+        if (g_netcache[i]->buf == b && g_netcache[i]->len == n &&
+            net_same_head(b, n, g_netcache[i]->head)) {
             g_net_hits++;
-            return &g_netcache[i].img;
+            return &g_netcache[i]->img;
         }
     }
     int slot = dead;
     if (slot < 0) {
-        if (g_netcache_n >= NET_CACHE_MAX) {
-            *why = "more images than the parse cache holds";
-            return NULL;
+        if (g_netcache_n >= g_netcache_cap) {
+            int nc = g_netcache_cap ? g_netcache_cap * 2 : 64;
+            netcache_ent **na = (netcache_ent **)realloc(g_netcache, (size_t)nc * sizeof *na);
+            if (!na) { *why = "out of memory"; return NULL; }
+            g_netcache = na;
+            g_netcache_cap = nc;
         }
         slot = g_netcache_n++;
+        g_netcache[slot] = (netcache_ent *)calloc(1, sizeof(netcache_ent));
+        if (!g_netcache[slot]) { *why = "out of memory"; return NULL; }
     }
     g_net_parses++;
-    if (!net_parse(b, n, &g_netcache[slot].img, why)) { g_netcache[slot].buf = NULL; return NULL; }
-    g_netcache[slot].buf = b;
-    g_netcache[slot].len = n;
-    memcpy(g_netcache[slot].head, b, n < 64 ? n : 64);
-    return &g_netcache[slot].img;
+    if (!net_parse(b, n, &g_netcache[slot]->img, why)) { g_netcache[slot]->buf = NULL; return NULL; }
+    g_netcache[slot]->buf = b;
+    g_netcache[slot]->len = n;
+    memcpy(g_netcache[slot]->head, b, n < 64 ? n : 64);
+    return &g_netcache[slot]->img;
 }
 
 /* Drop the cache entry for a buffer the caller is about to free. The cache is keyed by address,
@@ -315,7 +322,7 @@ void wet_netmeta_cache_forget(const uint8_t *buf) {
      * answered "type row is not in any loaded image's metadata" for a program that had just run
      * fine. A dead slot is skipped on lookup and reused first. */
     for (int i = 0; i < g_netcache_n; i++)
-        if (g_netcache[i].buf == buf) { g_netcache[i].buf = NULL; return; }
+        if (g_netcache[i]->buf == buf) { g_netcache[i]->buf = NULL; return; }
 }
 
 /* The uncached parse: the original loader, unchanged. net_load() wraps it. */
@@ -2061,13 +2068,12 @@ typedef struct {
     uint32_t n;
 } nested_cache;
 
-#define NESTEDCACHE_N 64
-static nested_cache g_nested[NESTEDCACHE_N];
-static int g_nested_rr;
+static nested_cache *g_nested;
+static int g_nested_n, g_nested_cap;
 
 static uint32_t nested_of(const netimg *img, uint32_t row) {
     const deftables *d = &img->d;
-    for (int i = 0; i < NESTEDCACHE_N; i++)
+    for (int i = 0; i < g_nested_n; i++)
         if (g_nested[i].img == img) {
             if (!g_nested[i].encl || row > g_nested[i].n) return 0;
             return g_nested[i].encl[row];
@@ -2087,9 +2093,17 @@ static uint32_t nested_of(const netimg *img, uint32_t row) {
             if (nested && nested <= n) encl[nested] = enc;
         }
     }
-    int slot = -1;
-    for (int i = 0; i < NESTEDCACHE_N; i++) if (!g_nested[i].img) { slot = i; break; }
-    if (slot < 0) { slot = (g_nested_rr++) & (NESTEDCACHE_N - 1); free(g_nested[slot].encl); }
+    /* Grow-only: evicting an image's table under binder priming made it rebuild the same
+     * NestedClass scan repeatedly (one of the hot spots in the dtest-008 profile). Entries
+     * die only at wet_netmeta_reset_caches. */
+    if (g_nested_n >= g_nested_cap) {
+        int nc = g_nested_cap ? g_nested_cap * 2 : 64;
+        nested_cache *na = (nested_cache *)realloc(g_nested, (size_t)nc * sizeof *na);
+        if (!na) { free(encl); return 0; }
+        g_nested = na;
+        g_nested_cap = nc;
+    }
+    int slot = g_nested_n++;
     g_nested[slot].img = img;
     g_nested[slot].encl = encl;
     g_nested[slot].n = n;
@@ -2183,14 +2197,13 @@ static void typecache_build_index(wet_typecache *e) {
     }
 }
 
-#define TYPECACHE_N 64
-static wet_typecache g_typecache[TYPECACHE_N];
-static int g_typecache_rr;
+static wet_typecache *g_typecache;
+static int g_typecache_n, g_typecache_cap;
 
 int wet_netmeta_types_cached(const uint8_t *buf, size_t len, const wet_netmeta_type **outunused) {
     (void)outunused;
     if (!buf) return -1;
-    for (int i = 0; i < TYPECACHE_N; i++)
+    for (int i = 0; i < g_typecache_n; i++)
         if (g_typecache[i].buf == buf && g_typecache[i].len == len) return g_typecache[i].n;
     wet_netmeta m;
     if (!wet_netmeta_parse(buf, len, &m)) return -1;
@@ -2199,9 +2212,17 @@ int wet_netmeta_types_cached(const uint8_t *buf, size_t len, const wet_netmeta_t
     if (!ts) return -1;
     int n = wet_netmeta_types(buf, len, ts, cap);
     if (n < 0) { free(ts); return -1; }
-    int slot = -1;
-    for (int i = 0; i < TYPECACHE_N; i++) if (!g_typecache[i].buf) { slot = i; break; }
-    if (slot < 0) { slot = (g_typecache_rr++) & (TYPECACHE_N - 1); free(g_typecache[slot].ts); free(g_typecache[slot].index); g_typecache[slot].index = NULL; }
+    /* Grow-only (see nested_of): synth images churn through this cache during binder
+     * priming, and round-robin eviction kept throwing away mscorlib's 3,360-row table for
+     * them to rebuild -- measured in the dtest-008 profile. */
+    if (g_typecache_n >= g_typecache_cap) {
+        int nc = g_typecache_cap ? g_typecache_cap * 2 : 64;
+        wet_typecache *na = (wet_typecache *)realloc(g_typecache, (size_t)nc * sizeof *na);
+        if (!na) { free(ts); return -1; }
+        g_typecache = na;
+        g_typecache_cap = nc;
+    }
+    int slot = g_typecache_n++;
     g_typecache[slot].buf = buf;
     g_typecache[slot].len = len;
     g_typecache[slot].ts = ts;
@@ -2216,7 +2237,7 @@ int wet_netmeta_types_cached(const uint8_t *buf, size_t len, const wet_netmeta_t
  * batch runner reuses addresses across programs, and a table kept across that boundary answered
  * the next program out of the last one's metadata. */
 void wet_netmeta_reset_caches(void) {
-    for (int i = 0; i < TYPECACHE_N; i++) {
+    for (int i = 0; i < g_typecache_n; i++) {
         free(g_typecache[i].ts);
         free(g_typecache[i].index);
         g_typecache[i].index = NULL;
@@ -2225,11 +2246,15 @@ void wet_netmeta_reset_caches(void) {
         g_typecache[i].len = 0;
         g_typecache[i].ts = NULL;
         g_typecache[i].n = 0;
+    }
+    g_typecache_n = 0;
+    for (int i = 0; i < g_nested_n; i++) {
         free(g_nested[i].encl);
         g_nested[i].img = NULL;
         g_nested[i].encl = NULL;
         g_nested[i].n = 0;
     }
+    g_nested_n = 0;
 }
 
 /* How many TypeDefs in this image carry (ns, name); *row_out gets the first one's row.
@@ -2237,7 +2262,7 @@ void wet_netmeta_reset_caches(void) {
  * the same names against every loaded image, millions of times). */
 int wet_netmeta_find_type(const uint8_t *buf, size_t len, const char *ns, const char *nm, uint32_t *row_out) {
     if (wet_netmeta_types_cached(buf, len, NULL) < 0) return 0;
-    for (int i = 0; i < TYPECACHE_N; i++) {
+    for (int i = 0; i < g_typecache_n; i++) {
         wet_typecache *e = &g_typecache[i];
         if (e->buf != buf || e->len != len) continue;
         if (!e->index) return 0;
@@ -2258,7 +2283,7 @@ int wet_netmeta_find_type(const uint8_t *buf, size_t len, const char *ns, const 
 
 const wet_netmeta_type *wet_netmeta_types_get(const uint8_t *buf, size_t len) {
     if (wet_netmeta_types_cached(buf, len, NULL) < 0) return NULL;
-    for (int i = 0; i < TYPECACHE_N; i++)
+    for (int i = 0; i < g_typecache_n; i++)
         if (g_typecache[i].buf == buf && g_typecache[i].len == len) return g_typecache[i].ts;
     return NULL;
 }
@@ -3277,7 +3302,10 @@ int wet_netmeta_typeref_scope(const uint8_t *buf, size_t len, uint32_t row, uint
     size_t rs = d->rowsize[T_TYPEREF];
     size_t o = d->off[T_TYPEREF] + (size_t)(row - 1) * rs;
     int ok = 1;
-    uint32_t v = rd_idx(img->tbl, img->tblsz, o, d->wide_str, &ok);
+    /* The ResolutionScope is a 2-bit CODED index: its width comes from the coded table sizes,
+     * not the string-heap width (the two coincide only in small images -- System.Core's
+     * TypeRef 444 (Dictionary.Enumerator) read a garbage enclosing row here). */
+    uint32_t v = rd_idx(img->tbl, img->tblsz, o, codedsz(d, &CODED_RESOLUTIONSCOPE) == 4, &ok);
     if (!ok) return 0;
     /* ResolutionScope is {Module, ModuleRef, AssemblyRef, TypeRef} with two tag bits, so tag 3 is
      * the nested case: the value above 2 bits is the ENCLOSING TypeRef's row. */

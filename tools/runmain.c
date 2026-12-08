@@ -221,7 +221,7 @@ static int run_one(const char *asm_path, const char *ref_path, const char *want_
              * produced a sequence with Object::.ctor in the middle of an ETW registration. */
             int d = vm.exc_depth > 0 ? vm.exc_depth : (int)vm.depth;
             const uint32_t *rows = vm.exc_depth > 0 ? vm.exc_stkrow : vm.stkrow;
-            const uint8_t *imgs = vm.exc_depth > 0 ? vm.exc_stkimg : vm.stkimg;
+            const int16_t *imgs = vm.exc_depth > 0 ? vm.exc_stkimg : vm.stkimg;
             if (d > 0 && d < (int)(sizeof vm.stkrow / sizeof vm.stkrow[0])) {
                 fprintf(stderr, "  stack:");
                 for (int i = 0; i < d; i++)
