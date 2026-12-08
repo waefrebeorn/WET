@@ -7952,6 +7952,116 @@ static int param_field_slot(wobj *o, wet_ilvm *vm, const char *name) {
     return type_field_slot_named(vm, o->type_row, (int)o->img, name);
 }
 
+
+static wobj *type_obj_from_arg_token(wet_ilvm *vm, wet_rt *rt, uint32_t tok, int aimg);
+/* A closed generic NAME as written by sig_type_name (`System.Nullable`1<System.Int32>`,
+ * `valuetype System.Nullable`1<!0>`) as a type token, or NULL where it cannot be built.
+ * Arguments substitute from the handle's instantiation (`!n` -> the gin record's nth argument,
+ * exactly as the parameter arm does for a bare `!n`); nested closed arguments ride as grec
+ * records. Without this the fullname path answered the OPEN definition and ValidateType
+ * refused it inside LambdaSignature (measured on dtest-035 priming). */
+static wobj *type_token_of_generic_name(wet_ilvm *vm, wet_rt *rt, const char *full, wobj *ginbox, int defimg) {
+    const char *lt = strchr(full, '<');
+    if (!lt) return NULL;
+    char base[WET_SIG_NAME_MAX * 2];
+    size_t bl = (size_t)(lt - full);
+    if (bl >= sizeof base) bl = sizeof base - 1;
+    memcpy(base, full, bl);
+    base[bl] = 0;
+    uint32_t brow = 0;
+    int bimg = defimg;
+    if (!type_row_by_fullname(vm, base, &brow, &bimg) || !brow) return NULL;
+    uint32_t ta[4];
+    int8_t tai[4];
+    int na = 0;
+    const char *q = lt + 1;
+    for (;;) {
+        while (*q == ' ') q++;
+        if (*q == '>') { q++; break; }
+        if (na >= 4) return NULL;
+        const char *e = q;
+        int dep = 0;
+        while (*e) {
+            if (*e == '<') dep++;
+            else if (*e == '>') { if (!dep) break; dep--; }
+            else if (*e == ',' && !dep) break;
+            e++;
+        }
+        char an[WET_SIG_NAME_MAX * 2];
+        size_t al = (size_t)(e - q);
+        while (al && q[al - 1] == ' ') al--;
+        if (al >= sizeof an) al = sizeof an - 1;
+        memcpy(an, q, al);
+        an[al] = 0;
+        const char *sp = an;
+        if (!strncmp(sp, "class ", 6)) sp += 6;
+        else if (!strncmp(sp, "valuetype ", 10)) sp += 10;
+        if (sp[0] == '!') {
+            int ism = (sp[1] == '!');
+            uint32_t num = (uint32_t)strtoul(sp + (ism ? 2 : 1), NULL, 10);
+            (void)ism;
+            wobj *ans = NULL;
+            if (ginbox && ginbox->gin > 0) {
+                uint32_t ot[4];
+                int8_t oi[4];
+                int on = objgen_of(ginbox, ot, oi);
+                if (on > 0 && (int)num < on && ot[num])
+                    ans = type_obj_from_arg_token(vm, rt, ot[num], (int)oi[num]);
+            }
+            if (ans && !ans->pri) {
+                ta[na] = 0x02000000u | ans->type_row;
+                tai[na] = (int8_t)ans->img;
+            } else if (ans && ans->pri == 1) {
+                /* a closed instantiation argument rides as a grec record */
+                uint32_t ga[4];
+                int8_t gai[4];
+                int gn = ans->n / 2;
+                if (gn > 4) return NULL;
+                for (int i = 0; i < gn; i++) {
+                    ga[i] = (uint32_t)ans->v[2 * i].i;
+                    gai[i] = (int8_t)ans->v[2 * i + 1].i;
+                }
+                ta[na] = grec_token_for(ans->type_row, (int)ans->img, ga, gai, gn);
+                tai[na] = (int8_t)ans->img;
+                if (!ta[na]) return NULL;
+            } else {
+                /* No instantiation on the handle: the desktop answers the OPEN constructed
+                 * type (its argument is the parameter itself). */
+                ta[na] = (ism ? 0x1E000000u : 0x13000000u) | num;
+                tai[na] = (int8_t)defimg;
+            }
+        } else if (strchr(sp, '<')) {
+            wobj *ans = type_token_of_generic_name(vm, rt, sp, ginbox, defimg);
+            if (!ans || ans->pri != 1) return NULL;
+            uint32_t ga[4];
+            int8_t gai[4];
+            int gn = ans->n / 2;
+            if (gn > 4) return NULL;
+            for (int i = 0; i < gn; i++) {
+                ga[i] = (uint32_t)ans->v[2 * i].i;
+                gai[i] = (int8_t)ans->v[2 * i + 1].i;
+            }
+            ta[na] = grec_token_for(ans->type_row, (int)ans->img, ga, gai, gn);
+            tai[na] = (int8_t)ans->img;
+            if (!ta[na]) return NULL;
+        } else {
+            uint32_t arow = 0;
+            int aimg = defimg;
+            if (!type_row_by_fullname(vm, sig_name_norm(sp), &arow, &aimg) || !arow) return NULL;
+            ta[na] = 0x02000000u | arow;
+            tai[na] = (int8_t)aimg;
+        }
+        na++;
+        q = e;
+        if (*q == ',') { q++; continue; }
+        if (*q == '>') { q++; break; }
+        return NULL;
+    }
+    if (na == 0) return NULL;
+    return mk_type_token_inst(vm, rt, brow, bimg, ta, tai, na);
+}
+
+static wobj *type_obj_from_arg_token(wet_ilvm *vm, wet_rt *rt, uint32_t tok, int aimg);
 static int i_param_ptype(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     if (n < 1) { fail(vm, "get_ParameterType with no receiver"); return 0; }
     param_ref pr;
@@ -7990,6 +8100,76 @@ static int i_param_ptype(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *o
         const char *sp0 = nm0;
         if (!strncmp(sp0, "valuetype ", 10)) sp0 += 10;
         else if (!strncmp(sp0, "class ", 6)) sp0 += 6;
+        /* A VAR return (`!3` of a closed Func`4.Invoke) substitutes from the handle's
+         * instantiation exactly as parameters do; a closed generic NAME
+         * (`System.Nullable`1<System.Int32>`) instantiates instead of dropping its arguments
+         * and answering the open definition -- ValidateType then refused LambdaSignature's
+         * ReturnLabel with "type is generic" (measured on dtest-035 priming). */
+        if (sp0[0] == '!') {
+            int ism0 = (sp0[1] == '!');
+            uint32_t num0 = (uint32_t)strtoul(sp0 + (ism0 ? 2 : 1), NULL, 10);
+            (void)ism0;
+            if ((pp ? pp->gin : 0) > 0) {
+                uint32_t ot0[4];
+                int8_t oi0[4];
+                int on0 = objgen_of(pp, ot0, oi0);
+                if (on0 > 0 && (int)num0 < on0 && ot0[num0]) {
+                    wobj *ans0 = type_obj_from_arg_token(vm, rt, ot0[num0], (int)oi0[num0]);
+                    if (ans0) { *out = ref_of(ans0); return 1; }
+                }
+            }
+        } else if (strchr(sp0, '<')) {
+            wobj *cl9 = type_token_of_generic_name(vm, rt, sp0, pp, pr.mimg);
+            if (cl9) { *out = ref_of(cl9); return 1; }
+            const char *lt0 = strchr(sp0, '<');
+            char base0[WET_SIG_NAME_MAX * 2];
+            size_t bl0 = (size_t)(lt0 - sp0);
+            if (bl0 >= sizeof base0) bl0 = sizeof base0 - 1;
+            memcpy(base0, sp0, bl0);
+            base0[bl0] = 0;
+            uint32_t brow0 = 0;
+            int bimg0 = pr.mimg;
+            if (type_row_by_fullname(vm, base0, &brow0, &bimg0) && brow0) {
+                uint32_t ta0[4];
+                int8_t tai0[4];
+                int na0 = 0, okc0 = 1;
+                const char *q0 = lt0 + 1;
+                while (*q0 && *q0 != '>' && na0 < 4) {
+                    const char *e0 = q0;
+                    int dep0 = 0;
+                    while (*e0) {
+                        if (*e0 == '<') dep0++;
+                        else if (*e0 == '>') { if (!dep0) break; dep0--; }
+                        else if (*e0 == ',' && !dep0) break;
+                        e0++;
+                    }
+                    char an0[WET_SIG_NAME_MAX * 2];
+                    size_t al0 = (size_t)(e0 - q0);
+                    while (al0 && q0[0] == ' ') { q0++; al0--; }
+                    while (al0 && q0[al0 - 1] == ' ') al0--;
+                    if (al0 >= sizeof an0) al0 = sizeof an0 - 1;
+                    memcpy(an0, q0, al0);
+                    an0[al0] = 0;
+                    const char *sp9 = an0;
+                    if (!strncmp(sp9, "class ", 6)) sp9 += 6;
+                    else if (!strncmp(sp9, "valuetype ", 10)) sp9 += 10;
+                    if (strchr(sp9, '<')) { okc0 = 0; break; }
+                    uint32_t arow0 = 0;
+                    int aimg0 = pr.mimg;
+                    if (!type_row_by_fullname(vm, sig_name_norm(sp9), &arow0, &aimg0) || !arow0) { okc0 = 0; break; }
+                    ta0[na0] = 0x02000000u | arow0;
+                    tai0[na0] = (int8_t)aimg0;
+                    na0++;
+                    q0 = e0;
+                    if (*q0 == ',') q0++;
+                    while (*q0 == ' ') q0++;
+                }
+                if (okc0 && na0 > 0 && *q0 == '>') {
+                    wobj *cl0 = mk_type_token_inst(vm, rt, brow0, bimg0, ta0, tai0, na0);
+                    if (cl0) { *out = ref_of(cl0); return 1; }
+                }
+            }
+        }
         uint32_t tr0 = 0; int ti0 = pr.mimg;
         if (!type_row_by_fullname(vm, sig_name_norm(sp0), &tr0, &ti0)) {
             fail(vm, "get_ParameterType: the return type is not a type any loaded image declares");
@@ -8129,6 +8309,10 @@ static int i_param_ptype(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *o
         full = sig_name_norm(full);
         uint32_t row = 0;
         int rimg = pgimg;
+        {
+            wobj *cl9 = type_token_of_generic_name(vm, rt, full, pp, pgimg);
+            if (cl9) { *out = ref_of(cl9); return 1; }
+        }
         if (type_row_by_fullname(vm, full, &row, &rimg)) {
             wobj *th = mk_type_token(vm, rt, row, rimg);
             if (!th) { fail(vm, "out of memory"); return 0; }
@@ -8173,6 +8357,10 @@ static int i_param_ptype(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *o
         full = sig_name_norm(full);
         uint32_t row = 0;
         int rimg = pgimg;
+        {
+            wobj *cl9 = type_token_of_generic_name(vm, rt, full, pp, pgimg);
+            if (cl9) { *out = ref_of(cl9); return 1; }
+        }
         if (type_row_by_fullname(vm, full, &row, &rimg)) {
             wobj *th = mk_type_token(vm, rt, row, rimg);
             if (!th) { fail(vm, "out of memory"); return 0; }
@@ -15382,16 +15570,13 @@ static int i_method_returntype(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_
                     int cur4 = (int)vm->cur;
                     int sw4 = 0;
                     if (ti4 >= 0 && ti4 != cur4 && img_switch(vm, ti4)) sw4 = 1;
-                    int ok4;
-                    if ((ot[num] >> 24) == 0xFFu) {
-                        const char *pf4 = prim_full_name_e((uint8_t)(ot[num] & 0xFFu));
-                        ti4 = (int)oi[num];
-                        ok4 = pf4 && type_row_by_fullname(vm, pf4, &tr4, &ti4);
-                    } else {
-                        ok4 = open_type_of_token(vm, ot[num], &tr4, &ti4);
-                    }
+                    /* A grec argument (`Nullable<int>` as a Func Invoke return) must answer the
+                     * CLOSED instantiation: open_type_of_token gave the open row and
+                     * LambdaSignature's ReturnLabel ValidateType refused it (dtest-035). */
+                    wobj *ans4 = type_obj_from_arg_token(vm, rt, ot[num], (int)oi[num]);
                     if (sw4) { vm->img[ti4].rt = vm->rt; img_switch(vm, cur4); }
-                    if (ok4 && tr4) tt = mk_type_token(vm, rt, tr4, ti4);
+                    (void)tr4;
+                    if (ans4) tt = ans4;
                 }
             }
             /* A CONSTRUCTED return (`Expression<T>.Lambda` returns `Expression\`1<!!0>`): the
@@ -16048,6 +16233,21 @@ static int i_type_getgenericargs(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, we
                     }
                 }
             }
+        }
+        else if ((at >> 24) == 0x13u) {
+            /* An open constructed argument (`Nullable`1<!0>`): the desktop answers the generic
+             * parameter Type itself. Its GenericParam row lives on the OPEN type's owner. */
+            uint32_t num = at & 0x00FFFFFFu;
+            int save13 = (int)vm->cur;
+            int sw13 = (ai != save13 && ai >= 0);
+            if (sw13) { vm->img[save13].rt = vm->rt; if (!img_switch(vm, ai)) sw13 = 0; }
+            wet_netmeta_gparam gg13[32];
+            int ng13 = wet_netmeta_generic_params(vm->buf, vm->len, 0, tt->type_row, gg13, 32);
+            uint32_t grow13 = 0;
+            for (int gi13 = 0; gi13 < ng13; gi13++)
+                if (gg13[gi13].number == num) { grow13 = gg13[gi13].row; break; }
+            if (sw13) { vm->img[ai].rt = vm->rt; img_switch(vm, save13); }
+            if (grow13) arg = mk_gparam_token(vm, rt, grow13, ai >= 0 ? ai : (int)tt->img);
         }
         if (!arg) {
             char am[240];
@@ -41168,8 +41368,6 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
             if (at9 && at9->type_row == 252) {
                 char tx9[128];
                 tx9[0] = 0;
-                if (nm9 && nm9->n > 0) { str_ascii_of(nm9->v[0], tx9, sizeof tx9); }
-                fprintf(stderr, "[gname] nm=%p text='%s' tok=%p\n", (void *)nm9, tx9, (void *)at9);
             }
         }
         if (wet_env_flag("WET_PDBG") && vm->cur == 3 && row == 245 && pc == 0x306) {
@@ -41596,15 +41794,6 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
             case 0x2A:                                                         /* ret      */
                 if (f.sp > 0) ret = f.st[f.sp - 1];
                 else { ret.kind = ILV_VOID; ret.i = 0; ret.d = 0; }
-                if (wet_env_flag("WET_RET")) {
-                    fprintf(stderr, "[ret] img=%d row=%u kind=%d i=0x%llX loc:",
-                            (int)vm->cur, (unsigned)row, (int)ret.kind,
-                            (unsigned long long)(uint64_t)ret.i);
-                    for (int q = 0; q < 4; q++)
-                        fprintf(stderr, " [%d]k=%d i=0x%llX", q, (int)f.loc[q].kind,
-                                (unsigned long long)(uint64_t)f.loc[q].i);
-                    fprintf(stderr, "\n");
-                }
                 have_ret = 1;
                 ok = 2;                    /* sentinel: normal completion */
                 break;
@@ -46792,7 +46981,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                         genericinst_args(vm, tbG, tbnG, gtt, gti, 4, &gtn) && gtn > 0)
                         b->gin = (int16_t)objgen_record(gtt, gti, gtn);
                 }
-                if (tbl != 0x02) {                  /* a CLI primitive: remember which one */
+                if (1) {                  /* a CLI primitive: remember which one (TypeDef tokens too: mscorlib boxes Int32 by row 252, and pri 0 then fails prim unbox.any) */
                     char nm[WET_NET_NAME_MAX];
                     if (wet_netmeta_token_name(vm->buf, vm->len, in.token, nm, sizeof nm))
                         b->pri = (uint8_t)prim_of_name(nm);
