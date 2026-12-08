@@ -35,10 +35,12 @@ typedef struct {
 /* On-demand assembly loading: the host hands the VM bytes for the assembly a TypeRef's
  * ResolutionScope names, when it was not already loaded. */
 typedef uint8_t *(*wet_asm_fetch)(void *ud, const char *asmname, size_t *len);
-#define WET_ILVM_IMAGES 256  /* synthetic DynamicMethod images share the table with real ones:
+#define WET_ILVM_IMAGES 120  /* synthetic DynamicMethod images share the table with real ones:
                             * binder priming loads many framework assemblies and every
                             * Expression.Compile mints one, none reclaimable while its
-                            * delegate is cached in a CallSite (measured: 48 exhausted) */
+                            * delegate is cached in a CallSite (measured: 48 exhausted);
+                            * 120 keeps indices inside the int8_t image fields
+                            * (targ/gbind/objgen) */
 /* assemblies this VM loaded itself, on demand, from a TypeRef's scope; it owns their bytes */
 #define WET_ILVM_LOADED 48
 
