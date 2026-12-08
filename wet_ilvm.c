@@ -16123,6 +16123,15 @@ static int i_type_getgenericdef(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet
         uint32_t rr9 = 0;
         int ri9 = -1, np9 = 0;
         if (token_type_info(vm, tt, &rr9, &ri9, &np9) && np9 > 0) {
+            if (tt->gin > 0) {
+                /* a CLOSED instantiation riding a gin record with pri 0: its definition is the
+                 * open token, not itself (measured: binder LoadSymbolsFromType compared the
+                 * closed token against the stored open AssociatedSystemType and ResetBind-looped) */
+                wobj *open9 = mk_type_token(vm, rt, rr9, ri9);
+                if (!open9) { fail(vm, "out of memory"); return 0; }
+                *out = ref_of(open9);
+                return 1;
+            }
             *out = a[0];
             return 1;
         }
@@ -41476,15 +41485,6 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
             fprintf(stderr, "[caa] recv tr=%u img=%d ek=%02X kind=%d tok=0x%08X\n",
                     bo9?(unsigned)bo9->type_row:0, bo9?(int)bo9->img:-1,
                     bo9?(unsigned)bo9->ek:0, bo9?(int)bo9->kind:-1, in.token);
-        }
-        if (wet_env_flag("WET_PDBG") && vm->cur == 3 && row == 236 && pc == 0xC4) {
-            wobj *t89 = obj_of(&f.loc[8]);
-            wobj *e89 = obj_of(&f.loc[10]);
-            wobj *n89 = obj_of(&f.loc[11]);
-            fprintf(stderr, "[rstb] t tr=%u img=%d pri=%d ek=%02X | exist tr=%u img=%d pri=%d | new tr=%u img=%d pri=%d depth=%d\n",
-                    t89?(unsigned)t89->type_row:0, t89?(int)t89->img:-1, t89?(int)t89->pri:0, t89?(unsigned)t89->ek:0,
-                    e89?(unsigned)e89->type_row:0, e89?(int)e89->img:-1, e89?(int)e89->pri:0,
-                    n89?(unsigned)n89->type_row:0, n89?(int)n89->img:-1, n89?(int)n89->pri:0, vm->depth);
         }
         if (wet_env_flag("WET_PDBG") && vm->cur == 3 && row == 937 && (pc == 0x94 || pc == 0x96)) {
             fprintf(stderr, "[lkw] pc=%02X top=%lld depth=%d\n", pc,
