@@ -18,7 +18,7 @@ CC      ?= cc
 # -O0 made the interpreter several times slower than the code being measured. Override for a
 # debug build: `make CFLAGS="-O0 -g -std=c11 -Wall -Wextra"`.
 CFLAGS  ?= -O2 -g -std=c11 -D_POSIX_C_SOURCE=200809L -Wall -Wextra
-LDLIBS  ?= -lm
+LDLIBS  ?= -lm -lversion
 
 # The interpreter runs a callee's frame on the C stack, and one frame is ~3 KB (64 evaluation slots,
 # 32 locals, 32 arguments, 16 handlers). The binder's resource-string path needs well over the 24

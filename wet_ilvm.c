@@ -4641,6 +4641,13 @@ static int type_row_by_fullname(wet_ilvm *vm, const char *full, uint32_t *row, i
 static int i_type_isvaluetype_impl(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     (void)rt;
     if (n < 1) { fail(vm, "Type.IsValueTypeImpl with no receiver"); return 0; }
+    /* An array/byref/pointer handle's row is its ELEMENT's row (the pri marker says so):
+     * `int[]` is not a value type however value-typed `int` is. The binder's
+     * AreReferenceAssignable asks exactly this of an array (measured: gtest-etree-09). */
+    { wobj *tt9 = obj_of(&a[0]);
+      if (tt9 && tt9->ek == WET_EK_TYPEBOX && tt9->pri >= 2) {
+          out->kind = ILV_I4; out->i = 0; out->d = 0; return 1;
+      } }
     uint32_t row = 0;
     wet_rt *r2 = NULL;
     int save = 0, sw = 0;
@@ -4659,6 +4666,10 @@ static int i_type_isvaluetype_impl(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, 
 static int i_type_isprimitive_impl(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     (void)rt;
     if (n < 1) { fail(vm, "Type.IsPrimitiveImpl with no receiver"); return 0; }
+    { wobj *tt9 = obj_of(&a[0]);
+      if (tt9 && tt9->ek == WET_EK_TYPEBOX && tt9->pri >= 2) {
+          out->kind = ILV_I4; out->i = 0; out->d = 0; return 1;
+      } }
     uint32_t row = 0;
     wet_rt *r2 = NULL;
     int save = 0, sw = 0;
@@ -5024,6 +5035,11 @@ static int i_type_shape(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *ou
     wet_netmeta_type t;
     int have = wet_netmeta_type_row(vm->buf, vm->len, row, &t);
     int isval = r2 && row && row <= (uint32_t)r2->ntypes && r2->isval[row];
+    /* An array/byref/pointer handle's row is its ELEMENT's row: `int[]` is neither a value
+     * type nor primitive however `int` is (gtest-etree-09's binder ask). Cases 3-6 read
+     * element flags that coincide for arrays; 2 and 7 do not. */
+    { wobj *tt9 = obj_of(&a[0]);
+      if (tt9 && tt9->ek == WET_EK_TYPEBOX && tt9->pri >= 2) { isval = 0; if (which == 7) { type_marker_done(vm, save, sw); out->kind = ILV_I4; out->i = 0; out->d = 0; return 1; } } }
     int ans = 0;
     switch (which) {
     case 2: ans = isval ? 1 : 0; break;                                  /* IsValueType */
@@ -6293,6 +6309,155 @@ static int asm_image_of(wet_ilvm *vm, wobj *asm) {
 /* RuntimeAssembly._GetModule(name, path): the module object when `name` is this assembly's
  * module file name, null otherwise (the documented answer). The path argument is a codebase
  * hint the reference uses only to locate not-yet-loaded modules; every module here is loaded. */
+/* RuntimeAssembly.GetLocation(asm, StringHandleOnStack out): `Location`'s backing extern
+ * (referencesource: _GetLocation). The program image's path is the one the host handed the VM
+ * (`asm_path`); framework images were fetched by name and their host path was never recorded,
+ * so they answer the empty string a memory-loaded assembly answers. */
+static int i_asm_getlocation(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_I4;
+    out->i = 1;
+    if (n < 2) { fail(vm, "Assembly.GetLocation without the string handle"); return 0; }
+    wobj *asm = obj_of(&a[0]);
+    int aimg = asm_image_of(vm, asm);
+    const char *path = (aimg == 0) ? vm->asm_path : "";
+    wet_ilv sv = mk_str_c(vm, rt, path);
+    wet_ilv *cell = cell_of(&a[1]);
+    if (!cell) {
+        wobj *h = obj_of(&a[1]);
+        if (h && h->n > 0 && h->v[0].kind == ILV_ADDR) cell = cell_of(&h->v[0]);
+    }
+    if (!cell) { fail(vm, "Assembly.GetLocation: the string handle carries no address"); return 0; }
+    *cell = sv;
+    return 1;
+}
+
+/* Enum.InternalGetUnderlyingType(Type): the underlying primitive of an enum (its `value__`
+ * field's type, via the same reader GetEnumUnderlyingType uses), or the type itself when it
+ * is not an enum (referencesource Enum.cs: InternalGetUnderlyingType falls back to the
+ * element type's own underlying, which for a plain type is itself). */
+static int i_enum_underlying(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    memset(out, 0, sizeof *out);
+    if (n < 1) { fail(vm, "Enum.InternalGetUnderlyingType without a type"); return 0; }
+    wobj *t = obj_of(&a[0]);
+    if (!t || !t->type_row || !type_derives_from(vm, (int)t->img, t->type_row, "System.Enum")) {
+        *out = a[0];
+        return 1;
+    }
+    return i_type_getenumunderlying(vm, rt, a, n, out);
+}
+
+/* System.Diagnostics.FileVersionInfo: the managed GetVersionInfo walks the PE version
+ * resource through version.dll P/Invokes (GetFileVersionInfoSize/GetFileVersionInfo/
+ * VerQueryValue) and fills the object's fields by name. This runtime has no P/Invoke
+ * marshaler for that shape, so the externals are answered here with the same Win32 calls
+ * on the host and the same field names (referencesource FileVersionInfo.cs). */
+static void fvi_fill_str(wet_ilvm *vm, wet_rt *rt, wobj *o, uint32_t row, int img,
+                         const char *field, const WCHAR *val) {
+    int slot = type_field_slot_named(vm, row, img, field);
+    if (slot < 0 || slot >= o->n) return;
+    char buf[1024];
+    size_t len = val ? wcslen(val) : 0;
+    if (len >= sizeof buf) len = sizeof buf - 1;
+    for (size_t i = 0; i < len; i++) buf[i] = (char)(val[i] & 0xFF);
+    buf[len] = 0;
+    o->v[slot] = mk_str_c(vm, rt, buf);
+}
+static void fvi_fill_int(wet_ilvm *vm, wet_rt *rt, wobj *o, uint32_t row, int img,
+                         const char *field, int32_t val) {
+    (void)rt;
+    int slot = type_field_slot_named(vm, row, img, field);
+    if (slot < 0 || slot >= o->n) return;
+    o->v[slot].kind = ILV_I4;
+    o->v[slot].i = val;
+}
+static int fvi_fill(wet_ilvm *vm, wet_rt *rt, wobj *o, uint32_t row, int img, const WCHAR *path) {
+    DWORD hnd = 0;
+    DWORD sz = GetFileVersionInfoSizeW(path, &hnd);
+    if (!sz) return 1;                       /* no version resource: fields stay empty, as the CLR's */
+    void *data = malloc(sz);
+    if (!data) return 0;
+    if (!GetFileVersionInfoW(path, 0, sz, data)) { free(data); return 1; }
+    VS_FIXEDFILEINFO *ffi = NULL;
+    UINT flen = 0;
+    if (VerQueryValueW(data, L"\\", (void **)&ffi, &flen) && ffi && flen >= sizeof *ffi) {
+        fvi_fill_int(vm, rt, o, row, img, "fileMajorPart", (int32_t)(ffi->dwFileVersionMS >> 16));
+        fvi_fill_int(vm, rt, o, row, img, "fileMinorPart", (int32_t)(ffi->dwFileVersionMS & 0xFFFF));
+        fvi_fill_int(vm, rt, o, row, img, "fileBuildPart", (int32_t)(ffi->dwFileVersionLS >> 16));
+        fvi_fill_int(vm, rt, o, row, img, "filePrivatePart", (int32_t)(ffi->dwFileVersionLS & 0xFFFF));
+        fvi_fill_int(vm, rt, o, row, img, "productMajorPart", (int32_t)(ffi->dwProductVersionMS >> 16));
+        fvi_fill_int(vm, rt, o, row, img, "productMinorPart", (int32_t)(ffi->dwProductVersionMS & 0xFFFF));
+        fvi_fill_int(vm, rt, o, row, img, "productBuildPart", (int32_t)(ffi->dwProductVersionLS >> 16));
+        fvi_fill_int(vm, rt, o, row, img, "productPrivatePart", (int32_t)(ffi->dwProductVersionLS & 0xFFFF));
+    }
+    DWORD *tr = NULL;
+    UINT tlen = 0;
+    if (VerQueryValueW(data, L"\\VarFileInfo\\Translation", (void **)&tr, &tlen) && tr && tlen >= 4) {
+        WCHAR sub[128];
+        static const struct { const char *field; const char *key; } strs[] = {
+            {"comments", "Comments"}, {"companyName", "CompanyName"},
+            {"fileDescription", "FileDescription"}, {"fileVersion", "FileVersion"},
+            {"internalName", "InternalName"}, {"language", "Language"},
+            {"legalCopyright", "LegalCopyright"}, {"legalTrademarks", "LegalTrademarks"},
+            {"originalFilename", "OriginalFilename"}, {"privateBuild", "PrivateBuild"},
+            {"productName", "ProductName"}, {"productVersion", "ProductVersion"},
+            {"specialBuild", "SpecialBuild"},
+        };
+        for (size_t si = 0; si < sizeof strs / sizeof strs[0]; si++) {
+            WCHAR keyw[128];
+            WCHAR *kp = sub;
+            kp += wsprintfW(kp, L"\\StringFileInfo\\%04X%04X\\", tr[0] & 0xFFFF, (tr[0] >> 16) & 0xFFFF);
+            for (const char *p = strs[si].key; *p; p++) *kp++ = (WCHAR)(unsigned char)*p;
+            *kp = 0;
+            (void)keyw;
+            WCHAR *val = NULL;
+            UINT vlen = 0;
+            if (VerQueryValueW(data, sub, (void **)&val, &vlen) && val)
+                fvi_fill_str(vm, rt, o, row, img, strs[si].field, val);
+        }
+    }
+    free(data);
+    return 1;
+}
+static void fvi_guest_path(wet_ilv *a, WCHAR *out, size_t cap) {
+    wobj *s = obj_of(a);
+    size_t len = (s && s->kind == WOBJ_STR && s->n > 0) ? (size_t)s->n : 0;
+    if (len >= cap) len = cap - 1;
+    for (size_t i = 0; i < len; i++) out[i] = (WCHAR)(s->v[i].i & 0xFFFF);
+    out[len] = 0;
+}
+static int i_fvi_getversioninfo(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    memset(out, 0, sizeof *out);
+    if (n < 1) { fail(vm, "FileVersionInfo.GetVersionInfo without a file name"); return 0; }
+    uint32_t row = 0;
+    int img = 0;
+    if (!type_row_by_fullname(vm, "System.Diagnostics.FileVersionInfo", &row, &img)) {
+        fail(vm, "FileVersionInfo.GetVersionInfo: System.Diagnostics.FileVersionInfo is not loaded");
+        return 0;
+    }
+    WCHAR path[1024];
+    fvi_guest_path(&a[0], path, sizeof path / sizeof path[0]);
+    wobj *o = obj_new(vm, rt, WOBJ_OBJ, row, 40, 0);
+    o->img = (int16_t)img;
+    if (!fvi_fill(vm, rt, o, row, img, path)) { fail(vm, "FileVersionInfo: out of memory reading version info"); return 0; }
+    *out = ref_of(o);
+    return 1;
+}
+static int i_fvi_ctor(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_I4;
+    if (n < 2) { fail(vm, "FileVersionInfo..ctor without `this` and a file name"); return 0; }
+    wobj *o = obj_of(&a[0]);
+    if (!o) { fail(vm, "FileVersionInfo..ctor on a null this"); return 0; }
+    WCHAR path[1024];
+    fvi_guest_path(&a[1], path, sizeof path / sizeof path[0]);
+    if (!fvi_fill(vm, rt, o, o->type_row, (int)o->img, path)) {
+        fail(vm, "FileVersionInfo: out of memory reading version info");
+        return 0;
+    }
+    return 1;
+}
+
 static int i_asm_getmodule(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     memset(out, 0, sizeof *out);
     out->kind = ILV_REF;
@@ -12230,6 +12395,35 @@ static int i_rth_getinterfaces(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_
         ci = (int)bt->img;
     }
     if (switched) {  img_switch(vm, save); }
+    /* An SZARRAY implements IList<T>/ICollection<T>/IEnumerable<T> (and the read-only pair)
+     * instantiated with its element type -- the CLR's MethodTable carries them, no InterfaceImpl
+     * row does. The expression binder's assignability walk (TypeUtils.IsSameOrSubclass over
+     * GetInterfaces) asks exactly this of `int[]` against `IEnumerable<int>` (gtest-etree-09). */
+    if (tt->pri == 2 && tt->type_row) {
+        static const char *arr_ifaces2[] = {
+            "System.Collections.Generic.IList`1",
+            "System.Collections.Generic.ICollection`1",
+            "System.Collections.Generic.IEnumerable`1",
+            "System.Collections.Generic.IReadOnlyList`1",
+            "System.Collections.Generic.IReadOnlyCollection`1",
+        };
+        uint32_t etok2 = (tt->n >= 2 && tt->v[0].i) ? (uint32_t)tt->v[0].i
+                                                   : ((0x02u << 24) | tt->type_row);
+        int16_t eimg2 = (tt->n >= 2 && tt->v[0].i) ? (int16_t)tt->v[1].i : (int16_t)tt->img;
+        if ((etok2 >> 24) == 0xFFu || (etok2 >> 24) == 0x02u || (etok2 >> 24) == 0x01u) {
+            for (size_t ii = 0; ii < sizeof arr_ifaces2 / sizeof arr_ifaces2[0] && no < 128; ii++) {
+                uint32_t irow = 0;
+                int iimg = 0;
+                if (!type_row_by_fullname(vm, arr_ifaces2[ii], &irow, &iimg) || !irow) continue;
+                wobj *o = mk_type_token_inst(vm, rt, irow, iimg, &etok2, &eimg2, 1);
+                if (!o) continue;
+                int dup = 0;
+                for (int j = 0; j < no; j++)
+                    if (objs[j]->type_row == o->type_row && objs[j]->img == o->img) { dup = 1; break; }
+                if (!dup) objs[no++] = o;
+            }
+        }
+    }
     wobj *arr = obj_new(vm, rt, WOBJ_ARR, 0, (int32_t)(no > 0 ? no : 0), ILV_REF);
     if (!arr) { fail(vm, "out of memory"); return 0; }
     arr_elem_type(vm, arr, "System", "Type");
@@ -17909,7 +18103,11 @@ static int array_assign_to_iface(wet_ilvm *vm, wet_rt *rt, wobj *to, wobj *from)
     }
     wobj *argh = mk_type_token(vm, rt, arow, aim);
     if (!argh) return -1;
-    int rc = assignable_walk(vm, argh, from->type_row, (int)from->img, 0, NULL, NULL, 0);
+    /* assignable_walk checks the source's interfaces and base chain against `to` but never
+     * identity itself -- `int[]` against `IEnumerable<int>` is exactly the identity case. */
+    int rc = (from->type_row == arow && (int)from->img == aim)
+                 ? 1
+                 : assignable_walk(vm, argh, from->type_row, (int)from->img, 0, NULL, NULL, 0);
     if (wet_tr())
         fprintf(stderr, "[assign] %s[] against '%s' -> %d\n", "S", open, rc);
     return rc;
@@ -30281,6 +30479,28 @@ static int i_void_(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
 
 /* Run a delegate the way the interpreter's own callvirt does: an `ldftn` delegate (ek=2) names its
  * slot outright, and an instance target becomes `this`. */
+/* Whether a delegate invocation must put the target cell in argument slot 0. An instance
+ * target that exists always goes there (`this`). A NULL target goes there too when the
+ * method is a STATIC whose declared signature carries one more parameter than the call:
+ * expression-compiled lambdas are static DynamicMethods whose first parameter is the
+ * Closure, bound through CreateDelegate(type, target) -- with no bound constants the
+ * compiler legitimately passes a null target, and the generated IL still reads arg 1 for
+ * the first real parameter (measured: gtest-etree-09's selector `ldarg.1; ret` returned
+ * the zeroed slot 1 of a 1-argument frame). */
+static int delegate_wants_target_slot(wet_ilvm *vm, wobj *d, int vimg, uint32_t vrow, int np) {
+    if (obj_of(&d->v[0])) return 1;
+    if (vimg < 0 || vimg >= vm->nimg || !vrow) return 0;
+    wet_netmeta_method mm9;
+    if (!wet_netmeta_method_at(vm->img[vimg].buf, vm->img[vimg].len, vrow, &mm9)) return 0;
+    if (!(mm9.flags & 0x0010u)) return 0;   /* instance method: a null target is an open delegate, slots already carry `this` */
+    const uint8_t *sb9 = NULL;
+    size_t sl9 = 0;
+    wet_sig_method sg9;
+    if (!wet_netmeta_blob(vm->img[vimg].buf, vm->img[vimg].len, mm9.sig_idx, &sb9, &sl9)) return 0;
+    if (!wet_sig_parse_method(sb9, sl9, &sg9)) return 0;
+    return (int)sg9.nparams == np + 1;
+}
+
 static int dl_run_now(wet_ilvm *vm, wet_rt *rt, wobj *d, wet_ilv *args, int nargs, wet_ilv *out) {
     memset(out, 0, sizeof *out);
     if (d->kind != WOBJ_DELEGATE) return 0;
@@ -30298,7 +30518,7 @@ static int dl_run_now(wet_ilvm *vm, wet_rt *rt, wobj *d, wet_ilv *args, int narg
                                 : delegate_virtual_row(vm, vimg, dro, obj_of(&d->v[0]), &vimg);
     wet_ilv da[17];
     int dn = 0;
-    if (obj_of(&d->v[0])) da[dn++] = d->v[0];
+    if (delegate_wants_target_slot(vm, d, vimg, vrow, nargs)) da[dn++] = d->v[0];
     /* The dynamic call sites pass a literal where the delegate type wants `object`
      * (measured bytes: `ldloc d; ldc.i4.2; callvirt Invoke` -- no box opcode): the CLR's
      * JIT boxes the primitive at the call boundary, so an `int32` cell landing in an
@@ -34770,6 +34990,10 @@ static const wet_intrin g_intrin[] = {
     {"System.Reflection.RuntimeAssembly", "GetManifestResourceNames", 1, 1, i_asm_getresnames, 0},
     {"System.Reflection.RuntimeAssembly", "GetModule", 2, 1, i_asm_getmodule, 0},
     {"System.Reflection.Assembly", "GetModule", 2, 1, i_asm_getmodule, 0},
+    {"System.Reflection.RuntimeAssembly", "GetLocation", 2, 1, i_asm_getlocation, 0},
+    {"System.Enum", "InternalGetUnderlyingType", 1, 0, i_enum_underlying, 0},
+    {"System.Diagnostics.FileVersionInfo", "GetVersionInfo", 1, 1, i_fvi_getversioninfo, 1},
+    {"System.Diagnostics.FileVersionInfo", ".ctor", 1, 1, i_fvi_ctor, 1},
     {"System.RuntimeType", "get_Assembly", 0, 1, i_type_assembly, 1},
     {"System.Type", "get_Namespace", 0, 1, i_type_namespace, 1},
     {"System.RuntimeType", "get_Namespace", 0, 1, i_type_namespace, 1},
@@ -45454,7 +45678,12 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                         }
                         wet_ilv dargv[17];
                         int dn = 0;
-                        if (obj_of(&d->v[0])) dargv[dn++] = d->v[0];
+                        uint32_t dro9 = (uint32_t)d->n;
+                        wobj *rrecv9 = obj_of(&d->v[0]);
+                        int vimg9 = delegate_method_image(vm, d, dro9, rrecv9, np);
+                        uint32_t vrow9 = (d->ek == 2) ? dro9
+                                                      : delegate_virtual_row(vm, vimg9, dro9, rrecv9, &vimg9);
+                        if (delegate_wants_target_slot(vm, d, vimg9, vrow9, np)) dargv[dn++] = d->v[0];
                         for (int i = 0; i < np; i++) dargv[dn + i] = f.st[f.sp - np + i];
                         dn += np;
                         int pushed = gbind_push_owned(vm, c.mv, c.mimg, c.nmv, c.owner, c.img);
@@ -45553,7 +45782,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                         for (int i = 0; i < np; i++) dargv[i] = f.st[f.sp - np + i];
                         dn = np;
                     } else {
-                        if (obj_of(&o->v[0])) dargv[dn++] = o->v[0];   /* instance: target is `this` */
+                        if (delegate_wants_target_slot(vm, o, vimg, vrow, np)) dargv[dn++] = o->v[0];   /* instance: target is `this` (or a null Closure slot) */
                         for (int i = 0; i < np; i++) dargv[dn + i] = f.st[f.sp - np + i];
                         dn += np;
                     }
@@ -50727,23 +50956,46 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                         /* ...and its ARGUMENTS, which `IsAssignableFrom` compares: a token that
                          * only knew the open type could not tell `IEquatable<int32>` from
                          * `IEquatable<string>`. */
-                        uint32_t gargs[4];
-                        int16_t gimgs[4];
+                        uint32_t gargs[8];
+                        int16_t gimgs[8];
                         int gn = 0;
                         {
                             uint32_t argc2 = 0;
                             if (rd_cu(sb2, sn2, &so2, &argc2)) {
-                                for (uint32_t ai = 0; ai < argc2 && ai < 4; ai++) {
+                                for (uint32_t ai = 0; ai < argc2 && ai < 8; ai++) {
                                     int16_t aimg2 = 0;
                                     gargs[ai] = decode_type_arg(vm, sb2, sn2, &so2, &aimg2);
                                     gimgs[ai] = aimg2;
                                 }
-                                gn = (int)(argc2 < 4 ? argc2 : 4);
+                                gn = (int)(argc2 < 8 ? argc2 : 8);
                             }
                         }
                         wobj *tt3 = mk_type_token_inst(vm, rt, trow, timg, gargs, gimgs, gn);
                         if (!tt3) { fail(vm, "out of memory"); ok = 0; break; }
                         f.st[f.sp++] = ref_of(tt3);
+                        break;
+                    } else if (tk == 0x2B) {
+                        /* `ldtoken` of a MethodSpec: expression compilation stamps the closed
+                         * generic method's handle (`Expression.Call` over `Select<int,long>`)
+                         * exactly this way. The call resolver already decoded and substituted
+                         * the instantiation; the handle carries it in its objgen record, the
+                         * same place a closed method's arguments live everywhere else. */
+                        call_t mc;
+                        memset(&mc, 0, sizeof mc);
+                        if (!resolve_call(vm, rt, in.token, &mc)) { ok = 0; break; }
+                        if (!mc.row || mc.intrin) {
+                            snprintf(why2, sizeof why2, "ldtoken of MethodSpec '%s': it resolves "
+                                     "to a runtime intrinsic, which has no MethodDef row to name",
+                                     mc.name);
+                            fail(vm, why2);
+                            ok = 0;
+                            break;
+                        }
+                        wobj *mh = mk_row_token(vm, rt, mc.row, mc.img >= 0 ? mc.img : (int)vm->cur, 0xFD);
+                        if (!mh) { fail(vm, "out of memory"); ok = 0; break; }
+                        if (mc.nmv > 0)
+                            mh->gin = (int16_t)objgen_record(mc.mv, mc.mimg, mc.nmv);
+                        f.st[f.sp++] = ref_of(mh);
                         break;
                     } else {
                         snprintf(why2, sizeof why2,
