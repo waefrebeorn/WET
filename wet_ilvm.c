@@ -31573,6 +31573,67 @@ static int dl_run_now(wet_ilvm *vm, wet_rt *rt, wobj *d, wet_ilv *args, int narg
     return rc2;
 }
 
+/* Task.Start(): bodied mscorlib schedules onto the ThreadPoolTaskScheduler, whose queue
+ * this single-threaded runtime never drains -- the task stayed WaitingToRun forever and
+ * `await` deferred its continuation behind a task that would never complete
+ * (test-async-37: Result refused "task that has not completed"). Run the action inline
+ * instead (the CLR's inline-execution rule in this runtime's schedule) and complete the
+ * task in place: result into m_result, fault into slot 2 (where GetResult/the Exception
+ * getter read it) plus the m_stateFlags bits (FAULTED 0x200000 / RAN_TO_COMPLETION
+ * 0x1000000, referencesource Task.cs). A modelled marker task reaches here only when the
+ * program calls Start on a promise task, which the desktop refuses with
+ * InvalidOperationException. */
+static void exc_take(wet_ilvm *vm, wet_ilv *into);
+static int i_task_start(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)n;
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_VOID;
+    wobj *t = task_through_refs(vm, &a[0]);
+    if (!t) { fail(vm, "Task.Start on a receiver that is not a Task"); return 0; }
+    if (t->kind == WOBJ_BOX && t->ek == WET_TASK_EK)
+        return intrin_raise(vm, rt, "System.InvalidOperationException");
+    if (task_state_of(vm, t) != 0)
+        return intrin_raise(vm, rt, "System.InvalidOperationException");
+    int aslot = t->type_row ? type_field_slot_named(vm, t->type_row, (int)t->img, "m_action") : -1;
+    wobj *del = (aslot >= 0 && aslot < (int)t->n) ? obj_of(&t->v[aslot]) : NULL;
+    if (!del || del->kind != WOBJ_DELEGATE) {
+        fail(vm, "Task.Start: the task carries no runnable action this runtime can find");
+        return 0;
+    }
+    int saved_tid = vm->cur_tid;
+    vm->cur_tid = vm->next_tid > 0 ? vm->next_tid : 3;
+    vm->next_tid = vm->cur_tid + 1;
+    wet_ilv rv;
+    memset(&rv, 0, sizeof rv);
+    int rc = dl_run_now(vm, rt, del, NULL, 0, &rv);
+    vm->cur_tid = saved_tid;
+    int fslot = t->type_row ? type_field_slot_named(vm, t->type_row, (int)t->img, "m_stateFlags") : -1;
+    if (rc == 2 || (rc == 0 && vm->exc_value.kind)) {
+        if ((int)t->n > 2) exc_take(vm, &t->v[2]);
+        else { vm->error = NULL; memset(&vm->exc_value, 0, sizeof vm->exc_value); }
+        if (fslot >= 0 && fslot < (int)t->n) {
+            t->v[fslot].kind = ILV_I4;
+            t->v[fslot].i |= 0x200000;
+            t->v[fslot].d = 0;
+        }
+        if ((int)t->n > 0) { t->v[0].kind = ILV_I4; t->v[0].i = 2; t->v[0].d = 0; }
+        return 1;
+    }
+    if (!rc) return 0;
+    {
+        int rslot = t->type_row ? type_field_slot_named(vm, t->type_row, (int)t->img, "m_result") : -1;
+        if (rslot >= 0 && rslot < (int)t->n) t->v[rslot] = rv;
+        if ((int)t->n > 1) t->v[1] = rv;
+        if (fslot >= 0 && fslot < (int)t->n) {
+            t->v[fslot].kind = ILV_I4;
+            t->v[fslot].i |= 0x1000000;
+            t->v[fslot].d = 0;
+        }
+        if ((int)t->n > 0) { t->v[0].kind = ILV_I4; t->v[0].i = 1; t->v[0].d = 0; }
+    }
+    return 1;
+}
+
 /* TaskFactory.StartNew: queue the work and hand back a WaitingToRun task. The delegate
  * is argv[1] (argv[0] is the factory); it runs when the program blocks (Wait/Result drain
  * the run queue, the CLR's inline-execution rule). Task.Run keeps the run-now bargain
@@ -35380,6 +35441,8 @@ static const wet_intrin g_intrin[] = {
     {"System.Threading.Tasks.Task", "Yield", 0, 0, i_task_yield, 1},
     {"System.Threading.Tasks.Task", "Delay", 1, 0, i_task_delay, 1},
     {"System.Threading.Tasks.Task`1", "get_Result", 0, 1, i_task_result, 1},
+    {"System.Threading.Tasks.Task", "Start", 0, 0, i_task_start, 1},
+    {"System.Threading.Tasks.Task`1", "Start", 0, 0, i_task_start, 1},
     {"System.Threading.Tasks.Task`1", "GetAwaiter", 0, 1, i_task_getawaiter, 1},
     {"System.Threading.Tasks.Task`1", "get_IsCompleted", 0, 1, i_task_iscompleted, 1},
     {"System.Threading.Tasks.Task`1", "get_IsFaulted", 0, 1, i_task_isfaulted, 1},
@@ -46291,11 +46354,14 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                     case 0x5D: push_r8(&f, x - y * (double)(int64_t)(x / y)); break;
                     default: fail(vm, "unsupported floating-point operator"); ok = 0; break;
                     }
-                } else if (op == 0x59 && a.kind == b.kind &&
-                           (a.kind == ILV_ADDR || a.kind == ILV_RAW)) {
+                } else if (op == 0x59 &&
+                           (a.kind == ILV_ADDR || a.kind == ILV_RAW) &&
+                           (b.kind == ILV_ADDR || b.kind == ILV_RAW)) {
                     /* pointer minus pointer: the CLI counts ELEMENTS, so two pointers into an
                      * array differ by whole cells. A byte view has no element size to divide by
-                     * and its offset is already in bytes, so that difference stays as it is. */
+                     * and its offset is already in bytes, so that difference stays as it is.
+                     * A demoted RAW pointer (arithmetic that left its cell, test-793) keeps
+                     * the cell address plus the byte delta, so a mixed difference is bytes. */
                     int64_t pa = a.i + (int64_t)a.d, pb2 = b.i + (int64_t)b.d;
                     int64_t diff = pa - pb2;
                     if (a.kind == ILV_ADDR && a.d == 0 && b.d == 0)
@@ -46343,16 +46409,20 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                          * not a whole element of anything. Outside those eight bytes the pointer
                          * would name memory this runtime does not lay out contiguously. */
                         int64_t off2 = (int64_t)addr.d + delta;
-                        if (off2 < -8 || off2 > 8) {
-                            char why8[192];
-                            snprintf(why8, sizeof why8,
-                                     "a managed pointer moved %lld bytes from a value, which is "
-                                     "outside the %d bytes of a cell this runtime can address",
-                                     (long long)off2, 8);
-                            fail(vm, why8);
-                            ok = 0;
-                            break;
-                        }
+                            if (off2 < -8 || off2 > 8) {
+                                /* The CLI permits pointer arithmetic to leave the object -- only
+                                 * DEREFERENCING the result faults (measured on test-793:
+                                 * `pointer2 += 10` over a 12-byte struct, then a byte difference).
+                                 * Demote to a RAW numeric pointer instead of refusing: the value
+                                 * keeps the cell's host address plus the byte delta, so pointer
+                                 * DIFFERENCES stay exact; a dereference of it goes through the
+                                 * raw-memory roads and refuses/faults there, as it should. */
+                                f.st[f.sp].kind = ILV_RAW;
+                                f.st[f.sp].i = addr.i + off2;
+                                f.st[f.sp].d = 0;
+                                f.sp++;
+                                break;
+                            }
                         f.st[f.sp].kind = ILV_ADDR;
                         f.st[f.sp].i = addr.i;
                         f.st[f.sp].d = (double)off2;
@@ -49558,6 +49628,26 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                     if (rn > 0) break;
                 }
                 if (!resolve_obj(vm, rt, &f.st[f.sp - 1], rt->fdecl[in.token & 0x00FFFFFFu], &o, &direct)) {
+                    /* `&p->field` on a NULL native pointer never dereferences: ECMA-335
+                     * ldflda on an unmanaged pointer answers the unmanaged pointer
+                     * (base + field offset), and NullReferenceException is thrown only when
+                     * obj is a null OBJECT reference (measured on test-698: `&pFoo->i` with
+                     * pFoo a never-assigned static Foo* -- the desktop computes 0+4 and the
+                     * program ends). A scalar receiver (the zeroed static slot reads back
+                     * VOID/I4/I8) over a value-type declaring type takes this road; a REF
+                     * receiver keeps the NRE. */
+                    wet_ilv *top9 = &f.st[f.sp - 1];
+                    uint32_t decl9 = rt->fdecl[in.token & 0x00FFFFFFu];
+                    int off9 = 0, sz9 = 0;
+                    uint8_t ek9 = 0;
+                    if ((top9->kind == ILV_VOID || top9->kind == ILV_I4 || top9->kind == ILV_I8) &&
+                        decl9 && decl9 <= (uint32_t)rt->ntypes && rt->isval[decl9] &&
+                        struct_field_off_by_row(vm, rt, decl9, in.token & 0x00FFFFFFu, &off9, &sz9, &ek9)) {
+                        top9->kind = ILV_I8;
+                        top9->i += off9;
+                        top9->d = 0;
+                        break;
+                    }
                     fail(vm, "NullReferenceException (ldflda on a null reference)");
                     ok = 0; break;
                 }
