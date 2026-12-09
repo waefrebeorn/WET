@@ -42505,21 +42505,27 @@ static int cctor_run_once(wet_ilvm *vm, wet_rt *rt, uint32_t trow) {
         /* The body assigns through OPEN tokens (`Foo`1<!0>::tag`), so it needs the binding in
          * flight -- otherwise the write resolves key 0 while the read resolves the keyed block. */
         int tpushed = 0;
-        for (int q = vm->ntarg - 1; q >= 0; q--) {
-            if ((uint32_t)vm->targ[q].owner != trow) continue;
-            tpushed = targ_push_owned(vm, vm->targ[q].t, vm->targ[q].img, vm->targ[q].n, trow,
-                                      (int)vm->cur);
-            break;
-        }
-        if (!tpushed && vm->key_decl == trow && vm->nkey_targ > 0) {
+        if (vm->key_decl == trow && vm->nkey_targ > 0) {
             /* The run was triggered by a CLOSED read (`EmptyArray<object>.Value`), and no binding
              * was in flight. Without this the body's own `stsfld` names the OPEN spec and mints a
-             * second key, so the value lands where the reader never looks. */
+             * second key, so the value lands where the reader never looks. Measured on
+             * dtest-059: the targ-stack search below found a stale owner-3 frame ([Int32], left
+             * by an earlier newarr) while the reader in List<RuntimeType>.ToArray had keyed
+             * [RuntimeType] -- the .cctor stored into the Int32 block and the read came back
+             * zero. The token's own key is the instantiation the reader asked for, so it wins. */
             uint32_t tt[8];
             int16_t ti[8];
             int nn = vm->nkey_targ > 8 ? 8 : vm->nkey_targ;
             for (int i = 0; i < nn; i++) { tt[i] = vm->key_targ[i]; ti[i] = vm->key_targ_img[i]; }
             tpushed = targ_push_owned(vm, tt, ti, nn, trow, (int)vm->cur);
+        }
+        if (!tpushed) {
+            for (int q = vm->ntarg - 1; q >= 0; q--) {
+                if ((uint32_t)vm->targ[q].owner != trow) continue;
+                tpushed = targ_push_owned(vm, vm->targ[q].t, vm->targ[q].img, vm->targ[q].n, trow,
+                                          (int)vm->cur);
+                break;
+            }
         }
         if (wet_env_flag("WET_CCTOR")) {
             fprintf(stderr, "[cctor] trow=%u pushed=%d ntarg=%d key_decl=%u nkey=%d owners=", (unsigned)trow,
