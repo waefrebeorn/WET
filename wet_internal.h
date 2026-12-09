@@ -260,11 +260,12 @@ struct WetApp {
     int         index_n;
     int         index_cap;
 
-    /* Optional Lua bridge.  NULL for a pure-C applet, so the framework has
+    /* Optional Wua bridge.  NULL for a pure-C applet, so the framework has
      * no hard dependency on the interpreter. */
-    void       *L;
-    void       *lua_ctx;
-    void      (*lua_dispatch)(void *lua_ctx, WetWidget *, const WetEvent *);
+    char      *title;
+    void       *wua_state;
+    void       *wua_ctx;
+    void      (*wua_dispatch)(void *wua_ctx, WetWidget *, const WetEvent *);
 };
 
 WetWidget *wet_app_lookup(WetApp *app, const char *id);

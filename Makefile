@@ -1,7 +1,10 @@
 # .WET Framework — Makefile
 #
-# The framework is plain C11 with one optional dependency: Wua (slerm-Lua),
-# linked in as a submodule under externals/wua.  Everything else is in-tree.
+# The framework is plain C11 with one vendored dependency: Wua (slerm-Lua),
+# a submodule under externals/wua.  No PUC Lua, no other external deps --
+# `make test` is the 0-dependency applet gate (framework + Wua binding +
+# framebuffer).  The ILVM/.NET-parity gates (fixture, programs, mono) are
+# separate targets and need the .NET Framework csc on Windows only.
 #
 #   make            build the test binaries
 #   make test       build and run both suites
@@ -40,15 +43,26 @@ EXE :=
 endif
 
 WUA     := externals/wua/src
-WUA_SRCS := $(WUA)/wb_lv_arena.c $(WUA)/wb_lv_coro.c $(WUA)/wb_lv_eval.c \
-            $(WUA)/wb_lv_host.c $(WUA)/wb_lv_lex.c $(WUA)/wb_lv_parse.c \
-            $(WUA)/wb_lv_value.c $(WUA)/wb_lv_stdlib.c $(WUA)/wb_lv_string.c
+# Wildcard, not a hand list: a new wb_lv_*.c in the submodule must not drift
+# out of a Makefile copy in each repo.  (.d dep files are not .c.)
+# Current Wua also charges its arena to the WuBuHIVE budget
+# (thirdparty/wubuhive, vendored inside the submodule): wb_budget.c joins
+# the source list and its include/ dir the search path.  Still in-tree WuBu
+# code only -- no external dependency.
+HIVE := externals/wua/thirdparty/wubuhive
+WUA_SRCS := $(wildcard $(WUA)/wb_lv_*.c) $(HIVE)/src/wb_budget.c
+CFLAGS += -I$(HIVE)/include
 
 FRAMEWORK := wet_widget.c wet_layout.c wet_render.c wet_controls.c \
              wet_app.c wet_input.c wet_backend_vbe.c
 
-TESTS := build/test_wet$(EXE) build/test_wet_lua$(EXE) build/test_wet_fb$(EXE) \
+TESTS := build/test_wet$(EXE) build/test_wet_wua$(EXE) build/test_wet_fb$(EXE) \
          build/test_wet_netmeta$(EXE) build/test_wet_cil$(EXE) build/test_wet_sig$(EXE) build/test_wet_cil_stack$(EXE) build/test_wet_ilvm$(EXE)
+
+# The applet suites: the 0-dependency gate.  No csc, no CLR, no network --
+# plain C11 + the vendored Wua sources.
+APPLET_TESTS := build/test_wet$(EXE) build/test_wet_wua$(EXE) build/test_wet_fb$(EXE) \
+                build/test_wet_fixture$(EXE)
 
 # The object-model fixture: compiled with the .NET Framework's own C# compiler so the
 # interpreter and the CLR execute the SAME IL (docs/net-parity.md).
@@ -66,23 +80,33 @@ build:
 build/test_wet$(EXE): wet_selftest.c $(FRAMEWORK) hosted/vbe_shim.c | build
 	$(CC) $(CFLAGS) -I. -Ihosted $^ $(LDLIBS) -o $@
 
-# Framework + Lua binding, against Wua.
-build/test_wet_lua$(EXE): wet_lua_test.c wet_lua.c $(FRAMEWORK) \
+# Framework + Wua binding, against Wua.
+build/test_wet_wua$(EXE): wet_wua_test.c wet_wua.c $(FRAMEWORK) \
                           hosted/vbe_shim.c $(WUA_SRCS) | build
 	$(CC) $(CFLAGS) -I. -Ihosted -I$(WUA) $^ $(LDLIBS) -o $@
+
+# Compat name: hosts that still build test_wet_lua by name get the same gate.
+build/test_wet_lua$(EXE): build/test_wet_wua$(EXE)
+	cp $< $@
 
 # Headless rendering gate: an in-memory framebuffer instead of the discarding
 # shim, so pixels and hit-testing can be asserted (README's open item).
 build/test_wet_fb$(EXE): hosted/wet_fb_test.c $(FRAMEWORK) hosted/vbe_fb.c | build
 	$(CC) $(CFLAGS) -I. -Ihosted $^ $(LDLIBS) -o $@
 
+# Fixture host: a standalone .wet FILE from disk, through the Wua binding,
+# onto the framebuffer -- pixels asserted end to end (docs/README's gap).
+build/test_wet_fixture$(EXE): hosted/wet_fixture_test.c wet_wua.c $(FRAMEWORK) \
+                              hosted/vbe_fb.c $(WUA_SRCS) | build
+	$(CC) $(CFLAGS) -I. -Ihosted -I$(WUA) $^ $(LDLIBS) -o $@
+
 # ECMA-335 metadata reader: the CLI/BCL half of ".NET parity" (docs/net-parity.md).
 # No interpreter, no VBE -- it reads a real assembly and asserts what the metadata says.
-build/test_wet_netmeta$(EXE): hosted/wet_netmeta_test.c wet_netmeta.c | build
+build/test_wet_netmeta$(EXE): hosted/wet_netmeta_test.c wet_netmeta.c wet_sig.c | build
 	$(CC) $(CFLAGS) -I. $^ $(LDLIBS) -o $@
 
 # CIL decoder: every method body in a real assembly, decoded and audited.
-build/test_wet_cil$(EXE): hosted/wet_cil_test.c wet_cil.c wet_netmeta.c | build
+build/test_wet_cil$(EXE): hosted/wet_cil_test.c wet_cil.c wet_netmeta.c wet_sig.c | build
 	$(CC) $(CFLAGS) -I. $^ $(LDLIBS) -o $@
 
 # Signature blobs: every MethodDefSig and LocalVarSig in a real assembly.
@@ -194,19 +218,33 @@ dotnet-coverage: | build
 	      $(LDLIBS) -o build/dotnet_coverage$(EXE)
 	./build/dotnet_coverage$(EXE)
 
-# On Windows the program gate is part of the suite: a real program, compiled by csc, run by the
-# CLR and by the interpreter, stdout diffed. Elsewhere there is no csc, so it is skipped rather
-# than silently passing.
+# On Windows the program gate is part of `check`: a real program, compiled by
+# csc, run by the CLR and by the interpreter, stdout diffed. Elsewhere there
+# is no csc, so it is skipped rather than silently passing.
 ifeq ($(OS),Windows_NT)
 CHECK_EXTRA := program-check
 else
 CHECK_EXTRA :=
 endif
 
-test check: $(TESTS) fixture $(CHECK_EXTRA)
+# `make test` -- the 0-dependency applet gate (framework, Wua binding,
+# framebuffer).  This is the WuBuOS workflow gate: it needs only a C11
+# compiler and the vendored Wua submodule.
+test: $(APPLET_TESTS)
 	./build/test_wet$(EXE)
-	./build/test_wet_lua$(EXE)
+	./build/test_wet_wua$(EXE)
 	./build/test_wet_fb$(EXE)
+	./build/test_wet_fixture$(EXE) hosted/fixtures/hello.wet
+
+# `make check` -- everything: the ILVM/.NET-parity suites.  Needs the .NET
+# Framework csc/ilasm on Windows (the fixture the CLR-oracle gates diff
+# against); off Windows the fixture rule says so by name instead of failing
+# the applet gate.
+check: $(TESTS) build/test_wet_clilayout$(EXE) build/test_wet_fixture$(EXE) fixture $(CHECK_EXTRA)
+	./build/test_wet$(EXE)
+	./build/test_wet_wua$(EXE)
+	./build/test_wet_fb$(EXE)
+	./build/test_wet_fixture$(EXE) hosted/fixtures/hello.wet
 	./build/test_wet_netmeta$(EXE)
 	./build/test_wet_cil$(EXE)
 	./build/test_wet_sig$(EXE)

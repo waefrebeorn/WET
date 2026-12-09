@@ -2,22 +2,22 @@
 
 **WuBu's .net** — a declarative, scriptable applet stack for WuBuOS.
 
-A `.wet` applet is a Lua script that builds a widget tree and hands it to the
-framework.  The framework runs a real **measure/arrange** layout pass (the WPF
-model, not a pile of hand-placed rects), renders through the VBE so a `.wet`
-applet composites with the same Win98 shell as a C app, and calls back into
-Lua when the user touches something.
+A `.wet` applet is a **Wua** script (slerm-Lua 5.4 syntax on the `wb_lv`
+engine — not PUC Lua; there is no `lua_*` C API in this stack) that builds a
+widget tree and hands it to the framework.  The framework runs a real
+**measure/arrange** layout pass (the WPF model, not a pile of hand-placed
+rects), renders through the VBE so a `.wet` applet composites with the same
+Win98 shell as a C app, and calls back into Wua when the user touches
+something.
 
-C11 substrate, Lua for the surface.  Heavy and stable in C; creative and
-fast-moving in Lua.
+C11 substrate, Wua for the surface.  Heavy and stable in C; creative and
+fast-moving in Wua.
 
 ---
 
 
 > **~WuBu~ AGI** — one system, many repositories. This is the **applet framework**. The Body is [WuBuOS](https://github.com/waefrebeorn/WuBuOS), the Brain wubuwizard, the Compiler WuBuNOS.
 
-
-> **~WuBu~ AGI** — one system, many repositories. This is the **applet framework**. The Body is [WuBuOS](https://github.com/waefrebeorn/WuBuOS), the Brain wubuwizard, the Compiler WuBuNOS.
 ## The model
 
 | .WET | .NET |
@@ -34,7 +34,7 @@ script reflows correctly at any window size.
 
 ## A .wet applet
 
-```lua
+```wua
 wet.clicks = 0
 
 wet.applet {
@@ -88,13 +88,23 @@ git submodule update --init --recursive   # fetches Wua
 make test
 ```
 
-`make test` builds and runs three suites: `test_wet` (framework geometry, layout,
-input routing, rendering — 51 checks) and `test_wet_lua` (script-driven build,
-proxies, handlers, error isolation — 38 checks).
+`make test` is the 0-dependency applet gate — plain C11 plus the vendored
+Wua submodule, no csc/CLR/network. It builds and runs four suites:
+`test_wet` (76 checks: framework geometry, layout, input routing, rendering),
+`test_wet_wua` (88 checks: script-driven build, constructor/proxy properties,
+runtime handler attach, error isolation, compat aliases),
+`test_wet_fb` (22: real pixels through an in-memory framebuffer), and
+`test_wet_fixture` (13: a standalone `.wet` file from disk through the
+binding onto the framebuffer, clicked, pixels asserted).
 
-The framework is plain C11 and has **one** dependency: Wua, for the Lua
-binding.  A pure-C applet links without it — the interpreter is an optional
-bridge, reached through a function pointer the app fills in.
+`make check` additionally runs the ILVM/.NET-parity suites against the
+objmodel fixture (needs the .NET Framework csc/ilasm on Windows).
+
+The framework is plain C11 and has **one** dependency, vendored in-tree:
+Wua (`externals/wua`), for the Wua binding (`wet_wua.c`; `wet_lua.*` is a
+compat shim for hosts written against the old name).  A pure-C applet links
+without it — the interpreter is an optional bridge, reached through a
+function pointer the app fills in.
 
 ## Layout in WuBuOS
 
@@ -116,7 +126,7 @@ run without a kernel; it is never compiled into the OS.
 - `wb_lv_str` / `strl` / `integer` / `number` / `bool` / `nil`,
   `wb_lv_tostring`, `wb_lv_tonumber`, `wb_lv_tointeger`, `wb_lv_truthy`
 - metatables: `wb_lv_getmetatable`, `wb_lv_setmetatable`, `wb_lv_has_meta`
-- the full Lua 5.4 language surface, including string methods (`s:upper()`)
+- the full Wua (Lua 5.4) language surface, including string methods (`s:upper()`)
 
 **Fixed upstream (Wua `0a389a0` and later)**
 - `wb_lv_pcall` now reports the caught message correctly.  It stashes the raised
@@ -141,8 +151,8 @@ See `WET.md` in the WuBuOS repository for the integration notes.
 
 - **Layer:** WET applet runtime (shell surfaces as data)
 - **Build:** `make`
-- **Verify:** `make test` -- three headless suites, all green: `test_wet` (76 checks, geometry and draw calls), `test_wet_lua` (45, the Lua binding), `test_wet_fb` (22, real pixels and hit-testing through an in-memory framebuffer). The framebuffer gate replaced the discarding VBE shim for rendering assertions: `hosted/vbe_fb.c` rasterises, so a test can read back the colour of any pixel the framework painted.
-- **Docs:** no `docs/` yet -- the parent's `docs/compendium/04-roadmap/submodule-standard.md` is the front door
+- **Verify:** `make test` -- the 0-dependency applet gate, all green: `test_wet` (76 checks), `test_wet_wua` (88, the Wua binding), `test_wet_fb` (22, real pixels through an in-memory framebuffer) and `test_wet_fixture` (13, a standalone `.wet` file asserted end to end on pixels). `make check` adds the ILVM/.NET-parity suites. The framebuffer gate replaced the discarding VBE shim for rendering assertions: `hosted/vbe_fb.c` rasterises, so a test can read back the colour of any pixel the framework painted.
+- **Docs:** this `docs/` directory; the parent's `docs/compendium/04-roadmap/submodule-standard.md` is the front door for the tree-wide conventions
 - **Provenance:** own C11; no vendored third-party source without a note
 
 Part of the ~WuBu~ tree: this repository is held to the same conventions as the

@@ -38,6 +38,7 @@ void wet_app_free(WetApp *app) {
     if (!app) return;
     wet_widget_free(app->root);
     free(app->index);
+    free(app->title);
     free(app);
 }
 
@@ -91,7 +92,16 @@ int  wet_app_height(const WetApp *app) { return app ? app->height : 0; }
 
 WetWidget *wet_app_root_get(const WetApp *app) { return app ? app->root : NULL; }
 
-void *wet_app_lua(WetApp *app) { return app ? app->L : NULL; }
+const char *wet_app_title(const WetApp *app) { return (app && app->title) ? app->title : ""; }
+void wet_app_set_title(WetApp *app, const char *title) {
+    if (!app) return;
+    free(app->title);
+    app->title = title ? strdup(title) : NULL;
+}
+
+void *wet_app_wua(WetApp *app) { return app ? app->wua_state : NULL; }
+/* Compat alias: the bridge is Wua, not PUC Lua. */
+void *wet_app_lua(WetApp *app) { return wet_app_wua(app); }
 
 /* The last error the applet reported.  A .wet handler that raises, or a
  * builder that rejects a table, lands here rather than taking the shell down. */
@@ -109,17 +119,16 @@ const char *wet_app_last_error(const WetApp *app) {
     return g_err[0] ? g_err : NULL;
 }
 
-/* Load and build a .wet applet from Lua source.  The binding must already be
- * registered (wet_lua_new); this only runs the script.  The reference is weak
+/* Load and build a .wet applet from Wua source.  The binding must already be
+ * registered (wet_wua_new); this only runs the script.  The reference is weak
  * so a pure-C applet links without the interpreter. */
-typedef const char *(*wet_lua_run_fn)(void *wl, const char *src, const char *chunkname);
-__attribute__((weak)) const char *wet_lua_run(void *wl, const char *src, const char *chunkname);
+__attribute__((weak)) const char *wet_wua_run(void *ww, const char *src, const char *chunkname);
 
 const char *wet_app_load(WetApp *app, const char *src, const char *chunkname) {
     if (!app || !src) return "no app or source";
-    if (!app->lua_ctx) return "no lua state";
-    if (!wet_lua_run) return "no lua binding";
-    return wet_lua_run(app->lua_ctx, src, chunkname);
+    if (!app->wua_ctx) return "no wua state";
+    if (!wet_wua_run) return "no wua binding";
+    return wet_wua_run(app->wua_ctx, src, chunkname);
 }
 
 void *wet_app_data(WetApp *app) { return app ? app->userdata : NULL; }

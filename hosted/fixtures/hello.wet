@@ -1,0 +1,17 @@
+-- hello.wet -- the fixture-host applet: a standalone .wet file, loaded from
+-- disk by hosted/wet_fixture_test.c, rendered to the framebuffer, and
+-- clicked.  The label starts as "Before"; the button's handler rewrites it.
+wet.applet {
+  title = 'Fixture',
+  width = 320, height = 200,
+  content = wet.stack {
+    spacing = 6,
+    children = {
+      wet.label  { id = 'status', text = 'Before' },
+      wet.button { id = 'go', text = 'Go',
+                   onclick = function(self)
+                     wet.find('status').text = 'Clicked'
+                   end },
+    }
+  }
+}

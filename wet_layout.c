@@ -362,6 +362,12 @@ int  wet_stack_spacing(const WetWidget *w) {
 void wet_stack_set_spacing(WetWidget *w, int px) {
     if (w && w->cls->id == WET_CLASS_STACK) ((WetStack *)w->payload)->spacing = px;
 }
+bool wet_stack_expand(const WetWidget *w) {
+    return (w && w->cls->id == WET_CLASS_STACK) ? ((WetStack *)w->payload)->expand : false;
+}
+void wet_stack_set_expand(WetWidget *w, bool on) {
+    if (w && w->cls->id == WET_CLASS_STACK) ((WetStack *)w->payload)->expand = on;
+}
 
 WetDock wet_dock_get(const WetWidget *child) {
     return child ? child->slot.dock : WET_DOCK_NONE;
@@ -383,6 +389,18 @@ void wet_canvas_set_size(WetWidget *child, int w, int h) {
     child->slot.size_set = true;
     child->slot.size_w = w;
     child->slot.size_h = h;
+}
+void wet_canvas_size(const WetWidget *child, int *w, int *h) {
+    if (w) *w = 0;
+    if (h) *h = 0;
+    if (!child) return;
+    if (child->slot.size_set) {
+        if (w) *w = child->slot.size_w;
+        if (h) *h = child->slot.size_h;
+    } else {
+        if (w) *w = child->desired.w;
+        if (h) *h = child->desired.h;
+    }
 }
 
 int  wet_grid_col(const WetWidget *child) { return child ? child->slot.grid_col : 0; }

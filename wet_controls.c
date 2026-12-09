@@ -584,6 +584,12 @@ const char *wet_checkbox_text(const WetWidget *w) {
 bool wet_checkbox_checked(const WetWidget *w) {
     return (w && w->cls->id == WET_CLASS_CHECKBOX) ? ((WetCheckBox *)w->payload)->checked : false;
 }
+void wet_checkbox_set_text(WetWidget *w, const char *text) {
+    if (!w || w->cls->id != WET_CLASS_CHECKBOX) return;
+    WetCheckBox *c = (WetCheckBox *)w->payload;
+    free(c->text);
+    c->text = strdup(text ? text : "");
+}
 void wet_checkbox_set_checked(WetWidget *w, bool on) {
     if (w && w->cls->id == WET_CLASS_CHECKBOX) ((WetCheckBox *)w->payload)->checked = on;
 }
@@ -617,6 +623,22 @@ void wet_listbox_set_select(WetWidget *w, int index) {
     WetListBox *l = (WetListBox *)w->payload;
     if (index < -1 || index >= l->nitems) return;
     l->selected = index;
+}
+void wet_listbox_remove_at(WetWidget *w, int index) {
+    if (!w || w->cls->id != WET_CLASS_LISTBOX) return;
+    WetListBox *l = (WetListBox *)w->payload;
+    if (index < 0 || index >= l->nitems) return;
+    free(l->items[index]);
+    for (int i = index + 1; i < l->nitems; i++) l->items[i - 1] = l->items[i];
+    l->nitems--;
+    if (l->selected >= l->nitems) l->selected = l->nitems - 1;
+}
+void wet_listbox_clear(WetWidget *w) {
+    if (!w || w->cls->id != WET_CLASS_LISTBOX) return;
+    WetListBox *l = (WetListBox *)w->payload;
+    for (int i = 0; i < l->nitems; i++) free(l->items[i]);
+    l->nitems = 0;
+    l->selected = -1;
 }
 
 int wet_progress_value(const WetWidget *w) {
@@ -664,9 +686,31 @@ void wet_slider_set_maximum(WetWidget *w, int v) {
 const char *wet_groupbox_text(const WetWidget *w) {
     return (w && w->cls->id == WET_CLASS_GROUPBOX) ? ((WetGroupBox *)w->payload)->text : NULL;
 }
+void wet_groupbox_set_text(WetWidget *w, const char *text) {
+    if (!w || w->cls->id != WET_CLASS_GROUPBOX) return;
+    WetGroupBox *g = (WetGroupBox *)w->payload;
+    free(g->text);
+    g->text = strdup(text ? text : "");
+}
+
+bool wet_label_wrap(const WetWidget *w) {
+    return (w && w->cls->id == WET_CLASS_LABEL) ? ((WetLabel *)w->payload)->wrap : false;
+}
+void wet_label_set_wrap(WetWidget *w, bool on) {
+    if (w && w->cls->id == WET_CLASS_LABEL) ((WetLabel *)w->payload)->wrap = on;
+}
 int wet_image_width(const WetWidget *w) {
     return (w && w->cls->id == WET_CLASS_IMAGE) ? ((WetImage *)w->payload)->width : 0;
 }
 int wet_image_height(const WetWidget *w) {
     return (w && w->cls->id == WET_CLASS_IMAGE) ? ((WetImage *)w->payload)->height : 0;
+}
+const char *wet_image_path(const WetWidget *w) {
+    return (w && w->cls->id == WET_CLASS_IMAGE) ? ((WetImage *)w->payload)->path : NULL;
+}
+void wet_image_set_path(WetWidget *w, const char *path) {
+    if (!w || w->cls->id != WET_CLASS_IMAGE) return;
+    WetImage *im = (WetImage *)w->payload;
+    free(im->path);
+    im->path = path ? strdup(path) : NULL;
 }

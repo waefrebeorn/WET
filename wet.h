@@ -19,10 +19,10 @@
  * (measure) and then says "here is what you get" (arrange).  A control never
  * positions itself -- the same script runs identically at any window size.
  *
- * Lua owns the tree: a .wet file calls wet.applet{...} and the host walks the
+ * Wua owns the tree: a .wet file calls wet.applet{...} and the host walks the
  * table.  A script can also reach a widget from a handler via wet.find("id").
  *
- * Include this header from C only; the Lua binding lives in wet_lua.c.
+ * Include this header from C only; the Wua binding lives in wet_wua.c.
  */
 #ifndef WET_H
 #define WET_H
@@ -121,6 +121,11 @@ WetWidget *wet_app_find(const WetApp *app, const char *id);
 int  wet_app_width(const WetApp *app);
 int  wet_app_height(const WetApp *app);
 
+/* The title the script declared in wet.applet{ title = ... }, or "" if it
+ * declared none.  Owned by the app; wet_app_set_title replaces it. */
+const char *wet_app_title(const WetApp *app);
+void        wet_app_set_title(WetApp *app, const char *title);
+
 /* The applet's root widget, or NULL.  A designer needs it to enumerate. */
 WetWidget *wet_app_root_get(const WetApp *app);
 void      *wet_app_data(WetApp *app);
@@ -199,6 +204,7 @@ bool        wet_textbox_password(const WetWidget *w);
 void        wet_textbox_set_password(WetWidget *w, bool on);
 
 const char *wet_checkbox_text(const WetWidget *w);
+void        wet_checkbox_set_text(WetWidget *w, const char *text);
 bool        wet_checkbox_checked(const WetWidget *w);
 void        wet_checkbox_set_checked(WetWidget *w, bool on);
 
@@ -207,6 +213,8 @@ const char *wet_listbox_item   (const WetWidget *w, int index);
 int         wet_listbox_select (const WetWidget *w);
 void        wet_listbox_add    (WetWidget *w, const char *text);
 void        wet_listbox_set_select(WetWidget *w, int index);
+void        wet_listbox_remove_at(WetWidget *w, int index);
+void        wet_listbox_clear    (WetWidget *w);
 
 int         wet_progress_value(const WetWidget *w);
 void        wet_progress_set_value(WetWidget *w, int v);
@@ -221,9 +229,15 @@ void        wet_slider_set_minimum(WetWidget *w, int v);
 void        wet_slider_set_maximum(WetWidget *w, int v);
 
 const char *wet_groupbox_text(const WetWidget *w);
+void        wet_groupbox_set_text(WetWidget *w, const char *text);
+
+bool        wet_label_wrap(const WetWidget *w);
+void        wet_label_set_wrap(WetWidget *w, bool on);
 
 int         wet_image_width (const WetWidget *w);
 int         wet_image_height(const WetWidget *w);
+const char *wet_image_path  (const WetWidget *w);
+void        wet_image_set_path(WetWidget *w, const char *path);
 
 /* --------------------------------------------------------- layout API */
 
@@ -236,6 +250,8 @@ WetOrient wet_stack_orient(const WetWidget *w);
 void      wet_stack_set_orient(WetWidget *w, WetOrient o);
 int       wet_stack_spacing(const WetWidget *w);
 void      wet_stack_set_spacing(WetWidget *w, int px);
+bool      wet_stack_expand(const WetWidget *w);
+void      wet_stack_set_expand(WetWidget *w, bool on);
 
 /* Dock: which edge a child was docked to. */
 typedef enum {
@@ -252,6 +268,8 @@ void wet_canvas_set_left(WetWidget *child, int x);
 void wet_canvas_set_top (WetWidget *child, int y);
 /* An explicit size on a canvas child; overrides its measured desired size. */
 void wet_canvas_set_size(WetWidget *child, int w, int h);
+/* The explicit size, or the measured desired size when none was set. */
+void wet_canvas_size(const WetWidget *child, int *w, int *h);
 
 /* Grid: row/column, 0-based. */
 int  wet_grid_col(const WetWidget *child);
@@ -266,7 +284,7 @@ void wet_grid_set_rows   (WetWidget *w, int n);
 /* ------------------------------------------------------------ events API */
 
 void wet_widget_on(WetWidget *w, WetEventKind kind, WetHandler fn, void *ud);
-/* Convenience for the Lua binding: handlers are stored in the app's handler
+/* Convenience for the Wua binding: handlers are stored in the app's handler
  * table, not in the widget, so a script can attach them after construction. */
 
 /* ------------------------------------------------------------- rendering */
@@ -275,9 +293,9 @@ typedef struct WetRender WetRender;   /* wet_render.h */
 
 /* --------------------------------------------------------- application */
 
-/* Load and build a .wet applet from a Lua source string.  Returns NULL on
+/* Load and build a .wet applet from a Wua source string.  Returns NULL on
  * success or a static error string.  The script must call wet.applet{...};
- * see wet_lua.c. */
+ * see wet_wua.c. */
 const char *wet_app_load(WetApp *app, const char *src, const char *chunkname);
 
 /* Render backend used by wet_app_render().  wet_render_vbe returns one that

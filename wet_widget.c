@@ -349,8 +349,8 @@ int wet_dispatch(WetApp *app, WetWidget *w, const WetEvent *ev) {
     }
     /* Script handlers run before the event bubbles, so a .wet applet sees
      * the event at the control it came from. */
-    if (app && app->lua_dispatch)
-        app->lua_dispatch(app->lua_ctx, w, ev);
+    if (app && app->wua_dispatch)
+        app->wua_dispatch(app->wua_ctx, w, ev);
 
     /* Bubbles to the parent, the .NET route-event way. */
     return w->parent ? wet_dispatch(app, w->parent, ev) : 0;
