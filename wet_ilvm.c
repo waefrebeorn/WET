@@ -44734,8 +44734,8 @@ static int do_call(wet_ilvm *vm, frame *f, uint32_t token, wet_ilv *out) {
         for (int i = 0; i < np; i++) {
             wobj *ao = obj_of(&argv[i]);
             if (ao)
-                fprintf(stderr, " %d:kind=%d type=%u img=%d", i, (int)ao->kind,
-                        (unsigned)ao->type_row, (int)ao->img);
+                fprintf(stderr, " %d:kind=%d type=%u img=%d n=%d", i, (int)ao->kind,
+                        (unsigned)ao->type_row, (int)ao->img, (int)ao->n);
             else
                 fprintf(stderr, " %d:val kind=%d i=%lld", i, (int)argv[i].kind,
                         (long long)argv[i].i);
