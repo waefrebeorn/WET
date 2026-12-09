@@ -49671,11 +49671,49 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                     char why2[200];
                     why2[0] = 0;
                     if (tk == 0x0A) {
-                        /* `ldtoken` of a MemberRef: the reference names a METHOD, and the handle
-                         * for a method is the one `ldftn` pushes -- the MethodDef row marked
-                         * 0xFD. Expression trees are written entirely this way. Resolving goes
-                         * through the same path a call does, so a MemberRef that lands on an
-                         * intrinsic has no row to name and refuses rather than inventing one. */
+                        /* `ldtoken` of a MemberRef: the reference usually names a METHOD, and the
+                         * handle for a method is the one `ldftn` pushes -- the MethodDef row marked
+                         * 0xFD. Expression trees are written entirely this way. But a MemberRef can
+                         * name a FIELD too (`Expression.Field` over a captured variable: the
+                         * FIELD calling convention 0x06), and that wants the field handle 0xFB --
+                         * measured on gtest-etree-13/14/22, where the method resolver below refused
+                         * the field's signature as unreadable. Peek the signature's first byte
+                         * before choosing the road. */
+                        uint32_t mclass9 = 0, msig9 = 0;
+                        const uint8_t *mblob9 = NULL;
+                        size_t mblen9 = 0;
+                        if (wet_netmeta_memberref(vm->buf, vm->len, tr, &mclass9, NULL, 0, &msig9) &&
+                            wet_netmeta_blob(vm->buf, vm->len, msig9, &mblob9, &mblen9) &&
+                            mblen9 >= 2 && mblob9[0] == 0x06) {
+                            int fok9 = 1;
+                            uint64_t fkey9 = 0;
+                            int fimg9 = (int)vm->cur;
+                            uint32_t frow9 = field_row_any(vm, rt, in.token, &fok9, &fkey9, &fimg9);
+                            if (!fok9 || !frow9) { ok = 0; break; }
+                            wobj *fh9 = mk_row_token(vm, rt, frow9, fimg9, 0xFB);
+                            if (!fh9) { fail(vm, "out of memory"); ok = 0; break; }
+                            {
+                                int save9 = (int)vm->cur;
+                                wet_rt *rt9 = rt;
+                                if (fimg9 != save9 && img_switch(vm, fimg9)) rt9 = rt_get(vm);
+                                uint32_t own9 = rt9 ? owner_type_of_field(vm, rt9, frow9) : 0;
+                                uint16_t fl9 = 0;
+                                if (own9 && own9 <= (uint32_t)rt9->ntypes) {
+                                    wet_netmeta_field fs9[256];
+                                    int nf9 = wet_netmeta_fields(vm->buf, vm->len,
+                                                                 &rt9->types[own9 - 1], fs9, 256);
+                                    for (int f99 = 0; f99 < nf9; f99++)
+                                        if (fs9[f99].row == frow9) { fl9 = (uint16_t)fs9[f99].flags; break; }
+                                }
+                                if ((int)vm->cur != save9) img_switch(vm, save9);
+                                field_handle_fill(vm, rt9, fh9, own9, fimg9, fl9);
+                            }
+                            f.st[f.sp++] = ref_of(fh9);
+                            break;
+                        }
+                        /* The method road: resolving goes through the same path a call does, so a
+                         * MemberRef that lands on an intrinsic has no row to name and refuses
+                         * rather than inventing one. */
                         call_t mc;
                         memset(&mc, 0, sizeof mc);
                         if (!resolve_call(vm, rt, in.token, &mc)) { ok = 0; break; }
