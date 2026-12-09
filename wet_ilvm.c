@@ -31498,7 +31498,17 @@ static int delegate_wants_target_slot(wet_ilvm *vm, wobj *d, int vimg, uint32_t 
     wet_sig_method sg9;
     if (!wet_netmeta_blob(vm->img[vimg].buf, vm->img[vimg].len, mm9.sig_idx, &sb9, &sl9)) return 0;
     if (!wet_sig_parse_method(sb9, sl9, &sg9)) return 0;
-    return (int)sg9.nparams == np + 1;
+    if ((int)sg9.nparams != np + 1) return 0;
+    /* The extra slot is a Closure parameter (an expression-compiled lambda), never a real
+     * first argument: site delegates like CallSite`1.UpdateAndExecute2 are static methods
+     * whose first parameter IS the call site the caller passes, and prepending the empty
+     * target slot answered their `ldfld Target` with a VOID receiver (measured on
+     * dtest-047: UpdateAndExecute2 entered, arg0 kind=0, NRE field 1893). The two shapes
+     * spell param 0 differently in an unexpanded signature: a synthetic DynamicMethod
+     * carries `class ref#1` (measured on gtest-etree-09, which needs the slot) while the
+     * framework method carries `class type#314` (CallSite, which must not take it). */
+    return sg9.nparams > 0 && sg9.params[0][0] &&
+           (strstr(sg9.params[0], "Closure") != NULL || strstr(sg9.params[0], "ref#") != NULL);
 }
 
 static int dl_run_now(wet_ilvm *vm, wet_rt *rt, wobj *d, wet_ilv *args, int nargs, wet_ilv *out) {
@@ -31585,6 +31595,32 @@ static int dl_run_now(wet_ilvm *vm, wet_rt *rt, wobj *d, wet_ilv *args, int narg
  * program calls Start on a promise task, which the desktop refuses with
  * InvalidOperationException. */
 static void exc_take(wet_ilvm *vm, wet_ilv *into);
+/* ThreadPool.QueueUserWorkItem(WaitCallback, state): bodied mscorlib enqueues onto the
+ * native pool queue this runtime never runs, so a main thread blocking in WaitOne(INFINITE)
+ * refused ("only another thread could signal it") while the queued item alone could signal
+ * it (test-iter-23: Delay() waits on an event the queued lambda sets). Queue it as a kind1
+ * pending item like StartNew; the wait/drain roads run it. Returns true (queued). */
+static int i_tp_queueuserworkitem(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)rt;
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_I4;
+    wobj *del = (n >= 1) ? obj_of(&a[0]) : NULL;
+    if (!del || del->kind != WOBJ_DELEGATE) {
+        fail(vm, "QueueUserWorkItem without a WaitCallback delegate");
+        return 0;
+    }
+    if (!pend_reserve(vm)) { fail(vm, "QueueUserWorkItem: out of memory growing the run queue"); return 0; }
+    int at = vm->npending++;
+    vm->pending[at] = NULL;
+    vm->pkind[at] = 1;
+    vm->pdel[at] = (void *)del;
+    vm->ptask[at] = NULL;
+    vm->prow[at] = 0;
+    vm->pimg[at] = 0;
+    out->i = 1;
+    return 1;
+}
+
 static int i_task_start(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     (void)n;
     memset(out, 0, sizeof *out);
@@ -32305,15 +32341,14 @@ static int drain_pending(wet_ilvm *vm, wet_rt *rt, wobj *until) {
             memset(&rv, 0, sizeof rv);
             int rc = dl_run_now(vm, rt, pdel9, NULL, 0, &rv);
             if (rc == 2 || (rc == 0 && vm->exc_value.kind)) {
-                task_set_state(vm, ptask9, 2);
-                exc_take(vm, &ptask9->v[2]);
+                if (ptask9) { task_set_state(vm, ptask9, 2); exc_take(vm, &ptask9->v[2]); }
+                else { vm->error = NULL; memset(&vm->exc_value, 0, sizeof vm->exc_value); }
             } else if (!rc) {
                 if (wet_tr()) fprintf(stderr, "[drain] StartNew delegate refused (kind1): %s\n", vm->error ? vm->error : "(no reason)");
                 vm->cur_tid = saved_tid9;
                 return 0;
             } else {
-                task_set_state(vm, ptask9, 1);
-                ptask9->v[1] = rv;
+                if (ptask9) { task_set_state(vm, ptask9, 1); ptask9->v[1] = rv; }
             }
             vm->cur_tid = saved_tid9;
             continue;
@@ -35920,6 +35955,8 @@ static const wet_intrin g_intrin[] = {
     {"ManifestEtw", "EventRegister", 4, 0, i_etw_register, 1},
     {"ManifestEtw", "EventSetInformation", 4, 0, i_etw_setinformation, 1},
     {"System.Threading.ThreadPool", "IsThreadPoolHosted", 0, 0, i_tp_hosted, 0},
+    {"System.Threading.ThreadPool", "QueueUserWorkItem", 1, 1, i_tp_queueuserworkitem, 1},
+    {"System.Threading.ThreadPool", "QueueUserWorkItem", 2, 1, i_tp_queueuserworkitem, 1},
     {"System.Threading.ThreadPool", "InitializeVMTp", 1, 0, i_tp_initvmtp, 0},
     {"System.Threading.ThreadPool", "RequestWorkerThread", 0, 0, i_tp_requestworker, 0},
     {"ManifestEtw", "EventUnregister", 1, 0, i_etw_unregister, 1},
@@ -44700,7 +44737,8 @@ static int do_call(wet_ilvm *vm, frame *f, uint32_t token, wet_ilv *out) {
                 fprintf(stderr, " %d:kind=%d type=%u img=%d", i, (int)ao->kind,
                         (unsigned)ao->type_row, (int)ao->img);
             else
-                fprintf(stderr, " %d:val kind=%d", i, (int)argv[i].kind);
+                fprintf(stderr, " %d:val kind=%d i=%lld", i, (int)argv[i].kind,
+                        (long long)argv[i].i);
         }
         fprintf(stderr, "\n");
     }
@@ -53530,7 +53568,21 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
             case 0x0F: {                                                      /* localloc */
                 NEED(1);
                 int64_t nb = as_i(&f.st[--f.sp]);
-                if (nb < 0 || nb > (1 << 24)) { fail(vm, "localloc of an implausible size"); ok = 0; break; }
+                if (nb < 0 || nb > (1 << 24)) {
+                    /* C# stackalloc sizes are int32 byte counts: past int.MaxValue bytes the
+                     * reference throws OverflowException (catchable -- measured on test-653,
+                     * `stackalloc uint[int.MaxValue]` returns through catch (OverflowException)).
+                     * Below that our allocation cap still refuses by name. */
+                    if (nb > 2147483647LL) {
+                        int rr = raise_bcl(vm, rt, &f, "System.OverflowException",
+                                           "Arithmetic operation resulted in an overflow.",
+                                           &pc, &esc);
+                        if (rr < 0) { ok = 0; break; }
+                        if (rr == 0) { ok = 3; break; }
+                        continue;
+                    }
+                    fail(vm, "localloc of an implausible size"); ok = 0; break;
+                }
                 if (!raw_reserve(vm)) { fail(vm, "out of memory in localloc"); ok = 0; break; }
                 void *q = calloc((size_t)nb + 1, 1);
                 if (!q) { fail(vm, "out of memory in localloc"); ok = 0; break; }
