@@ -276,6 +276,12 @@ typedef struct {
     void    *aux;       /* WOBJ_DICT: malloc'd wet_ilv entries (key,value pairs; n = pair count) */
     uint8_t *xb;        /* explicit-layout storage: the struct's BYTES, NULL for every normal type */
     uint32_t xn;        /* how many bytes xb holds */
+    uint32_t mowner;    /* OPEN constructed type only (pri == 1): the MethodDef row whose !!params
+                         * its arguments mention (type_token_of_generic_name stamps the ginbox
+                         * method). GetGenericArguments reads it back to answer the declared
+                         * parameter instead of substituting through live frames (dtest-044/062
+                         * binder inference). 0 = none. */
+    int16_t mowner_img;
     wet_ilv  v[1];
 } wobj;
 
@@ -1339,7 +1345,7 @@ static int type_row_any(wet_ilvm *vm, uint32_t token, uint32_t *row, int *img);
 /* The generic-record table (defined far below, next to decode_type_arg): a constructed generic's
  * argument list for a type that has no metadata row. Declared here because the parameter-type
  * substitution for a method of a CLOSED generic type has to read a record's own arguments. */
-typedef struct { uint32_t klass; int16_t kimg; uint32_t a[8]; int16_t aimg[8]; int n; } grec_ent; /* 8, not 4: binder site-delegate instantiations (CallSite<Func<...>>) routinely carry 5+ arguments -- measured on dtest-010, whose inner GENERICINST has argc=5 and refused at decode */
+typedef struct { uint32_t klass; int16_t kimg; uint32_t a[8]; int16_t aimg[8]; int n; uint32_t mowner; int16_t mowner_img; } grec_ent; /* 8, not 4: binder site-delegate instantiations (CallSite<Func<...>>) routinely carry 5+ arguments -- measured on dtest-010, whose inner GENERICINST has argc=5 and refused at decode */
 static grec_ent *g_grec;
 static int g_grec_cap;
 static int g_ngrec;
@@ -8835,6 +8841,29 @@ static wobj *type_obj_from_arg_token(wet_ilvm *vm, wet_rt *rt, uint32_t tok, int
  * records. Without this the fullname path answered the OPEN definition and ValidateType
  * refused it inside LambdaSignature (measured on dtest-035 priming). */
 static wobj *type_token_of_generic_name(wet_ilvm *vm, wet_rt *rt, const char *full, wobj *ginbox, int defimg) {
+    /* The declaring METHOD whose !!params the arguments may mention: the ginbox may be a
+     * materialised RuntimeMethodInfo (its type_row is a framework row, not the method's),
+     * so resolve the method row through the handle road (measured mowner=1 garbage on
+     * dtest-062 where Test is row 2). */
+    uint32_t own_row = 0;
+    int own_img = -1;
+    if (ginbox && ginbox->ek == WET_EK_METHHANDLE) {
+        own_row = ginbox->type_row;
+        own_img = (int)ginbox->img;
+    } else if (ginbox && ginbox->ek == WET_EK_PARAMHANDLE) {
+        /* the fresh-parameter mint carries the METHOD row in type_row (param_ref_resolve);
+         * measured ginbox row=2 img=0 on dtest-044's Test<T,U> */
+        own_row = ginbox->type_row;
+        own_img = (int)ginbox->img;
+    } else if (ginbox) {
+        uint32_t mr9 = 0;
+        int mi9 = -1;
+        wobj *mb9 = NULL;
+        if (method_handle_row_img(vm, ref_of(ginbox), &mr9, &mi9, &mb9, 0)) {
+            own_row = mr9;
+            own_img = mi9;
+        }
+    }
     const char *lt = strchr(full, '<');
     if (!lt) return NULL;
     char base[WET_SIG_NAME_MAX * 2];
@@ -8898,6 +8927,10 @@ static wobj *type_token_of_generic_name(wet_ilvm *vm, wet_rt *rt, const char *fu
                 ta[na] = grec_token_for(ans->type_row, (int)ans->img, ga, gai, gn);
                 tai[na] = (int16_t)ans->img;
                 if (!ta[na]) return NULL;
+                if (own_row && (ta[na] & 0x00FFFFFFu) < (uint32_t)g_ngrec) {
+                    g_grec[ta[na] & 0x00FFFFFFu].mowner = own_row;
+                    g_grec[ta[na] & 0x00FFFFFFu].mowner_img = (int16_t)own_img;
+                }
             } else {
                 /* No instantiation on the handle: the desktop answers the OPEN constructed
                  * type (its argument is the parameter itself). */
@@ -8918,6 +8951,10 @@ static wobj *type_token_of_generic_name(wet_ilvm *vm, wet_rt *rt, const char *fu
             ta[na] = grec_token_for(ans->type_row, (int)ans->img, ga, gai, gn);
             tai[na] = (int16_t)ans->img;
             if (!ta[na]) return NULL;
+            if (own_row && (ta[na] & 0x00FFFFFFu) < (uint32_t)g_ngrec) {
+                g_grec[ta[na] & 0x00FFFFFFu].mowner = own_row;
+                g_grec[ta[na] & 0x00FFFFFFu].mowner_img = (int16_t)own_img;
+            }
         } else {
             uint32_t arow = 0;
             int aimg = defimg;
@@ -8932,7 +8969,14 @@ static wobj *type_token_of_generic_name(wet_ilvm *vm, wet_rt *rt, const char *fu
         return NULL;
     }
     if (na == 0) return NULL;
-    return mk_type_token_inst(vm, rt, brow, bimg, ta, tai, na);
+    {
+        wobj *tt9 = mk_type_token_inst(vm, rt, brow, bimg, ta, tai, na);
+        if (tt9 && own_row) {
+            tt9->mowner = own_row;
+            tt9->mowner_img = (int16_t)own_img;
+        }
+        return tt9;
+    }
 }
 
 static wobj *type_obj_from_arg_token(wet_ilvm *vm, wet_rt *rt, uint32_t tok, int aimg);
@@ -11945,6 +11989,22 @@ static wobj *stamp_method_gin(wet_ilvm *vm, const wobj *tt, wobj *m) {
      * canonical box for this instantiation when one exists. */
     wobj *hit9 = hcache_find(vm, m->type_row, (int)m->img, (int)gin9, m->ek);
     if (hit9) return hit9;
+    /* m may be the SHARED canonical box for (row, image, 0): stamping it in place poisons
+     * every later definition query (the hcache entry for gin 0 would hand back a box whose
+     * gin is now nonzero -- measured on dtest-044, where the binder read
+     * IComparable<int> instead of IComparable<U> off the Test<T,U> singleton after the
+     * static call stamped it). Clone, then stamp the clone. */
+    {
+        int32_t cn9 = m->n > 0 ? m->n : 1;
+        size_t bytes9 = sizeof(wobj) + (size_t)(cn9 - 1) * sizeof(wet_ilv);
+        wobj *cl9 = (wobj *)obj_bytes(vm, bytes9, _Alignof(wobj));
+        if (cl9) {
+            *cl9 = *m;
+            for (int32_t q9 = 1; q9 < m->n; q9++) cl9->v[q9] = m->v[q9];
+            cl9->hid = ++g_objhid;
+            m = cl9;
+        }
+    }
     m->gin = gin9;
     hcache_insert(vm, m->type_row, (int)m->img, (int)gin9, m->ek, m);
     return m;
@@ -17869,6 +17929,8 @@ static int i_type_makegeneric(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_i
     }
     uint32_t ta[8];
     int16_t ti[8];
+    uint32_t mown9 = 0;
+    int mownimg9 = -1;
     for (int i = 0; i < (int)args->n; i++) {
         wobj *at = obj_of(&args->v[i]);
         if (!at || at->ek != WET_EK_TYPEBOX) {
@@ -17893,6 +17955,7 @@ static int i_type_makegeneric(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_i
             }
             ta[i] = ((gkind9 == 0 ? 0xFE000000u : 0xFD000000u) | (uint32_t)gnum9);
             ti[i] = (int16_t)gimg9;
+            if (gkind9 == 1) { mown9 = grow9; mownimg9 = gimg9; }
             continue;
         }
         if (at->pri == 1 && at->n >= 2) {
@@ -17923,6 +17986,10 @@ static int i_type_makegeneric(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_i
     }
     wobj *closed = mk_type_token_inst(vm, rt, tt->type_row, (int)tt->img, ta, ti, (int)args->n);
     if (!closed) { fail(vm, "out of memory"); return 0; }
+    if (mown9) {
+        closed->mowner = mown9;
+        closed->mowner_img = (int16_t)mownimg9;
+    }
     *out = ref_of(closed);
     return 1;
 }
@@ -18190,6 +18257,11 @@ static int i_type_getgenericargs(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, we
         int16_t ai = (int16_t)tt->v[2 * i + 1].i;
         wobj *arg = NULL;
         if ((at >> 24) == 0x02) arg = mk_type_token(vm, rt, at & 0x00FFFFFFu, ai);
+        else if ((at >> 24) == 0x01) {
+            uint32_t trow9 = 0;
+            int timg9 = (int)ai;
+            if (type_row_any(vm, at, &trow9, &timg9)) arg = mk_type_token(vm, rt, trow9, timg9);
+        }
         else if ((at >> 24) == 0xFF && ((at >> 16) & 0xFFu) == 0x01u) {
             /* an open generic PARAMETER argument (0xFF01xxxx, xxxx = GenericParam row) */
             arg = mk_gparam_token(vm, rt, at & 0xFFFFu, ai);
@@ -18232,10 +18304,19 @@ static int i_type_getgenericargs(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, we
                 else if ((kl3 >> 24) == 0x01u) {
                     if (!type_row_any(vm, kl3, &krow3, &kimg3)) krow3 = 0;
                 }
+                else if (!(kl3 >> 24) && (kl3 & 0x00FFFFFFu)) {
+                    /* Bare-row klass: some recording roads store the TypeDef row untagged
+                     * (measured grec#16 klass=0x00000002 on dtest-062, G<G<T>>). */
+                    krow3 = kl3 & 0x00FFFFFFu;
+                }
                 if (krow3)
                     arg = mk_type_token_inst(vm, rt, krow3, kimg3, g_grec[gi3].a, g_grec[gi3].aimg,
                                              g_grec[gi3].n);
-                else if (kl3 == 0x1D000000u && g_grec[gi3].n == 1) {
+                if (arg) {
+                    arg->mowner = g_grec[gi3].mowner;
+                    arg->mowner_img = g_grec[gi3].mowner_img;
+                }
+                else if ((kl3 == 0x1D000000u || kl3 == 0x14000000u) && g_grec[gi3].n == 1) {
                     uint32_t e3 = g_grec[gi3].a[0];
                     int eimg3 = (int)g_grec[gi3].aimg[0];
                     uint32_t erow3 = 0;
@@ -18279,12 +18360,28 @@ static int i_type_getgenericargs(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, we
             if (sw13) {  img_switch(vm, save13); }
             if (grow13) arg = mk_gparam_token(vm, rt, grow13, ai >= 0 ? ai : (int)tt->img);
         }
-        else if ((at >> 24) == 0xFDu) {
-            /* MVAR index in slot encoding (`0xFD000000 | n`, parse_geninst): a MethodSpec
-             * argument the call site was supposed to substitute. On the CLR that substitution
-             * happened at JIT time (Foo<int> binds !!0 to int) before any Type object existed;
-             * here the live gbind frames carry the same binding, so resolve through them. */
+        else if ((at >> 24) == 0xFDu || (at >> 24) == 0x1Eu) {
+            /* MVAR index in slot encoding (`0xFD000000 | n`, parse_geninst) or RAW element-type
+             * form (`0x1E000000 | n`, binder inference constructing a type over a method
+             * parameter -- dtest-044 at=0x1E000001): a MethodSpec argument the call site was
+             * supposed to substitute. On the CLR that substitution happened at JIT time
+             * (Foo<int> binds !!0 to int) before any Type object existed; here the live gbind
+             * frames carry the same binding, so resolve through them. */
             uint32_t num = at & 0x00FFFFFFu;
+            /* An OPEN constructed type stamps its declaring method (mowner, threaded from
+             * the parameter-type road): the CLR answer is the declared !!num itself, NOT a
+             * live-frame substitution -- binder inference binds it (dtest-044/062). */
+            if (tt->mowner && tt->mowner_img >= 0 && tt->mowner_img < vm->nimg) {
+                int save14 = (int)vm->cur;
+                int sw14 = ((int)tt->mowner_img != save14 && img_switch(vm, tt->mowner_img));
+                wet_netmeta_gparam gg14[32];
+                int ng14 = wet_netmeta_generic_params(vm->buf, vm->len, 1, tt->mowner, gg14, 32);
+                uint32_t grow14 = 0;
+                for (int gi14 = 0; gi14 < ng14; gi14++)
+                    if (gg14[gi14].number == num) { grow14 = gg14[gi14].row; break; }
+                if (sw14) img_switch(vm, save14);
+                if (grow14) arg = mk_gparam_token(vm, rt, grow14, (int)tt->mowner_img);
+            }
             for (int fr = vm->ngbind - 1; fr >= 0 && !arg; fr--) {
                 if ((int)num < vm->gbind[fr].n) {
                     uint32_t bt = (uint32_t)vm->gbind[fr].t[num];
@@ -29892,6 +29989,8 @@ static uint32_t grec_token_for(uint32_t klass, int16_t kimg, const uint32_t *a, 
     g_grec[gi].klass = klass;
     g_grec[gi].kimg = kimg;
     g_grec[gi].n = n;
+    g_grec[gi].mowner = 0;
+    g_grec[gi].mowner_img = -1;
     for (int q = 0; q < n; q++) { g_grec[gi].a[q] = a[q]; g_grec[gi].aimg[q] = aimg[q]; }
     return 0xF0000000u | (uint32_t)gi;
 }
