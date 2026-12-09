@@ -4866,10 +4866,13 @@ static int i_rth_getmethodat(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_il
         return 0;
     }
     int idx = (int)as_i(&a[1]);
-    /* Slot space is the flattened hierarchy enumeration (see flattened_methods): the slot
-     * GetInterfaceMethodImplementationSlot hands back indexes the same list, which is what
-     * makes an implementation declared on a BASE type reachable from the derived handle
-     * (Type.GetInterfaceMap over `B : A, ITest` -- measured on gtest-554). */
+    /* Slot space is the flattened hierarchy enumeration (see flattened_methods), derived-first:
+     * a type's own introduced methods come first -- the order MemberInfoCache enumerates and
+     * RuntimeMethodHandle.GetSlot indexes (root-first broke the dynamic binder's
+     * GetMethodBase/GetStubIfNeeded type compare, measured on dtest-005) -- then each base's.
+     * GetInterfaceMethodImplementationSlot indexes the same list, which makes an implementation
+     * declared on a BASE type reachable from the derived handle (Type.GetInterfaceMap over
+     * `B : A, ITest` -- measured on gtest-554). */
     uint32_t rows[1024];
     int16_t imgs[1024];
     int nf = flattened_methods(vm, trow, timg, rows, imgs, 1024);
@@ -6439,7 +6442,7 @@ static int flattened_methods(wet_ilvm *vm, uint32_t trow, int timg, uint32_t *ro
         } else break;
     }
     int no = 0;
-    for (int ci = nc - 1; ci >= 0; ci--) {
+    for (int ci = 0; ci < nc; ci++) {
         int tim = cimg[ci];
         if (tim < 0 || tim >= vm->nimg) continue;
         if (!img_switch(vm, tim)) continue;
