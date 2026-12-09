@@ -188,6 +188,9 @@ int wet_netmeta_methodimpl_body(const uint8_t *buf, size_t len, uint32_t class_r
  * order, so a loader can open the assemblies a program actually names instead of guessing.
  * Returns the number stored; `cap` bounds it. */
 int wet_netmeta_assembly_name(const uint8_t *buf, size_t len, char *out, size_t cap);
+/* The ModuleDef row's Name (the module's file name, e.g. "test-513.exe"): what
+ * RuntimeAssembly._GetModule compares its argument against. */
+int wet_netmeta_module_name(const uint8_t *buf, size_t len, char *out, size_t cap);
 /* The assembly's PublicKey blob from its own Assembly row (see the .c for the columns). 0 when the
  * assembly carries none, with *n = 0 -- Assembly.GetPublicKey answers null then. */
 int wet_netmeta_assembly_publickey(const uint8_t *buf, size_t len, uint8_t *out, size_t cap,

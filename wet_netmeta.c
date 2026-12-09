@@ -617,6 +617,24 @@ int wet_netmeta_methodimpl_body(const uint8_t *buf, size_t len, uint32_t class_r
  * [Flags(4)][PublicKey(blob)][Name(string)]...  -- one row at most. Used to answer "is the assembly
  * a TypeRef asks for already loaded", which is the only question that keeps on-demand loading from
  * loading a second copy of mscorlib. */
+/* The ModuleDef row's Name (Generation u16, then the string column -- II.22.30). Exactly one
+ * row by construction. */
+int wet_netmeta_module_name(const uint8_t *buf, size_t len, char *out, size_t cap) {
+    const netimg *img = NULL;
+    const char *why = "ok";
+    if (!out || !cap || !(img = net_load(buf, len, &why))) return 0;
+    const deftables *d = &img->d;
+    if (!d->nrows[T_MODULE] || !d->rowsize[T_MODULE]) return 0;
+    size_t o = d->off[T_MODULE];
+    int ok = 1;
+    uint32_t idx = rd_idx(img->tbl, img->tblsz, o + 2, d->wide_str, &ok);
+    if (!ok) return 0;
+    const char *s2 = wet_netmeta_heap_string(buf, len, idx);
+    if (!s2) return 0;
+    snprintf(out, cap, "%s", s2);
+    return 1;
+}
+
 int wet_netmeta_assembly_name(const uint8_t *buf, size_t len, char *out, size_t cap) {
     const netimg *img = NULL;
     const char *why = "ok";

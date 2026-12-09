@@ -6234,6 +6234,39 @@ static int asm_image_of(wet_ilvm *vm, wobj *asm) {
     return (int)asm->img;
 }
 
+/* RuntimeAssembly._GetModule(name, path): the module object when `name` is this assembly's
+ * module file name, null otherwise (the documented answer). The path argument is a codebase
+ * hint the reference uses only to locate not-yet-loaded modules; every module here is loaded. */
+static int i_asm_getmodule(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_REF;
+    if (n < 2) { fail(vm, "Assembly.GetModule without a name"); return 0; }
+    wobj *asm = obj_of(&a[0]);
+    wobj *sarg = obj_of(&a[1]);
+    int aimg = asm_image_of(vm, asm);
+    if (!asm || aimg < 0 || aimg >= vm->nimg || !sarg || sarg->kind != WOBJ_STR) {
+        fail(vm, "Assembly.GetModule: no assembly or no name string");
+        return 0;
+    }
+    char want[300];
+    int k = 0;
+    for (int i = 0; i < sarg->n && k < (int)sizeof want - 1; i++)
+        want[k++] = (char)(unsigned char)sarg->v[i].i;
+    want[k] = 0;
+    const char *base = want;
+    for (const char *p = want; *p; p++)
+        if (*p == '/' || *p == '\\') base = p + 1;
+    char modname[300];
+    modname[0] = 0;
+    wet_netmeta_module_name(vm->img[aimg].buf, vm->img[aimg].len, modname, sizeof modname);
+    if (modname[0] && !strcasecmp(base, modname)) {
+        wobj *m = module_obj_for_image(vm, rt, aimg);
+        if (!m) { fail(vm, "out of memory"); return 0; }
+        *out = ref_of(m);
+    }
+    return 1;
+}
+
 /* Assembly.GetManifestResourceNames(): every ManifestResource row's name, in table order --
  * the reference answers from the same table (RuntimeAssembly iterates its manifest
  * resources), so two passes over wet_netmeta_manifest_resource suffice. */
@@ -34337,6 +34370,8 @@ static const wet_intrin g_intrin[] = {
     {"System.Reflection.Assembly", "GetManifestResourceStream", 1, 1, i_asm_getresstream, 0},
     {"System.Reflection.Assembly", "GetManifestResourceNames", 1, 1, i_asm_getresnames, 0},
     {"System.Reflection.RuntimeAssembly", "GetManifestResourceNames", 1, 1, i_asm_getresnames, 0},
+    {"System.Reflection.RuntimeAssembly", "GetModule", 2, 1, i_asm_getmodule, 0},
+    {"System.Reflection.Assembly", "GetModule", 2, 1, i_asm_getmodule, 0},
     {"System.RuntimeType", "get_Assembly", 0, 1, i_type_assembly, 1},
     {"System.Type", "get_Namespace", 0, 1, i_type_namespace, 1},
     {"System.RuntimeType", "get_Namespace", 0, 1, i_type_namespace, 1},
