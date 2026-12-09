@@ -5586,6 +5586,73 @@ static wobj *bcl_obj_make(wet_ilvm *vm, wet_rt *rt, const char *full, const char
                           const wet_ilv *vals, int nv);
 static int make_instance_of_row(wet_ilvm *vm, wet_rt *rt, uint32_t row, int img, wet_ilv *out);
 
+static int i_delegate_internalalloc(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)n;
+    /* Delegate.InternalAlloc(RuntimeType): ICall allocating an UNINITIALIZED delegate of the
+     * given type; DelegateBinder then BindToMethodInfo's it. The argument here is the
+     * delegate TYPE as a TYPEBOX (measured on gtest-etree-25). Mint our modelled delegate
+     * object (WOBJ_DELEGATE carries the dynmeth binding dl_run_now reads) stamped with that
+     * type row/image/instantiation; BindToMethodInfo writes native fields we do not model,
+     * so the binder path that needs the binding is answered by its own intrinsic below. */
+    wobj *to = obj_of(&a[0]);
+    if (!to) { fail(vm, "Delegate.InternalAlloc without a type"); return 0; }
+    wobj *d = obj_new(vm, rt, WOBJ_DELEGATE, to->type_row, 8, 0);
+    if (!d) { fail(vm, "out of memory"); return 0; }
+    d->img = to->img;
+    d->gin = to->gin;
+    *out = ref_of(d);
+    return 1;
+}
+
+static int i_delegate_bindtoinfo(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)rt;
+    /* Delegate.BindToMethodInfo(firstArgument, method, declaringType, flags) -- the ICall
+     * DelegateBinder uses to fill the InternalAlloc'd delegate (measured on gtest-etree-25:
+     * n=5 incl. this; a[2] the OnBaz MethodInfo, a[3] its declaring TYPEBOX). Our modelled
+     * delegate convention (dl_run_now): ek=2 closed, n = method row, eimg = method image,
+     * v[0] = target (zero for statics). An intrinsic-backed method mints ek=1 instead, the
+     * same shape the delegate .ctor road produces. */
+    if (n < 5) { fail(vm, "BindToMethodInfo: too few arguments"); return 0; }
+    wobj *d = obj_of(&a[0]);
+    if (!d || d->kind != WOBJ_DELEGATE) { fail(vm, "BindToMethodInfo on a non-delegate"); return 0; }
+    uint32_t mrow = 0;
+    int mimg = -1;
+    wobj *mbox = NULL;
+    if (!method_handle_row_img(vm, a[2], &mrow, &mimg, &mbox, 0) || !mrow) {
+        fail(vm, "BindToMethodInfo: the method argument names no method");
+        return 0;
+    }
+    wet_netmeta_method mm;
+    int isstatic = 0;
+    if (mimg >= 0 && mimg < vm->nimg &&
+        wet_netmeta_method_at(vm->img[mimg].buf, vm->img[mimg].len, mrow, &mm))
+        isstatic = (mm.flags & 0x0010u) != 0;
+    d->ek = 2;
+    d->n = (int)mrow;
+    d->eimg = (int16_t)mimg;
+    if (isstatic)
+        memset(&d->v[0], 0, sizeof d->v[0]);
+    else
+        d->v[0] = a[1];
+    out->kind = ILV_I4;
+    out->i = 1;
+    return 1;
+}
+
+static int i_invflags_type(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)vm; (void)rt; (void)a; (void)n;
+    /* RuntimeType.get_InvocationFlags (internal): the bodied getter reads m_invocationFlags
+     * off the receiver, but here the receiver is a TYPEBOX pair (type_row, img) -- slot 4 does
+     * not exist (measured: gtest-etree-25 compiling `bar => bar.RunOnBaz(foo.OnBaz)`, the
+     * DelegateBinder path reading the delegate TYPE's flags). A concrete runtime type is
+     * initialized with no NO_INVOKE/NEED_SECURITY bits set (referencesource MethodBase.cs
+     * INVOCATION_FLAGS: INITIALIZED=0x1); DelegateBinder only refuses on NO_INVOKE, which a
+     * closed delegate type never carries. */
+    out->kind = ILV_I4;
+    out->i = 1;
+    return 1;
+}
+
 static int i_mh_getloaderalloc(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     (void)a; (void)n;
     memset(out, 0, sizeof *out);
@@ -35432,6 +35499,10 @@ static const wet_intrin g_intrin[] = {
      * ran, which is where RuntimeType.get_Cache appeared. */
     {"System.Type", "GetConstructorImpl", 5, 0, i_type_getctorimpl, 1},
     {"System.Type", "GetConstructorImpl", 6, 0, i_type_getctorimpl, 1},
+    {"System.Delegate", "InternalAlloc", 1, 0, i_delegate_internalalloc, 0},
+    {"System.Delegate", "BindToMethodInfo", 4, 0, i_delegate_bindtoinfo, 1},
+    {"System.RuntimeType", "get_InvocationFlags", 0, 0, i_invflags_type, 0},
+    {"System.Type", "get_InvocationFlags", 0, 0, i_invflags_type, 0},
     {"System.RuntimeType", "GetConstructorImpl", 5, 0, i_type_getctorimpl, 1},
     {"System.Type", "GetConstructor", 3, 0, i_type_getctorimpl, 1},
     {"System.Type", "GetConstructors", 0, 1, i_type_getctors, 1},
@@ -42581,8 +42652,36 @@ static int ca_fieldorprop_type(wet_ilvm *vm, const uint8_t *b, size_t bn, size_t
     *elem = 0;
     if (*at >= bn) return 0;
     uint8_t t = b[(*at)++];
-    if (t == 0x1D || t == 0x14) {                    /* SZARRAY / ARRAY: element byte follows */
+    if (t == 0x1D || t == 0x14) {                    /* SZARRAY / ARRAY: element type follows */
         if (*at >= bn) return 0;
+        if (b[*at] == 0x55) {                        /* SZARRAY of ENUM: SerString follows */
+            (*at)++;
+            char tn[WET_NET_NAME_MAX];
+            if (!rd_ser_str(b, bn, at, tn, sizeof tn)) return 0;
+            uint32_t row = 0;
+            int tim = 0;
+            if (!type_row_by_fullname(vm, tn, &row, &tim)) return 0;
+            wet_netmeta_field fsx[64];
+            int savee = (int)vm->cur;
+            if (tim != savee && !img_switch(vm, tim)) return 0;
+            wet_rt *trn = rt_for(vm, tim);
+            int nfx = trn ? wet_netmeta_fields(vm->buf, vm->len, &trn->types[row - 1], fsx, 64) : 0;
+            int got = 0;
+            for (int i = 0; i < nfx; i++)
+                if (!strcmp(fsx[i].name, "value__")) {
+                    const uint8_t *bb = NULL;
+                    size_t ln = 0;
+                    if (wet_netmeta_blob(vm->buf, vm->len, fsx[i].sig_idx, &bb, &ln) && ln >= 2) {
+                        *elem = bb[1];
+                        got = 1;
+                    }
+                    break;
+                }
+            if (tim != savee) img_switch(vm, savee);
+            if (!got) return 0;
+            *ek = t;
+            return 1;
+        }
         *elem = b[(*at)++];
         *ek = t;
         return 1;
@@ -42821,7 +42920,34 @@ static int ca_arg(wet_ilvm *vm, wet_rt *rt, const uint8_t *b, size_t bn, size_t 
                 el4 = b[(*at)++];
                 return ca_arg(vm, rt, b, bn, at, tag, el4, out);
             }
-            return ca_arg(vm, rt, b, bn, at, tag, 0, out);                     /* a plain tag */
+            /* A BOXED SCALAR: `object[] {1, 'A'}` writes each element as tag+value, and the
+             * element in the array is a BOXED value (ldelem.ref + unbox.any `(int)v[0]` reads
+             * it -- measured on test-454, which InvalidCastExceptioned on the raw I4 cell this
+             * road returned). Box scalars under their primitive type row; references (string,
+             * Type, arrays) already arrive as objects. */
+            {
+                wet_ilv tv;
+                if (!ca_arg(vm, rt, b, bn, at, tag, 0, &tv)) return 0;
+                if (tv.kind == ILV_I4 || tv.kind == ILV_I8 || tv.kind == ILV_R8) {
+                    const char *pn9 = tag == 0x02 ? "System.Boolean" : tag == 0x03 ? "System.Char"
+                        : tag == 0x04 ? "System.SByte" : tag == 0x05 ? "System.Byte"
+                        : tag == 0x06 ? "System.Int16" : tag == 0x07 ? "System.UInt16"
+                        : tag == 0x08 ? "System.Int32" : tag == 0x09 ? "System.UInt32"
+                        : tag == 0x0A ? "System.Int64" : tag == 0x0B ? "System.UInt64"
+                        : tag == 0x0C ? "System.Single" : "System.Double";
+                    uint32_t prow9 = 0;
+                    int pimg9 = -1;
+                    if (!type_row_by_fullname(vm, pn9, &prow9, &pimg9) || !prow9) return 0;
+                    wobj *bx9 = obj_new(vm, rt, WOBJ_BOX, prow9, 1, tag);
+                    if (!bx9) return 0;
+                    bx9->img = (int16_t)pimg9;
+                    bx9->v[0] = tv;
+                    *out = ref_of(bx9);
+                    return 1;
+                }
+                *out = tv;
+                return 1;
+            }
         }
     case 0x0E: case 0x12: case 0x50:
         { char tmp[1024];
@@ -43053,7 +43179,18 @@ static int attrs_build_f(wet_ilvm *vm, wet_rt *rt, uint32_t ptag, uint32_t prow,
                             if (!wet_netmeta_type_row(vm->buf, vm->len, cur9, &ty9)) break;
                             if (ty9.name && !strcmp(ty9.name, "Enum")) { isenum9 = 1; break; }
                             uint32_t et9 = wet_netmeta_type_extends_token(vm->buf, vm->len, cur9);
-                            if (!et9 || (et9 >> 24) != 0x02u) break;
+                            if (!et9) break;
+                            if ((et9 >> 24) == 0x01u) {
+                                /* Extends a TypeRef (System.Enum in mscorlib, from a System.dll
+                                 * enum like EditorBrowsableState): the old walk broke here and
+                                 * the fixed argument kept element 0x11 (measured on test-178). */
+                                char bn9[2 * WET_NET_NAME_MAX + 2];
+                                if (wet_netmeta_token_name(vm->buf, vm->len, et9, bn9, sizeof bn9) &&
+                                    (!strcmp(bn9, "Enum") || !strcmp(bn9, "System.Enum")))
+                                    isenum9 = 1;
+                                break;
+                            }
+                            if ((et9 >> 24) != 0x02u) break;
                             cur9 = et9 & 0x00FFFFFFu;
                         }
                         if (isenum9) {
@@ -47687,7 +47824,34 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                         for (int depth2 = 0; depth2 < 6 && walk; depth2++) {
                             uint32_t et = wet_netmeta_type_extends_token(vm->buf, vm->len, walk);
                             if (!et) break;
-                            if (!wet_netmeta_token_name(vm->buf, vm->len, et, bn, sizeof bn)) break;
+                            int tnok = wet_netmeta_token_name(vm->buf, vm->len, et, bn, sizeof bn);
+                            if (!tnok && (et >> 24) == 0x1Bu) {
+                                /* A GENERIC base (`class Dict : Dictionary<object,object>`) extends
+                                 * a TypeSpec: token_name cannot name it, so the walk stopped and
+                                 * bodied Dictionary methods ran over modelled instances
+                                 * (gtest-196's Insert reading `buckets` off a 0-slot model). Decode
+                                 * the spec to its open type and name THAT -- intrinsics are keyed
+                                 * on the open generic definition. */
+                                const uint8_t *tb9 = NULL;
+                                size_t tn9 = 0;
+                                if (wet_netmeta_typespec_blob(vm->buf, vm->len, et & 0x00FFFFFFu, &tb9, &tn9)) {
+                                    size_t o9 = 0;
+                                    int16_t im9 = (int16_t)vm->cur;
+                                    uint32_t tk9 = decode_type_arg(vm, tb9, tn9, &o9, &im9);
+                                    if (tk9 && (tk9 >> 28) == 0xFu) {
+                                        uint32_t gi9 = tk9 & 0x00FFFFFFu;
+                                        if (gi9 < (uint32_t)g_ngrec)
+                                            tnok = type_full_in(vm, (int)g_grec[gi9].kimg,
+                                                                g_grec[gi9].klass & 0x00FFFFFFu, bn, sizeof bn);
+                                    } else if (tk9) {
+                                        uint32_t r9b = 0;
+                                        int i9b = (int)im9;
+                                        if (open_type_of_token(vm, tk9, &r9b, &i9b) && r9b)
+                                            tnok = type_full_in(vm, i9b, r9b, bn, sizeof bn);
+                                    }
+                                }
+                            }
+                            if (!tnok) break;
                             sid3 = intrin_find(bn, c.name, np);
                             sid3 = dict_gate_recv(vm, o, sid3);
                             if (sid3) break;
