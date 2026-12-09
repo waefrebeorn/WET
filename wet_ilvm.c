@@ -4817,6 +4817,7 @@ static int rth_type_of(wet_ilvm *vm, wet_ilv *v, uint32_t *row, int *img) {
  * slot0 packs (row,img), so the bodied read returns an integer where a RuntimeType belongs
  * and the caller's next virtual (get_IsEnum in MdConstant) null-references. Unpack here and
  * answer the canonical type marker, the same object `this` was. */
+static wobj *wobj_at(wet_ilvm *vm, intptr_t p);
 static int i_rth_getruntimetype(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     (void)n;
     uint32_t trow = 0;
@@ -4827,7 +4828,7 @@ static int i_rth_getruntimetype(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet
         wobj *hv = obj_of(&a[0]);
         if (!hv) { wet_ilv *cc = cell_of(&a[0]); if (cc) hv = obj_of(cc); }
         if (hv && hv->kind == WOBJ_VAL && hv->n >= 1 && hv->v[0].kind == ILV_I8) {
-            wobj *cand = (wobj *)(intptr_t)hv->v[0].i;
+            wobj *cand = wobj_at(vm, (intptr_t)hv->v[0].i);
             if (cand && cand->ek == WET_EK_TYPEBOX) { *out = ref_of(cand); return 1; }
         }
         fail(vm, "RuntimeTypeHandle.GetRuntimeType: the handle cannot be unwrapped");
@@ -49240,6 +49241,90 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                 break;
             }
             case 0x7B: {                                                       /* ldfld */
+                /* A RuntimeTypeHandle read back by bodied code: RuntimeType.op_Inequality
+                 * (and friends) load `m_type` straight off the handle instead of calling
+                 * GetRuntimeType, so the intrinsic there cannot save them. Both mint forms
+                 * arrive here: packed ((img+1)<<32|row -- measured v0i=0x200000AD on
+                 * test-925) answers the type token for that row, and the pointer form
+                 * (slot0 = a TYPEBOX's address, heap-validated by wobj_at) answers the type
+                 * object itself. Without this the native-pointer road below took the packed
+                 * low bits (0xAD) for an image offset and refused. */
+                if (f.sp >= 1) {
+                    wobj *hv9 = obj_of(&f.st[f.sp - 1]);
+                    if (!hv9 && f.st[f.sp - 1].kind == ILV_ADDR) { wet_ilv *cc9 = cell_of(&f.st[f.sp - 1]); if (cc9) hv9 = obj_of(cc9); }
+                    if (hv9 && hv9->kind == WOBJ_VAL && hv9->n >= 1 && hv9->v[0].kind == ILV_I8) {
+                        int fok9 = 1, fimg9 = (int)vm->cur;
+                        uint64_t fk9 = 0;
+                        uint32_t fr9 = field_row_any(vm, rt, in.token, &fok9, &fk9, &fimg9);
+                        char fn9[64];
+                        fn9[0] = 0;
+                        if (fok9 && fr9)
+                            wet_netmeta_field_name(vm->buf, vm->len, fr9, fn9, sizeof fn9);
+                        if (!strcmp(fn9, "m_type")) {
+                            {
+                                wobj *cand9 = wobj_at(vm, (intptr_t)hv9->v[0].i);
+                                if (cand9 && cand9->ek == WET_EK_TYPEBOX) {
+                                    f.st[f.sp - 1] = ref_of(cand9);
+                                    break;
+                                }
+                            }
+                            {
+                                uint32_t trow9 = (uint32_t)(hv9->v[0].i & 0xFFFFFFFFu);
+                                int timg9 = (int)(hv9->v[0].i >> 32) - 1;
+                                wobj *tt9 = (trow9 && timg9 >= 0) ? mk_type_token(vm, rt, trow9, timg9) : NULL;
+                                if (tt9) {
+                                    f.st[f.sp - 1] = ref_of(tt9);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                /* The same handle travelling as a scalar IntPtr cell (ldobj of the VAL
+                 * struct): no object to read slot0 from, the packed/pointer value IS the
+                 * stack cell. Measured on test-925's third op_Inequality read. */
+                if (f.sp >= 1 && (f.st[f.sp - 1].kind == ILV_I8 || f.st[f.sp - 1].kind == ILV_I4 ||
+                                  f.st[f.sp - 1].kind == ILV_ADDR)) {
+                    int64_t v9 = f.st[f.sp - 1].i;
+                    int scalar9 = (f.st[f.sp - 1].kind == ILV_I8 || f.st[f.sp - 1].kind == ILV_I4);
+                    if (!scalar9 && f.st[f.sp - 1].kind == ILV_ADDR && v9 != 0) {
+                        wet_ilv *cc9 = cell_of(&f.st[f.sp - 1]);
+                        if (cc9 && (cc9->kind == ILV_I8 || cc9->kind == ILV_I4)) { scalar9 = 1; v9 = cc9->i; }
+                        else if (cc9 && cc9->kind == ILV_REF) {
+                            /* ADDR to a REF cell holding the handle object (boxed form):
+                             * slot0 of that object is the packed/pointer value. */
+                            wobj *oo9 = obj_of(cc9);
+                            if (oo9 && oo9->n >= 1 && (oo9->v[0].kind == ILV_I8 || oo9->v[0].kind == ILV_I4)) {
+                                scalar9 = 1; v9 = oo9->v[0].i;
+                            }
+                        }
+                    }
+                    int fok9 = 1, fimg9 = (int)vm->cur;
+                    uint64_t fk9 = 0;
+                    uint32_t fr9 = field_row_any(vm, rt, in.token, &fok9, &fk9, &fimg9);
+                    char fn9[64];
+                    fn9[0] = 0;
+                    if (fok9 && fr9)
+                        wet_netmeta_field_name(vm->buf, vm->len, fr9, fn9, sizeof fn9);
+                    if (!strcmp(fn9, "m_type") && scalar9) {
+                        {
+                            wobj *cand9 = wobj_at(vm, (intptr_t)v9);
+                            if (cand9 && cand9->ek == WET_EK_TYPEBOX) {
+                                f.st[f.sp - 1] = ref_of(cand9);
+                                break;
+                            }
+                        }
+                        {
+                            uint32_t trow9 = (uint32_t)(v9 & 0xFFFFFFFFu);
+                            int timg9 = (int)(v9 >> 32) - 1;
+                            wobj *tt9 = (trow9 && timg9 >= 0) ? mk_type_token(vm, rt, trow9, timg9) : NULL;
+                            if (tt9) {
+                                f.st[f.sp - 1] = ref_of(tt9);
+                                break;
+                            }
+                        }
+                    }
+                }
                 /* `ptr->field` in unsafe code: the object is a NATIVE POINTER, and the bytes are
                  * read out of the mapped image. Done before the image switch below because a raw
                  * read needs no image context of its own. */
