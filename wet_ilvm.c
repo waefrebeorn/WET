@@ -34266,6 +34266,8 @@ static const wet_intrin g_intrin[] = {
     {"System.AppDomain", "remove_DomainUnload", 1, 1, i_event_add_noop, 1},
     {"System.AppDomain", "add_AssemblyLoad", 1, 1, i_event_add_noop, 1},
     {"System.AppDomain", "remove_AssemblyLoad", 1, 1, i_event_add_noop, 1},
+    {"System.AppDomain", "add_TypeResolve", 1, 1, i_event_add_noop, 1},
+    {"System.AppDomain", "remove_TypeResolve", 1, 1, i_event_add_noop, 1},
     {"System.AppDomain", "remove_ProcessExit", 1, 1, i_event_add_noop, 1},
     {"ManifestEtw", "EventRegister", 4, 0, i_etw_register, 1},
     {"ManifestEtw", "EventSetInformation", 4, 0, i_etw_setinformation, 1},
