@@ -48745,7 +48745,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                 case 0x49: f.st[f.sp - 1] = (wet_ilv){ILV_I4, (int64_t)(uint16_t)x, 0}; break;
                 case 0x4A: f.st[f.sp - 1] = (wet_ilv){ILV_I4, i4(x), 0}; break;
                 case 0x4B: f.st[f.sp - 1] = (wet_ilv){ILV_I4, (int64_t)(uint32_t)x, 0}; break;
-                case 0x4C: case 0x4D: f.st[f.sp - 1] = (wet_ilv){ILV_I8, x, 0}; break;
+                case 0x4C: case 0x4D: f.st[f.sp - 1] = (v.kind == ILV_ADDR) ? v : (wet_ilv){ILV_I8, x, 0}; break;   /* ldind.i of a pointer cell stays a pointer: the next deref follows the cell, not its bytes (test-403 **c) */
                 case 0x4E: f.st[f.sp - 1] = (wet_ilv){ILV_R8, 0, (double)(float)as_d(&v)}; break;
                 case 0x4F: f.st[f.sp - 1] = (wet_ilv){ILV_R8, 0, as_d(&v)}; break;
                 default: f.st[f.sp - 1] = v; break;               /* ldind.ref */
