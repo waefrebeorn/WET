@@ -52,8 +52,7 @@ Table `{ type, name, arity, kind, impl }` for the natives the BCL actually calls
 `RuntimeHelpers.*`, `Type.GetTypeFromHandle`. Each is a small function returning a typed value or a
 named refusal — never a plausible guess. Anything not in the table keeps the current behaviour.
 
-Acceptance: the nine `InternalCall` programs in the backlog; `async.cs` stays excluded until the builder
-path is modelled.
+Acceptance: the nine `InternalCall` programs in the backlog. (`async.cs` no longer needs the builder modelled specially: `AsyncTaskMethodBuilder.Start` runs `MoveNext` synchronously through the ordinary dispatch path, and the program matches the CLR — it left `exclude.txt` when the gate went 93 same / 0 excluded.)
 
 ### `wet_deleg.c` — delegates and events (class 5, 6 programs)
 `ldftn`/`ldvirtftn` produce a handle for **any** method token form, including a MemberRef whose parent
