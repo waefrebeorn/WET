@@ -1970,6 +1970,16 @@ static int res_stream_string(const uint8_t *buf, size_t len, size_t base, uint32
 int wet_netmeta_resource_string(const uint8_t *buf, size_t len, const char *key, char *out,
                                 size_t cap) {
     uint32_t rva = 0, size = 0;
+    /* A buffer that is not a PE at all is UNREADABLE (-1), not "key absent" (0): the two
+     * answers drive different behaviour upstream, and collapsing them hides a broken
+     * reader behind a missing key. A valid PE with no resources directory is absent (0).
+     * MZ + e_lfanew -> "PE\0\0" is the cheapest honest PE test. */
+    if (!buf || len < 0x40 || buf[0] != 'M' || buf[1] != 'Z') return -1;
+    {
+        uint32_t lf = 0;
+        if (!rd_u32(buf, len, 0x3c, &lf) || lf + 4 > len || memcmp(buf + lf, "PE\0\0", 4) != 0)
+            return -1;
+    }
     /* No resources directory at all is not damage: it means this image has no resources, so no
      * key can be in it. Answering -1 here made EVERY assembly without resources look
      * unparseable, and since the scan visits the program image first, a key that is genuinely

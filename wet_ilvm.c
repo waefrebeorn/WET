@@ -46510,16 +46510,28 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
             case 0x80: {                                                       /* stsfld */
                 int stok = 1;
                 uint64_t skey = 0;
+                int simg0 = (int)vm->cur;
                 {
-                    uint32_t srow = field_row_of_token(vm, rt, in.token, &stok, &skey);
+                    uint32_t srow = field_row_any(vm, rt, in.token, &stok, &skey, &simg0);
                     if (!stok) { ok = 0; break; }
                     if (skey && !claim_static_inst(vm, rt, srow, skey)) { ok = 0; break; }
                     in.token = 0x04000000u | srow;
                 }
+                int stsave = (int)vm->cur;
+                int stsw = 0;
+                if (simg0 != stsave) {
+                    if (simg0 < 0 || simg0 >= vm->nimg || !img_switch(vm, simg0)) { ok = 0; break; }
+                    stsw = 1;
+                    rt = rt_get(vm);
+                }
                 NEED(1);
                 wet_ilv *cell = static_slot_k(vm, rt, in.token & 0x00FFFFFFu, skey);
-                if (!cell) { ok = 0; break; }
+                if (!cell) {
+                    if (stsw) img_switch(vm, stsave);
+                    ok = 0; break;
+                }
                 *cell = copy_val(vm, rt, f.st[--f.sp]);
+                if (stsw) img_switch(vm, stsave);
                 break;
             }
             case 0x7C: {                                                       /* ldflda */
@@ -46616,15 +46628,27 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
             case 0x7F: {                                                       /* ldsflda */
                 int stok = 1;
                 uint64_t skey = 0;
+                int simg0 = (int)vm->cur;
                 {
-                    uint32_t srow = field_row_of_token(vm, rt, in.token, &stok, &skey);
+                    uint32_t srow = field_row_any(vm, rt, in.token, &stok, &skey, &simg0);
                     if (!stok) { ok = 0; break; }
                     if (skey && !claim_static_inst(vm, rt, srow, skey)) { ok = 0; break; }
                     in.token = 0x04000000u | srow;
                 }
+                int ldsave = (int)vm->cur;
+                int ldsw = 0;
+                if (simg0 != ldsave) {
+                    if (simg0 < 0 || simg0 >= vm->nimg || !img_switch(vm, simg0)) { ok = 0; break; }
+                    ldsw = 1;
+                    rt = rt_get(vm);
+                }
                 wet_ilv *cell = static_slot_k(vm, rt, in.token & 0x00FFFFFFu, skey);
-                if (!cell) { ok = 0; break; }
+                if (!cell) {
+                    if (ldsw) img_switch(vm, ldsave);
+                    ok = 0; break;
+                }
                 f.st[f.sp++] = addr_of(cell);
+                if (ldsw) img_switch(vm, ldsave);
                 break;
             }
             case 0x8F: {                                                       /* ldelema */
@@ -50197,6 +50221,12 @@ void wet_ilvm_free(wet_ilvm *vm) {
     memset(g_gch, 0, sizeof g_gch);
     memset(g_tokcache, 0, sizeof g_tokcache);
     memset(g_hcache, 0, sizeof g_hcache);
+    /* g_rccache too: it was the one pointer-keyed cache NOT cleared here, so a
+     * resolution minted for a dead VM (same stack address, same gen, cur=0)
+     * answered for the next VM's same-numbered token -- measured: ThrowProbe
+     * refused "newobj with too few arguments" in the full suite (Boom's ctor
+     * token hit objmodel's cached sig) while passing standalone. */
+    memset(g_rccache, 0, sizeof g_rccache);
     wet_netmeta_reset_caches();   /* this VM's image buffers die below; cached tables keyed by them must not outlive it */
     free(vm->raw); vm->raw = NULL; vm->nraw = vm->rawcap = 0;
     free(vm->named); vm->named = NULL;
