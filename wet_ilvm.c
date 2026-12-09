@@ -11187,6 +11187,44 @@ static int i_gparam_constraints(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet
         uint32_t cargs[8];
         int16_t caimgs[8];
         int cnargs = 0;
+        /* A constraint that is itself a generic parameter (`where T2 : T1`, gtest-610) is a
+         * TypeSpec whose whole signature is one VAR/MVAR element -- ECMA-335 II.22.21 allows
+         * the TypeSpec form of TypeDefOrRef for exactly this. iface_target only names rows, so
+         * answer it with the parameter's own GenericParam row: the receiver's owner fixes the
+         * parameter list, VAR searches its type parameters and MVAR its method parameters. */
+        if ((toks[i] >> 24) == 0x1B) {
+            const uint8_t *tb = NULL;
+            size_t tn = 0;
+            if (wet_netmeta_typespec_blob(vm->buf, vm->len, toks[i] & 0x00FFFFFFu, &tb, &tn) &&
+                tn >= 2 && (tb[0] == 0x13 || tb[0] == 0x1E)) {
+                size_t o9 = 1;
+                uint32_t num9 = 0;
+                if (rd_cu(tb, tn, &o9, &num9) && o9 == tn) {
+                    int knd9 = 0;
+                    uint32_t own9 = 0;
+                    uint16_t rnum9 = 0;
+                    wobj *ch9 = NULL;
+                    if (wet_netmeta_generic_param_row(vm->buf, vm->len, (uint32_t)m->etok, &knd9,
+                                                      &own9, &rnum9)) {
+                        wet_netmeta_gparam gp9[16];
+                        int ng9 = wet_netmeta_generic_params(vm->buf, vm->len,
+                                                             tb[0] == 0x13 ? 0 : 1, own9, gp9, 16);
+                        for (int q9 = 0; q9 < ng9; q9++) {
+                            if (gp9[q9].number == num9) {
+                                ch9 = mk_gparam_token(vm, rt, gp9[q9].row, img);
+                                break;
+                            }
+                        }
+                    }
+                    if (!ch9) {
+                        fail(vm, "GetGenericParameterConstraints: a parameter constraint cannot be named");
+                        return 0;
+                    }
+                    arr->v[i] = ref_of(ch9);
+                    continue;
+                }
+            }
+        }
         if (!iface_target(vm, toks[i], &crow2, &rimg2, cargs, caimgs, &cnargs) || !crow2) {
             fail(vm, "GetGenericParameterConstraints: a constraint this runtime cannot name");
             return 0;
