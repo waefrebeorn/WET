@@ -130,7 +130,16 @@ static int type_def_layout(const uint8_t *buf, size_t len, uint32_t row, wet_lay
         if (fa > align) align = fa;
         used++;
     }
-    if (!used) { refuse(out, "a value type with no instance fields"); return 0; }
+    if (!used) {
+        /* An empty value type still OCCUPIES one byte (ECMA-335 I.8.6.1.2 managed layout:
+         * `struct SS {}` measures 1, and `stackalloc SS[10]` walks it by that stride --
+         * measured on test-339, which refused here). */
+        out->size = 1;
+        out->align = 1;
+        out->is_value = 1;
+        out->refused = 0;
+        return 1;
+    }
     out->size = align_up(extent, align);
     if (class_size && (int)class_size > out->size) out->size = (int)class_size;
     out->align = align;

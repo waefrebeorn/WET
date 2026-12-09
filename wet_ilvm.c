@@ -16796,10 +16796,13 @@ static wobj *dict_enum_of(wet_ilv *a0) {
     wet_ilv *ac = a0->kind == ILV_ADDR ? cell_of(a0) : a0;
     if (!ac) return NULL;
     wobj *o = obj_of(ac);
-    if (o && o->kind == WOBJ_BOX) {
-        wet_ilv *in = &o->v[0];
-        o = obj_of(in);
-    }
+    /* Unwrap EVERY box level: the modelled enumerator already arrives boxed from
+     * dict_enum_box, and a program returning it as IEnumerator boxes AGAIN (`box`
+     * opcode) -- measured on gtest-493: box2(ek 0x0E) -> box1(ek 0x1C) -> enumerator,
+     * and one-level unwrap handed the inner box to the ek check, returned NULL, and the
+     * bodied MoveNext ran over modelled objects. */
+    for (int hops = 0; hops < 4 && o && o->kind == WOBJ_BOX && o->n >= 1; hops++)
+        o = obj_of(&o->v[0]);
     if (!o || o->ek != WET_EK_DICTENUM) return NULL;   /* not an enumerator this model minted */
     return o;
 }
@@ -16818,19 +16821,46 @@ static int dict_enum_box(wet_ilvm *vm, wet_rt *rt, wobj *e, wet_ilv *out) {
     return 1;
 }
 
+/* The Dictionary`2 row/image a modelled dictionary ANSWERS to. A direct Dictionary
+ * instance carries it in (type_row, img); an instance of a derived class
+ * (`class C : Dictionary<K,V>`, or through a generic base) carries its OWN row/image
+ * while being modelled as a dictionary -- nested-type searches (Enumerator,
+ * KeyCollection, ValueCollection) against the derived row in the PROGRAM's table find
+ * nothing (measured on gtest-493's MyCollectionBase<T> : Dictionary<string,T>). */
+static int dict_model_row(wet_ilvm *vm, wobj *o, uint32_t *drow, int *dimg, wet_rt **drt) {
+    *drow = 0;
+    *dimg = (int)o->img;
+    *drt = rt_for(vm, *dimg);
+    uint32_t frow = 0;
+    int fimg = -1;
+    if (type_row_by_fullname(vm, "System.Collections.Generic.Dictionary`2", &frow, &fimg) && frow) {
+        wet_rt *frt = rt_for(vm, fimg);
+        if (frt) {
+            *drow = frow;
+            *dimg = fimg;
+            *drt = frt;
+            return 1;
+        }
+    }
+    *drow = o->type_row;
+    return *drow != 0;
+}
+
 static int i_dict_getenumerator(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     (void)n;
     wobj *o = dict_of(vm, a, "GetEnumerator");
     if (!o) return 0;
-    wet_rt *rt2 = rt_for(vm, (int)o->img);
-    if (!rt2) { fail(vm, "Dictionary.GetEnumerator: no runtime for the dictionary's image"); return 0; }
+    uint32_t drow = 0;
+    int dimg = -1;
+    wet_rt *rt2 = NULL;
+    if (!dict_model_row(vm, o, &drow, &dimg, &rt2)) { fail(vm, "Dictionary.GetEnumerator: no runtime for the dictionary's image"); return 0; }
     uint32_t erow = 0;
     for (int i = 0; i < rt2->ntypes; i++)
-        if (rt2->types[i].enclosing == o->type_row && !strcmp(rt2->types[i].name, "Enumerator")) { erow = rt2->types[i].row; break; }
+        if (rt2->types[i].enclosing == drow && !strcmp(rt2->types[i].name, "Enumerator")) { erow = rt2->types[i].row; break; }
     if (!erow) { fail(vm, "Dictionary.GetEnumerator: Enumerator nested type not found"); return 0; }
     wobj *e = obj_new(vm, rt2, WOBJ_VAL, erow, 3, ILV_REF);
     if (!e) { fail(vm, "Dictionary.GetEnumerator: out of memory"); return 0; }
-    e->img = o->img;
+    e->img = (int16_t)dimg;
     e->gin = o->gin;   /* obj_new stamped whatever targ frame was innermost; the enumerator's
                         * instantiation IS the dictionary's, and dispatch reads type identity
                         * through gin (a wrong record named RuntimePropertyInfo for row 3041) */
@@ -16860,16 +16890,18 @@ static int dict_coll_mint(wet_ilvm *vm, wet_ilv *a, int n, wet_ilv *out, int mod
     (void)n;
     wobj *o = dict_of(vm, a, mode ? "get_Values" : "get_Keys");
     if (!o) return 0;
-    wet_rt *rt2 = rt_for(vm, (int)o->img);
-    if (!rt2) { fail(vm, "Dictionary collection: no runtime for the dictionary's image"); return 0; }
+    uint32_t drow = 0;
+    int dimg = -1;
+    wet_rt *rt2 = NULL;
+    if (!dict_model_row(vm, o, &drow, &dimg, &rt2)) { fail(vm, "Dictionary collection: no runtime for the dictionary's image"); return 0; }
     const char *want = mode ? "ValueCollection" : "KeyCollection";
     uint32_t crow = 0;
     for (int i = 0; i < rt2->ntypes; i++)
-        if (rt2->types[i].enclosing == o->type_row && !strcmp(rt2->types[i].name, want)) { crow = rt2->types[i].row; break; }
+        if (rt2->types[i].enclosing == drow && !strcmp(rt2->types[i].name, want)) { crow = rt2->types[i].row; break; }
     if (!crow) { fail(vm, "Dictionary collection: nested collection type not found"); return 0; }
     wobj *c = obj_new(vm, rt2, WOBJ_OBJ, crow, 2, ILV_REF);
     if (!c) { fail(vm, "Dictionary collection: out of memory"); return 0; }
-    c->img = o->img;
+    c->img = (int16_t)dimg;
     c->gin = o->gin;
     c->ek = WET_EK_DICTCOLL;
     c->v[0] = ref_of(o);
@@ -16892,7 +16924,10 @@ static int i_dictcoll_getenumerator(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n,
     if (!c) return 0;
     wobj *d = obj_of(&c->v[0]);
     if (!d || d->kind != WOBJ_DICT) { fail(vm, "Dictionary collection: underlying dictionary is not modelled"); return 0; }
-    wet_rt *rt2 = rt_for(vm, (int)d->img);
+    /* The collection remembers the dictionary's image (minted through dict_model_row);
+     * the dictionary OBJECT may be a derived-class instance whose own img is the
+     * program's -- its nested Enumerator lives in the dictionary's image. */
+    wet_rt *rt2 = rt_for(vm, (int)c->img);
     if (!rt2) { fail(vm, "Dictionary collection: no runtime"); return 0; }
     uint32_t erow = 0;
     for (int i = 0; i < rt2->ntypes; i++)
@@ -16900,7 +16935,7 @@ static int i_dictcoll_getenumerator(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n,
     if (!erow) { fail(vm, "Dictionary collection: Enumerator nested type not found"); return 0; }
     wobj *e = obj_new(vm, rt2, WOBJ_VAL, erow, 4, ILV_REF);
     if (!e) { fail(vm, "Dictionary collection: out of memory"); return 0; }
-    e->img = d->img;
+    e->img = c->img;   /* the dictionary's image, NOT the (possibly derived-class) dict object's */
     e->gin = d->gin;
     e->ek = WET_EK_DICTENUM;
     e->v[0] = ref_of(d);
@@ -19571,7 +19606,46 @@ static int type_row_by_fullname(wet_ilvm *vm, const char *full, uint32_t *row, i
      * namespace "" + name "Foo", and splitting only at '.' could therefore never find it --
      * `get_ParameterType` answered "not a type any loaded image declares" for the program's own
      * class while holding its exact name. */
-    int ok = type_row_of_name(vm, "", full, row, img, NULL, 0);
+    /* Nested name `Outer+Inner` (ECMA-335 nested types: '+' joins the enclosing chain):
+     * resolve the outer part recursively, then scan its image for the row whose
+     * NestedClass enclosing row is the outer type and whose simple name is the suffix
+     * (gtest-503's `C`1+N`1` -- the dot-split roads below compare whole simple names and
+     * can never see it). */
+    int ok = 0;
+    {
+        const char *plus = strrchr(full, '+');
+        if (plus && plus != full && plus[1]) {
+            char outer[WET_NET_NAME_MAX];
+            size_t ol = (size_t)(plus - full);
+            if (ol < sizeof outer) {
+                memcpy(outer, full, ol);
+                outer[ol] = 0;
+                uint32_t orow = 0;
+                int oimg = -1;
+                if (type_row_by_fullname(vm, outer, &orow, &oimg) && orow &&
+                    oimg >= 0 && oimg < vm->nimg) {
+                    int savep = (int)vm->cur;
+                    int swp = (oimg != savep);
+                    if (!swp || img_switch(vm, oimg)) {
+                        wet_rt *rtp = rt_for(vm, oimg);
+                        if (rtp) {
+                            for (uint32_t ti9 = 1; ti9 <= (uint32_t)rtp->ntypes; ti9++) {
+                                if (rtp->types[ti9 - 1].enclosing == orow &&
+                                    !strcmp(rtp->types[ti9 - 1].name, plus + 1)) {
+                                    *row = ti9;
+                                    *img = oimg;
+                                    ok = 1;
+                                    break;
+                                }
+                            }
+                        }
+                        if (swp) img_switch(vm, savep);
+                    }
+                }
+            }
+        }
+    }
+    if (!ok) ok = type_row_of_name(vm, "", full, row, img, NULL, 0);
     if (!ok) for (const char *p2 = full; *p2 && !ok; p2++) {
         if (*p2 != '.') continue;
         char ns[WET_NET_NAME_MAX], nm[WET_NET_NAME_MAX];
@@ -37973,10 +38047,20 @@ static int open_type_of_token(wet_ilvm *vm, uint32_t tok, uint32_t *row, int *im
         return 1;
     }
     if (tbl == 0x01) {
+        /* The TypeRef row lives in the TOKEN's image, which the caller names through *img;
+         * reading vm->buf unswitched resolves the row against whatever image happens to be
+         * executing (measured on gtest-iter-26: an MVAR-substituted TypeRef from the program
+         * image read against mscorlib's table and named nothing). */
+        int save9 = (int)vm->cur;
+        int sw9 = (*img >= 0 && *img < vm->nimg && *img != save9);
+        if (sw9 && !img_switch(vm, *img)) return 0;
         char ns[WET_NET_NAME_MAX], nm[WET_NET_NAME_MAX];
         char why[128];
         why[0] = 0;
-        if (!wet_netmeta_typeref_name(vm->buf, vm->len, r, ns, sizeof ns, nm, sizeof nm)) return 0;
+        if (!wet_netmeta_typeref_name(vm->buf, vm->len, r, ns, sizeof ns, nm, sizeof nm)) {
+            if (sw9) img_switch(vm, save9);
+            return 0;
+        }
         /* A nested TypeRef names its ENCLOSING type in its scope; resolve that first and ask for
          * the child, which is the only way two same-named nested types can be told apart. */
         {
@@ -37989,7 +38073,12 @@ static int open_type_of_token(wet_ilvm *vm, uint32_t tok, uint32_t *row, int *im
                  * name but its own scope names exactly one. */
                 if (type_row_of_typeref(vm, srow, &prow, &pimg, NULL, 0) && prow) {
                     uint32_t cr = typedef_nested_child(vm, pimg, prow, nm);
-                    if (cr) { *row = cr; *img = pimg; return 1; }
+                    if (cr) {
+                        *row = cr;
+                        *img = pimg;
+                        if (sw9) img_switch(vm, save9);
+                        return 1;
+                    }
                 }
             }
         }
@@ -38015,6 +38104,7 @@ static int open_type_of_token(wet_ilvm *vm, uint32_t tok, uint32_t *row, int *im
             }
             fprintf(stderr, "\n");
         }
+        if (sw9) img_switch(vm, save9);
         return okt;
     }
     if (tbl == 0x1B) {
@@ -42326,6 +42416,10 @@ static int name_split_ident(const char *in, char *out, size_t outn) {
 }
 
 static int resolve_name_to_row(wet_ilvm *vm, const char *nm, uint32_t *row, int *img) {
+    /* Nested names (`C`1+N`1`, gtest-503) and plain names alike resolve by FULL name first:
+     * the ns/simple split below cannot see the enclosing chain ('+' joins simple name to the
+     * outer type, whose own name is not the namespace-qualified simple name). */
+    if (type_row_by_fullname(vm, nm, row, img)) return 1;
     char ns[512], simple[512];
     const char *dot = strrchr(nm, '.');
     if (dot) {
@@ -42353,7 +42447,21 @@ static int mk_type_handle_from_name(wet_ilvm *vm, wet_rt *rt, const char *name, 
     snprintf(rest, sizeof rest, "%s", full);
     size_t ln = strlen(rest);
     int is_arr = 0;
-    if (ln > 2 && rest[ln - 2] == '[' && rest[ln - 1] == ']') { rest[ln - 2] = 0; is_arr = 1; }
+    int pdepth9 = 0;
+    /* Suffix peel: `X[]` arrays and `X*`/`X**` pointers (test-637's `System.UInt16**` in a
+     * CA blob) ride the same handle shape ldtoken mints: pri 2 for SZARRAY, pri 4 for one
+     * PTR and 4+(depth-1) for a run (measured at the ldtoken TypeSpec road). A generic
+     * instantiation ends in `]]`, never `[]`, so the peel cannot eat its bracket. Mixed
+     * suffixes take the OUTERMOST marker (documented approximation). */
+    for (;;) {
+        ln = strlen(rest);
+        if (ln > 2 && rest[ln - 2] == '[' && rest[ln - 1] == ']') {
+            rest[ln - 2] = 0;
+            if (!pdepth9 && !is_arr) is_arr = 1;   /* first peel = outermost marker */
+        }
+        else if (ln > 1 && rest[ln - 1] == '*') { rest[ln - 1] = 0; pdepth9++; }
+        else break;
+    }
     char *br = strchr(rest, '[');
     if (br) {                                         /* a generic instantiation */
         *br = 0;
@@ -42422,7 +42530,8 @@ static int mk_type_handle_from_name(wet_ilvm *vm, wet_rt *rt, const char *name, 
                           : (is_arr ? mk_type_token_fresh(vm, rt, drow, dimg)
                                     : mk_type_token(vm, rt, drow, dimg));
         if (!tt) { fail(vm, "out of memory"); return 0; }
-        if (is_arr) tt->pri = 2;
+        if (pdepth9) tt->pri = (uint8_t)(4 + pdepth9 - 1);
+        else if (is_arr) tt->pri = 2;
         wet_ilv rv = ref_of(tt);
         *out = rv;
         return 1;
@@ -42438,7 +42547,8 @@ static int mk_type_handle_from_name(wet_ilvm *vm, wet_rt *rt, const char *name, 
     wobj *tb = is_arr ? mk_type_token_fresh(vm, rt, row, img)
                       : mk_type_token(vm, rt, row, img);
     if (!tb) { fail(vm, "out of memory"); return 0; }
-    if (is_arr) tb->pri = 2;
+    if (pdepth9) tb->pri = (uint8_t)(4 + pdepth9 - 1);
+    else if (is_arr) tb->pri = 2;
     wet_ilv rv2 = ref_of(tb);
     *out = rv2;
     return 1;
@@ -45803,11 +45913,12 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
             case 0x82: case 0x83: case 0x84: case 0x85: case 0x86:
             case 0x87: case 0x88: case 0x89: case 0x8A: case 0x8B:
             case 0xB3: case 0xB4: case 0xB5: case 0xB6: case 0xB7:
-            case 0xB8: case 0xB9: case 0xBA: case 0xBB: case 0xBC: {
+            case 0xB8: case 0xB9: case 0xBA: case 0xBB: case 0xBC:
+            case 0xD4: case 0xD5: {   /* conv.ovf.i / conv.ovf.u (native): targets 8/9 below */
                 NEED(1);
                 wet_ilv a = f.st[--f.sp];
-                int uns = (op >= 0x82 && op <= 0x8B);
-                int tgt = uns ? (op - 0x82) : (op - 0xB3);
+                int uns = (op >= 0x82 && op <= 0x8B) || op == 0xD5;
+                int tgt = (op == 0xD4) ? 8 : (op == 0xD5) ? 9 : uns ? (op - 0x82) : (op - 0xB3);
                 int isreal = is_real(&a);
                 int neg = 0, ovf = 0;
                 unsigned __int128 u = 0;
