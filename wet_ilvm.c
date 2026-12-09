@@ -38627,10 +38627,16 @@ static int open_type_of_token(wet_ilvm *vm, uint32_t tok, uint32_t *row, int *im
  * `System.Func`3<object,object,object>` IS `System.Func`3`. Comparing the whole strings made
  * `unbox.any Func`3` on a delegate refuse with InvalidCastException (measured on dtest-005, where
  * the value's own token name carries `<...>` but the asked-for name is the open definition). */
+static size_t name_open_len(const char *s) {
+    /* The argument list opens at the '<'/'[' that follows the `N arity digits; a name may
+     * itself START with '<' (compiler-generated `<>f__AnonymousType0`1`), where the first
+     * bracket is part of the name, not the list. */
+    for (size_t i = 1; s[i]; i++)
+        if ((s[i] == '<' || s[i] == '[') && s[i - 1] >= '0' && s[i - 1] <= '9') return i;
+    return strlen(s);
+}
 static int name_is_open_form(const char *have, const char *want) {
-    /* The open spelling stops at the argument list opener, whichever it is: `<` in a
-     * C# spelling, `[` in the metadata spelling type_name_of_token builds. */
-    size_t h = strcspn(have, "<["), w = strcspn(want, "<[");
+    size_t h = name_open_len(have), w = name_open_len(want);
     return h == w && h > 0 && !strncmp(have, want, h);
 }
 
@@ -44691,10 +44697,14 @@ have_row:
         if (brt && row && row <= brt->nmethods) brow = brt->mtype[row];
     }
     if (c.nta > 0) tpushed = targ_push_owned(vm, c.ta, c.taimg, c.nta, c.owner, c.img);
-    else if (np > 0) {
+    else if (np > 0 && (c.sig.cc & 0x20)) {
         /* The call site names no instantiation (`grouped.GetEnumerator()` -- an interface
          * receiver), so the witness is the receiver itself: an object built from a TypeSpec
-         * carries the arguments of that TypeSpec. */
+         * carries the arguments of that TypeSpec. HASTHIS only: on a STATIC call argv[0] is a
+         * parameter, and pushing ITS instantiation as the callee's targ frame answered the
+         * callee's `!0` with the argument's own generic argument -- `Cast<anon<string>>`'s
+         * `unbox.any T` asked for String because the anon instance's objgen is [string]
+         * (measured on gtest-anontype-06). */
         uint32_t ot[8];
         int16_t oi[8];
         wobj *robj = obj_of(argv);
@@ -50428,6 +50438,21 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                              * such a type became "answerless" and refused, printing `-> ''`. */
                             char *lt = strchr(fq2, '<');
                             if (lt && lt != fq2) *lt = 0;
+                            else if (lt == fq2) {
+                                /* Compiler-generated names START with '<' (`<>f__AnonymousType0`1<...>`):
+                                 * the argument list begins at the '<' after the backtick arity, and
+                                 * stripping there leaves the open name the instance's TypeDef carries,
+                                 * so `castclass` to the instantiation fits by name (gtest-anontype-06:
+                                 * `(T)obj` with T the anonymous type answered InvalidCast because the
+                                 * unstripped name never equalled the definition's). */
+                                char *q = fq2;
+                                while (q < fq2 + strlen(fq2)) {
+                                    q = strchr(q, '<');
+                                    if (!q) break;
+                                    if (q > fq2 && q[-1] >= '0' && q[-1] <= '9') { *q = 0; break; }
+                                    q++;
+                                }
+                            }
                             /* A generic instantiation is not answered by its open name: its
                              * arguments and their variance decide. -1 means this is not such a
                              * question, and the name walk answers it as it always did. */
@@ -51967,6 +51992,26 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                         f.st[f.sp - 1] = copy_val(vm, rt, b->v[0]);
                         break;
                     }
+                }
+                if (!b && named && tprim) {
+                    /* A SCALAR cell asked for its own primitive type is already unboxed: the
+                     * modelled SZArrayEnumerator's Current answers the array's raw element cell
+                     * (ILV_I4 for int[] elements), where the CLR answers a box -- and `unbox.any
+                     * Int32` on that cell then raised InvalidCast (measured on test-36's
+                     * `foreach (object a in x)` over a struct GetEnumerator). Width class decides:
+                     * an I4 cell can only be a <=32-bit integral/bool/char/enum value. */
+                    static const char *const w4[] = {"System.Boolean", "System.Char", "System.SByte",
+                        "System.Byte", "System.Int16", "System.UInt16", "System.Int32", "System.UInt32"};
+                    static const char *const w8[] = {"System.Int64", "System.UInt64", "System.IntPtr",
+                        "System.UIntPtr"};
+                    static const char *const w8d[] = {"System.Single", "System.Double"};
+                    const char *const *ws = uv.kind == ILV_I4 ? w4 : uv.kind == ILV_I8 ? w8 :
+                                            uv.kind == ILV_R8 ? w8d : NULL;
+                    size_t nw = ws == w4 ? 8 : ws == w8 ? 4 : ws == w8d ? 2 : 0;
+                    size_t wi = 0;
+                    for (; wi < nw; wi++)
+                        if (!strcmp(tn, ws[wi])) break;
+                    if (nw && wi < nw) break;     /* the value is already the unboxed cell */
                 }
                 if (!named) {
                     {
