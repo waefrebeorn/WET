@@ -5001,7 +5001,7 @@ static int i_type_shape(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *ou
             return 0;
         }
         out->kind = ILV_I4;
-        out->i = (which == 0 && tt->pri == 3) ? 1 : (which == 1 && tt->pri == 4) ? 1 : 0;
+        out->i = (which == 0 && tt->pri == 3) ? 1 : (which == 1 && tt->pri >= 4) ? 1 : 0;
         out->d = 0;
         return 1;
     }
@@ -9633,11 +9633,13 @@ static int synth_elem_wobj(synthb *b, sbuf *out, wobj *tok) {
         if (!sb_b(out, 0x1D)) return 0;
         return synth_elem_open(b, out, (int)tok->img, tok->type_row);
     }
-    if (tok->pri == 3 || tok->pri == 4) {
+    if (tok->pri >= 3) {
         /* BYREF (0x10) / PTR (0x0F) marker: the element rides in type_row/img (or a gin
          * record), NOT in doubled token slots -- reading slots here synthesized a garbage
-         * instantiation of `out A` (measured on dtest-032: pri=3, n=5, zero args). */
-        if (!sb_b(out, tok->pri == 3 ? 0x10 : 0x0F)) return 0;
+         * instantiation of `out A` (measured on dtest-032: pri=3, n=5, zero args).
+         * pri 3 = byref, 4.. = pointer depth (4 = one `*`). */
+        for (int s9 = 0; s9 < tok->pri - 3; s9++)
+            if (!sb_b(out, tok->pri == 3 ? 0x10 : 0x0F)) return 0;
         if (tok->gin > 0) {
             uint32_t atoks[4];
             int16_t aimgs[4];
@@ -17962,9 +17964,15 @@ static int i_type_name(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out
      * symbol lookup found the ELEMENT aggregate and threw ResetBindException on the mismatch --
      * the same defect the array arm above records, measured on a `void*` parameter reaching
      * LoadSymbolsFromType during priming (probe-ctor3). */
-    if (tt->pri == 4 || tt->pri == 3) {
+    if (tt->pri >= 3) {
         char arr9[WET_NET_NAME_MAX * 2];
-        snprintf(arr9, sizeof arr9, "%s%c", shortn, tt->pri == 4 ? '*' : '&');
+        /* pri 3 = byref (&), 4.. = pointer depth 1.. (`*`, `**`): measured on gtest-119. */
+        int stars9 = tt->pri - 3;
+        char marks9[16];
+        int mi9 = 0;
+        for (int s9 = 0; s9 < stars9 && mi9 < 15; s9++) marks9[mi9++] = (tt->pri == 3 ? '&' : '*');
+        marks9[mi9] = 0;
+        snprintf(arr9, sizeof arr9, "%s%s", shortn, marks9);
         snprintf(full, sizeof full, "%s", arr9);
         shortn = full;
     }
@@ -35260,7 +35268,7 @@ static uint32_t decode_type_arg(wet_ilvm *vm, const uint8_t *tb, size_t tn, size
     if (*o >= tn) return 0;
     uint8_t e = tb[(*o)++];
     switch (e) {
-    case 0x02: case 0x03: case 0x04: case 0x05: case 0x06: case 0x07: case 0x08: case 0x09:
+    case 0x01: case 0x02: case 0x03: case 0x04: case 0x05: case 0x06: case 0x07: case 0x08: case 0x09:
     case 0x0A: case 0x0B: case 0x0C: case 0x0D: case 0x0E: case 0x18: case 0x19: case 0x1C:
         return 0xFF000000u | e;
 
@@ -47286,6 +47294,89 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                                 break;
                             }
                         }
+                        /* A RAW pointer (`stackalloc S[1]`, `localloc`) addresses BYTES: `ldobj T`
+                         * materialises the value those bytes hold, of the type the token names.
+                         * Measured on test-301/305 (`(*p1).GetType()` over a stackalloc). */
+                        if (f.st[f.sp - 1].kind == ILV_RAW || f.st[f.sp - 1].kind == ILV_I8) {
+                            char zn8[2 * WET_NET_NAME_MAX + 2];
+                            uint32_t zr8 = 0;
+                            int zi8 = -1;
+                            zn8[0] = 0;
+                            int tn8 = type_name_of_token(vm, in.token, zn8, sizeof zn8);
+                            int tb8 = tn8 && zn8[0] && type_row_by_fullname(vm, zn8, &zr8, &zi8);
+                            if (!tb8 && (in.token >> 24) == 0x02u) {
+                                /* A TypeDef token already IS (row, this image): the fullname
+                                 * road loses nested types (`A+B+S` is not found by name). */
+                                zr8 = in.token & 0x00FFFFFFu;
+                                zi8 = (int)vm->cur;
+                                tb8 = 1;
+                            } else if (!tb8 && (in.token >> 24) == 0x01u) {
+                                char ew8[160];
+                                ew8[0] = 0;
+                                tb8 = type_row_of_typeref(vm, in.token & 0x00FFFFFFu, &zr8, &zi8,
+                                                          ew8, sizeof ew8);
+                            }
+                            if (tb8) {
+                                wet_rt *rz8 = rt_for(vm, zi8);
+                                if (rz8 && zr8 && zr8 <= (uint32_t)rz8->ntypes) {
+                                    int save8 = (int)vm->cur;
+                                    wet_netmeta_field fs8[128];
+                                    int nf8 = 0;
+                                    wobj *vo8 = NULL;
+                                    if (zi8 == save8)
+                                        nf8 = wet_netmeta_fields(vm->buf, vm->len, &rz8->types[zr8 - 1], fs8, 128);
+                                    else if (img_switch(vm, zi8)) {
+                                        nf8 = wet_netmeta_fields(vm->buf, vm->len, &rz8->types[zr8 - 1], fs8, 128);
+                                        vo8 = obj_new(vm, rz8, WOBJ_VAL, zr8, nf8 > 0 ? nf8 : 1, 0);
+                                        if (vo8) {
+                                            const unsigned char *q8 =
+                                                (const unsigned char *)(intptr_t)f.st[f.sp - 1].i;
+                                            size_t off8 = 0;
+                                            for (int i8 = 0; i8 < nf8; i8++) {
+                                                int w8 = field_width_of(vm, fs8[i8].sig_idx);
+                                                if (fs8[i8].flags & 0x10) continue;   /* static */
+                                                if (w8 == 4) { int32_t x8; memcpy(&x8, q8 + off8, 4);
+                                                               vo8->v[i8] = (wet_ilv){ILV_I4, x8, 0}; }
+                                                else if (w8 == 8) { int64_t x8; memcpy(&x8, q8 + off8, 8);
+                                                               vo8->v[i8] = (wet_ilv){ILV_I8, x8, 0}; }
+                                                else if (w8 == 2) { int16_t x8; memcpy(&x8, q8 + off8, 2);
+                                                               vo8->v[i8] = (wet_ilv){ILV_I4, x8, 0}; }
+                                                else if (w8 == 1) { int8_t x8; memcpy(&x8, q8 + off8, 1);
+                                                               vo8->v[i8] = (wet_ilv){ILV_I4, x8, 0}; }
+                                                off8 += (size_t)(w8 > 0 ? w8 : 8);
+                                            }
+                                        }
+                                        img_switch(vm, save8);
+                                    }
+                                    if (!vo8 && zi8 == save8) {
+                                        vo8 = obj_new(vm, rz8, WOBJ_VAL, zr8, nf8 > 0 ? nf8 : 1, 0);
+                                        if (vo8) {
+                                            const unsigned char *q8 =
+                                                (const unsigned char *)(intptr_t)f.st[f.sp - 1].i;
+                                            size_t off8 = 0;
+                                            for (int i8 = 0; i8 < nf8; i8++) {
+                                                int w8 = field_width_of(vm, fs8[i8].sig_idx);
+                                                if (fs8[i8].flags & 0x10) continue;
+                                                if (w8 == 4) { int32_t x8; memcpy(&x8, q8 + off8, 4);
+                                                               vo8->v[i8] = (wet_ilv){ILV_I4, x8, 0}; }
+                                                else if (w8 == 8) { int64_t x8; memcpy(&x8, q8 + off8, 8);
+                                                               vo8->v[i8] = (wet_ilv){ILV_I8, x8, 0}; }
+                                                else if (w8 == 2) { int16_t x8; memcpy(&x8, q8 + off8, 2);
+                                                               vo8->v[i8] = (wet_ilv){ILV_I4, x8, 0}; }
+                                                else if (w8 == 1) { int8_t x8; memcpy(&x8, q8 + off8, 1);
+                                                               vo8->v[i8] = (wet_ilv){ILV_I4, x8, 0}; }
+                                                off8 += (size_t)(w8 > 0 ? w8 : 8);
+                                            }
+                                        }
+                                    }
+                                    if (vo8) {
+                                        vo8->img = (int16_t)zi8;
+                                        f.st[f.sp - 1] = ref_of(vo8);
+                                        break;
+                                    }
+                                }
+                            }
+                        }
                         {
                             char wz[160];
                             wet_rt *rtq = o0 ? rt_for(vm, (int)o0->img) : NULL;
@@ -50003,12 +50094,16 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                             f.st[f.sp++] = ref_of(tt4);
                             break;
                         }
-                        if (sn2 >= 2 && sb2[0] == 0x1D) {
+                        if (sn2 >= 2 && (sb2[0] == 0x1D || sb2[0] == 0x0F || sb2[0] == 0x10)) {
                             /* `ldtoken int32[]`: an SZARRAY TypeSpec. The element is what the
                              * handle needs -- the array's own name is the element's name plus
                              * "[]" -- so the marker records the element type and says with pri 2
-                             * that it is the array of it. */
+                             * that it is the array of it. PTR (0x0F, pri 4: `typeof(S*)`) and
+                             * BYREF (0x10, pri 3) ride the same road -- measured on gtest-119
+                             * and test-301/305 (`typeof(void*)`, `typeof(S*)`). */
                             size_t eo = 1;
+                            int pdepth9 = 0;
+                            while (sb2[0] == 0x0F && eo < sn2 && sb2[eo] == 0x0F) { eo++; pdepth9++; }
                             int16_t ei2 = 0;
                             uint32_t el = decode_type_arg(vm, sb2, sn2, &eo, &ei2);
                             if (!el) {
@@ -50027,7 +50122,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                                                             ew, sizeof ew);
                             } else if ((el >> 24) == 0xFFu) {
                                 static const struct { uint8_t e; const char *nm; } eprim[] = {
-                                    {0x02, "Boolean"}, {0x03, "Char"}, {0x04, "SByte"},
+                                    {0x01, "Void"}, {0x02, "Boolean"}, {0x03, "Char"}, {0x04, "SByte"},
                                     {0x05, "Byte"}, {0x06, "Int16"}, {0x07, "UInt16"},
                                     {0x08, "Int32"}, {0x09, "UInt32"}, {0x0A, "Int64"},
                                     {0x0B, "UInt64"}, {0x0C, "Single"}, {0x0D, "Double"},
@@ -50063,7 +50158,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                                         wobj *tt5 = mk_type_token_inst(vm, rt, krow5, kimg5, g_grec[gi5].a,
                                                                        g_grec[gi5].aimg, g_grec[gi5].n);
                                         if (tt5) {
-                                            tt5->pri = 2;
+                                            tt5->pri = (sb2[0] == 0x1D ? 2 : (sb2[0] == 0x10 ? 3 : 4 + pdepth9));
                                             f.st[f.sp++] = ref_of(tt5);
                                             break;
                                         }
@@ -50077,7 +50172,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                             }
                             wobj *tt5 = mk_type_token_fresh(vm, rt, erow, eimg);
                             if (!tt5) { fail(vm, "out of memory"); ok = 0; break; }
-                            tt5->pri = 2;
+                            tt5->pri = (sb2[0] == 0x1D ? 2 : (sb2[0] == 0x10 ? 3 : 4 + pdepth9));
                             f.st[f.sp++] = ref_of(tt5);
                             break;
                         }
@@ -50089,7 +50184,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                                 fprintf(stderr, "\n");
                             }
                             snprintf(why2, sizeof why2, "ldtoken of a TypeSpec that is not a generic "
-                                     "instantiation: array and byref type handles are not modelled");
+                                     "instantiation: that shape of type handle is not modelled");
                             fail(vm, why2);
                             ok = 0;
                             break;
