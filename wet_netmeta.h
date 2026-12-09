@@ -378,6 +378,10 @@ int wet_netmeta_field_marshal(const uint8_t *buf, size_t len, uint32_t field_row
 /* The FieldMarshal blob itself (native type signature bytes), for MetadataImport._GetFieldMarshal. */
 int wet_netmeta_field_marshal_blob(const uint8_t *buf, size_t len, uint32_t field_row,
                                    const uint8_t **blob, size_t *blen, int *found);
+/* Same blob addressed by the full HasFieldMarshal coded index ((row << 1) | tag, tag 0 = Field,
+ * 1 = Param): parameter [MarshalAs] lives under a Param parent (gtest-408). */
+int wet_netmeta_fieldmarshal_for(const uint8_t *buf, size_t len, uint32_t coded_parent,
+                                 const uint8_t **blob, size_t *blen, int *found);
 int wet_netmeta_class_layout(const uint8_t *buf, size_t len, uint32_t typedef_row,
                             uint32_t *packing, uint32_t *class_size, int *found);
 

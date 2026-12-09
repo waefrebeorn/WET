@@ -30231,6 +30231,7 @@ static int i_array_getlength(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_il
 }
 
 static int i_field_getattrs(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out);
+static int i_param_getattrs(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out);
 static int i_type_getattrs(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out);
 
 /* `Debugger.get_IsAttached` has no IL anywhere: it is an InternalCall that answers whether a
@@ -34777,6 +34778,10 @@ static const wet_intrin g_intrin[] = {
     {"System.Reflection.ParameterInfo", "get_DefaultValue", 0, 1, i_param_defaultvalue, 1},
     {"System.Reflection.ParameterInfo", "get_IsOptional", 0, 1, i_param_isoptional, 1},
     {"System.Reflection.RuntimeParameterInfo", "GetDefaultValue", 0, 1, i_param_defaultvalue, 1},
+    {"System.Reflection.RuntimeParameterInfo", "GetCustomAttributes", 1, 1, i_param_getattrs, 1},
+    {"System.Reflection.RuntimeParameterInfo", "GetCustomAttributes", 2, 1, i_param_getattrs, 1},
+    {"System.Reflection.ParameterInfo", "GetCustomAttributes", 1, 1, i_param_getattrs, 1},
+    {"System.Reflection.ParameterInfo", "GetCustomAttributes", 2, 1, i_param_getattrs, 1},
     {"System.Reflection.RuntimeParameterInfo", "get_DefaultValue", 0, 1, i_param_defaultvalue, 0},
     {"System.Reflection.RuntimeParameterInfo", "get_IsOptional", 0, 1, i_param_isoptional, 1},
     {"System.RuntimeMethodHandle", "GetImplAttributes", 0, 1, i_method_implattrs, 1},
@@ -43523,6 +43528,81 @@ static int i_grovel_nrlang(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv 
     return 1;
 }
 
+/* ParameterInfo.GetCustomAttributes: a parameter handle box carries no m_tkParamDef field for
+ * mscorlib's own IL to read, so its GetCustomAttributes answered an empty array (measured on
+ * gtest-408: [MarshalAs] on an indexer parameter). The attributes hang off the ParamDef row
+ * (HasCustomAttribute tag 4); param_ref_resolve already answers (prow, pimg) for both handle
+ * shapes. */
+/* [MarshalAs] on a parameter is not a CustomAttribute row: csc writes a FieldMarshal row
+ * (HasFieldMarshal tag 1 = Param) whose blob's first byte is the UnmanagedType value
+ * (ECMA-335 II.23.10 NATIVE_TYPE_* == UnmanagedType; Struct = 0x1B measured on gtest-408),
+ * and mscorlib's PseudoCustomAttribute synthesizes the attribute from it. Parameter handle
+ * boxes carry no m_tkParamDef for that IL to read, so the synthesis happens here. */
+static int pseudo_marshalas_append(wet_ilvm *vm, wet_rt *rt, uint32_t prow, int pimg, wet_ilv *arrv) {
+    if (pimg < 0 || pimg >= vm->nimg) return 1;
+    const uint8_t *blob = NULL;
+    size_t blen = 0;
+    int found = 0;
+    if (!wet_netmeta_fieldmarshal_for(vm->img[pimg].buf, vm->img[pimg].len, (prow << 1) | 1u, &blob, &blen, &found) || !found || !blen)
+        return 1;
+    uint32_t arow = 0;
+    int aimg = pimg;
+    wet_ilv av;
+    memset(&av, 0, sizeof av);
+    if (!type_row_by_fullname(vm, "System.Runtime.InteropServices.MarshalAsAttribute", &arow, &aimg) || !arow ||
+        !make_instance_of_row(vm, rt, arow, aimg, &av))
+        return 1;
+    wobj *ao = obj_of(&av);
+    if (!ao) return 1;
+    int slot = type_field_slot_named(vm, arow, aimg, "m_value");
+    if (slot < 0) slot = 0;
+    if (slot < ao->n) ao->v[slot] = (wet_ilv){ILV_I4, (int64_t)(int32_t)blob[0], 0};
+    wobj *old = obj_of(arrv);
+    if (!old || old->kind != WOBJ_ARR) return 1;
+    wobj *na = obj_new(vm, rt, WOBJ_ARR, 0, old->n + 1, 0x1C);
+    if (!na) { fail(vm, "out of memory building pseudo-attribute array"); return 0; }
+    for (int32_t i2 = 0; i2 < old->n; i2++) na->v[i2] = old->v[i2];
+    na->v[old->n] = av;
+    if (old->etok) { na->etok = old->etok; na->eimg = old->eimg; }
+    *arrv = ref_of(na);
+    return 1;
+}
+
+static int i_param_getattrs(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    if (n < 1) { fail(vm, "ParameterInfo.GetCustomAttributes with no receiver"); return 0; }
+    param_ref pr;
+    if (!param_ref_resolve(vm, a[0], &pr) || !pr.prow) {
+        fail(vm, "ParameterInfo.GetCustomAttributes on something that is not a parameter handle");
+        return 0;
+    }
+    /* n counts `this`: (bool) arrives as 2, (Type, bool) as 3. */
+    if (n >= 3) {
+        wobj *ft = type_token(a[1], WET_EK_TYPEBOX);
+        int rc9 = attrs_build_f(vm, rt, 4u, pr.prow, pr.pimg, ft, out);
+        if (rc9 != 1) return rc9;
+        /* The pseudo MarshalAsAttribute joins only when the filter admits it. */
+        if (ft && ft->type_row) {
+            static const char *const admit[] = {
+                "System.Runtime.InteropServices.MarshalAsAttribute",
+                "System.Attribute", "System.Object", 0};
+            int ok9 = 0;
+            for (int q9 = 0; admit[q9]; q9++) {
+                uint32_t fr9 = 0;
+                int fi9 = -1;
+                if (type_row_by_fullname(vm, admit[q9], &fr9, &fi9) &&
+                    fr9 == ft->type_row && fi9 == (int)ft->img) { ok9 = 1; break; }
+            }
+            if (!ok9) return 1;
+        } else if (ft) return 1;
+        return pseudo_marshalas_append(vm, rt, pr.prow, pr.pimg, out);
+    }
+    {
+        int rc9 = attrs_build(vm, rt, 4u, pr.prow, pr.pimg, out);
+        if (rc9 != 1) return rc9;
+        return pseudo_marshalas_append(vm, rt, pr.prow, pr.pimg, out);
+    }
+}
+
 static int i_type_getattrs(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     if (n < 1) { fail(vm, "GetCustomAttributes with no receiver"); return 0; }
     wobj *tt = type_token(a[0], 0xFF);
@@ -46732,7 +46812,9 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                     wet_ilv rv5;
                     memset(&rv5, 0, sizeof rv5);
                     int ir5 = !strcmp(c.name, "GetCustomAttributes")
-                            ? i_field_getattrs(vm, rt, aargv, an, &rv5)
+                            ? (o->ek == WET_EK_PARAMHANDLE
+                               ? i_param_getattrs(vm, rt, aargv, an, &rv5)
+                               : i_field_getattrs(vm, rt, aargv, an, &rv5))
                             : (o->ek == WET_EK_PARAMHANDLE
                                    ? i_param_getmods(vm, rt, aargv, an, &rv5,
                                                      !strcmp(c.name, "GetOptionalCustomModifiers"))
