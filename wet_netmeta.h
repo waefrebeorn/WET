@@ -236,6 +236,12 @@ typedef struct {
 int wet_netmeta_generic_params(const uint8_t *buf, size_t len, int kind, uint32_t owner_row,
                                wet_netmeta_gparam *out, int cap);
 
+/* One GenericParam row decoded directly: owner kind (0 = TypeDef, 1 = MethodDef), owner row and
+ * the parameter's Number. `ContainsGenericParameters` over a parameter handle needs the Number
+ * to consult the live binding frames -- the row alone does not say which position it is. */
+int wet_netmeta_generic_param_row(const uint8_t *buf, size_t len, uint32_t gparam_row,
+                                  int *kind, uint32_t *owner_row, uint16_t *number);
+
 /* The constraints of the generic parameter at GenericParam row `gpr`, as metadata tokens (0x02
  * TypeDef / 0x01 TypeRef / 0x1B TypeSpec). This is what
  * `Type.GetGenericParameterConstraints()` answers with. */

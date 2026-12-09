@@ -980,6 +980,25 @@ int wet_netmeta_generic_params(const uint8_t *buf, size_t len, int kind, uint32_
     return n;
 }
 
+int wet_netmeta_generic_param_row(const uint8_t *buf, size_t len, uint32_t gparam_row,
+                                  int *kind, uint32_t *owner_row, uint16_t *number) {
+    const char *why = "ok";
+    const netimg *img = NULL;
+    if (!gparam_row || !(img = net_load(buf, len, &why))) return 0;
+    const deftables *d = &img->d;
+    if (!d->nrows[T_GENERICPARAM] || !d->rowsize[T_GENERICPARAM]) return 0;
+    if (gparam_row > d->nrows[T_GENERICPARAM]) return 0;
+    size_t o = d->off[T_GENERICPARAM] + (size_t)(gparam_row - 1) * d->rowsize[T_GENERICPARAM];
+    int wown = codedsz(d, &CODED_TYPEORMETHODDEF) == 4;
+    int ok = 1;
+    uint32_t own = rd_idx(img->tbl, img->tblsz, o + 4, wown, &ok);
+    if (!ok) return 0;
+    if (kind) *kind = (int)(own & 1u);
+    if (owner_row) *owner_row = own >> 1;
+    if (number) *number = (uint16_t)((uint32_t)img->tbl[o] | ((uint32_t)img->tbl[o + 1] << 8));
+    return 1;
+}
+
 int wet_netmeta_param_owner(const uint8_t *buf, size_t len, uint32_t param_row, uint32_t *method_row,
                             int *seq) {
     const char *why = "ok";

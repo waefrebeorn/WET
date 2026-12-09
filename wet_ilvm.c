@@ -3270,9 +3270,19 @@ static int i_marshal_sizeof_helper(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, 
     if (wet_netmeta_type_row(vm->buf, vm->len, tt->type_row, &t))
         nf = wet_netmeta_fields(vm->buf, vm->len, &t, fs, 512);
     {
-        /* NOT used yet: answering 276 for OSVERSIONINFO let `dtest-005` past `Marshal.SizeOf` and
-         * straight into an UNHANDLED System.ArgumentException, so the measured layout is a
-         * behaviour change that must land together with the fix for what follows it, not alone. */
+        /* The measured layout first: marshalled_struct_size honours MarshalAs ByValTStr/
+         * ByValArray SizeConst (OSVERSIONINFOEX's 128-char CSDVersion is 256 bytes wide on
+         * Windows, CharSet.Auto), where the naive loop below counts the field as a pointer.
+         * The two answers must agree with i_getversionex's fill, which already uses the
+         * measured size -- measured on dtest-010: helper answered ~28, the intrinsic filled
+         * 276, and Environment's version check refused the mismatch inside a cctor. Falls
+         * back to the naive loop when the type carries a reference this cannot measure. */
+        uint32_t msz = 0;
+        if (marshalled_struct_size(vm, tt, &msz)) {
+            if (save != vm->cur) img_switch(vm, save);
+            out->i = (int64_t)msz;
+            return 1;
+        }
     }
     for (int i = 0; i < nf; i++) {
         if (fs[i].flags & 0x0010) continue;                 /* static */
@@ -16840,9 +16850,63 @@ static int i_type_isgeneric(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv
  * and for an instantiation whose arguments still name parameters (`List<!0>`). Read off the same
  * handle: `np` counts the TypeDef's parameters, an argument token is a variable when its top byte
  * is 0x13/0x1E (VAR/MVAR), and a 0xF0 record is walked through its arguments. */
+/* Is a recorded argument token a still-open generic variable, judged the way decode_type_arg
+ * substitutes: VAR (!n) reads the TOP targ frame, MVAR (!!n) the TOP gbind frame, each falling
+ * back to the other stack only when its own is empty, VAR also to key_targ. A bound position is
+ * judged by its bound token (recursively); an unbound one is genuinely open. Judging the byte
+ * alone answered true for closed instantiations whose arguments were recorded before
+ * substitution (measured: dtest-010/dtest-031 refused in Expression.ValidateType over
+ * Foo<int>'s arguments). Internal slot encodings 0xFE/0xFD are VAR/MVAR too. */
+static int gvar_tok_open(wet_ilvm *vm, uint32_t tok, int img, int depth) {
+    if (depth > 6) return 0;
+    uint8_t tbl = (uint8_t)(tok >> 24);
+    uint32_t idx = tok & 0x00FFFFFFu;
+    if (tbl == 0x13 || tbl == 0xFE) {
+        if (vm->ntarg > 0 && (int)idx < vm->targ[vm->ntarg - 1].n)
+            return gvar_tok_open(vm, (uint32_t)vm->targ[vm->ntarg - 1].t[idx],
+                                 (int)vm->targ[vm->ntarg - 1].img[idx], depth + 1);
+        if (vm->ntarg == 0 && vm->ngbind > 0 && (int)idx < vm->gbind[vm->ngbind - 1].n)
+            return gvar_tok_open(vm, (uint32_t)vm->gbind[vm->ngbind - 1].t[idx],
+                                 (int)vm->gbind[vm->ngbind - 1].img[idx], depth + 1);
+        if (vm->ntarg == 0 && vm->key_decl && (int)idx < vm->nkey_targ)
+            return gvar_tok_open(vm, (uint32_t)vm->key_targ[idx],
+                                 (int)vm->key_targ_img[idx], depth + 1);
+        return 1;
+    }
+    if (tbl == 0x1E || tbl == 0xFD) {
+        if (vm->ngbind > 0 && (int)idx < vm->gbind[vm->ngbind - 1].n)
+            return gvar_tok_open(vm, (uint32_t)vm->gbind[vm->ngbind - 1].t[idx],
+                                 (int)vm->gbind[vm->ngbind - 1].img[idx], depth + 1);
+        if (vm->ngbind == 0 && vm->ntarg > 0 && (int)idx < vm->targ[vm->ntarg - 1].n)
+            return gvar_tok_open(vm, (uint32_t)vm->targ[vm->ntarg - 1].t[idx],
+                                 (int)vm->targ[vm->ntarg - 1].img[idx], depth + 1);
+        return 1;
+    }
+    if (tbl == 0xF0) {
+        int gi = (int)idx;
+        if (gi >= 0 && gi < g_ngrec)
+            for (int q = 0; q < g_grec[gi].n; q++)
+                if (gvar_tok_open(vm, g_grec[gi].a[q], (int)g_grec[gi].aimg[q], depth + 1)) return 1;
+        return 0;
+    }
+    return 0;
+}
+
 static int type_has_gvars(wet_ilvm *vm, wobj *tt, int depth) {
     if (!tt || tt->ek != WET_EK_TYPEBOX || depth > 4) return 0;
-    if (tt->etok > 0 && !tt->type_row) return 1;   /* the parameter itself */
+    if (tt->etok > 0 && !tt->type_row) {
+        /* The parameter itself: open unless the live frames bind its position. The handle
+         * carries the GenericParam ROW; its Number and owner kind say VAR vs MVAR. */
+        int save = (int)vm->cur, kind = 0;
+        uint32_t owner = 0;
+        uint16_t num = 0;
+        if ((int)tt->img != save && !img_switch(vm, (int)tt->img)) return 1;
+        int ok = wet_netmeta_generic_param_row(vm->buf, vm->len, (uint32_t)tt->etok, &kind, &owner, &num);
+        if ((int)vm->cur != save) img_switch(vm, save);
+        if (!ok) return 1;
+        (void)owner;
+        return gvar_tok_open(vm, (kind == 0 ? 0x13u : 0x1Eu) << 24 | num, (int)tt->img, depth);
+    }
     uint32_t row = 0;
     int img = 0, np = 0;
     /* an OPEN definition contains its own parameters; a closed instantiation (pri) is judged
@@ -16852,33 +16916,16 @@ static int type_has_gvars(wet_ilvm *vm, wobj *tt, int depth) {
     if (tt->pri == 1 && tt->n >= 2) {
         for (int i = 0; i + 1 < tt->n; i += 2) {
             uint32_t at = (uint32_t)as_i(&tt->v[i]);
-            if ((at >> 24) == 0x13u || (at >> 24) == 0x1Eu) return 1;
-            if ((at >> 24) == 0xF0u) {
-                int gi = (int)(at & 0x00FFFFFFu);
-                if (gi >= 0 && gi < g_ngrec)
-                    for (int q = 0; q < g_grec[gi].n; q++) {
-                        uint32_t at2 = g_grec[gi].a[q];
-                        if ((at2 >> 24) == 0x13u || (at2 >> 24) == 0x1Eu) return 1;
-                    }
-            }
+            int16_t ai2 = (int16_t)as_i(&tt->v[i + 1]);
+            if (gvar_tok_open(vm, at, (int)ai2, depth)) return 1;
         }
     }
     if (!tt->pri && tt->gin > 0 && tt->gin <= g_nobjgen) {
         /* A closed instantiation carried by a gin record (a method's declaring type, say):
          * judged by the recorded arguments, exactly like the pri==1 inline form. */
         objgen *gr = &g_objgen[tt->gin - 1];
-        for (int q = 0; q < gr->n; q++) {
-            uint32_t at = gr->t[q];
-            if ((at >> 24) == 0x13u || (at >> 24) == 0x1Eu) return 1;
-            if ((at >> 24) == 0xF0u) {
-                int gi = (int)(at & 0x00FFFFFFu);
-                if (gi >= 0 && gi < g_ngrec)
-                    for (int q2 = 0; q2 < g_grec[gi].n; q2++) {
-                        uint32_t at2 = g_grec[gi].a[q2];
-                        if ((at2 >> 24) == 0x13u || (at2 >> 24) == 0x1Eu) return 1;
-                    }
-            }
-        }
+        for (int q = 0; q < gr->n; q++)
+            if (gvar_tok_open(vm, gr->t[q], (int)gr->img[q], depth)) return 1;
         return 0;
     }
     if (tt->pri == 2 && tt->type_row) {                   /* `ldtoken int32[]`: the ELEMENT */
@@ -37462,6 +37509,12 @@ static int targ_push_owned(wet_ilvm *vm, const uint32_t *t, const int16_t *img, 
          * as written. */
         for (int hop = 0; hop < 4; hop++) {
             uint8_t e = (uint8_t)(res[i] >> 24);
+            /* 0xFE/0xFD are this runtime's recorded VAR/MVAR slot encodings (parse_geninst):
+             * normalize before the stack choice, or a MethodSpec argument forwards its
+             * variable unresolved into the frame (measured: dtest-031's SiteDelegate1[Z]
+             * stayed open through the binder because the frame kept the relative token). */
+            if (e == 0xFE) e = 0x13;
+            else if (e == 0xFD) e = 0x1E;
             if (e != 0x13 && e != 0x1E) break;
             uint32_t idx = res[i] & 0x00FFFFFFu;
             int nfr = (e == 0x13) ? vm->ntarg : vm->ngbind;
@@ -37509,6 +37562,12 @@ static int gbind_push_owned(wet_ilvm *vm, const uint32_t *t, const int16_t *img,
         rimg[i] = img ? img[i] : (int16_t)vm->cur;
         for (int hop = 0; hop < 4; hop++) {
             uint8_t e = (uint8_t)(res[i] >> 24);
+            /* 0xFE/0xFD are this runtime's recorded VAR/MVAR slot encodings (parse_geninst):
+             * normalize before the stack choice, or a MethodSpec argument forwards its
+             * variable unresolved into the frame (measured: dtest-031's SiteDelegate1[Z]
+             * stayed open through the binder because the frame kept the relative token). */
+            if (e == 0xFE) e = 0x13;
+            else if (e == 0xFD) e = 0x1E;
             if (e != 0x13 && e != 0x1E) break;
             uint32_t idx = res[i] & 0x00FFFFFFu;
             int nfr = (e == 0x13) ? vm->ntarg : vm->ngbind;
