@@ -9494,6 +9494,12 @@ static int synth_elem_token32(synthb *b, sbuf *out, uint32_t tok, int timg) {
         if (!ok || !r2) { b->err = "a recorded type reference does not resolve"; return 0; }
         return synth_elem_open(b, out, im2, r2);
     }
+    if (tbl == 0x13 || tbl == 0x1E) {
+        /* A recorded VAR/MVAR argument (an instantiation left open over an outer method's
+         * parameters, e.g. the binder closing CreateMatchmaker<U> over Foo<Z>'s Z):
+         * ELEMENT_TYPE_VAR/MVAR + compressed index, exactly as a signature encodes it. */
+        return sb_b(out, (uint8_t)tbl) && sb_cu(out, tok & 0x00FFFFFFu);
+    }
     if (tbl == 0x1B) {
         size_t sl = 0;
         const uint8_t *sb = NULL;
@@ -9517,6 +9523,20 @@ static int synth_elem_wobj(synthb *b, sbuf *out, wobj *tok) {
     }
     if (tok->pri == 2) {
         if (!sb_b(out, 0x1D)) return 0;
+        return synth_elem_open(b, out, (int)tok->img, tok->type_row);
+    }
+    if (tok->pri == 3 || tok->pri == 4) {
+        /* BYREF (0x10) / PTR (0x0F) marker: the element rides in type_row/img (or a gin
+         * record), NOT in doubled token slots -- reading slots here synthesized a garbage
+         * instantiation of `out A` (measured on dtest-032: pri=3, n=5, zero args). */
+        if (!sb_b(out, tok->pri == 3 ? 0x10 : 0x0F)) return 0;
+        if (tok->gin > 0) {
+            uint32_t atoks[4];
+            int16_t aimgs[4];
+            int n = objgen_of(tok, atoks, aimgs);
+            if (n <= 0) { b->err = "a recorded byref element has no arguments"; return 0; }
+            return synth_elem_inst_tokens(b, out, 0x02000000u | tok->type_row, (int)tok->img, atoks, aimgs, n);
+        }
         return synth_elem_open(b, out, (int)tok->img, tok->type_row);
     }
     if (tok->pri > 0) {
@@ -10316,10 +10336,12 @@ static int i_method_isstatic(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_il
     return 1;
 }
 
-/* MethodInfo.IsGenericMethod / IsGenericMethodDefinition./* MethodInfo.IsGenericMethod / IsGenericMethodDefinition. A handle this runtime builds from
- * `ldtoken`/`ldftn` always names the OPEN definition -- the instantiation, when there is one,
- * lives on the call site -- so the two answers agree here, and both are "the MethodDef declares
- * parameters". */
+/* MethodInfo.IsGenericMethod / IsGenericMethodDefinition. A handle this runtime builds from
+ * `ldtoken`/`ldftn` names the OPEN definition, but MakeGenericMethod's handle carries its
+ * instantiation in `gin` -- and an instantiated method is NOT a definition, however open its
+ * arguments are. Answering `method_gparam_count` unconditionally told the DLR that the
+ * just-closed CreateMatchmaker was still a definition, and Expression.Call threw
+ * "Method CreateMatchmaker is a generic method definition" (measured on dtest-031). */
 static int i_method_isgenericdef(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     (void)rt;
     if (n < 1) { fail(vm, "IsGenericMethodDefinition with no receiver"); return 0; }
@@ -10337,7 +10359,7 @@ static int i_method_isgenericdef(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, we
     }
     memset(out, 0, sizeof *out);
     out->kind = ILV_I4;
-    out->i = method_gparam_count(vm, m);
+    out->i = (m->gin > 0 && m->gin <= g_nobjgen) ? 0 : method_gparam_count(vm, m);
     return 1;
 }
 
@@ -10394,6 +10416,46 @@ static int i_method_cgp(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *ou
     return 1;
 }
 
+/* Type[] from recorded instantiation arguments (gin record tokens): each argument becomes its
+ * Type handle. An argument this runtime cannot name refuses -- answering the OPEN parameter
+ * instead is how binder expressions acquired a `Z` parameter that ValidateType then rejected
+ * (measured on dtest-031: Foo<int>'s dynamic call built Parameter(Z) because the closed
+ * handle's GetGenericArguments answered the declaration). One exception, which is also the
+ * CLR's answer: an argument recorded as a bare VAR/MVAR (the instantiation is open over an
+ * outer context) answers with the DECLARED generic parameter at that position. */
+static int gin_args_to_array(wet_ilvm *vm, wet_rt *rt, const uint32_t *toks, const int16_t *imgs,
+                             int n, wet_ilv *out, int fb_kind, uint32_t fb_owner, int fb_img) {
+    wobj *arr = obj_new_mdarr(vm, rt, ILV_REF, 8, 1, (const int32_t[]){ n }, n);
+    if (!arr) { fail(vm, "out of memory"); return 0; }
+    wet_netmeta_gparam g[16];
+    int ng = 0;
+    int have_fb = 0;
+    for (int q = 0; q < n; q++) {
+        wobj *th = type_obj_from_arg_token(vm, rt, toks[q], (int)imgs[q]);
+        if (!th && ((toks[q] >> 24) == 0x13u || (toks[q] >> 24) == 0x1Eu ||
+                    (toks[q] >> 24) == 0xFEu || (toks[q] >> 24) == 0xFDu)) {
+            if (!have_fb) {
+                int save = (int)vm->cur;
+                if (fb_img != save && !img_switch(vm, (int16_t)fb_img)) {
+                    fail(vm, "GetGenericArguments: cannot switch to the member's image");
+                    return 0;
+                }
+                ng = wet_netmeta_generic_params(vm->buf, vm->len, fb_kind, fb_owner, g, 16);
+                if (fb_img != save) img_switch(vm, (int16_t)save);
+                have_fb = 1;
+            }
+            if (q < ng) th = mk_gparam_token(vm, rt, g[q].row, fb_img);
+        }
+        if (!th) {
+            fail(vm, "GetGenericArguments: an argument this runtime cannot name");
+            return 0;
+        }
+        arr->v[q] = ref_of(th);
+    }
+    arr_elem_type(vm, arr, "System", "Type");
+    *out = ref_of(arr);
+    return 1;
+}
 static int i_member_getgenericargs(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     if (n < 1) { fail(vm, "GetGenericArguments with no receiver"); return 0; }
     wobj *m = obj_of(&a[0]);
@@ -10403,10 +10465,35 @@ static int i_member_getgenericargs(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, 
         wobj *mbox9 = NULL;
         if (method_handle_row_img(vm, a[0], &mrow9, &mimg9, &mbox9, 0) && mbox9) m = mbox9;
     }
-    if (m && m->ek == WET_EK_METHHANDLE && m->type_row)
+    if (m && m->ek == WET_EK_METHHANDLE && m->type_row) {
+        if (m->gin > 0 && m->gin <= g_nobjgen) {
+            uint32_t ot[4];
+            int16_t oi[4];
+            int on2 = objgen_of(m, ot, oi);
+            if (on2 > 0) return gin_args_to_array(vm, rt, ot, oi, on2, out, 1, m->type_row, (int)m->img);
+        }
         return gparams_to_array(vm, rt, 1, m->type_row, (int)m->img, out);   /* a method's !!T */
-    if (m && m->ek == WET_EK_TYPEBOX && m->type_row)
+    }
+    if (m && m->ek == WET_EK_TYPEBOX && m->type_row) {
+        if (m->pri == 1 && m->n >= 2) {
+            uint32_t ot[4];
+            int16_t oi[4];
+            int on2 = (int)m->n / 2;
+            if (on2 > 4) on2 = 4;
+            for (int q = 0; q < on2; q++) {
+                ot[q] = (uint32_t)as_i(&m->v[2 * q]);
+                oi[q] = (int16_t)as_i(&m->v[2 * q + 1]);
+            }
+            return gin_args_to_array(vm, rt, ot, oi, on2, out, 0, m->type_row, (int)m->img);
+        }
+        if (m->gin > 0 && m->gin <= g_nobjgen) {
+            uint32_t ot[4];
+            int16_t oi[4];
+            int on2 = objgen_of(m, ot, oi);
+            if (on2 > 0) return gin_args_to_array(vm, rt, ot, oi, on2, out, 0, m->type_row, (int)m->img);
+        }
         return gparams_to_array(vm, rt, 0, m->type_row, (int)m->img, out);   /* an open type's !T */
+    }
     if (m && m->ek == WET_EK_TYPEBOX)
         return gparams_to_array(vm, rt, 0, 0, (int)m->img, out);             /* not generic: none */
     fail(vm, "GetGenericArguments on a receiver that is neither a type nor a method");
@@ -16755,7 +16842,7 @@ static int i_type_isgeneric(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv
  * is 0x13/0x1E (VAR/MVAR), and a 0xF0 record is walked through its arguments. */
 static int type_has_gvars(wet_ilvm *vm, wobj *tt, int depth) {
     if (!tt || tt->ek != WET_EK_TYPEBOX || depth > 4) return 0;
-    if (tt->etok > 0 && !tt->type_row) return 1;         /* the parameter itself */
+    if (tt->etok > 0 && !tt->type_row) return 1;   /* the parameter itself */
     uint32_t row = 0;
     int img = 0, np = 0;
     /* an OPEN definition contains its own parameters; a closed instantiation (pri) is judged
@@ -17019,6 +17106,36 @@ static int i_type_getgenericargs(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, we
                 if (gg13[gi13].number == num) { grow13 = gg13[gi13].row; break; }
             if (sw13) {  img_switch(vm, save13); }
             if (grow13) arg = mk_gparam_token(vm, rt, grow13, ai >= 0 ? ai : (int)tt->img);
+        }
+        else if ((at >> 24) == 0xFEu) {
+            /* VAR index in this runtime's slot encoding (`0xFE000000 | n`, parse_geninst):
+             * the declaring type's n-th parameter, named the same way the 0x13 shape above is. */
+            uint32_t num = at & 0x00FFFFFFu;
+            int save13 = (int)vm->cur;
+            int sw13 = (ai != save13 && ai >= 0);
+            if (sw13) {  if (!img_switch(vm, ai)) sw13 = 0; }
+            wet_netmeta_gparam gg13[32];
+            int ng13 = wet_netmeta_generic_params(vm->buf, vm->len, 0, tt->type_row, gg13, 32);
+            uint32_t grow13 = 0;
+            for (int gi13 = 0; gi13 < ng13; gi13++)
+                if (gg13[gi13].number == num) { grow13 = gg13[gi13].row; break; }
+            if (sw13) {  img_switch(vm, save13); }
+            if (grow13) arg = mk_gparam_token(vm, rt, grow13, ai >= 0 ? ai : (int)tt->img);
+        }
+        else if ((at >> 24) == 0xFDu) {
+            /* MVAR index in slot encoding (`0xFD000000 | n`, parse_geninst): a MethodSpec
+             * argument the call site was supposed to substitute. On the CLR that substitution
+             * happened at JIT time (Foo<int> binds !!0 to int) before any Type object existed;
+             * here the live gbind frames carry the same binding, so resolve through them. */
+            uint32_t num = at & 0x00FFFFFFu;
+            for (int fr = vm->ngbind - 1; fr >= 0 && !arg; fr--) {
+                if ((int)num < vm->gbind[fr].n) {
+                    uint32_t bt = (uint32_t)vm->gbind[fr].t[num];
+                    int16_t bi = vm->gbind[fr].img[num];
+                    if ((bt >> 24) == 0xFEu || (bt >> 24) == 0xFDu) continue;
+                    arg = type_obj_from_arg_token(vm, rt, bt, (int)bi);
+                }
+            }
         }
         if (!arg) {
             char am[240];
@@ -17816,13 +17933,11 @@ static int i_type_fullname(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv 
         /* Rebuild without the outer assembly suffix: aq_name_of_object on a pri==1 token
          * already returns "[[" form (no suffix appended). */
         int len2 = (int)strlen(full2);
-        int64_t u2[WET_NET_NAME_MAX * 2];
-        if (len2 >= (int)(sizeof u2 / sizeof u2[0])) {
-            fail(vm, "get_FullName: constructed name too long to materialise");
-            return 0;
-        }
+        int64_t *u2 = (int64_t *)malloc(sizeof(int64_t) * (size_t)(len2 > 0 ? len2 : 1));
+        if (!u2) { fail(vm, "out of memory"); return 0; }
         for (int i = 0; i < len2; i++) u2[i] = (unsigned char)full2[i];
         *out = mk_str(vm, rt, u2, len2);
+        free(u2);
         return 1;
     }
     char full[WET_NET_NAME_MAX * 2];
@@ -34984,6 +35099,11 @@ static uint32_t decode_type_arg(wet_ilvm *vm, const uint8_t *tb, size_t tn, size
             ra[i] = decode_type_arg(vm, tb, tn, o, &aim);
             ri[i] = aim;
         }
+        /* A zero argument here (an element this decoder cannot name: an unresolved TypeRef,
+         * a PTR) must not be recorded: the record would carry a hole that every later
+         * consumer (synthesis, FullName, equality) meets as garbage. Fail the decode. */
+        for (uint32_t i = 0; i < argc2; i++)
+            if (!ra[i]) return 0;
         int gi = grec_find(klass, kimg, ra, ri, (int)argc2);
         if (gi < 0) {
             if (!grec_reserve()) return 0;
@@ -35074,7 +35194,12 @@ static uint32_t decode_type_arg(wet_ilvm *vm, const uint8_t *tb, size_t tn, size
             fprintf(stderr, "[unbound] %s%d at mrow=%u mimg=%d ntarg=%d ngbind=%d\n",
                     e == 0x13 ? "!" : "!!", (int)idx2, (unsigned)vm->mrow, (int)vm->mimg,
                     vm->ntarg, vm->ngbind);
-        return 0;
+        /* Unbound here is not unnameable: the instantiation is OPEN over an outer context
+         * (the binder closing a matchmaker over Foo<Z>'s Z, where this frame's stacks carry
+         * the outer method's binding, not this one's). Returning 0 recorded a zero argument
+         * into the grec, which later synthesis refused as garbage; the VAR token itself is
+         * the honest record, and consumers that substitute frames resolve it there. */
+        return ((uint32_t)e << 24) | (idx2 & 0x00FFFFFFu);
     }
     default:
         return 0;
@@ -49631,6 +49756,34 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                                 if (enm)
                                     gotel = type_row_of_name(vm, "System", enm, &erow, &eimg,
                                                              ewhy, sizeof ewhy);
+                            } else if ((el >> 24) == 0xF0u) {
+                                /* The element is a recorded generic instantiation
+                                 * (`0xF0000000 | index`): its klass is a type token and its
+                                 * arguments are the record's. Build the instantiation handle
+                                 * directly (the pri-2 array marker rides on it, exactly as on
+                                 * a plain element handle below). */
+                                uint32_t gi5 = el & 0x00FFFFFFu;
+                                if (gi5 < (uint32_t)g_ngrec) {
+                                    uint32_t kl5 = g_grec[gi5].klass;
+                                    int kimg5 = (int)g_grec[gi5].kimg;
+                                    uint32_t krow5 = 0;
+                                    if ((kl5 >> 24) == 0x02u) krow5 = kl5 & 0x00FFFFFFu;
+                                    else if ((kl5 >> 24) == 0x01u) {
+                                        char ew5[160];
+                                        ew5[0] = 0;
+                                        krow5 = 0;
+                                        type_row_of_typeref(vm, kl5 & 0x00FFFFFFu, &krow5, &kimg5, ew5, sizeof ew5);
+                                    }
+                                    if (krow5) {
+                                        wobj *tt5 = mk_type_token_inst(vm, rt, krow5, kimg5, g_grec[gi5].a,
+                                                                       g_grec[gi5].aimg, g_grec[gi5].n);
+                                        if (tt5) {
+                                            tt5->pri = 2;
+                                            f.st[f.sp++] = ref_of(tt5);
+                                            break;
+                                        }
+                                    }
+                                }
                             }
                             if (!gotel) {
                                 fail(vm, "ldtoken of an array whose element type cannot be named");

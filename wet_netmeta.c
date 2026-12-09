@@ -154,7 +154,7 @@ static void table_rowsizes(deftables *d) {
         case T_METHODDEF: c_u4(&c,1); c_u2(&c,1); c_u2(&c,1); c_str(&c,d,1); c_blob(&c,d,1);
                           c_tab(&c,d,T_PARAM,1); break;
         case T_PARAMPTR: c_tab(&c,d,T_PARAM,1); break;
-        case T_PARAM: c_u2(&c,1); c_u2(&c,1); c_str(&c,d,1); break;
+        case T_PARAM: c_u2(&c,1); c_u2(&c,1); c_str(&c,d,1); break; /* ECMA-335 II.22.33: Flags, Sequence, Name ONLY -- there is no Owner column; ownership is the MethodDef.ParamList range (measured on csc images: 6-byte rows parse perfectly, 8-byte rows are garbage) */
         case T_INTERFACEIMPL: c_tab(&c,d,T_TYPEDEF,1); c_coded(&c,d,&CODED_TYPEREF_OR_DEF,1); break;
         case T_MEMBERREF: c_coded(&c,d,&CODED_MEMBERREFPARENT,1); c_str(&c,d,1); c_blob(&c,d,1); break;
         case T_CONSTANT: c_u1(&c,1); c_u1(&c,1); c_coded(&c,d,&CODED_HASCONSTANT,1);
@@ -452,9 +452,11 @@ static int net_parse(const uint8_t *b, size_t n, netimg *img, const char **why) 
     for (int t = 0; t < 64; t++) {
         if (!img->d.nrows[t]) continue;
         img->d.off[t] = cursor;
+        if (getenv("WET_TBLDBG")) fprintf(stderr, "[tbl] t=0x%02x rows=%u rowsize=%zu off=%zu\n", t, img->d.nrows[t], img->d.rowsize[t], cursor);
         cursor += (size_t)img->d.nrows[t] * img->d.rowsize[t];
         if (cursor > tblsz) { *why = "table rows overflow the stream"; return 0; }
     }
+    if (getenv("WET_TBLDBG")) fprintf(stderr, "[tbl] end cursor=%zu tblsz=%zu slack=%zd\n", cursor, tblsz, (ptrdiff_t)tblsz - (ptrdiff_t)cursor);
     *why = "ok";
     return 1;
 }
@@ -986,44 +988,17 @@ int wet_netmeta_param_owner(const uint8_t *buf, size_t len, uint32_t param_row, 
     const deftables *d = &img->d;
     if (!d->nrows[T_METHODDEF] || !d->rowsize[T_METHODDEF]) return 0;
     if (param_row > d->nrows[T_PARAM]) return 0;
-    /* ECMA-335 II.22.33: a Param row is `Flags(2) Sequence(2) Name(String) Owner(MethodDef)`.
-     * `Owner` IS the answer -- asking the MethodDef table instead ("the row with the largest
-     * ParamList <= param_row") picks arbitrarily among the several methods that share a ParamList
-     * when the earlier one declares no parameters. Param 18901 of `EventSource::GetName`
-     * (MethodDef 13437) was attributed to MethodDef 1625 that way, and every parameter type read
-     * from that handle came out of a different method's signature. */
+    /* ECMA-335 II.22.33: a Param row is `Flags(2) Sequence(2) Name(String)` -- THREE columns.
+     * There is no Owner column (measured byte-by-byte on csc images: 6-byte rows name their
+     * parameters perfectly; an earlier "fix" read a phantom Owner at o+6 -- the next row's
+     * Flags -- and attributed Invoke's second parameter to method 2, refusing seven programs
+     * in get_ParameterType). Ownership is the MethodDef.ParamList range containing the row:
+     * the method with the largest ParamList <= param_row, later methods winning ties (a tie
+     * group is zero-parameter methods plus the one whose range starts there). */
     {
         size_t o = d->off[T_PARAM] + (size_t)(param_row - 1) * d->rowsize[T_PARAM];
         uint32_t sq = 0;
         if (rd_u16(img->tbl, img->tblsz, o + 2, &sq) && seq) *seq = (int)sq;
-        size_t strwid = d->wide_str ? 4u : 2u;
-        int mwide = (d->nrows[T_METHODDEF] >= 65536u) ? 1 : 0;
-        int ok2 = 1;
-        uint32_t own = rd_idx(img->tbl, img->tblsz, o + 4 + strwid, mwide, &ok2);
-        if (getenv("WET_POWN")) {
-            fprintf(stderr, "[pown] row=%u o=%zu strwid=%zu mwide=%d ok=%d own=%u nm=%u rs=%zu bytes:",
-                    param_row, o, strwid, mwide, ok2, own, (unsigned)d->nrows[T_METHODDEF],
-                    (size_t)d->rowsize[T_PARAM]);
-            for (size_t bi = 0; bi < 14 && o + bi < img->tblsz; bi++)
-                fprintf(stderr, " %02x", img->tbl[o + bi]);
-            fprintf(stderr, "\n");
-            /* A row size must be checkable without the spec: the table ends where the next
-             * non-empty table begins, so (end - off) / nrows IS the stride. */
-            for (int t2 = 0; t2 < 64; t2++) {
-                if (t2 != T_PARAM && t2 != T_METHODDEF) continue;
-                if (!d->nrows[t2] || !d->rowsize[t2]) continue;
-                size_t end = img->tblsz;
-                for (int t3 = 0; t3 < 64; t3++)
-                    if (d->nrows[t3] && d->off[t3] > d->off[t2] && d->off[t3] < end) end = d->off[t3];
-                fprintf(stderr, "[prow] t=%d off=%zu nrows=%u model=%zu true=%zu\n", t2,
-                        (size_t)d->off[t2], (unsigned)d->nrows[t2], (size_t)d->rowsize[t2],
-                        (end - d->off[t2]) / d->nrows[t2]);
-            }
-        }
-        if (ok2 && own && own <= d->nrows[T_METHODDEF]) {
-            if (method_row) *method_row = own;
-            return 1;
-        }
     }
     size_t rs = d->rowsize[T_METHODDEF];
     int widx = codedsz(d, &CODED_TYPEREF_OR_DEF);   /* unused; index sizes are constant here */
