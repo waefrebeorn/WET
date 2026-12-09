@@ -1339,7 +1339,7 @@ static int type_row_any(wet_ilvm *vm, uint32_t token, uint32_t *row, int *img);
 /* The generic-record table (defined far below, next to decode_type_arg): a constructed generic's
  * argument list for a type that has no metadata row. Declared here because the parameter-type
  * substitution for a method of a CLOSED generic type has to read a record's own arguments. */
-typedef struct { uint32_t klass; int16_t kimg; uint32_t a[4]; int16_t aimg[4]; int n; } grec_ent;
+typedef struct { uint32_t klass; int16_t kimg; uint32_t a[8]; int16_t aimg[8]; int n; } grec_ent; /* 8, not 4: binder site-delegate instantiations (CallSite<Func<...>>) routinely carry 5+ arguments -- measured on dtest-010, whose inner GENERICINST has argc=5 and refused at decode */
 static grec_ent *g_grec;
 static int g_grec_cap;
 static int g_ngrec;
@@ -16323,8 +16323,8 @@ static int i_method_makegeneric(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet
         fail(vm, "MakeGenericMethod with a generic arity this runtime does not bind (1..4)");
         return 0;
     }
-    uint32_t ot[4];
-    int16_t oi[4];
+    uint32_t ot[8];
+    int16_t oi[8];
     for (int j = 0; j < k; j++) {
         wobj *th = obj_of(&arr->v[j]);
         if (!th || th->ek != WET_EK_TYPEBOX) { fail(vm, "MakeGenericMethod was given a value that is not a Type"); return 0; }
@@ -16334,11 +16334,11 @@ static int i_method_makegeneric(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet
              * constructed type as a generic record, the encoding every other tokenless
              * constructed type here uses. Refusing this stopped every dynamic call site
              * whose binder instantiates over a constructed type (dtest-046). */
-            uint32_t ga[4]; int16_t gimg[4];
+            uint32_t ga[8]; int16_t gimg[8];
             int gn = (int)th->n / 2;
-            if (!th->type_row || gn < 1 || gn > 4) {
+            if (!th->type_row || gn < 1 || gn > 8) {
                 fail(vm, "MakeGenericMethod with a constructed generic argument this runtime "
-                         "cannot record (no open type row, or arity outside 1..4)");
+                         "cannot record (no open type row, or arity outside 1..8)");
                 return 0;
             }
             for (int q = 0; q < gn; q++) {
@@ -16788,13 +16788,13 @@ static int i_type_makegeneric(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_i
         fail(vm, "Type.MakeGenericType without an array of types");
         return 0;
     }
-    if ((int)args->n > 4) {
-        fail(vm, "Type.MakeGenericType with more than four arguments: this runtime carries at most "
-                 "four instantiation arguments");
+    if ((int)args->n > 8) {
+        fail(vm, "Type.MakeGenericType with more than eight arguments: this runtime carries at most "
+                 "eight instantiation arguments");
         return 0;
     }
-    uint32_t ta[4];
-    int16_t ti[4];
+    uint32_t ta[8];
+    int16_t ti[8];
     for (int i = 0; i < (int)args->n; i++) {
         wobj *at = obj_of(&args->v[i]);
         if (!at || at->ek != WET_EK_TYPEBOX) {
@@ -28690,7 +28690,7 @@ static int grec_find(uint32_t klass, int16_t kimg, const uint32_t *a, const int1
  * constructed type without a metadata row of its own uses (decode_type_arg's GENERICINST and
  * array cases above). Returns -1 when the table is full. */
 static uint32_t grec_token_for(uint32_t klass, int16_t kimg, const uint32_t *a, const int16_t *aimg, int n) {
-    if (n < 0 || n > 4) return 0;
+    if (n < 0 || n > 8) return 0;
     int gi = grec_find(klass, kimg, a, aimg, n);
     if (gi >= 0) return 0xF0000000u | (uint32_t)gi;   /* was bare gi: a dedupe hit returned an unencoded index (0 = failure at gi 0) */
     if (!grec_reserve()) return 0;
@@ -35072,7 +35072,7 @@ static uint32_t decode_type_arg(wet_ilvm *vm, const uint8_t *tb, size_t tn, size
         if (*o >= tn) return 0;
         uint8_t cform = tb[(*o)++];
         if (cform != 0x11 && cform != 0x12) return 0;
-        if (!rd_cu(tb, tn, o, &coded) || !rd_cu(tb, tn, o, &argc2) || argc2 > 4) return 0;
+        if (!rd_cu(tb, tn, o, &coded) || !rd_cu(tb, tn, o, &argc2) || argc2 > 8) return 0;
         uint32_t kind = coded & 3, row = coded >> 2;
         uint32_t klass = 0;
         int16_t kimg = (int16_t)vm->cur;
@@ -35092,8 +35092,8 @@ static uint32_t decode_type_arg(wet_ilvm *vm, const uint8_t *tb, size_t tn, size
         }
         /* Decode the arguments FIRST: the table position is not decided until they are known, and a
          * repeated instantiation must reuse its record rather than take a new slot. */
-        uint32_t ra[4];
-        int16_t ri[4];
+        uint32_t ra[8];
+        int16_t ri[8];
         for (uint32_t i = 0; i < argc2; i++) {
             int16_t aim = (int16_t)vm->cur;
             ra[i] = decode_type_arg(vm, tb, tn, o, &aim);
@@ -35146,6 +35146,17 @@ static uint32_t decode_type_arg(wet_ilvm *vm, const uint8_t *tb, size_t tn, size
         int16_t dummy2 = 0;
         (void)decode_type_arg(vm, tb, tn, o, &dummy2);
         return 0;
+    }
+    case 0x1F: case 0x20: {                                    /* CMOD_REQD / CMOD_OPT */
+        /* ECMA-335 II.23.2.7: a custom modifier is a prefix -- byte, compressed
+         * TypeDefOrRef token, then the type it modifies. `dynamic` is `object` under
+         * CMOD_OPT(DynamicAttribute), so every dynamic generic argument arrives this way
+         * (measured: six dtest programs refused at spec-arg decode). Skip the modifier
+         * and decode the element it modifies. */
+        uint32_t modtok = 0;
+        if (!rd_cu(tb, tn, o, &modtok)) return 0;
+        (void)modtok;
+        return decode_type_arg(vm, tb, tn, o, img);
     }
     case 0x13: case 0x1E: {                                    /* VAR / MVAR: a parameter of one */
         uint32_t idx2 = 0;
