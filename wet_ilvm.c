@@ -4535,6 +4535,34 @@ static int i_obj_gettype(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *o
             wobj *tk9 = mk_type_token_fresh(vm, rt, erow, eimg);
             if (!tk9) { fail(vm, "out of memory"); return 0; }
             tk9->pri = 2;                    /* the array marker: IsArray/GetElementType read it */
+            /* A generic element keeps its instantiation on the array token: newarr recorded
+             * only the element TypeDef row in etok, but the TypeSpec the array was made from
+             * still names the closed element. Decode it back into a gin record so
+             * GetElementType rebuilds the closed element (measured on dtest-031, where the
+             * bare element made get_IsGenericTypeDefinition answer true for
+             * SiteDelegate1[Z] and the binder refused the type). */
+            if (o->stok && (o->stok >> 24) == 0x1Bu) {
+                int simg3 = (int)o->simg;
+                int save3 = (int)vm->cur;
+                int sw3 = 0;
+                if (simg3 != save3 && simg3 >= 0 && simg3 < vm->nimg && img_switch(vm, simg3)) sw3 = 1;
+                const uint8_t *sb3 = NULL;
+                size_t sn3 = 0;
+                if (wet_netmeta_typespec_blob(vm->buf, vm->len, (uint32_t)o->stok & 0x00FFFFFFu, &sb3, &sn3) &&
+                    sn3 > 1 && (sb3[0] == 0x1D || sb3[0] == 0x14)) {
+                    size_t off3 = 1;
+                    int16_t eimg3 = (int16_t)simg3;
+                    uint32_t et3 = decode_type_arg(vm, sb3, sn3, &off3, &eimg3);
+                    if ((et3 >> 24) == 0xF0u) {
+                        uint32_t gi3 = et3 & 0x00FFFFFFu;
+                        if (gi3 < (uint32_t)g_ngrec) {
+                            grec_ent *gr3 = &g_grec[gi3];
+                            tk9->gin = (int16_t)objgen_record_class(erow, (int16_t)eimg, gr3->a, gr3->aimg, gr3->n);
+                        }
+                    }
+                }
+                if (sw3) img_switch(vm, save3);
+            }
             *out = ref_of(tk9);
             return 1;
         }
@@ -8140,6 +8168,16 @@ static int type_handle_unwrap(wet_ilvm *vm, wet_ilv v, wobj **out, uint32_t *row
         v = *cp;
     }
     if (v.kind == ILV_I4 || v.kind == ILV_I8) {
+        /* the pointer form first (see i_type_gettypehandleinternal): slot0 is the type
+         * object's own address -- a packed value can never heap-validate, and an address
+         * unpacked as packed can pass the bounds check by luck */
+        wobj *cand = wobj_at(vm, (intptr_t)v.i);
+        if (cand && cand->ek == WET_EK_TYPEBOX) {
+            *out = cand;
+            *row = cand->type_row;
+            *img = (int)cand->img;
+            return 1;
+        }
         if (!handle_ptr_unpack(v.i, row, img)) return 0;
         wet_rt *trt = (*img >= 0 && *img < vm->nimg) ? rt_for(vm, *img) : NULL;
         return trt && *row >= 1 && *row <= (uint32_t)trt->ntypes;
@@ -9343,6 +9381,12 @@ static int i_param_ptype(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *o
                             wobj *ti4 = mk_type_token_inst(vm, rt, krow4, kimg4, g_grec[gi4].a,
                                                            g_grec[gi4].aimg, g_grec[gi4].n);
                             if (ti4) {
+                                /* The switch to the argument's image (sw3, above) must be undone
+                                 * here too: restoring only on the outer `sw` leaked cur=0 whenever
+                                 * pgimg equalled the caller's image, and the caller (binder
+                                 * IsCompatible, dtest-031) then decoded its next instruction from
+                                 * the program's bytes -- the "decode failure" at row4582+51. */
+                                if (sw3) { img_switch(vm, cur3); }
                                 if (sw) {  img_switch(vm, save); }
                                 *out = ref_of(ti4);
                                 return 1;
@@ -14479,6 +14523,26 @@ static int i_mdimport_getpropprops(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, 
  * (dtest-optional-01). */
 static int i_type_gettypehandleinternal(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     (void)rt;
+    /* A shaped token (array/pointer/byref marker, recorded instantiation, or a bare generic
+     * parameter with no TypeDef row) cannot ride the packed (row,img) form: the packing would
+     * hand back the bare element type and `TypedParameterExpression._paramType` would lose its
+     * array-ness (measured: binder ArrayLength over object[] refused, dtest-031). Those ride
+     * the CLR's pointer form -- slot0 is the address of the type object -- which
+     * type_handle_unwrap reads back through wobj_at. */
+    {
+        wobj *rcv0 = n >= 1 ? obj_of(&a[0]) : NULL;
+        if (rcv0 && rcv0->ek == WET_EK_TYPEBOX &&
+            (rcv0->pri || rcv0->gin > 0 || rcv0->etok || !rcv0->type_row)) {
+            wobj *h = obj_new(vm, rt_for(vm, 1) ? rt_for(vm, 1) : vm->rt, WOBJ_VAL, 306, 1, 0);
+            if (!h) { fail(vm, "out of memory"); return 0; }
+            h->img = 1;
+            h->v[0].kind = ILV_I8;
+            h->v[0].i = (int64_t)(intptr_t)rcv0;
+            h->v[0].d = 0;
+            *out = ref_of(h);
+            return 1;
+        }
+    }
     uint32_t row = 0;
     int img = 0;
     if (n < 1 || !rth_type_of(vm, &a[0], &row, &img) || !row) {
@@ -14794,6 +14858,16 @@ static int i_rth_getelementtype(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet
     /* The element rides in etok/eimg for every marker spelling (SZARRAY pri 2, BYREF pri 3,
      * PTR pri 4 -- the last two minted by type_obj_of_sig for signature parameter types like
      * `void*`); resolving the token covers element types that are themselves instantiations. */
+    if (tt->gin > 0 && tt->gin <= g_nobjgen) {
+        /* an instantiated element (MakeSZArray recorded it): rebuild the closed element
+         * token, gin and all, not the bare TypeDef token */
+        objgen *gr9 = &g_objgen[tt->gin - 1];
+        wobj *el3 = mk_type_token_inst(vm, rt, tt->type_row, (int)tt->img, gr9->t, gr9->img, gr9->n);
+        if (!el3) { fail(vm, "out of memory"); return 0; }
+        el3->gin = tt->gin;
+        *out = ref_of(el3);
+        return 1;
+    }
     if (tt->etok) {
         uint32_t erow = 0;
         int eimg = (int)tt->eimg;
@@ -15616,8 +15690,14 @@ static int i_type_getnestedtypes(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, we
     arr_elem_type(vm, arr, "System", "Type");
     int at = 0;
     for (int i2 = 0; i2 < k; i2++) {
-        wobj *tok = mk_type_token(vm, rt, rows[i2], timg);
+        wobj *tok = mk_type_token_fresh(vm, rt, rows[i2], timg);
         if (!tok) { if (sw) img_switch(vm, save_cur); fail(vm, "out of memory"); return 0; }
+        /* A nested type read off a CLOSED instantiation is closed itself (`C<int>.N`,
+         * the dynamic binder's `SiteContainer0`1[Z]+<>q__SiteDelegate1`): minting the
+         * bare token made get_IsGenericTypeDefinition answer true for it and the binder
+         * refused the type outright (measured on dtest-031). The receiver's instantiation
+         * record rides onto the child, flattened the way the typeof road records it. */
+        if (tt->gin > 0 || tt->pri) { tok->gin = tt->gin; tok->pri = tt->pri; }
         arr->v[at++] = ref_of(tok);
     }
     if (sw) img_switch(vm, save_cur);
@@ -17783,7 +17863,27 @@ static int i_method_makegeneric(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet
     }
     wobj *nm = mk_row_token(vm, rt, mrow, mimg, 0xFD);
     if (!nm) { fail(vm, "out of memory"); return 0; }
-    nm->gin = (int16_t)objgen_record_class(mrow, (int16_t)mimg, ot, oi, k);
+    {
+        /* MEASURED (dtest-031): nm is the SHARED canonical (row,image,0) box; stamping its
+         * gin in place poisoned every later definition query -- FindMethod's second
+         * enumeration of CallSiteOps handed back the closed AddRule handle, so
+         * ApplyTypeArgs read IsGenericMethodDefinition=false and returned null ("No generic
+         * method 'AddRule' is compatible"). Same clone discipline as stamp_method_gin. */
+        int16_t gin9 = (int16_t)objgen_record_class(mrow, (int16_t)mimg, ot, oi, k);
+        wobj *hit9 = hcache_find(vm, mrow, mimg, (int)gin9, 0xFD);
+        if (hit9) { *out = ref_of(hit9); return 1; }
+        int32_t cn9 = nm->n > 0 ? nm->n : 1;
+        size_t bytes9 = sizeof(wobj) + (size_t)(cn9 - 1) * sizeof(wet_ilv);
+        wobj *cl9 = (wobj *)obj_bytes(vm, bytes9, _Alignof(wobj));
+        if (cl9) {
+            *cl9 = *nm;
+            for (int32_t q9 = 1; q9 < nm->n; q9++) cl9->v[q9] = nm->v[q9];
+            cl9->hid = ++g_objhid;
+            nm = cl9;
+        }
+        nm->gin = gin9;
+        hcache_insert(vm, mrow, mimg, (int)gin9, 0xFD, nm);
+    }
     *out = ref_of(nm);
     return 1;
 }
@@ -17940,6 +18040,67 @@ static int i_method_returntype(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_
                         }
                 }
             }
+            /* A WRAPPED parameter return (`T[]`, `T&`): type_obj_of_sig substitutes only live
+             * frames, so the element never resolves off a handle. Walk the wrappers to the
+             * VAR/MVAR and substitute from the handle's own record (measured: binder
+             * GetRules<T> returning T[], dtest-031). */
+            if (!tt && mbox && mbox->gin > 0) {
+                size_t wo9 = ret_at;
+                uint8_t wrap9[4];
+                int nw9 = 0, wok9 = 1;
+                while (wo9 < bl && nw9 < 4) {
+                    uint8_t we9 = b[wo9];
+                    if (we9 == 0x1D || we9 == 0x0F || we9 == 0x10) { wrap9[nw9++] = we9; wo9++; }
+                    else if (we9 == 0x14) {
+                        wrap9[nw9++] = we9; wo9++;
+                        uint32_t r9 = 0, nb9 = 0, z9 = 0;
+                        if (!rd_cu(b, bl, &wo9, &r9) || !rd_cu(b, bl, &wo9, &nb9)) { wok9 = 0; break; }
+                        for (uint32_t q9 = 0; q9 < nb9 && wok9; q9++)
+                            if (!rd_cu(b, bl, &wo9, &z9)) wok9 = 0;
+                        uint32_t nl9 = 0;
+                        if (wok9 && !rd_cu(b, bl, &wo9, &nl9)) wok9 = 0;
+                        for (uint32_t q9 = 0; q9 < nl9 && wok9; q9++)
+                            if (!rd_cu(b, bl, &wo9, &z9)) wok9 = 0;
+                        if (!wok9) break;
+                    } else break;
+                }
+                if (wok9 && nw9 > 0 && wo9 < bl && (b[wo9] == 0x13 || b[wo9] == 0x1E)) {
+                    uint32_t num9 = 0;
+                    size_t vo9 = wo9 + 1;
+                    uint32_t ot9[8];
+                    int16_t oi9[8];
+                    int on9 = objgen_of(mbox, ot9, oi9);
+                    if (rd_cu(b, bl, &vo9, &num9) && on9 > 0 && (int)num9 < on9 && ot9[num9]) {
+                        wobj *el9 = type_obj_from_arg_token(vm, rt, ot9[num9], (int)oi9[num9]);
+                        if (el9) {
+                            wobj *cur9 = el9;
+                            for (int wi9 = nw9 - 1; wi9 >= 0; wi9--) {
+                                wobj *at9 = mk_type_token_fresh(vm, rt, cur9->type_row, (int)cur9->img);
+                                if (!at9) { cur9 = NULL; break; }
+                                at9->pri = (wrap9[wi9] == 0x1D || wrap9[wi9] == 0x14) ? 2
+                                           : (wrap9[wi9] == 0x0F) ? 4 : 3;
+                                at9->etok = cur9->type_row ? (int32_t)(0x02000000u | cur9->type_row) : cur9->etok;
+                                at9->eimg = (int16_t)cur9->img;
+                                if (cur9->gin > 0) at9->gin = cur9->gin;
+                                else if (cur9->pri == 1 && cur9->n >= 2) {
+                                    uint32_t ga9[8];
+                                    int16_t gi9[8];
+                                    int gn9 = (int)cur9->n / 2;
+                                    if (gn9 >= 1 && gn9 <= 8) {
+                                        for (int q9 = 0; q9 < gn9; q9++) {
+                                            ga9[q9] = (uint32_t)cur9->v[2 * q9].i;
+                                            gi9[q9] = (int16_t)cur9->v[2 * q9 + 1].i;
+                                        }
+                                        at9->gin = (int16_t)objgen_record_class(cur9->type_row, (int16_t)cur9->img, ga9, gi9, gn9);
+                                    }
+                                }
+                                cur9 = at9;
+                            }
+                            tt = cur9;
+                        }
+                    }
+                }
+            }
         }
     }
     if (sw) img_switch(vm, save);
@@ -17991,15 +18152,6 @@ static int i_type_fromhandle(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_il
     wobj *o = NULL;
     uint32_t trow = 0; int timg = -1;
     if (!type_handle_unwrap(vm, a[0], &o, &trow, &timg, 0)) {
-        if (wet_env_flag("WET_PDBG")) {
-            wobj *oo9 = obj_of(&a[0]);
-            fprintf(stderr, "[gth] ak=%d ek=0x%02X tr=%u pri=%d gin=%d img=%d n=%d kind=%d v0k=%d v0i=%lld mrow=%u\n",
-                    (int)a[0].kind, oo9 ? (unsigned)oo9->ek : 0, oo9 ? (unsigned)oo9->type_row : 0,
-                    oo9 ? (int)oo9->pri : -1, oo9 ? (int)oo9->gin : -1, oo9 ? (int)oo9->img : -1,
-                    oo9 ? (int)oo9->n : -1, oo9 ? (int)oo9->kind : -1,
-                    oo9 && oo9->n > 0 ? (int)oo9->v[0].kind : -1,
-                    oo9 && oo9->n > 0 ? (long long)oo9->v[0].i : 0LL, (unsigned)vm->mrow);
-        }
         fail(vm, "Type.GetTypeFromHandle on a value that is not a type handle this runtime made "
                  "from ldtoken");
         return 0;
@@ -18395,6 +18547,15 @@ static int type_has_gvars(wet_ilvm *vm, wobj *tt, int depth) {
         return 0;
     }
     if (tt->pri == 2 && tt->type_row) {                   /* `ldtoken int32[]`: the ELEMENT */
+        if (tt->gin > 0 && tt->gin <= g_nobjgen) {
+            /* an instantiated element keeps its arguments on the array token: judge those,
+             * not the bare element's declared parameters (dtest-031: SiteDelegate1[Z][] was
+             * refused as containing generic parameters over its closed element) */
+            objgen *gr = &g_objgen[tt->gin - 1];
+            for (int q = 0; q < gr->n; q++)
+                if (gvar_tok_open(vm, gr->t[q], (int)gr->img[q], depth)) return 1;
+            return 0;
+        }
         wobj *el = mk_type_token(vm, rt_get(vm), tt->type_row, (int)tt->img);
         return type_has_gvars(vm, el, depth + 1);
     }
@@ -18456,7 +18617,40 @@ static int i_type_isgenericdef(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_
     }
     memset(out, 0, sizeof *out);
     out->kind = ILV_I4;
-    out->i = (np > 0 && !tt->pri);
+    /* Measured against the desktop CLR (nestdef.cs): a definition is a type whose
+     * instantiation arguments are its OWN parameters -- `C<int>.NG<>` still answers true
+     * (own argument U), `C<int>.N` false (no own parameters, outer closed), `C<>.N` true
+     * (outer open). Three shapes, one rule each:
+     *  - pri != 0: a recorded instantiation that is not the open form -> false.
+     *  - a gin record with pri == 0: true only when every recorded argument is the VAR
+     *    of its own position (0x13 tag). An MVAR (a method's parameter, the binder's
+     *    SiteDelegate1[Z]) or a concrete token is a constructed type -> false.
+     *  - bare token: true when the type or any enclosing type declares parameters. */
+    if (tt->pri) {
+        out->i = 0;
+    } else if (tt->gin > 0 && tt->gin <= g_nobjgen) {
+        objgen *gr = &g_objgen[tt->gin - 1];
+        int def2 = gr->n > 0;
+        for (int q2 = 0; q2 < gr->n; q2++) {
+            uint32_t at2 = gr->t[q2];
+            if ((at2 >> 24) != 0x13u || (at2 & 0x00FFFFFFu) != (uint32_t)q2) { def2 = 0; break; }
+        }
+        out->i = def2;
+    } else {
+        int tot = np;
+        uint32_t erow = row;
+        int save2 = vm->cur;
+        if (img != save2 && !img_switch(vm, img)) { fail(vm, "get_IsGenericTypeDefinition: cannot switch image"); return 0; }
+        for (int hop = 0; hop < 16; hop++) {
+            wet_netmeta_type ty9;
+            memset(&ty9, 0, sizeof ty9);
+            if (!wet_netmeta_type_row(vm->buf, vm->len, erow, &ty9) || !ty9.enclosing) break;
+            tot += wet_netmeta_type_generic_params(vm->buf, vm->len, ty9.enclosing);
+            erow = ty9.enclosing;
+        }
+        if ((int)vm->cur != save2) img_switch(vm, save2);
+        out->i = tot > 0;
+    }
     return 1;
 }
 
@@ -19167,6 +19361,20 @@ static int i_type_isassignable(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_
         inst_eq = 1;
         for (int i9 = 0; i9 < to->n; i9++)
             if (to->v[i9].i != from->v[i9].i) { inst_eq = 0; break; }
+    }
+    if (from->pri == 2 && to->type_row && !to->pri) {
+        /* Every array type derives from System.Array (and Object): the binder's
+         * ArrayLength validation asks typeof(Array).IsAssignableFrom(T[]) -- measured
+         * refused on dtest-031, whose operand type is the closed SiteDelegate array. */
+        char nm9[WET_NET_NAME_MAX];
+        nm9[0] = 0;
+        if (token_full_name(vm, to, nm9, sizeof nm9) &&
+            (!strcmp(nm9, "System.Array") || !strcmp(nm9, "System.Object"))) {
+            memset(out, 0, sizeof *out);
+            out->kind = ILV_I4;
+            out->i = 1;
+            return 1;
+        }
     }
     int rc;
     if (inst_eq) {
@@ -34214,11 +34422,21 @@ static int i_rth_makeszarray(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_il
     }
     /* A generic instantiation element keeps its arguments: clone the token shape. */
     wobj *tk;
-    if (tin && tin->gin > 0) {
+    if (tin && (tin->gin > 0 || tin->pri == 1)) {
         tk = obj_new(vm, rt, WOBJ_BOX, trow, tin->n, WET_EK_TYPEBOX);
         if (!tk) { fail(vm, "out of memory"); return 0; }
         tk->img = (int16_t)timg;
         tk->gin = tin->gin;
+        if (!tk->gin && tin->n >= 2) {
+            /* an inst token's arguments ride its slots with no gin record (mk_type_token_inst
+             * never records one): record them so GetElementType can rebuild the element the
+             * binder validates -- measured on dtest-031, where the bare element token made
+             * get_IsGenericTypeDefinition answer true for SiteDelegate1[Z] */
+            uint32_t ga9[8]; int16_t gi9[8]; int gn9 = (int)tin->n / 2;
+            if (gn9 > 8) gn9 = 8;
+            for (int j9 = 0; j9 < gn9; j9++) { ga9[j9] = (uint32_t)tin->v[2 * j9].i; gi9[j9] = (int16_t)tin->v[2 * j9 + 1].i; }
+            tk->gin = (int16_t)objgen_record_class(trow, (int16_t)timg, ga9, gi9, gn9);
+        }
         tk->pri = 2;
         for (int32_t i2 = 0; i2 < tin->n && i2 < tk->n; i2++) tk->v[i2] = tin->v[i2];
     } else {
@@ -34243,11 +34461,21 @@ static int i_rth_makeszarray2(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_i
         return 0;
     }
     wobj *tk;
-    if (tin && tin->gin > 0) {
+    if (tin && (tin->gin > 0 || tin->pri == 1)) {
         tk = obj_new(vm, rt, WOBJ_BOX, trow, tin->n, WET_EK_TYPEBOX);
         if (!tk) { fail(vm, "out of memory"); return 0; }
         tk->img = (int16_t)timg;
         tk->gin = tin->gin;
+        if (!tk->gin && tin->n >= 2) {
+            /* an inst token's arguments ride its slots with no gin record (mk_type_token_inst
+             * never records one): record them so GetElementType can rebuild the element the
+             * binder validates -- measured on dtest-031, where the bare element token made
+             * get_IsGenericTypeDefinition answer true for SiteDelegate1[Z] */
+            uint32_t ga9[8]; int16_t gi9[8]; int gn9 = (int)tin->n / 2;
+            if (gn9 > 8) gn9 = 8;
+            for (int j9 = 0; j9 < gn9; j9++) { ga9[j9] = (uint32_t)tin->v[2 * j9].i; gi9[j9] = (int16_t)tin->v[2 * j9 + 1].i; }
+            tk->gin = (int16_t)objgen_record_class(trow, (int16_t)timg, ga9, gi9, gn9);
+        }
         tk->pri = 2;
         for (int32_t i2 = 0; i2 < tin->n && i2 < tk->n; i2++) tk->v[i2] = tin->v[i2];
     } else {
@@ -43222,7 +43450,14 @@ static int mk_type_handle_from_name(wet_ilvm *vm, wet_rt *rt, const char *name, 
                                     : mk_type_token(vm, rt, drow, dimg));
         if (!tt) { fail(vm, "out of memory"); return 0; }
         if (pdepth9) tt->pri = (uint8_t)(4 + pdepth9 - 1);
-        else if (is_arr) tt->pri = 2;
+        else if (is_arr) {
+            tt->pri = 2;
+            /* an instantiated element (`SiteDelegate1[Z][]` out of Type.GetType) keeps its
+             * arguments on the array token: the pri==2 stamp must not erase them, or
+             * GetElementType hands back the bare definition (dtest-031) */
+            if (na > 0 && !tt->gin)
+                tt->gin = (int16_t)objgen_record_class(drow, (int16_t)dimg, targs, timgs, na);
+        }
         wet_ilv rv = ref_of(tt);
         *out = rv;
         return 1;
@@ -53126,6 +53361,11 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                                                                        g_grec[gi5].aimg, g_grec[gi5].n);
                                         if (tt5) {
                                             tt5->pri = (sb2[0] == 0x1D || sb2[0] == 0x14 ? 2 : (sb2[0] == 0x10 ? 3 : 4 + pdepth9));
+                                            /* the instantiation must survive the pri stamp: record
+                                             * it as a gin so GetElementType rebuilds the closed
+                                             * element instead of the bare definition (dtest-031) */
+                                            tt5->gin = (int16_t)objgen_record_class(krow5, (int16_t)kimg5,
+                                                                                    g_grec[gi5].a, g_grec[gi5].aimg, g_grec[gi5].n);
                                             f.st[f.sp++] = ref_of(tt5);
                                             break;
                                         }
