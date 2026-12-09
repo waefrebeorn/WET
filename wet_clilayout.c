@@ -148,6 +148,90 @@ static int type_def_layout(const uint8_t *buf, size_t len, uint32_t row, wet_lay
     return 1;
 }
 
+/* Advance past one type in a signature blob WITHOUT measuring it. A pointer, byref or
+ * array field is one reference whatever its element is, so the element's LAYOUT is never
+ * asked for -- only its bytes are walked over. Measuring it recursed forever on
+ * `struct Foo { Bar* b; } struct Bar { Foo f; }`: Foo's layout asked Bar's size, Bar
+ * asked Foo's, and the depth guard refused `sizeof(Foo)` (measured on test-756). */
+static int skip_type(const uint8_t **pp, const uint8_t *end, int depth) {
+    const uint8_t *p = *pp;
+    if (depth > 32 || p >= end) return 0;
+    uint8_t e = *p++;
+    while (e == ET_CMOD_REQD || e == ET_CMOD_OPT || e == ET_PINNED || e == ET_SENTINEL) {
+        if (e == ET_CMOD_REQD || e == ET_CMOD_OPT) {
+            wet_sig s = {p, (size_t)(end - p), 0, 0};
+            uint32_t v = 0;
+            if (!wet_sig_compressed(&s, &v)) return 0;
+            p += s.i;
+        }
+        if (p >= end) return 0;
+        e = *p++;
+    }
+    int sz, al;
+    if (prim(e, &sz, &al)) { *pp = p; return 1; }
+    wet_sig s = {p, (size_t)(end - p), 0, 0};
+    uint32_t v = 0;
+    switch (e) {
+    case ET_STRING: case ET_OBJECT: case ET_I: case ET_U: case ET_TYPEDBYREF:
+        *pp = p;
+        return 1;
+    case ET_VALUETYPE: case ET_CLASS: case ET_VAR: case ET_MVAR:
+        if (!wet_sig_compressed(&s, &v)) return 0;
+        *pp = p + s.i;
+        return 1;
+    case ET_GENERICINST:
+        if (!wet_sig_compressed(&s, &v)) return 0;
+        p += s.i;
+        if (!skip_type(&p, end, depth + 1)) return 0;
+        {
+            wet_sig s2 = {p, (size_t)(end - p), 0, 0};
+            uint32_t argc = 0;
+            if (!wet_sig_compressed(&s2, &argc)) return 0;
+            p += s2.i;
+            for (uint32_t i = 0; i < argc; i++)
+                if (!skip_type(&p, end, depth + 1)) return 0;
+        }
+        *pp = p;
+        return 1;
+    case ET_PTR: case ET_BYREF: case ET_SZARRAY:
+        if (!skip_type(&p, end, depth + 1)) return 0;
+        *pp = p;
+        return 1;
+    case ET_ARRAY: {
+        if (!skip_type(&p, end, depth + 1)) return 0;
+        wet_sig s2 = {p, (size_t)(end - p), 0, 0};
+        uint32_t rank = 0, ns = 0, nl = 0;
+        if (!wet_sig_compressed(&s2, &rank) || !wet_sig_compressed(&s2, &ns) ||
+            !wet_sig_compressed(&s2, &nl)) return 0;
+        p += s2.i;
+        for (uint32_t i = 0; i < ns + nl; i++) {
+            wet_sig s3 = {p, (size_t)(end - p), 0, 0};
+            uint32_t d = 0;
+            if (!wet_sig_compressed(&s3, &d)) return 0;
+            p += s3.i;
+        }
+        *pp = p;
+        return 1;
+    }
+    case ET_FNPTR: {
+        /* MethodSig: calling-convention byte, param count, return, params. */
+        if (p >= end) return 0;
+        p++;
+        wet_sig s2 = {p, (size_t)(end - p), 0, 0};
+        uint32_t np9 = 0;
+        if (!wet_sig_compressed(&s2, &np9)) return 0;
+        p += s2.i;
+        if (!skip_type(&p, end, depth + 1)) return 0;
+        for (uint32_t i = 0; i < np9; i++)
+            if (!skip_type(&p, end, depth + 1)) return 0;
+        *pp = p;
+        return 1;
+    }
+    default:
+        return 0;
+    }
+}
+
 static int one_type(const uint8_t **pp, const uint8_t *end, const uint8_t *buf, size_t len,
                     wet_layout *out, int depth) {
     memset(out, 0, sizeof *out);
@@ -189,10 +273,10 @@ static int one_type(const uint8_t **pp, const uint8_t *end, const uint8_t *buf, 
             if (!wet_sig_compressed(&s, &v)) { refuse(out, "class token failed"); return 0; }
             p += s.i;
         } else if (e == ET_SZARRAY || e == ET_BYREF || e == ET_PTR || e == ET_FNPTR) {
-            if (!one_type(&p, end, buf, len, &inner, depth + 1)) { *out = inner; return 0; }
+            if (!skip_type(&p, end, depth + 1)) { refuse(out, "signature ended inside a reference element"); return 0; }
         } else if (e == ET_ARRAY) {
             uint32_t rank = 0, ns = 0, nl = 0;
-            if (!one_type(&p, end, buf, len, &inner, depth + 1)) { *out = inner; return 0; }
+            if (!skip_type(&p, end, depth + 1)) { refuse(out, "signature ended inside an array element"); return 0; }
             wet_sig s2 = {p, (size_t)(end - p), 0, 0};
             if (!wet_sig_compressed(&s2, &rank) || !wet_sig_compressed(&s2, &ns) ||
                 !wet_sig_compressed(&s2, &nl)) { refuse(out, "array shape failed"); return 0; }

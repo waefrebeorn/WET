@@ -28865,16 +28865,38 @@ static int num_tostring_fmt_impl(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, we
                                  int flt) {
     if (n < 2) { fail(vm, "ToString(format) without a format"); return 0; }
     char fspec[24] = {0};
-    int sl = str_len(&a[1]);
-    if (sl > (int)sizeof fspec - 1) { fail(vm, "a format specifier longer than this runtime reads"); return 0; }
     const wobj *fs = obj_of(&a[1]);
-    if (!fs || fs->kind != WOBJ_STR) { fail(vm, "ToString with a format that is not a string"); return 0; }
-    for (int i = 0; i < sl; i++) fspec[i] = (char)(fs->v[i].i & 0x7F);
+    /* TWO one-parameter overloads share this intrinsic's name and arity: ToString(string
+     * format) and ToString(IFormatProvider). IntPtr.ToString() calls the provider form with
+     * the InvariantCulture (measured on test-691: ldfld m_value; call get_InvariantCulture;
+     * call Int64.ToString(IFormatProvider)). The ARGUMENT's type decides: a string is a
+     * format, anything else reference-shaped (a provider object, or null) is the default
+     * format in that culture. A scalar here is a genuinely wrong call shape. */
+    int sl = 0;
+    if (fs && fs->kind == WOBJ_STR) {
+        sl = str_len(&a[1]);
+        if (sl > (int)sizeof fspec - 1) { fail(vm, "a format specifier longer than this runtime reads"); return 0; }
+        for (int i = 0; i < sl; i++) fspec[i] = (char)(fs->v[i].i & 0x7F);
+    } else if (a[1].kind != ILV_REF) {
+        fail(vm, "ToString with a format that is not a string"); return 0;
+    }
     if (!sl) {                      /* "" is the default format */
         switch (a[0].kind) {
         case ILV_I4: return i_i32_tostring(vm, rt, a, 1, out);
         case ILV_I8: return i_i64_tostring(vm, rt, a, 1, out);
         case ILV_R8: return i_dbl_tostring(vm, rt, a, 1, out);
+        case ILV_ADDR: {            /* IntPtr.m_value read back as the pointer cell its ctor
+                                     * stored: the value IS that address as an Int64. */
+            wet_ilv *pc9 = cell_of(&a[0]);
+            if (pc9) {
+                wet_ilv tmp9 = a[0];
+                tmp9.kind = ILV_I8;
+                tmp9.i = pc9->i;
+                tmp9.d = 0;
+                return i_i64_tostring(vm, rt, &tmp9, 1, out);
+            }
+            break;
+        }
         default: break;
         }
         wobj *bx = obj_of(&a[0]);
@@ -41236,6 +41258,15 @@ static void recv_runtime_type(wet_ilvm *vm, const wobj *o, uint32_t *row, int *i
             *row = r;
             *img = i2;
         }
+    } else if (o->kind == WOBJ_ARR) {
+        /* An ARRAY's runtime type is System.Array, not its element type. Without this the
+         * row stayed 0 (arrays carry type_row 0; the element rides in etok) and virtual
+         * dispatch fell into a name scan that landed on String.Equals for `byte[].Equals`
+         * (measured on test-934). Array members (GetLength, ...) also live on System.Array. */
+        if (type_row_of_name(vm, "System", "Array", &r, &i2, NULL, 0)) {
+            *row = r;
+            *img = i2;
+        }
     }
 }
 
@@ -47677,7 +47708,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                         break;
                     }
                 }
-                if (o->kind == WOBJ_STR || !o->type_row) {
+                if (o->kind == WOBJ_STR || (!o->type_row && o->kind != WOBJ_ARR)) {
                     /* A string's runtime type is String, so its overrides are what `callvirt` on a
                      * String virtual reaches -- `a.GetHashCode()` compiles to
                      * `callvirt object::GetHashCode()` and lands here.
