@@ -38290,6 +38290,18 @@ static int obj_fits_name(wet_ilvm *vm, wobj *o, const char *fq) {
      * (one convention for every delegate) rather than at each reader. */
     int img = (int)o->img;
     uint32_t r = o->type_row;
+    if (o->ek == WET_EK_TYPEBOX) {
+        /* A System.Type VALUE in a box: its RUNTIME type is System.RuntimeType, whatever type
+         * it describes. Answering from the described row made `castclass String` on
+         * `typeof(...)` return the TYPEBOX itself (measured: System.Linq.Expressions'
+         * SR.GetString castclasses args[0] -- a Type -- to String, then reads .Length). */
+        uint32_t rr9 = 0;
+        int ri9 = -1;
+        if (type_row_by_fullname(vm, "System.RuntimeType", &rr9, &ri9) && rr9) {
+            r = rr9;
+            img = ri9;
+        }
+    }
     if (o->kind == WOBJ_DELEGATE && o->stok > 0) {
         /* A DynamicMethod delegate records its delegate TYPE in stok/simg (its type_row is
          * the dispatch sentinel 0): `unbox.any Func<...>` in Expression<T>.Compile and
@@ -38308,7 +38320,7 @@ static int obj_fits_name(wet_ilvm *vm, wobj *o, const char *fq) {
      * "System.Int32", the chain below started at row 0 and never ran, and the answer was False
      * where the CLR answers True. A box knows its own primitive kind, so the comparison is one
      * step. */
-    if (o->kind == WOBJ_BOX && o->pri) {
+    if (o->kind == WOBJ_BOX && o->pri && o->ek != WET_EK_TYPEBOX) {
         int p = prim_of_name(fq);
         if (p == (int)o->pri) return 1;
     }
