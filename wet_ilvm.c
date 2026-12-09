@@ -15310,12 +15310,45 @@ static int i_type_getproperties(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet
     int save_cur = (int)vm->cur;
     int sw = (timg != save_cur);
     if (sw && !img_switch(vm, timg)) { fail(vm, "GetProperties: cannot switch image"); return 0; }
-    wet_netmeta_prop ps[128];
+    /* The property table of the RECEIVER alone is not the answer: `typeof(Babar).GetProperty("Baz")`
+     * finds Bar's abstract indexer property (measured on test-773 -- Babar declares no property of
+     * its own). Walk the base chain derived-first, hiding a base property whose name a derived
+     * declaration already claimed. */
+    wet_netmeta_prop ps[256];
+    uint32_t pdecl[256];
+    int pdeclimg[256];
     int np = 0;
-    if (!wet_netmeta_props_of_type(vm->buf, vm->len, tt->type_row, ps, 128, &np)) {
-        if (sw) img_switch(vm, save_cur);
-        fail(vm, "GetProperties: the Property/PropertyMap tables did not parse");
-        return 0;
+    {
+        uint32_t crow9 = tt->type_row;
+        int cimg9 = timg;
+        for (int depth9 = 0; depth9 < 16 && crow9; depth9++) {
+            if ((int)vm->cur != cimg9 && !img_switch(vm, (int16_t)cimg9)) break;
+            wet_netmeta_prop sub9[128];
+            int nsub9 = 0;
+            if (!wet_netmeta_props_of_type(vm->buf, vm->len, crow9, sub9, 128, &nsub9)) {
+                if ((int)vm->cur != save_cur) img_switch(vm, save_cur);
+                fail(vm, "GetProperties: the Property/PropertyMap tables did not parse");
+                return 0;
+            }
+            for (int si9 = 0; si9 < nsub9 && np < 256; si9++) {
+                int dup9 = 0;
+                for (int sj9 = 0; sj9 < np; sj9++)
+                    if (!strcmp(ps[sj9].name, sub9[si9].name)) { dup9 = 1; break; }
+                if (dup9) continue;
+                ps[np] = sub9[si9];
+                pdecl[np] = crow9;
+                pdeclimg[np] = cimg9;
+                np++;
+            }
+            uint32_t etok9 = wet_netmeta_type_extends_token(vm->buf, vm->len, crow9);
+            if (!etok9) break;
+            uint32_t nrow9 = 0;
+            int nimg9 = cimg9;
+            if (!open_type_of_token(vm, etok9, &nrow9, &nimg9) || !nrow9) break;
+            crow9 = nrow9;
+            cimg9 = nimg9;
+        }
+        if ((int)vm->cur != save_cur) { img_switch(vm, save_cur); sw = 0; }
     }
     int k = 0;
     for (int i2 = 0; i2 < np; i2++)
@@ -15323,14 +15356,14 @@ static int i_type_getproperties(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet
     if (want_one) {
         /* `GetProperty(name, ...)` answers NULL when nothing matches (documented) and
          * AmbiguousMatchException when several do -- the same rule the field path now follows. */
-        if (k == 0) { if (sw) img_switch(vm, save_cur); memset(out, 0, sizeof *out); return 1; }
+        if (k == 0) { if (sw) img_switch(vm, save_cur); out->kind = ILV_REF; out->i = 0; out->d = 0; return 1; }
         if (k != 1) {
             if (sw) img_switch(vm, save_cur);
             return intrin_raise(vm, rt, "System.Reflection.AmbiguousMatchException");
         }
         for (int i2 = 0; i2 < np; i2++)
             if (!strcmp(ps[i2].name, want)) {
-                wobj *b = mk_prop_handle(vm, rt, ps[i2].row, timg, tt->type_row, &ps[i2], tt);
+                wobj *b = mk_prop_handle(vm, rt, ps[i2].row, (uint32_t)pdeclimg[i2], pdecl[i2], &ps[i2], tt);
                 if (!b) { if (sw) img_switch(vm, save_cur); fail(vm, "out of memory"); return 0; }
                 if (sw) img_switch(vm, save_cur);
                 *out = ref_of(b);
@@ -15346,7 +15379,7 @@ static int i_type_getproperties(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet
     int at = 0;
     for (int i2 = 0; i2 < np; i2++) {
         if (want && strcmp(ps[i2].name, want)) continue;
-        wobj *b = mk_prop_handle(vm, rt, ps[i2].row, timg, tt->type_row, &ps[i2], tt);
+        wobj *b = mk_prop_handle(vm, rt, ps[i2].row, (uint32_t)pdeclimg[i2], pdecl[i2], &ps[i2], tt);
         if (!b) { if (sw) img_switch(vm, save_cur); fail(vm, "out of memory"); return 0; }
         arr->v[at++] = ref_of(b);
     }
@@ -27446,6 +27479,99 @@ static int i_i32_parse(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out
     return 1;
 }
 
+/* Byte/SByte/Int16/UInt16/UInt32/UInt64.Parse(string): the same shape as Int32.Parse with the
+ * type's own range. Without these the bodied mscorlib path runs and reads fields off this
+ * runtime's 1-slot modelled NumberFormatInfo (measured on test-647: `byte.Parse("123")` died
+ * in Number.ParseNumber on `positiveSign` slot 3). A second argument is either a NumberStyles
+ * (scalar: only the plain Integer style is answered) or an IFormatProvider (reference: the
+ * invariant parse above, the one culture this runtime has). */
+static int i_num_parse_range(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out,
+                             int64_t lo, int64_t hi, const char *tname) {
+    char tmp[512];
+    int len = 0;
+    char why[160];
+    if (n < 1) { snprintf(why, sizeof why, "%s.Parse without a string", tname); fail(vm, why); return 0; }
+    if (!parse_arg_str(vm, &a[0], tmp, sizeof tmp, &len)) {
+        if (!obj_of(&a[0]) && as_i(&a[0]) == 0) return intrin_raise(vm, rt, "System.ArgumentNullException");
+        snprintf(why, sizeof why, "%s.Parse of a value that is not a string", tname);
+        fail(vm, why);
+        return 0;
+    }
+    if (n >= 2 && a[1].kind != ILV_REF) {
+        int64_t styles = as_i(&a[1]);
+        if (styles != 0x7) {
+            snprintf(why, sizeof why,
+                     "%s.Parse with NumberStyles 0x%llX: only the plain Integer style is modelled",
+                     tname, (unsigned long long)styles);
+            fail(vm, why);
+            return 0;
+        }
+    }
+    int64_t x = 0;
+    switch (parse_int64(tmp, len, &x)) {
+    case 2: return intrin_raise(vm, rt, "System.OverflowException");
+    case 0: return intrin_raise(vm, rt, "System.FormatException");
+    default: break;
+    }
+    if (x > hi || x < lo) return intrin_raise(vm, rt, "System.OverflowException");
+    out->kind = ILV_I4;
+    out->i = x;
+    out->d = 0;
+    return 1;
+}
+static int i_u8_parse(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    return i_num_parse_range(vm, rt, a, n, out, 0, 255, "Byte");
+}
+static int i_i8_parse(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    return i_num_parse_range(vm, rt, a, n, out, -128, 127, "SByte");
+}
+static int i_i16_parse(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    return i_num_parse_range(vm, rt, a, n, out, INT16_MIN, INT16_MAX, "Int16");
+}
+static int i_u16_parse(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    return i_num_parse_range(vm, rt, a, n, out, 0, 65535, "UInt16");
+}
+static int i_u32_parse(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    return i_num_parse_range(vm, rt, a, n, out, 0, 4294967295LL, "UInt32");
+}
+static int i_u64_parse(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    /* Unsigned accumulation: values above INT64_MAX are valid UInt64s. */
+    char tmp[512];
+    int len = 0;
+    if (n < 1) { fail(vm, "UInt64.Parse without a string"); return 0; }
+    if (!parse_arg_str(vm, &a[0], tmp, sizeof tmp, &len)) {
+        if (!obj_of(&a[0]) && as_i(&a[0]) == 0) return intrin_raise(vm, rt, "System.ArgumentNullException");
+        fail(vm, "UInt64.Parse of a value that is not a string");
+        return 0;
+    }
+    if (n >= 2 && a[1].kind != ILV_REF && as_i(&a[1]) != 0x7) {
+        fail(vm, "UInt64.Parse with a NumberStyles other than Integer: only the plain style is modelled");
+        return 0;
+    }
+    int b, e;
+    if (!trim_span(tmp, len, &b, &e)) return intrin_raise(vm, rt, "System.FormatException");
+    int neg = 0, i = b;
+    if (tmp[i] == '+' || tmp[i] == '-') { neg = (tmp[i] == '-'); i++; }
+    if (i >= e) return intrin_raise(vm, rt, "System.FormatException");
+    uint64_t acc = 0;
+    for (; i < e; i++) {
+        if (tmp[i] < '0' || tmp[i] > '9') return intrin_raise(vm, rt, "System.FormatException");
+        uint64_t d = (uint64_t)(tmp[i] - '0');
+        if (acc > (UINT64_MAX - d) / 10) return intrin_raise(vm, rt, "System.OverflowException");
+        acc = acc * 10 + d;
+    }
+    if (neg) {
+        if (acc != 0) return intrin_raise(vm, rt, "System.OverflowException");
+    }
+    out->kind = ILV_I8;
+    out->i = (int64_t)acc;
+    out->d = 0;
+    return 1;
+}
+static int i_i64_parse2(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    return i_num_parse_range(vm, rt, a, n, out, INT64_MIN, INT64_MAX, "Int64");
+}
+
 /* NumberStyles is a flags enum and this runtime has exactly one culture, so a style either says
  * something the invariant culture can answer or it says something only a culture can:
  *   AllowLeadingWhite 0x1  AllowTrailingWhite 0x2  AllowLeadingSign 0x4  AllowTrailingSign 0x8
@@ -36175,6 +36301,18 @@ static const wet_intrin g_intrin[] = {
     {"System.Int32", "ToString", 0, 1, i_i32_tostring, 0},
     {"System.Int32", "ToString", 1, 1, i_num_tostring_fmt, 1},
     {"System.Int32", "Parse", 1, 0, i_i32_parse, 1},
+    {"System.Byte", "Parse", 1, 0, i_u8_parse, 1},
+    {"System.Byte", "Parse", 2, 0, i_u8_parse, 1},
+    {"System.SByte", "Parse", 1, 0, i_i8_parse, 1},
+    {"System.SByte", "Parse", 2, 0, i_i8_parse, 1},
+    {"System.Int16", "Parse", 1, 0, i_i16_parse, 1},
+    {"System.Int16", "Parse", 2, 0, i_i16_parse, 1},
+    {"System.UInt16", "Parse", 1, 0, i_u16_parse, 1},
+    {"System.UInt16", "Parse", 2, 0, i_u16_parse, 1},
+    {"System.UInt32", "Parse", 1, 0, i_u32_parse, 1},
+    {"System.UInt32", "Parse", 2, 0, i_u32_parse, 1},
+    {"System.UInt64", "Parse", 1, 0, i_u64_parse, 1},
+    {"System.UInt64", "Parse", 2, 0, i_u64_parse, 1},
     {"System.Int32", "Parse", 2, 0, i_i32_parse_style, 1},
     {"System.Int32", "Parse", 3, 0, i_i32_parse_style, 1},
     {"System.Int64", "Parse", 2, 0, i_i64_parse_style, 1},
@@ -46008,18 +46146,16 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                             ok = 0;
                             break;
                         }
-                        if (vm->nraw >= (int)(sizeof vm->raw / sizeof vm->raw[0])) {
-                            fail(vm, "conv.u of a string: too many raw buffers alive in this frame");
-                            ok = 0;
-                            break;
-                        }
+                        /* `vm->raw` is a GROWING pointer array (raw_reserve/rawcap): measuring it
+                         * with sizeof capped the arena at 8 buffers -- sizeof a pointer -- and
+                         * `byte.Parse`'s tenth string conversion refused (measured on test-647). */
+                        if (!raw_reserve(vm)) { fail(vm, "out of memory"); ok = 0; break; }
                         unsigned char *sbuf = (unsigned char *)calloc(1, sbytes);
                         if (!sbuf) { fail(vm, "out of memory"); ok = 0; break; }
                         for (int si = 0; si < slen; si++) {
                             uint16_t ch = (uint16_t)as_i(&r->v[si]);
                             memcpy(sbuf + 12 + 2 * si, &ch, 2);
                         }
-                        if (!raw_reserve(vm)) { fail(vm, "out of memory"); ok = 0; break; }
                         vm->raw[vm->nraw++] = sbuf;
                         f.st[f.sp].kind = ILV_RAW;
                         f.st[f.sp].i = (int64_t)(intptr_t)sbuf;
@@ -50362,8 +50498,25 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                                     if ((uint32_t)bo->etok == (0x02000000u | br4) &&
                                         (int)bo->eimg == bi4)
                                         aok = 1;
-                                    else
-                                        ano4 = 1;
+                                    else {
+                                        /* Identity failed -- covariance may still hold: an X[]
+                                         * asked for as I[] (X : I) fits by ECMA-335 I.8.7.1
+                                         * (measured on gtest-611, whose first Foo<I,I> call casts
+                                         * exactly so). Answer identity's failure with the
+                                         * assignability question instead of a flat no. */
+                                        uint32_t sr4 = 0;
+                                        int si4 = 0;
+                                        int cov4 = 0;
+                                        if (type_identity9(vm, (uint32_t)bo->etok, (int)bo->eimg,
+                                                           &sr4, &si4) && sr4) {
+                                            wobj *th4 = mk_type_token(vm, rt, br4, bi4);
+                                            if (th4)
+                                                cov4 = assignable_walk(vm, th4, sr4, si4, 0,
+                                                                      NULL, NULL, 0) > 0;
+                                        }
+                                        if (cov4) aok = 1;
+                                        else ano4 = 1;
+                                    }
                                 }
                             }
                             /* `array is ICollection<X>` / `IList<X>` / `IEnumerable<X>`:
@@ -50470,7 +50623,36 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                                             elem_same(vm, etk4, eimg4, (uint32_t)bo->etok,
                                                       (int)bo->eimg))
                                             aok = 1;
-                                        else ano4 = 1;
+                                        else {
+                                            /* Not identical -- but reference-element arrays are
+                                             * COVARIANT (ECMA-335 I.8.7.1): `string[]` fits `object[]`.
+                                             * `Foo<string, object>`'s `(U[])arg` is exactly that cast
+                                             * (measured on gtest-557: identity said no, the CLR says
+                                             * yes). Ask the ordinary assignability question of the
+                                             * ELEMENTS before calling it a mismatch. */
+                                            uint32_t srow4 = 0, trow4 = 0;
+                                            int simg4 = 0, timg4 = 0;
+                                            type_identity9(vm, (uint32_t)bo->etok, (int)bo->eimg,
+                                                           &srow4, &simg4);
+                                            if ((etk4 >> 24) == 0xFF) {
+                                                unsigned ec4 = etk4 & 0xFFu;
+                                                const char *efn = (ec4 == 0x1C)
+                                                    ? "System.Object" : prim_full_name_e((uint8_t)ec4);
+                                                if (efn)
+                                                    type_row_by_fullname(vm, efn, &trow4, &timg4);
+                                            } else {
+                                                type_identity9(vm, etk4, eimg4, &trow4, &timg4);
+                                            }
+                                            int cov4 = 0;
+                                            if (srow4 && trow4) {
+                                                wobj *th4 = mk_type_token(vm, rt, trow4, timg4);
+                                                if (th4)
+                                                    cov4 = assignable_walk(vm, th4, srow4, simg4, 0,
+                                                                          NULL, NULL, 0) > 0;
+                                            }
+                                            if (cov4) aok = 1;
+                                            else ano4 = 1;
+                                        }
                                     }
                                 }
                                 if (!handled4) {
