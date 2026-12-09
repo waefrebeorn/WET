@@ -18702,8 +18702,21 @@ static int i_type_isassignable(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_
         fail(vm, "Type.IsAssignableFrom on something that is not a type handle");
         return 0;
     }
+    int inst_eq = 0;
+    if (to->type_row == from->type_row && to->img == from->img && to->pri == 1 && from->pri == 1 &&
+        to->n == from->n && to->n > 0) {
+        /* The same closed instantiation spelled the same way twice: inline (token, image)
+         * argument slots identical -- typeof(Foo<T>) bound in a Foo<int> frame against the
+         * Foo<int> object's own GetType token (measured on gtest-etree-10: both sides
+         * Foo`1<0xFF000008-prim/0>). Differently spelled pairs go to the gin branch below. */
+        inst_eq = 1;
+        for (int i9 = 0; i9 < to->n; i9++)
+            if (to->v[i9].i != from->v[i9].i) { inst_eq = 0; break; }
+    }
     int rc;
-    if (to->type_row == from->type_row && to->img == from->img && !to->pri && !from->pri) {
+    if (inst_eq) {
+        rc = 1;
+    } else if (to->type_row == from->type_row && to->img == from->img && !to->pri && !from->pri) {
         rc = 1;
     } else if (to->type_row == from->type_row && to->img == from->img && to->pri == 1 &&
                !from->pri && vm->mrow == 4414 && vm->cur == 2) {
@@ -49077,6 +49090,20 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                         }
                         bfit = 0;
                     } else if (!bo && bv.kind != ILV_REF) {
+                        /* `castclass System.Object` on a value type BOXES it (ECMA-335
+                         * III.4.3: the cast to a wider reference type is a conversion, and
+                         * LambdaCompiler's EmitCast relies on it: castclass Object then
+                         * unbox.any, measured on gtest-etree-10's synthesized Target). */
+                        char tn9[2 * WET_NET_NAME_MAX + 2];
+                        tn9[0] = 0;
+                        if (op == 0x74 && type_name_of_token(vm, in.token, tn9, sizeof tn9) &&
+                            !strcmp(tn9, "System.Object")) {
+                            wobj *bx9 = obj_new(vm, rt, WOBJ_BOX, 0, 1, elem_of_kind((uint8_t)bv.kind));
+                            if (!bx9) { fail(vm, "out of memory"); ok = 0; break; }
+                            bx9->v[0] = bv;
+                            f.st[f.sp - 1] = ref_of(bx9);
+                            break;
+                        }
                         /* A cast on a non-reference says nothing about WHICH value: name the kind,
                          * the boxed type if there is one, and the target type. */
                         char w[220];
