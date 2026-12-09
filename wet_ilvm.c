@@ -7930,6 +7930,54 @@ static wobj *mk_row_token(wet_ilvm *vm, wet_rt *rt, uint32_t row, int img, uint8
      * does not have, and it is now answered by an intrinsic from `vm->mrow`. The slot COUNT is kept
      * because it did move both programs past the bounds refusal (test-562 now asks for
      * `RuntimeMethodBase.GetSignature`, row 4819). */
+    if (ek == WET_EK_PARAMHANDLE && row && row != 0xFFFFFFFFu) {
+        /* A ParameterInfo handle is read by FRAMEWORK IL too: Attribute.GetCustomAttributes
+         * (ParameterInfo) asks `parameter.Member == null` and throws "The ParameterInfo object
+         * is not valid" when the MemberImpl slot is empty (measured on test-925). Fill the
+         * RuntimeParameterInfo layout by name, the way field_handle_fill fills RtFieldInfo:
+         * MemberImpl = the owning method's handle, m_tkParamDef = the Param token,
+         * PositionImpl = sequence-1, AttrsImpl = the Param flags. */
+        uint32_t prow9 = 0;
+        int pseq9 = 1;
+        uint16_t pflags9 = 0;
+        int save9 = (int)vm->cur;
+        int ok9 = 0;
+        if (img == save9 || img_switch(vm, (int16_t)img)) {
+            ok9 = wet_netmeta_param_owner(vm->buf, vm->len, row, &prow9, &pseq9);
+            uint32_t pf9 = 0;
+            if (ok9 && wet_netmeta_param_at(vm->buf, vm->len, row, NULL, 0, &pf9, &pseq9))
+                pflags9 = (uint16_t)pf9;
+            if (img != save9) img_switch(vm, (int16_t)save9);
+        }
+        (void)ok9;
+        uint32_t rpi9 = 0;
+        int ipi9 = -1;
+        if (type_row_by_fullname(vm, "System.Reflection.RuntimeParameterInfo", &rpi9, &ipi9) && rpi9) {
+            int32_t sm = type_field_slot_named(vm, rpi9, ipi9, "MemberImpl");
+            if (sm >= 0 && sm < m->n && prow9) {
+                wobj *mh9 = mk_row_token(vm, rt, prow9, img, WET_EK_METHHANDLE);
+                if (mh9) m->v[sm] = ref_of(mh9);
+            }
+            int32_t st = type_field_slot_named(vm, rpi9, ipi9, "m_tkParamDef");
+            if (st >= 0 && st < m->n) {
+                m->v[st].kind = ILV_I4;
+                m->v[st].i = (int64_t)(0x08000000u | row);
+                m->v[st].d = 0;
+            }
+            int32_t sp = type_field_slot_named(vm, rpi9, ipi9, "PositionImpl");
+            if (sp >= 0 && sp < m->n) {
+                m->v[sp].kind = ILV_I4;
+                m->v[sp].i = (int64_t)(pseq9 - 1);
+                m->v[sp].d = 0;
+            }
+            int32_t sa = type_field_slot_named(vm, rpi9, ipi9, "AttrsImpl");
+            if (sa >= 0 && sa < m->n) {
+                m->v[sa].kind = ILV_I4;
+                m->v[sa].i = (int64_t)pflags9;
+                m->v[sa].d = 0;
+            }
+        }
+    }
     hcache_insert(vm, row, img, 0, ek, m);
     return m;
 }
@@ -34244,6 +34292,8 @@ static int i_meth_reflectedinternal(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n,
     return 1;
 }
 
+static int mk_type_handle_from_name(wet_ilvm *vm, wet_rt *rt, const char *name, wet_ilv *out);
+
 /* RuntimeMethodHandle._GetMethodBody(IntPtr declaringType) (InternalCall): mint the framework
  * MethodBody object. The managed wrapper stamps m_methodBase itself; we pre-fill it and
  * m_maxStackSize (by the same slot names FX IL reads) so the object is whole either way. The IL
@@ -34288,6 +34338,159 @@ static int i_rmh_getmethodbody(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_
                     mb->v[s3].kind = ILV_I4;
                     mb->v[s3].i = (int64_t)bi.locals_tok;
                     mb->v[s3].d = 0;
+                }
+                /* m_localVariables: bodied get_LocalVariables ldflds this field and wraps it in
+                 * Array.AsReadOnly, which throws ArgumentNullException on the empty slot --
+                 * MethodBody.GetMethodBody().LocalVariables refused outright (measured on
+                 * test-928). Build one LocalVariableInfo per LocalVarSig entry: index, type
+                 * handle (the name road, suffixes and all), and the sig's own PINNED flag. */
+                {
+                    int32_t slv9 = type_field_slot_named(vm, mbrow, mbimg, "m_localVariables");
+                    uint32_t lvrow9 = 0;
+                    int lvimg9 = -1;
+                    const uint8_t *lblob9 = NULL;
+                    size_t llen9 = 0;
+                    if (slv9 >= 0 && slv9 < mb->n &&
+                        type_row_by_fullname(vm, "System.Reflection.LocalVariableInfo", &lvrow9, &lvimg9) && lvrow9 &&
+                        wet_netmeta_standalonesig_blob(vm->buf, vm->len,
+                                                       bi.locals_tok & 0x00FFFFFFu, &lblob9, &llen9)) {
+                        wet_sig_locals lv9;
+                        memset(&lv9, 0, sizeof lv9);
+                        int nl9 = wet_sig_parse_locals(lblob9, llen9, &lv9);
+                        if (nl9 > 16) nl9 = 16;
+                        if (nl9 >= 0) {
+                            /* pinned flags per local, walked in parser order */
+                            int pin9[16];
+                            memset(pin9, 0, sizeof pin9);
+                            {
+                                const uint8_t *p9 = lblob9;
+                                const uint8_t *e9 = lblob9 + llen9;
+                                /* skip the 0x07 kind byte and the compressed count */
+                                if (p9 < e9 && *p9 == 0x07) p9++;
+                                uint32_t dummy9 = 0;
+                                /* compressed uint skip */
+                                if (p9 < e9) {
+                                    uint8_t cb9 = *p9;
+                                    if ((cb9 & 0x80) == 0) p9 += 1;
+                                    else if ((cb9 & 0xC0) == 0x80) p9 += 2;
+                                    else p9 += 4;
+                                    (void)dummy9;
+                                }
+                                for (int li9 = 0; li9 < nl9; li9++) {
+                                    int pn9 = 0;
+                                    for (;;) {
+                                        if (p9 >= e9) break;
+                                        uint8_t eb9 = *p9;
+                                        if (eb9 == 0x45) { pn9 = 1; p9++; continue; }
+                                        if (eb9 == 0x1F || eb9 == 0x20) {
+                                            p9++;
+                                            if (p9 < e9) {
+                                                uint8_t cb9 = *p9;
+                                                p9 += ((cb9 & 0x80) == 0) ? 1 : ((cb9 & 0xC0) == 0x80) ? 2 : 4;
+                                            }
+                                            continue;
+                                        }
+                                        break;
+                                    }
+                                    pin9[li9] = pn9;
+                                    /* skip one type in the same grammar wet_sig_type walks */
+                                    {
+                                        int guard9 = 0;
+                                        /* iterative skip with an explicit work stack of "recurse"
+                                         * markers is overkill: locals are shallow, recurse via a
+                                         * small local function by loop is not possible in C, so the
+                                         * common shapes are skipped inline and deep shapes stop
+                                         * the walk (pins read 0 from there on). */
+                                        while (p9 < e9 && guard9++ < 64) {
+                                            uint8_t eb9 = *p9++;
+                                            if (eb9 == 0x0F || eb9 == 0x10 || eb9 == 0x1D) continue; /* PTR/BYREF/SZARRAY: element follows */
+                                            if (eb9 == 0x11 || eb9 == 0x12 || eb9 == 0x13 || eb9 == 0x1E) {
+                                                if (p9 < e9) { uint8_t cb9 = *p9; p9 += ((cb9 & 0x80) == 0) ? 1 : ((cb9 & 0xC0) == 0x80) ? 2 : 4; }
+                                                break;
+                                            }
+                                            if (eb9 == 0x15) { /* GENERICINST: kind, count, args */
+                                                uint32_t ac9 = 0;
+                                                if (p9 < e9) { uint8_t cb9 = *p9++; ac9 = (cb9 & 0x80) == 0 ? cb9 : (cb9 & 0xC0) == 0x80 ? (((cb9 & 0x3F) << 8) | (p9 < e9 ? *p9++ : 0)) : 0; }
+                                                if (p9 < e9) { uint8_t cb9 = *p9; uint32_t cn9 = ((cb9 & 0x80) == 0) ? cb9 : ((cb9 & 0xC0) == 0x80) ? (((cb9 & 0x3F) << 8) | (p9 + 1 < e9 ? p9[1] : 0)) : 0; p9 += ((cb9 & 0x80) == 0) ? 1 : ((cb9 & 0xC0) == 0x80) ? 2 : 4; ac9 = cn9; }
+                                                /* args remain in the stream: fall through by
+                                                 * continuing the loop for each would need counts;
+                                                 * locals with generic types are not pinned anyway */
+                                                (void)ac9;
+                                                break;
+                                            }
+                                            if (eb9 == 0x14) { /* ARRAY: rank + bounds follow the element */
+                                                break;
+                                            }
+                                            break; /* primitive: one byte */
+                                        }
+                                    }
+                                }
+                            }
+                            wobj *larr9 = obj_new(vm, rt, WOBJ_ARR, 0, (uint32_t)nl9, ILV_REF);
+                            if (larr9) {
+                                for (int li9 = 0; li9 < nl9; li9++) {
+                                    wet_ilv one9;
+                                    memset(&one9, 0, sizeof one9);
+                                    if (!make_instance_of_row(vm, rt, lvrow9, lvimg9, &one9)) break;
+                                    wobj *lvi9 = obj_of(&one9);
+                                    if (!lvi9) break;
+                                    int32_t si9 = type_field_slot_named(vm, lvrow9, lvimg9, "m_localIndex");
+                                    if (si9 >= 0 && si9 < lvi9->n) { lvi9->v[si9].kind = ILV_I4; lvi9->v[si9].i = li9; lvi9->v[si9].d = 0; }
+                                    /* wet_sig primitive aliases -> full names for the name road */
+                                    static const struct { const char *a9, *f9; } palias9[] = {
+                                        { "bool", "System.Boolean" }, { "char", "System.Char" },
+                                        { "int8", "System.SByte" }, { "uint8", "System.Byte" },
+                                        { "int16", "System.Int16" }, { "uint16", "System.UInt16" },
+                                        { "int32", "System.Int32" }, { "uint32", "System.UInt32" },
+                                        { "int64", "System.Int64" }, { "uint64", "System.UInt64" },
+                                        { "float32", "System.Single" }, { "float64", "System.Double" },
+                                        { "string", "System.String" }, { "object", "System.Object" },
+                                        { "intptr", "System.IntPtr" }, { "uintptr", "System.UIntPtr" },
+                                        { "void", "System.Void" }, { "typedref", "System.TypedReference" },
+                                    };
+                                    char tname9[WET_SIG_NAME_MAX + 64];
+                                    snprintf(tname9, sizeof tname9, "%s", lv9.names[li9]);
+                                    {
+                                        char core9[sizeof tname9];
+                                        char suf9[16];
+                                        snprintf(core9, sizeof core9, "%s", tname9);
+                                        suf9[0] = 0;
+                                        size_t cl9 = strlen(core9);
+                                        while (cl9 > 1 && core9[cl9 - 1] == '*') { core9[--cl9] = 0; memmove(suf9 + 1, suf9, strlen(suf9) + 1); suf9[0] = '*'; }
+                                        while (cl9 > 2 && core9[cl9 - 2] == '[' && core9[cl9 - 1] == ']') {
+                                            core9[cl9 - 2] = 0;
+                                            cl9 = strlen(core9);
+                                            memmove(suf9 + 2, suf9, strlen(suf9) + 1);
+                                            suf9[0] = '['; suf9[1] = ']';
+                                        }
+                                        const char *full9 = core9;
+                                        for (size_t ai9 = 0; ai9 < sizeof palias9 / sizeof palias9[0]; ai9++)
+                                            if (!strcmp(core9, palias9[ai9].a9)) { full9 = palias9[ai9].f9; break; }
+                                        char qn9[sizeof tname9 + 32];
+                                        snprintf(qn9, sizeof qn9, "%s%s", full9, suf9);
+                                        wet_ilv th9;
+                                        memset(&th9, 0, sizeof th9);
+                                        /* FX64's LocalVariableInfo type field is m_type at slot 0
+                                         * (m_localType in referencesource does not resolve here;
+                                         * measured: m_isPinned=1, m_localIndex=2, m_type=0). */
+                                        int32_t st9 = type_field_slot_named(vm, lvrow9, lvimg9, "m_type");
+                                        if (st9 >= 0 && st9 < lvi9->n) {
+                                            if (mk_type_handle_from_name(vm, rt, qn9, &th9)) lvi9->v[st9] = th9;
+                                            else {
+                                                wet_ilv oh9;
+                                                memset(&oh9, 0, sizeof oh9);
+                                                if (mk_type_handle_from_name(vm, rt, "System.Object", &oh9)) lvi9->v[st9] = oh9;
+                                            }
+                                        }
+                                    }
+                                    int32_t sp9 = type_field_slot_named(vm, lvrow9, lvimg9, "m_isPinned");
+                                    if (sp9 >= 0 && sp9 < lvi9->n) { lvi9->v[sp9].kind = ILV_I4; lvi9->v[sp9].i = pin9[li9]; lvi9->v[sp9].d = 0; }
+                                    larr9->v[li9] = one9;
+                                }
+                                mb->v[slv9] = ref_of(larr9);
+                            }
+                        }
+                    }
                 }
             }
             if (sw) img_switch(vm, save);
@@ -37987,7 +38190,12 @@ static int array_fits_iface(wet_ilvm *vm, const char *iname, uint32_t arg, int h
          * arrives with a kind pseudo-token (0xFF000008), which is the kind table's business --
          * comparing it as an identity answered "no" and made a valid cast throw InvalidCast. */
         if (argimg < 0) argimg = (int)vm->cur;
-        if (ek == ILV_REF && aetok > 0 &&
+        /* ek==0x1C is the OBJECT element-kind recording intrinsic mints use (attrs_build_f's
+         * Attribute[]); it means reference elements exactly as ILV_REF does, and the identity
+         * comparison below is what separates Attribute[] from object[] (measured on test-925:
+         * the empty result arrived with ek=ILV_REF and fit, the one-attribute result with
+         * ek=0x1C did not reach the comparison at all). */
+        if ((ek == ILV_REF || ek == 0x1C) && aetok > 0 &&
             ((arg >> 24) == 0x01u || (arg >> 24) == 0x02u) &&
             type_identity9(vm, aetok, aeimg, &er, &ei) &&
             type_identity9(vm, arg, argimg, &ar, &ai)) {
@@ -43183,6 +43391,10 @@ static int attrs_build_f(wet_ilvm *vm, wet_rt *rt, uint32_t ptag, uint32_t prow,
     if (sw && !img_switch(vm, timg)) { fail(vm, "GetCustomAttributes: cannot switch image"); return 0; }
     int nca = wet_netmeta_customattrs_of(vm->buf, vm->len, ptag, prow, cas, 64);
     wobj *arr = obj_new(vm, rt, WOBJ_ARR, 0, nca, 0x1C);
+    /* GetCustomAttributes' answer IS an Attribute[]: stamp the element type, or a later
+     * `is ICollection<Attribute>` cast on a non-empty result cannot prove the element
+     * identity (ek records only OBJECT here; measured on test-925's second Count()). */
+    arr_elem_type(vm, arr, "System", "Attribute");
     if (!arr) { if (sw) img_switch(vm, save_cur); fail(vm, "out of memory"); return 0; }
     int made = 0;
     for (int i2 = 0; i2 < nca; i2++) {
