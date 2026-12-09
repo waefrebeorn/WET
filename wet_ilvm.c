@@ -33747,6 +33747,122 @@ static int i_rmh_getdeclaringtype(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, w
     return 1;
 }
 
+/* ReflectedTypeInternal (RuntimeMethodInfo/RuntimeConstructorInfo private getter): referencesource
+ * answers it from m_reflectedTypeCache, a slot this runtime's handle boxes do not carry -- the
+ * managed body dereferenced null (gtest-305, via MethodBase.GetMethodBody). The declaring type is
+ * not cache state, it is the method's owner row: answer that. */
+static int i_meth_reflectedinternal(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    uint32_t mrow = 0;
+    int mimg = -1;
+    if (n < 1 || !method_handle_row_img(vm, a[0], &mrow, &mimg, NULL, 0)) {
+        fail(vm, "ReflectedTypeInternal on something that is not a method handle this runtime made");
+        return 0;
+    }
+    int save = (int)vm->cur, sw = (mimg != save);
+    if (sw && !img_switch(vm, mimg)) { fail(vm, "ReflectedTypeInternal: cannot switch image"); return 0; }
+    uint32_t trow = 0;
+    int okd = type_of_method(vm->buf, vm->len, mrow, &trow);
+    if (sw) img_switch(vm, save);
+    if (!okd || !trow) {
+        fail(vm, "ReflectedTypeInternal: the method row does not name a TypeDef in its own image");
+        return 0;
+    }
+    wobj *th = mk_type_token(vm, rt, trow, mimg);
+    if (!th) { fail(vm, "out of memory"); return 0; }
+    *out = ref_of(th);
+    return 1;
+}
+
+/* RuntimeMethodHandle._GetMethodBody(IntPtr declaringType) (InternalCall): mint the framework
+ * MethodBody object. The managed wrapper stamps m_methodBase itself; we pre-fill it and
+ * m_maxStackSize (by the same slot names FX IL reads) so the object is whole either way. The IL
+ * bytes are NOT stored in this runtime's object -- GetILAsByteArray recomputes them from
+ * m_methodBase. */
+static int i_rmh_getmethodbody(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    uint32_t mrow = 0;
+    int mimg = -1;
+    if (n < 1 || !method_handle_row_img(vm, a[0], &mrow, &mimg, NULL, 0)) {
+        fail(vm, "_GetMethodBody on something that is not a method handle this runtime made");
+        return 0;
+    }
+    uint32_t mbrow = 0;
+    int mbimg = -1;
+    if (!type_row_by_fullname(vm, "System.Reflection.MethodBody", &mbrow, &mbimg) || !mbrow) {
+        fail(vm, "_GetMethodBody: System.Reflection.MethodBody not found");
+        return 0;
+    }
+    if (!make_instance_of_row(vm, rt, mbrow, mbimg, out)) {
+        fail(vm, "_GetMethodBody: cannot mint MethodBody");
+        return 0;
+    }
+    wobj *mb = obj_of(out);
+    if (mb) {
+        int32_t s = type_field_slot_named(vm, mbrow, mbimg, "m_methodBase");
+        if (s >= 0 && s < mb->n) mb->v[s] = a[0];
+        /* m_maxStackSize from the fat header, when the body has one */
+        int save = (int)vm->cur, sw = (mimg != save);
+        if (!sw || img_switch(vm, mimg)) {
+            wet_netmeta_method mm;
+            wet_cil_body bi;
+            if (wet_netmeta_method_at(vm->buf, vm->len, mrow, &mm) && mm.rva &&
+                wet_cil_body_info(vm->buf, vm->len, mm.rva, &bi) && bi.fat) {
+                int32_t s2 = type_field_slot_named(vm, mbrow, mbimg, "m_maxStackSize");
+                if (s2 >= 0 && s2 < mb->n) {
+                    mb->v[s2].kind = ILV_I4;
+                    mb->v[s2].i = (int64_t)bi.maxstack;
+                    mb->v[s2].d = 0;
+                }
+                int32_t s3 = type_field_slot_named(vm, mbrow, mbimg, "m_localSignatureMetadataToken");
+                if (s3 >= 0 && s3 < mb->n) {
+                    mb->v[s3].kind = ILV_I4;
+                    mb->v[s3].i = (int64_t)bi.locals_tok;
+                    mb->v[s3].d = 0;
+                }
+            }
+            if (sw) img_switch(vm, save);
+        }
+    }
+    return 1;
+}
+
+/* MethodBody.GetILAsByteArray: the code bytes of m_methodBase's body (header excluded), exactly
+ * what wet_cil_body_info measures. */
+static int i_methodbody_getil(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    if (n < 1) { fail(vm, "GetILAsByteArray with no receiver"); return 0; }
+    wobj *mb = obj_of(&a[0]);
+    if (!mb) { fail(vm, "GetILAsByteArray on a null MethodBody"); return 0; }
+    int32_t s = type_field_slot_named(vm, mb->type_row, (int)mb->img, "m_methodBase");
+    if (s < 0 || s >= mb->n) { fail(vm, "GetILAsByteArray: MethodBody has no m_methodBase slot"); return 0; }
+    uint32_t mrow = 0;
+    int mimg = -1;
+    if (!method_handle_row_img(vm, mb->v[s], &mrow, &mimg, NULL, 0)) {
+        fail(vm, "GetILAsByteArray: m_methodBase is not a method handle this runtime made");
+        return 0;
+    }
+    int save = (int)vm->cur, sw = (mimg != save);
+    if (sw && !img_switch(vm, mimg)) { fail(vm, "GetILAsByteArray: cannot switch image"); return 0; }
+    wet_netmeta_method mm;
+    wet_cil_body bi;
+    int ok = wet_netmeta_method_at(vm->buf, vm->len, mrow, &mm) && mm.rva &&
+             wet_cil_body_info(vm->buf, vm->len, mm.rva, &bi);
+    uint32_t csz = ok ? bi.code_size : 0;
+    size_t coff = ok ? bi.code_off : 0;
+    wobj *arr = ok ? obj_new(vm, rt, WOBJ_ARR, 0, (int32_t)csz, 0x03) : NULL;
+    if (ok && arr) {
+        arr_elem_marker(arr, 0x03);
+        for (uint32_t i = 0; i < csz; i++) {
+            arr->v[i].kind = ILV_I4;
+            arr->v[i].i = (int64_t)vm->buf[coff + i];
+            arr->v[i].d = 0;
+        }
+    }
+    if (sw) img_switch(vm, save);
+    if (!ok) { fail(vm, "GetILAsByteArray: the method has no readable body"); return 0; }
+    if (!arr) { fail(vm, "out of memory"); return 0; }
+    *out = ref_of(arr);
+    return 1;
+}
+
 /* RuntimeTypeHandle._GetMetadataImport (InternalCall): the EE answers a pointer to the
  * type's metadata import scope. This runtime's scope handle is the packed (TypeDef row,
  * image) of the argument type -- the same packing the m_handle slots carry -- which is all
@@ -35125,6 +35241,10 @@ static const wet_intrin g_intrin[] = {
      {"System.Reflection.ConstructorInfo", "GetParameters", 0, 0, i_method_getparameters, 1},
      {"System.Reflection.RuntimeConstructorInfo", "GetParameters", 0, 0, i_method_getparameters, 1},
      {"System.Reflection.RuntimeMethodInfo", "GetParameters", 0, 0, i_method_getparameters, 1},
+     {"System.Reflection.RuntimeMethodInfo", "get_ReflectedTypeInternal", 0, 1, i_meth_reflectedinternal, 1},
+     {"System.Reflection.RuntimeConstructorInfo", "get_ReflectedTypeInternal", 0, 1, i_meth_reflectedinternal, 1},
+     {"System.RuntimeMethodHandle", "GetMethodBody", 2, 0, i_rmh_getmethodbody, 0},
+     {"System.Reflection.MethodBody", "GetILAsByteArray", 0, 1, i_methodbody_getil, 1},
     {"System.Reflection.MemberInfo", "get_Attributes", 0, 0, i_method_attributes, 1},
     {"System.Reflection.MethodBase", "get_Attributes", 0, 0, i_method_attributes, 1},
     {"System.Reflection.MethodInfo", "get_Attributes", 0, 0, i_method_attributes, 1},
