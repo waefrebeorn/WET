@@ -5202,6 +5202,53 @@ static int i_type_declaringtype(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet
                     return 1;
                 }
             }
+            /* An event handle minted without the m_declaringType fill (mk_event_handle
+             * stamps only the row): the declaring type is the type whose Event/Property
+             * range owns the row -- the same range walk the method road does by row.
+             * Measured on dtest-047 (dynamic event invocation on C<T>). */
+            {
+                int himg9 = (int)ho9->img;
+                if (himg9 >= 0 && himg9 < vm->nimg && ho9->type_row) {
+                    int save9 = (int)vm->cur;
+                    int sw9 = (himg9 != save9);
+                    int found9 = sw9 ? img_switch(vm, (int16_t)himg9) : 1;
+                    uint32_t orow9 = 0;
+                    if (found9) {
+                        const wet_netmeta_type *ts9 = wet_netmeta_types_get(vm->buf, vm->len);
+                        int nt9 = ts9 ? wet_netmeta_types_cached(vm->buf, vm->len, NULL) : 0;
+                        for (int i9 = 0; i9 < nt9 && !orow9; i9++) {
+                            if (ho9->ek == WET_EK_EVTHANDLE) {
+                                wet_netmeta_event ev9[64];
+                                int ne9 = 0;
+                                if (wet_netmeta_events_of_type(vm->buf, vm->len, ts9[i9].row, ev9, 64, &ne9))
+                                    for (int j9 = 0; j9 < ne9; j9++)
+                                        if (ev9[j9].row == ho9->type_row) { orow9 = ts9[i9].row; break; }
+                            } else {
+                                wet_netmeta_prop pp9[64];
+                                int np9 = 0;
+                                if (wet_netmeta_props_of_type(vm->buf, vm->len, ts9[i9].row, pp9, 64, &np9))
+                                    for (int j9 = 0; j9 < np9; j9++)
+                                        if (pp9[j9].row == ho9->type_row) { orow9 = ts9[i9].row; break; }
+                            }
+                        }
+                    }
+                    if (sw9) img_switch(vm, (int16_t)save9);
+                    if (orow9) {
+                        wobj *mk9 = NULL;
+                        if (ho9->gin > 0) {
+                            uint32_t ga9[8]; int16_t gi9[8];
+                            int gn9 = objgen_of(ho9, ga9, gi9);
+                            if (gn9 > 0)
+                                mk9 = mk_type_token_inst(vm, rt, orow9, himg9, ga9, gi9, gn9);
+                        }
+                        if (!mk9) mk9 = mk_type_token(vm, rt, orow9, himg9);
+                        if (!mk9) { fail(vm, "out of memory"); return 0; }
+                        if (ho9->gin > 0 && !mk9->gin) mk9->gin = ho9->gin;
+                        *out = ref_of(mk9);
+                        return 1;
+                    }
+                }
+            }
             fail(vm, "get_DeclaringType: property/event handle carries no declaring type");
             return 0;
         }
@@ -41448,6 +41495,11 @@ static int ca_arg(wet_ilvm *vm, wet_rt *rt, const uint8_t *b, size_t bn, size_t 
             uint32_t cnt;
             memcpy(&cnt, b + *at, 4);
             *at += 4;
+            if (cnt == 0xFFFFFFFFu) {                 /* ECMA-335 II.23.3: a null SZARRAY */
+                out->kind = ILV_REF;
+                out->i = 0;
+                return 1;
+            }
             if (cnt > 4096) return 0;                 /* a count that big is a misread, not data */
             /* AN ARRAY BUILT HERE IS BUILT LIKE `newarr` BUILDS ONE: `ek` is the kind of its
              * SLOTS and the element's identity is the token it records. Storing the ECMA element
