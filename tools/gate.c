@@ -609,6 +609,22 @@ static int gate_programs(int keep) {
             note_add(clrfail, &nclrfail, name, "the interpreter run reported no section for it");
             continue;
         }
+        /* runmain's "[main returned N]" is OUR diagnostic on stderr, merged into the capture --
+         * not program output. It used to make every program whose Main returns nonzero a
+         * guaranteed DIFFER against a CLR twin returning the same code (gtest-305 matched
+         * "Optimization failed"/3 exactly and still differed). Strip it from the compared text,
+         * but keep N: it is the interpreter's exit code, and exit-code parity is checked
+         * against the CLR run's own below. */
+        int wet_rc = -1;
+        {
+            char *fp = strstr(ours, "[main returned ");
+            if (fp) {
+                wet_rc = atoi(fp + strlen("[main returned "));
+                char *cut = fp;
+                if (cut > ours && cut[-1] == '\n') cut--;
+                *cut = 0;
+            }
+        }
 
         char cmd[MAXLINE * 2];
         snprintf(cmd, sizeof cmd, "\"%s\"", nexe2);
@@ -621,13 +637,14 @@ static int gate_programs(int keep) {
         if (strlen(refstem) > 3) refstem[strlen(refstem) - 3] = 0;   /* drop ".cs" */
         snprintf(refpath, sizeof refpath, "%s/build/cache/ref/%s.txt", REPO, refstem);
         char *ref = NULL;
+        int ref_rc = -1;
         int cacheable = !getenv("WET_GATE_NO_REF_CACHE");
         if (cacheable && mtime_of(refpath) >= mtime_of(nexe2) && (ref = slurp_text(refpath)) != NULL) {
-            /* hit */
+            /* hit (exit code unknown from a text cache -- the comparison below skips it) */
         } else {
             free(ref);
             ref = NULL;
-            run_capture(cmd, &ref);
+            ref_rc = run_capture(cmd, &ref);
         }
         if (!ref) {
             note_add(clrfail, &nclrfail, name, "could not run the CLR side");
@@ -670,7 +687,10 @@ static int gate_programs(int keep) {
                 break;
             }
         }
-        if (!bad) note_add(same, &nsame, name, "");
+        if (!bad && wet_rc >= 0 && ref_rc >= 0 && wet_rc != ref_rc)
+            note_add(differ, &ndiffer, name, "exit code: CLR %d, interpreter %d", ref_rc, wet_rc);
+        else if (!bad)
+            note_add(same, &nsame, name, "");
         free(ref);
         free(ours);
     }
