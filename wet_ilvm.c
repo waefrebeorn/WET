@@ -757,8 +757,8 @@ typedef struct {
     uint32_t klass;
     int16_t  kimg;
     int      n;
-    uint32_t t[4];
-    int16_t  img[4];
+    uint32_t t[8];
+    int16_t  img[8];
 } objgen;
 
 static objgen *g_objgen;
@@ -805,7 +805,7 @@ static int objgen_reserve(void) {
 static uint32_t g_objhid = 0;
 
 static int objgen_record(const uint32_t *t, const int16_t *img, int n) {
-    if (n <= 0 || n > 4) return 0;
+    if (n <= 0 || n > 8) return 0;
     for (int i = 0; i < g_nobjgen; i++) {
         if (g_objgen[i].n != n || g_objgen[i].klass != 0) continue;
         int same = 1;
@@ -830,7 +830,7 @@ static int objgen_record(const uint32_t *t, const int16_t *img, int n) {
  * not share an entry. */
 static int objgen_record_class(uint32_t klass, int16_t kimg, const uint32_t *t, const int16_t *img,
                                int n) {
-    if (n <= 0 || n > 4) return 0;
+    if (n <= 0 || n > 8) return 0;
     for (int i = 0; i < g_nobjgen; i++) {
         if (g_objgen[i].n != n || g_objgen[i].klass != klass || g_objgen[i].kimg != kimg) continue;
         int same = 1;
@@ -876,8 +876,8 @@ static int push_receiver_bindings(wet_ilvm *vm, wet_rt *rt, int body_img, uint32
     if (!brt || body_row > brt->nmethods) return 0;
     uint32_t brow = brt->mtype[body_row];
     if (!brow || objgen_klass_of(recv) != brow) return 0;
-    uint32_t ot[4];
-    int16_t oi[4];
+    uint32_t ot[8];
+    int16_t oi[8];
     int on = objgen_of(recv, ot, oi);
     if (on <= 0) return 0;
     return targ_push_owned(vm, ot, oi, on, brow, (int16_t)body_img);
@@ -3961,8 +3961,8 @@ static int obj_full_name(wet_ilvm *vm, const wobj *o, char *out, size_t cap) {
      * ("Foo`1+ConcatNode"), and wet_netmeta_token_name answers only the leaf ("ConcatNode"). The
      * nested form is the one the CLR prints and the one the arguments attach to. */
     if (!o || !o->type_row || !type_full_in(vm, (int)o->img, o->type_row, out, cap)) return 0;
-    uint32_t t[4];
-    int16_t im[4];
+    uint32_t t[8];
+    int16_t im[8];
     int n = objgen_of(o, t, im);
     if (n <= 0) return 1;
     char args[WET_NET_NAME_MAX * 4];
@@ -4537,8 +4537,8 @@ static int i_obj_gettype(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *o
      * constructed), and `GetType()` must answer the CLOSED type: `typeof` and the CLR both say
      * `List`1[D]`, and a token that carried only the open row printed `List`1` -- two different
      * types with one name. */
-    uint32_t gtk9[4];
-    int16_t gimg9[4];
+    uint32_t gtk9[8];
+    int16_t gimg9[8];
     int gn9 = 0;
     if (o->gin > 0 && o->gin <= g_nobjgen) {           /* bounded: the table holds up to 8 */
         const objgen *g9 = &g_objgen[o->gin - 1];
@@ -7944,9 +7944,9 @@ static wobj *type_obj_of_sig(wet_ilvm *vm, wet_rt *rt, const uint8_t *b, size_t 
         } else if ((cu & 3) != 0) {
             return NULL;
         }
-        if (!rd_cu(b, n, o, &argc) || argc == 0 || argc > 4) return NULL;
-        uint32_t ar[4];
-        int16_t ai[4];
+        if (!rd_cu(b, n, o, &argc) || argc == 0 || argc > 8) return NULL;
+        uint32_t ar[8];
+        int16_t ai[8];
         for (uint32_t i = 0; i < argc; i++)
             if (!sig_arg_def(vm, rt, b, n, o, img, depth, &ar[i], &ai[i])) return NULL;
         return mk_type_token_inst(vm, rt, krow, kimg, ar, ai, (int)argc);
@@ -8238,6 +8238,7 @@ typedef struct {
     int mimg;
     int seq;
     int is_real;
+    wobj *propsig;   /* property road: the MemberImpl property's Signature object (dtest-051) */
 } param_ref;
 static int param_ref_resolve(wet_ilvm *vm, wet_ilv v, param_ref *pr) {
     memset(pr, 0, sizeof *pr);
@@ -8276,8 +8277,23 @@ static int param_ref_resolve(wet_ilvm *vm, wet_ilv v, param_ref *pr) {
         if (md_scope_img(vm, o->v[ssc], &simg)) pr->pimg = simg;
     }
     int32_t smb = type_field_slot_named(vm, o->type_row, (int)o->img, "MemberImpl");
-    if (smb < 0 || smb >= o->n ||
-        !method_handle_row_img(vm, o->v[smb], &pr->mrow, &pr->mimg, &pr->gin_box, 0)) return 0;
+    if (smb < 0 || smb >= o->n) return 0;
+    if (!method_handle_row_img(vm, o->v[smb], &pr->mrow, &pr->mimg, &pr->gin_box, 0)) {
+        /* The property road: an indexer's RuntimeParameterInfo carries the PROPERTY as its
+         * MemberImpl, and the parameter types live in the Signature the parameter object
+         * itself cached at construction (`m_signature = property.Signature`, referencesource
+         * RuntimeParameterInfo(accessor, property)). Read it off the parameter object. */
+        int32_t ssg9 = type_field_slot_named(vm, o->type_row, (int)o->img, "m_signature");
+        if (ssg9 < 0 || ssg9 >= o->n) return 0;
+        wobj *sg9 = obj_of(&o->v[ssg9]);
+        if (!sg9) return 0;
+        pr->propsig = sg9;
+        pr->mimg = pr->pimg;
+        int32_t spo9 = type_field_slot_named(vm, o->type_row, (int)o->img, "PositionImpl");
+        int pos9 = (spo9 >= 0 && spo9 < o->n) ? (int)o->v[spo9].i : 0;
+        pr->seq = pos9 + 1;
+        return 1;
+    }
     int32_t spo = type_field_slot_named(vm, o->type_row, (int)o->img, "PositionImpl");
     int pos = (spo >= 0 && spo < o->n) ? (int)o->v[spo].i : 0;
     pr->seq = pos + 1;
@@ -8317,14 +8333,14 @@ static wobj *type_token_of_generic_name(wet_ilvm *vm, wet_rt *rt, const char *fu
     uint32_t brow = 0;
     int bimg = defimg;
     if (!type_row_by_fullname(vm, base, &brow, &bimg) || !brow) return NULL;
-    uint32_t ta[4];
-    int16_t tai[4];
+    uint32_t ta[8];
+    int16_t tai[8];
     int na = 0;
     const char *q = lt + 1;
     for (;;) {
         while (*q == ' ') q++;
         if (*q == '>') { q++; break; }
-        if (na >= 4) return NULL;
+        if (na >= 8) return NULL;
         const char *e = q;
         int dep = 0;
         while (*e) {
@@ -8348,8 +8364,8 @@ static wobj *type_token_of_generic_name(wet_ilvm *vm, wet_rt *rt, const char *fu
             (void)ism;
             wobj *ans = NULL;
             if (ginbox && ginbox->gin > 0) {
-                uint32_t ot[4];
-                int16_t oi[4];
+                uint32_t ot[8];
+                int16_t oi[8];
                 int on = objgen_of(ginbox, ot, oi);
                 if (on > 0 && (int)num < on && ot[num])
                     ans = type_obj_from_arg_token(vm, rt, ot[num], (int)oi[num]);
@@ -8359,10 +8375,10 @@ static wobj *type_token_of_generic_name(wet_ilvm *vm, wet_rt *rt, const char *fu
                 tai[na] = (int16_t)ans->img;
             } else if (ans && ans->pri == 1) {
                 /* a closed instantiation argument rides as a grec record */
-                uint32_t ga[4];
-                int16_t gai[4];
+                uint32_t ga[8];
+                int16_t gai[8];
                 int gn = ans->n / 2;
-                if (gn > 4) return NULL;
+                if (gn > 8) return NULL;
                 for (int i = 0; i < gn; i++) {
                     ga[i] = (uint32_t)ans->v[2 * i].i;
                     gai[i] = (int8_t)ans->v[2 * i + 1].i;
@@ -8379,10 +8395,10 @@ static wobj *type_token_of_generic_name(wet_ilvm *vm, wet_rt *rt, const char *fu
         } else if (strchr(sp, '<')) {
             wobj *ans = type_token_of_generic_name(vm, rt, sp, ginbox, defimg);
             if (!ans || ans->pri != 1) return NULL;
-            uint32_t ga[4];
-            int16_t gai[4];
+            uint32_t ga[8];
+            int16_t gai[8];
             int gn = ans->n / 2;
-            if (gn > 4) return NULL;
+            if (gn > 8) return NULL;
             for (int i = 0; i < gn; i++) {
                 ga[i] = (uint32_t)ans->v[2 * i].i;
                 gai[i] = (int8_t)ans->v[2 * i + 1].i;
@@ -8426,6 +8442,23 @@ static int i_param_ptype(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *o
             if (cw) { *out = ref_of(cw); return 1; }
         }
     }
+    if (pr.propsig) {
+        /* Property road: the type at PositionImpl in the property Signature's m_arguments
+         * (the PropertySig's parameter list: index parameters, then the setter's value). */
+        int32_t sas9 = type_field_slot_named(vm, pr.propsig->type_row, (int)pr.propsig->img, "m_arguments");
+        if (sas9 < 0 || sas9 >= pr.propsig->n) {
+            fail(vm, "get_ParameterType: the property Signature has no m_arguments");
+            return 0;
+        }
+        wobj *args9 = obj_of(&pr.propsig->v[sas9]);
+        int idx9 = pr.seq - 1;
+        if (!args9 || idx9 < 0 || idx9 >= args9->n || !obj_of(&args9->v[idx9])) {
+            fail(vm, "get_ParameterType: the property Signature has no type at this position");
+            return 0;
+        }
+        *out = args9->v[idx9];
+        return 1;
+    }
     if (pr.seq == 0) {
         /* The return-value parameter (PositionImpl -1): the override answers the method
          * signature's return type. */
@@ -8456,8 +8489,8 @@ static int i_param_ptype(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *o
             uint32_t num0 = (uint32_t)strtoul(sp0 + (ism0 ? 2 : 1), NULL, 10);
             (void)ism0;
             if ((pp ? pp->gin : 0) > 0) {
-                uint32_t ot0[4];
-                int16_t oi0[4];
+                uint32_t ot0[8];
+                int16_t oi0[8];
                 int on0 = objgen_of(pp, ot0, oi0);
                 if (on0 > 0 && (int)num0 < on0 && ot0[num0]) {
                     wobj *ans0 = type_obj_from_arg_token(vm, rt, ot0[num0], (int)oi0[num0]);
@@ -8476,11 +8509,11 @@ static int i_param_ptype(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *o
             uint32_t brow0 = 0;
             int bimg0 = pr.mimg;
             if (type_row_by_fullname(vm, base0, &brow0, &bimg0) && brow0) {
-                uint32_t ta0[4];
-                int16_t tai0[4];
+                uint32_t ta0[8];
+                int16_t tai0[8];
                 int na0 = 0, okc0 = 1;
                 const char *q0 = lt0 + 1;
-                while (*q0 && *q0 != '>' && na0 < 4) {
+                while (*q0 && *q0 != '>' && na0 < 8) {
                     const char *e0 = q0;
                     int dep0 = 0;
                     while (*e0) {
@@ -8571,8 +8604,8 @@ static int i_param_ptype(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *o
          * .Invoke`'s first parameter printed "a type token whose type is not in any loaded image",
          * i.e. the open `!0`, where the desktop answers System.Int32. */
         if ((pp ? pp->gin : 0) > 0) {
-            uint32_t ot[4];
-            int16_t oi[4];
+            uint32_t ot[8];
+            int16_t oi[8];
             int on2 = objgen_of(pp, ot, oi);
             if (on2 > 0 && (int)num < on2 && ot[num]) {
                 uint32_t tr3 = 0;
@@ -9641,8 +9674,8 @@ static int synth_elem_wobj(synthb *b, sbuf *out, wobj *tok) {
         for (int s9 = 0; s9 < tok->pri - 3; s9++)
             if (!sb_b(out, tok->pri == 3 ? 0x10 : 0x0F)) return 0;
         if (tok->gin > 0) {
-            uint32_t atoks[4];
-            int16_t aimgs[4];
+            uint32_t atoks[8];
+            int16_t aimgs[8];
             int n = objgen_of(tok, atoks, aimgs);
             if (n <= 0) { b->err = "a recorded byref element has no arguments"; return 0; }
             return synth_elem_inst_tokens(b, out, 0x02000000u | tok->type_row, (int)tok->img, atoks, aimgs, n);
@@ -9653,8 +9686,8 @@ static int synth_elem_wobj(synthb *b, sbuf *out, wobj *tok) {
         /* an instantiation TOKEN carries its argument tokens inline in doubled slots
          * (mk_type_token_inst), unlike an object of an instantiation, whose objgen record
          * carries them. */
-        uint32_t atoks[4];
-        int16_t aimgs[4];
+        uint32_t atoks[8];
+        int16_t aimgs[8];
         int n = 0;
         if (tok->gin > 0) n = objgen_of(tok, atoks, aimgs);
         else {
@@ -9818,8 +9851,8 @@ static uint32_t synth_owner_token(synthb *b, int img, uint32_t row, int gin) {
         wobj fake;
         memset(&fake, 0, sizeof fake);
         fake.gin = (int16_t)gin;
-        uint32_t atoks[4];
-        int16_t aimgs[4];
+        uint32_t atoks[8];
+        int16_t aimgs[8];
         int n = objgen_of(&fake, atoks, aimgs);
         if (n <= 0) {
             b->err = "a recorded member's owner instantiation has no arguments"; return 0;
@@ -10376,8 +10409,8 @@ static int i_dyn_createdelegate(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet
     del->gin = deltok->gin;
     if (!del->gin && deltok->pri && deltok->n >= 2) {
         int ar9 = type_arity_declared(vm, deltok->type_row, (int)deltok->img);
-        uint32_t gt9[4];
-        int16_t gi9[4];
+        uint32_t gt9[8];
+        int16_t gi9[8];
         int gn9 = (int)deltok->n / 2;
         if (gn9 > ar9) gn9 = ar9;
         if (gn9 > 4) gn9 = 4;
@@ -10577,8 +10610,8 @@ static int i_member_getgenericargs(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, 
     }
     if (m && m->ek == WET_EK_METHHANDLE && m->type_row) {
         if (m->gin > 0 && m->gin <= g_nobjgen) {
-            uint32_t ot[4];
-            int16_t oi[4];
+            uint32_t ot[8];
+            int16_t oi[8];
             int on2 = objgen_of(m, ot, oi);
             if (on2 > 0) return gin_args_to_array(vm, rt, ot, oi, on2, out, 1, m->type_row, (int)m->img);
         }
@@ -10586,10 +10619,10 @@ static int i_member_getgenericargs(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, 
     }
     if (m && m->ek == WET_EK_TYPEBOX && m->type_row) {
         if (m->pri == 1 && m->n >= 2) {
-            uint32_t ot[4];
-            int16_t oi[4];
+            uint32_t ot[8];
+            int16_t oi[8];
             int on2 = (int)m->n / 2;
-            if (on2 > 4) on2 = 4;
+            if (on2 > 8) on2 = 8;
             for (int q = 0; q < on2; q++) {
                 ot[q] = (uint32_t)as_i(&m->v[2 * q]);
                 oi[q] = (int16_t)as_i(&m->v[2 * q + 1]);
@@ -10597,8 +10630,8 @@ static int i_member_getgenericargs(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, 
             return gin_args_to_array(vm, rt, ot, oi, on2, out, 0, m->type_row, (int)m->img);
         }
         if (m->gin > 0 && m->gin <= g_nobjgen) {
-            uint32_t ot[4];
-            int16_t oi[4];
+            uint32_t ot[8];
+            int16_t oi[8];
             int on2 = objgen_of(m, ot, oi);
             if (on2 > 0) return gin_args_to_array(vm, rt, ot, oi, on2, out, 0, m->type_row, (int)m->img);
         }
@@ -11208,11 +11241,11 @@ static int i_type_getmethodimpl(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet
          * DLR then asked its `!2` for the third and got a zero token (measured: test-async-21, whose
          * get_ReturnType refused with gin=49 and ot=CallSite,0,0). */
         int ar = type_arity_declared(vm, tt->type_row, (int)tt->img);
-        uint32_t gt[4];
-        int16_t gi[4];
+        uint32_t gt[8];
+        int16_t gi[8];
         int gn = (int)tt->n / 2;
         if (gn > ar) gn = ar;
-        if (gn > 4) gn = 4;
+        if (gn > 8) gn = 8;
         int all = gn > 0;
         for (int j = 0; j < gn; j++) {
             gt[j] = (uint32_t)tt->v[2 * j].i;
@@ -11274,11 +11307,11 @@ static int type_arity_declared(wet_ilvm *vm, uint32_t trow, int timg) {
 static wobj *stamp_method_gin(wet_ilvm *vm, const wobj *tt, wobj *m) {
     if (!tt || !m || !tt->pri || tt->n < 2) return m;
     int ar = type_arity_declared(vm, tt->type_row, (int)tt->img);
-    uint32_t gt[4];
-    int16_t gi[4];
+    uint32_t gt[8];
+    int16_t gi[8];
     int gn = (int)tt->n / 2;
     if (gn > ar) gn = ar;
-    if (gn > 4) gn = 4;
+    if (gn > 8) gn = 8;
     int all = gn > 0;
     for (int j = 0; j < gn; j++) {
         gt[j] = (uint32_t)tt->v[2 * j].i;
@@ -11870,8 +11903,8 @@ static wobj *field_type_handle(wet_ilvm *vm, wet_rt *rt, wobj *fh, char *why, si
             size_t o9 = 2;   /* sg[0]=FIELD, sg[1]=VAR: the index follows the element byte */
             uint32_t vidx = 0;
             if (rd_cu(sg, sgn, &o9, &vidx)) {
-                uint32_t ga[4];
-                int16_t gi[4];
+                uint32_t ga[8];
+                int16_t gi[8];
                 int gn = objgen_of(fh, ga, gi);
                 if ((int)vidx < gn) {
                     res = type_obj_from_arg_token(vm, rt, ga[vidx], (int)gi[vidx]);
@@ -11990,9 +12023,9 @@ static wobj *type_token_of_tok(wet_ilvm *vm, wet_rt *rt, uint32_t tok, int img) 
         uint32_t klass = decode_type_arg(vm, sb, sn, &so, &cimg);
         if (!klass) return NULL;
         uint32_t argc = 0;
-        if (!rd_cu(sb, sn, &so, &argc) || argc > 4) return NULL;
-        uint32_t ga[4];
-        int16_t gi[4];
+        if (!rd_cu(sb, sn, &so, &argc) || argc > 8) return NULL;
+        uint32_t ga[8];
+        int16_t gi[8];
         int gn = 0;
         for (uint32_t i = 0; i < argc; i++) {
             int16_t aim = (int16_t)img;
@@ -13474,6 +13507,188 @@ static int i_mdimport_memberrefprops(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n
     return 1;
 }
 
+/* MetadataImport._GetPropertyProps(scope, token, out void** name, out int attrs, out ConstArray sig)
+ * (InternalCall): the Property row's name (ring buffer, as _GetName), flags and signature blob.
+ * Measured on dtest-051, refused for lack of this intrinsic. */
+static int i_mdimport_getpropprops(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    memset(out, 0, sizeof *out);
+    const uint8_t *b = NULL;
+    size_t l = 0;
+    if (!md_buf(vm, a[0], &b, &l)) { fail(vm, "the MetadataImport names no module this runtime loaded"); return 0; }
+    if (n < 5) { fail(vm, "_GetPropertyProps with too few arguments"); return 0; }
+    uint32_t tok = (uint32_t)as_i(&a[1]);
+    uint32_t row = tok & 0x00FFFFFFu;
+    wet_netmeta_prop pr;
+    if ((tok >> 24) != 0x17u || !wet_netmeta_prop_at(b, l, row, &pr)) {
+        fail(vm, "MetadataImport._GetPropertyProps: the token is not a Property row in the scope image");
+        return 0;
+    }
+    wet_ilv *ncell = arg_byref_slot(&a[2]);
+    wet_ilv *acell = arg_byref_slot(&a[3]);
+    if (!ncell || !acell) { fail(vm, "MetadataImport._GetPropertyProps: an out argument is not an address"); return 0; }
+    static char ring[4][WET_NET_NAME_MAX];
+    static int ridx = 0;
+    char *dst = ring[ridx++ & 3];
+    snprintf(dst, sizeof ring[0], "%s", pr.name);
+    ncell->kind = ILV_I8; ncell->i = (int64_t)(uintptr_t)dst; ncell->d = 0;
+    acell->kind = ILV_I4; acell->i = (int64_t)pr.flags; acell->d = 0;
+    const uint8_t *blob = NULL;
+    size_t blen = 0;
+    if (!wet_netmeta_blob(b, l, pr.blob, &blob, &blen)) {
+        fail(vm, "MetadataImport._GetPropertyProps: the property signature blob does not exist");
+        return 0;
+    }
+    uint32_t trow = 0;
+    int timg = 0;
+    if (!type_row_by_fullname(vm, "System.Reflection.ConstArray", &trow, &timg)) {
+        fail(vm, "MetadataImport._GetPropertyProps: ConstArray is not in mscorlib");
+        return 0;
+    }
+    wet_rt *r2 = ((int)vm->cur == timg) ? rt : rt_for(vm, timg);
+    wobj *ca = NULL;
+    wet_ilv *direct = NULL;
+    if (!resolve_obj(vm, r2 ? r2 : rt, &a[4], trow, &ca, &direct) || !ca || !ca->v) {
+        fail(vm, "MetadataImport._GetPropertyProps: the ConstArray out argument is not writable");
+        return 0;
+    }
+    if (!ca->img) ca->img = (int16_t)timg;
+    wet_ilv lv, pv;
+    memset(&lv, 0, sizeof lv); lv.kind = ILV_I4; lv.i = (int64_t)blen;
+    memset(&pv, 0, sizeof pv); pv.kind = ILV_I8; pv.i = (int64_t)(intptr_t)blob;
+    if (!set_struct_field(vm, ca, trow, timg, "m_length", lv) ||
+        !set_struct_field(vm, ca, trow, timg, "m_constArray", pv)) {
+        fail(vm, "MetadataImport._GetPropertyProps: ConstArray has no m_length/m_constArray field");
+        return 0;
+    }
+    return 1;
+}
+
+/* RuntimeType._IsSecurityTransparent(): every image this runtime loads runs full-trust
+ * (framework IL, gate programs), and a full-trust type is security transparent. */
+/* RuntimeAssembly._GetGrantSet(out ObjectHandleOnStack grant, out ObjectHandleOnStack refused):
+ * every assembly here runs full-trust, so the grant set is an unrestricted PermissionSet and
+ * the refused set an empty one. The outs are locals of ObjectHandleOnStack, whose m_handle
+ * slot the managed wrapper reads back as the PermissionSet object. */
+/* RuntimeTypeHandle.IsEquivalentType(other): type equivalence is identity here -- the same
+ * type token (row, image, shape) is equivalent, anything else is not. */
+static int i_rth_isequiv(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_I4;
+    out->i = 0;
+    if (n < 2) return 1;
+    wobj *o0 = obj_of(&a[0]), *o1 = obj_of(&a[1]);
+    if (!o0 || !o1) return 1;
+    out->i = (o0->type_row == o1->type_row && o0->img == o1->img && o0->pri == o1->pri &&
+              o0->etok == o1->etok && o0->gin == o1->gin) ? 1 : 0;
+    return 1;
+}
+
+static int i_rasm_getgrantset(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    memset(out, 0, sizeof *out);
+    if (n < 3) { fail(vm, "RuntimeAssembly.GetGrantSet with too few arguments"); return 0; }
+    uint32_t trow = 0;
+    int timg = 0;
+    if (!type_row_by_fullname(vm, "System.Security.PermissionSet", &trow, &timg)) {
+        fail(vm, "RuntimeAssembly.GetGrantSet: PermissionSet is not in mscorlib");
+        return 0;
+    }
+    wet_rt *r2 = ((int)vm->cur == timg) ? rt : rt_for(vm, timg);
+    if (!r2) { fail(vm, "RuntimeAssembly.GetGrantSet: no runtime table for mscorlib"); return 0; }
+    int32_t nslots = base_slots(vm, r2, timg, trow);
+    if (nslots < 1) nslots = 1;
+    wobj *sets[2];
+    for (int s9 = 0; s9 < 2; s9++) {
+        wobj *ps = obj_new(vm, r2, WOBJ_OBJ, trow, nslots, ILV_REF);
+        if (!ps) { fail(vm, "RuntimeAssembly.GetGrantSet: out of memory"); return 0; }
+        ps->img = (int16_t)timg;
+        if (s9 == 0) {
+            /* The unrestricted flag: the PermissionSet field named for it (FX4: m_unrestricted). */
+            wet_netmeta_field fs9[64];
+            int nf9 = wet_netmeta_fields(vm->img[timg].buf, vm->img[timg].len, &r2->types[trow - 1], fs9, 64);
+            for (int fi9 = 0; fi9 < nf9; fi9++) {
+                if (fs9[fi9].flags & 0x10) continue;   /* static: not an instance slot (FieldAttributes.Static) */
+                const char *nm9 = fs9[fi9].name;
+                int hit9 = 0;
+                for (const char *p9 = nm9; *p9; p9++) {
+                    char c9 = *p9;
+                    if (c9 >= 'A' && c9 <= 'Z') c9 = (char)(c9 - 'A' + 'a');
+                    if (c9 == 'u' && p9[1] == 'n' && p9[2] == 'r' && p9[3] == 'e') hit9 = 1;
+                }
+                if (hit9) {
+                    int32_t sl9 = type_field_slot_named(vm, trow, timg, nm9);
+                    if (sl9 >= 0 && sl9 < ps->n) {
+                        ps->v[sl9].kind = ILV_I4;
+                        ps->v[sl9].i = 1;
+                    }
+                }
+            }
+        }
+        sets[s9] = ps;
+    }
+    for (int s9 = 0; s9 < 2; s9++) {
+        wet_ilv *cell9 = cell_of(&a[1 + s9]);
+        wobj *h9 = obj_of(&a[1 + s9]);
+        if (!h9 && cell9) h9 = obj_of(cell9);
+        if (!h9 || !h9->v || h9->n < 1) {
+            fail(vm, "RuntimeAssembly.GetGrantSet: the ObjectHandleOnStack out has no slot");
+            return 0;
+        }
+        h9->v[0] = ref_of(sets[s9]);
+    }
+    return 1;
+}
+
+static int i_rtype_issectransparent(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)vm; (void)rt; (void)a; (void)n;
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_I4;
+    out->i = 1;
+    return 1;
+}
+
+/* MetadataImport._GetFieldMarshal(scope, out skip, fieldToken, ref ConstArray): the
+ * FieldMarshal blob, or an empty ConstArray when the field has none (the common case;
+ * measured on dtest-051). */
+static int i_mdimport_getfieldmarshal(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    memset(out, 0, sizeof *out);
+    const uint8_t *b = NULL;
+    size_t l = 0;
+    if (!md_buf(vm, a[0], &b, &l)) { fail(vm, "the MetadataImport names no module this runtime loaded"); return 0; }
+    if (n < 3) { fail(vm, "_GetFieldMarshal with too few arguments"); return 0; }
+    /* FX 4.0's shape is (scope, fieldToken, ref ConstArray) -- three arguments, no skip
+     * out. Measured on dtest-051: n=3. */
+    uint32_t tok = (uint32_t)as_i(&a[1]);
+    uint32_t row = tok & 0x00FFFFFFu;
+    const uint8_t *blob = NULL;
+    size_t blen = 0;
+    int found = 0;
+    if ((tok >> 24) == 0x04u)
+        wet_netmeta_field_marshal_blob(b, l, row, &blob, &blen, &found);
+    uint32_t trow = 0;
+    int timg = 0;
+    if (!type_row_by_fullname(vm, "System.Reflection.ConstArray", &trow, &timg)) {
+        fail(vm, "MetadataImport._GetFieldMarshal: ConstArray is not in mscorlib");
+        return 0;
+    }
+    wet_rt *r2 = ((int)vm->cur == timg) ? rt : rt_for(vm, timg);
+    wobj *ca = NULL;
+    wet_ilv *direct = NULL;
+    if (!resolve_obj(vm, r2 ? r2 : rt, &a[2], trow, &ca, &direct) || !ca || !ca->v) {
+        fail(vm, "MetadataImport._GetFieldMarshal: the ConstArray argument is not writable");
+        return 0;
+    }
+    if (!ca->img) ca->img = (int16_t)timg;
+    wet_ilv lv, pv;
+    memset(&lv, 0, sizeof lv); lv.kind = ILV_I4; lv.i = found ? (int64_t)blen : 0;
+    memset(&pv, 0, sizeof pv); pv.kind = ILV_I8; pv.i = found ? (int64_t)(intptr_t)blob : 0;
+    if (!set_struct_field(vm, ca, trow, timg, "m_length", lv) ||
+        !set_struct_field(vm, ca, trow, timg, "m_constArray", pv)) {
+        fail(vm, "MetadataImport._GetFieldMarshal: ConstArray has no m_length/m_constArray field");
+        return 0;
+    }
+    return 1;
+}
+
 static int i_mdimport_getparenttoken(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     (void)rt;
     memset(out, 0, sizeof *out);
@@ -13680,6 +13895,56 @@ static int i_signature_getsignature(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n,
     wobj *sig = obj_of(&a[0]);
     wobj *mem = obj_of(&a[4]);
     if (!sig || !sig->v) { fail(vm, "Signature.GetSignature: the Signature object has no field slots"); return 0; }
+    /* The property road (referencesource Signature.cs): RuntimePropertyInfo passes
+     * GetSignature(pCorSig, cCorSig, default, NULL, declaringType) -- the raw PropertySig blob
+     * fetched through _GetPropertyProps, no method handle at all. Feed that blob to the same
+     * parse-and-fill below; tokens in it are relative to the declaring type's image. */
+    if (!mem && a[1].i != 0 && a[2].i > 0) {
+        wobj *decl9 = n >= 6 ? obj_of(&a[5]) : NULL;
+        int mem_img9 = decl9 ? (int)decl9->img : (int)vm->cur;
+        const uint8_t *blob9 = (const uint8_t *)(uintptr_t)a[1].i;
+        size_t blen9 = (size_t)a[2].i;
+        wet_sig_method sg9;
+        int okw9 = wet_sig_parse_method(blob9, blen9, &sg9);
+        if (!okw9) { fail(vm, "Signature.GetSignature: the supplied property signature blob is unreadable"); return 0; }
+        wobj *arr9 = obj_new(vm, rt, WOBJ_ARR, 0, (uint8_t)(sg9.nparams ? sg9.nparams : 1), ILV_REF);
+        if (!arr9) { fail(vm, "Signature.GetSignature: out of memory"); return 0; }
+        arr_elem_type(vm, arr9, "System", "RuntimeType");
+        arr9->n = sg9.nparams;
+        size_t so9 = 1;
+        uint32_t np9 = 0;
+        if (blob9[0] & 0x10) { uint32_t g9; if (!rd_cu(blob9, blen9, &so9, &g9)) okw9 = 0; }
+        if (okw9) okw9 = rd_cu(blob9, blen9, &so9, &np9);
+        wobj *rv9 = okw9 ? type_obj_of_sig(vm, rt, blob9, blen9, &so9, mem_img9, 0) : NULL;
+        if (!rv9) okw9 = 0;
+        for (uint32_t i9 = 0; okw9 && i9 < np9; i9++) {
+            wobj *pt9 = type_obj_of_sig(vm, rt, blob9, blen9, &so9, mem_img9, 0);
+            if (!pt9) { okw9 = 0; break; }
+            if (i9 < arr9->n) arr9->v[i9] = ref_of(pt9);
+        }
+        if (!okw9) { fail(vm, "Signature.GetSignature: a type in the property signature cannot be named"); return 0; }
+        int cc9 = (blob9[0] & 0x20) ? 0x20 : 0;
+        if (blob9[0] & 0x40) cc9 |= 0x40;
+        switch (blob9[0] & 0x0F) {
+        case 0x00: cc9 |= 0x01; break;
+        case 0x05: cc9 |= 0x02; break;
+        default:   cc9 |= 0x03; break;
+        }
+        uint32_t trow9 = 0;
+        int timg9 = 0;
+        if (!type_row_by_fullname(vm, "System.Signature", &trow9, &timg9)) {
+            fail(vm, "Signature.GetSignature: System.Signature is not in mscorlib");
+            return 0;
+        }
+        if (!set_struct_field(vm, sig, trow9, timg9, "m_arguments", ref_of(arr9)) ||
+            !set_struct_field(vm, sig, trow9, timg9, "m_returnTypeORfieldType", ref_of(rv9)) ||
+            !set_struct_field(vm, sig, trow9, timg9, "m_managedCallingConventionAndArgIteratorFlags",
+                              (wet_ilv){ILV_I4, cc9, 0})) {
+            fail(vm, "Signature.GetSignature: the Signature object has no slots for the property");
+            return 0;
+        }
+        return 1;
+    }
     if (!mem || !mem->type_row) {
         fail(vm, "Signature.GetSignature: the member is not a method handle this runtime produced");
         return 0;
@@ -14023,8 +14288,8 @@ static int i_prop_type(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out
         if (!tt && so >= 1 && so <= sn && (sb[so - 1] == 0x13 || sb[so - 1] == 0x1E) && o && o->gin > 0) {
             size_t ov9 = so;
             uint32_t vnum9 = 0;
-            uint32_t ot9[4];
-            int16_t oi9[4];
+            uint32_t ot9[8];
+            int16_t oi9[8];
             int on9 = objgen_of(o, ot9, oi9);
             if (rd_cu(sb, sn, &ov9, &vnum9) && (int)vnum9 < on9 && ot9[vnum9]) {
                 uint32_t at9 = ot9[vnum9];
@@ -14141,8 +14406,8 @@ static wobj *mk_prop_handle(wet_ilvm *vm, wet_rt *rt, uint32_t prow, int pimg,
      * without it CallSite<Func<...>>.Update's PropertyType answers the open !0 */
     if (tt && tt->pri == 1 && tt->n >= 2) {
         int ar9 = type_arity_declared(vm, tt->type_row, (int)tt->img);
-        uint32_t gt9[4];
-        int16_t gi9[4];
+        uint32_t gt9[8];
+        int16_t gi9[8];
         int gn9 = (int)tt->n / 2;
         if (gn9 > ar9) gn9 = ar9;
         if (gn9 > 4) gn9 = 4;
@@ -14787,14 +15052,14 @@ static uint32_t arg_token_of(wet_ilvm *vm, wobj *arg, int *aimg) {
     if (!arg || !arg->type_row) return 0;
     *aimg = arg->img;
     if (arg->pri == 1) {
-        uint32_t at9[4]; int16_t ai9[4];
+        uint32_t at9[8]; int16_t ai9[8];
         int an9 = arg->n / 2;
-        if (an9 > 4) return 0;
+        if (an9 > 8) return 0;
         for (int i = 0; i < an9; i++) { at9[i] = (uint32_t)arg->v[2 * i].i; ai9[i] = (int8_t)arg->v[2 * i + 1].i; }
         return grec_token_for(0x02000000u | (uint32_t)arg->type_row, (int16_t)arg->img, at9, ai9, an9);
     }
     if (arg->gin > 0) {
-        uint32_t at9[4]; int16_t ai9[4];
+        uint32_t at9[8]; int16_t ai9[8];
         int an9 = objgen_of(arg, at9, ai9);
         if (!an9) return 0;
         return grec_token_for(0x02000000u | (uint32_t)arg->type_row, (int16_t)arg->img, at9, ai9, an9);
@@ -14850,8 +15115,8 @@ static wobj *parse_type_name_tok(wet_ilvm *vm, wet_rt *rt, const char *s, int le
     int img = -1;
     if (gidx >= 0 && e2 >= 2 && s[e2 - 2] == ']' && s[e2 - 1] == ']') {
         if (!lookup_type_full(vm, s, gidx, &row, &img)) return NULL;
-        uint32_t atoks[4];
-        int16_t aimgs[4];
+        uint32_t atoks[8];
+        int16_t aimgs[8];
         int na = 0;
         /* The region keeps each argument's own brackets (they shield its assembly
          * qualifier commas from the split); the recursive call strips them. */
@@ -15276,8 +15541,8 @@ static int enum_tostring_from(wet_ilvm *vm, wet_rt *rt, wet_ilv *recv, wet_ilv *
             /* The value slot can hold the underlying primitive inline (flattened
              * storage): the enum type is the nullable's gin argument. */
             if (o->v[1].kind == ILV_I4 || o->v[1].kind == ILV_I8 || o->v[1].kind == ILV_R8) {
-                uint32_t atoks[4];
-                int16_t aimgs[4];
+                uint32_t atoks[8];
+                int16_t aimgs[8];
                 int an = objgen_of(o, atoks, aimgs);
                 if (an >= 1) {
                     uint32_t erow9 = 0;
@@ -16429,8 +16694,8 @@ static int i_method_makegeneric(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet
     wobj *arr = obj_of(&a[1]);
     if (!arr || arr->kind != WOBJ_ARR) { fail(vm, "MakeGenericMethod without a Type[]"); return 0; }
     int k = (int)arr->n;
-    if (k <= 0 || k > 4) {
-        fail(vm, "MakeGenericMethod with a generic arity this runtime does not bind (1..4)");
+    if (k <= 0 || k > 8) {
+        fail(vm, "MakeGenericMethod with a generic arity this runtime does not bind (1..8)");
         return 0;
     }
     uint32_t ot[8];
@@ -16509,9 +16774,9 @@ static int i_method_returntype(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_
              * `!2`): the answer is the handle's own instantiation argument, which type_obj_of_sig
              * cannot see because no frame is running. Measured: this is the step right after
              * parameter substitution in CallSite<T>.IsSimpleSignature. */
-            if (!tt && ret_at < bl && (b[ret_at] == 0x13 || b[ret_at] == 0x1E) && mbox && mbox->gin > 0) {
-                uint32_t ot[4];
-                int16_t oi[4];
+            if ((!tt || is_gparam_token(tt)) && ret_at < bl && (b[ret_at] == 0x13 || b[ret_at] == 0x1E) && mbox && mbox->gin > 0) {
+                uint32_t ot[8];
+                int16_t oi[8];
                 uint32_t num = (ret_at + 1 < bl) ? b[ret_at + 1] : 0;
                 int on = objgen_of(mbox, ot, oi);
                 if (on > 0 && (int)num < on && ot[num]) {
@@ -16548,13 +16813,13 @@ static int i_method_returntype(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_
                         kimg9 = i29;
                     } else if ((coded9 & 3) != 0) kok9 = 0;
                     uint32_t argc9 = 0;
-                    if (kok9 && rd_cu(b, bl, &oo9, &argc9) && argc9 > 0 && argc9 <= 4) {
-                        uint32_t ot9[4];
-                        int16_t oi9[4];
+                    if (kok9 && rd_cu(b, bl, &oo9, &argc9) && argc9 > 0 && argc9 <= 8) {
+                        uint32_t ot9[8];
+                        int16_t oi9[8];
                         int on9 = objgen_of(mbox, ot9, oi9);
                         uint32_t gklass9 = objgen_klass_of(mbox);
-                        uint32_t ar9[4];
-                        int16_t ai9[4];
+                        uint32_t ar9[8];
+                        int16_t ai9[8];
                         int aok9 = 1;
                         for (uint32_t a9 = 0; a9 < argc9 && aok9; a9++) {
                             if (oo9 >= bl) { aok9 = 0; break; }
@@ -16639,8 +16904,8 @@ static int i_method_returntype(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_
                  bl > 0 && b ? b[0] : 0, bl > 1 && b ? b[1] : 0, bl > 2 && b ? b[2] : 0,
                  bl > 3 && b ? b[3] : 0);
         {
-            uint32_t ot9[4];
-            int16_t oi9[4];
+            uint32_t ot9[8];
+            int16_t oi9[8];
             int on9 = objgen_of(mbox, ot9, oi9);
             char more[200];
             snprintf(more, sizeof more, " [on=%d ot=0x%08X,0x%08X,0x%08X oi=%d,%d,%d]", on9,
@@ -16962,24 +17227,27 @@ static int gvar_tok_open(wet_ilvm *vm, uint32_t tok, int img, int depth) {
     uint8_t tbl = (uint8_t)(tok >> 24);
     uint32_t idx = tok & 0x00FFFFFFu;
     if (tbl == 0x13 || tbl == 0xFE) {
-        if (vm->ntarg > 0 && (int)idx < vm->targ[vm->ntarg - 1].n)
-            return gvar_tok_open(vm, (uint32_t)vm->targ[vm->ntarg - 1].t[idx],
-                                 (int)vm->targ[vm->ntarg - 1].img[idx], depth + 1);
-        if (vm->ntarg == 0 && vm->ngbind > 0 && (int)idx < vm->gbind[vm->ngbind - 1].n)
-            return gvar_tok_open(vm, (uint32_t)vm->gbind[vm->ngbind - 1].t[idx],
-                                 (int)vm->gbind[vm->ngbind - 1].img[idx], depth + 1);
-        if (vm->ntarg == 0 && vm->key_decl && (int)idx < vm->nkey_targ)
-            return gvar_tok_open(vm, (uint32_t)vm->key_targ[idx],
-                                 (int)vm->key_targ_img[idx], depth + 1);
+        /* Search every live frame, innermost first: the frame that binds this VAR need not be
+         * the top one (a cctor or nested generic call can sit above the binder's frame, whose
+         * argument count is the one that has idx). Measured on dtest-010: !4 with top targ n=1
+         * and the binding frame two down. */
+        for (int f9 = vm->ntarg - 1; f9 >= 0; f9--)
+            if ((int)idx < vm->targ[f9].n)
+                return gvar_tok_open(vm, (uint32_t)vm->targ[f9].t[idx], (int)vm->targ[f9].img[idx], depth + 1);
+        for (int f9 = vm->ngbind - 1; f9 >= 0; f9--)
+            if ((int)idx < vm->gbind[f9].n)
+                return gvar_tok_open(vm, (uint32_t)vm->gbind[f9].t[idx], (int)vm->gbind[f9].img[idx], depth + 1);
+        if (vm->key_decl && (int)idx < vm->nkey_targ)
+            return gvar_tok_open(vm, (uint32_t)vm->key_targ[idx], (int)vm->key_targ_img[idx], depth + 1);
         return 1;
     }
     if (tbl == 0x1E || tbl == 0xFD) {
-        if (vm->ngbind > 0 && (int)idx < vm->gbind[vm->ngbind - 1].n)
-            return gvar_tok_open(vm, (uint32_t)vm->gbind[vm->ngbind - 1].t[idx],
-                                 (int)vm->gbind[vm->ngbind - 1].img[idx], depth + 1);
-        if (vm->ngbind == 0 && vm->ntarg > 0 && (int)idx < vm->targ[vm->ntarg - 1].n)
-            return gvar_tok_open(vm, (uint32_t)vm->targ[vm->ntarg - 1].t[idx],
-                                 (int)vm->targ[vm->ntarg - 1].img[idx], depth + 1);
+        for (int f9 = vm->ngbind - 1; f9 >= 0; f9--)
+            if ((int)idx < vm->gbind[f9].n)
+                return gvar_tok_open(vm, (uint32_t)vm->gbind[f9].t[idx], (int)vm->gbind[f9].img[idx], depth + 1);
+        for (int f9 = vm->ntarg - 1; f9 >= 0; f9--)
+            if ((int)idx < vm->targ[f9].n)
+                return gvar_tok_open(vm, (uint32_t)vm->targ[f9].t[idx], (int)vm->targ[f9].img[idx], depth + 1);
         return 1;
     }
     if (tbl == 0xF0) {
@@ -17349,7 +17617,7 @@ static int iface_target(wet_ilvm *vm, uint32_t tok, uint32_t *row, int *img, uin
     }
     uint32_t argc = 0;
     if (!rd_cu(tb, tn, &o, &argc)) return 0;
-    if (argc > 4) return 0;
+    if (argc > 8) return 0;
     for (uint32_t i = 0; i < argc; i++) {
         int16_t ai = 0;
         if (o < tn && (tb[o] == 0x13 || tb[o] == 0x1E)) {
@@ -33770,6 +34038,8 @@ static const wet_intrin g_intrin[] = {
     {"System.Reflection.MetadataImport", "_GetSigOfMethodDef", 3, 1, i_mdimport_getsigofmethoddef, 1},
     {"System.Reflection.MetadataImport", "_GetName", 3, 0, i_mdimport_getname, 1},
     {"System.Reflection.MetadataImport", "_GetParamDefProps", 4, 0, i_mdimport_getparamdefprops, 0},
+    {"System.Reflection.MetadataImport", "_GetPropertyProps", 5, 0, i_mdimport_getpropprops, 0},
+    {"System.Reflection.MetadataImport", "_GetFieldMarshal", 3, 0, i_mdimport_getfieldmarshal, 0},
     {"System.Reflection.MetadataImport", "_GetClassLayout", 4, 0, i_mdimport_getclasslayout, 0},
     {"System.Reflection.MetadataImport", "_GetFieldOffset", 4, 0, i_mdimport_getfieldoffset, 0},
     {"System.Reflection.MethodBase", "GetCurrentMethod", 0, 0, i_mb_getcurrentmethod, 1},
@@ -34505,6 +34775,10 @@ static const wet_intrin g_intrin[] = {
     {"System.Type", "GetTypeCode", 0, 1, i_type_gettypecode, 1},
     {"System.Type", "GetTypeCode", 1, 0, i_type_gettypecode, 1},
     {"System.RuntimeType", "GetTypeCode", 0, 1, i_type_gettypecode, 1},
+    {"System.RuntimeType", "_IsSecurityTransparent", 0, 1, i_rtype_issectransparent, 0},
+    {"System.RuntimeMethodHandle", "_IsSecurityTransparent", 1, 0, i_rtype_issectransparent, 0},
+    {"System.Reflection.RuntimeAssembly", "GetGrantSet", 2, 1, i_rasm_getgrantset, 0},
+    {"System.RuntimeTypeHandle", "IsEquivalentType", 1, 1, i_rth_isequiv, 0},
     /* GetTypeCode is the public face and GetTypeCodeImpl the runtime half; both answer a TypeCode
      * from the same table, and mscorlib's public one calls the other. */
     {"System.RuntimeType", "GetTypeCodeImpl", 0, 1, i_type_gettypecode, 1},
@@ -36357,8 +36631,8 @@ static int arg_full_name(wet_ilvm *vm, int img, const char *text, wobj *bo, char
     out[0] = 0;
     if (text[0] == '!') {
         int idx = atoi(text + 1);
-        uint32_t t[4];
-        int16_t ti[4];
+        uint32_t t[8];
+        int16_t ti[8];
         int ng = objgen_of(bo, t, ti);
         if (idx < 0 || idx >= ng) return 0;
         if ((t[idx] >> 24) == 0xFFu) {          /* an element code, not a token */
@@ -37669,9 +37943,9 @@ static int parse_geninst(wet_ilvm *vm, const uint8_t *b, size_t n, uint32_t *out
 static int targ_push_owned(wet_ilvm *vm, const uint32_t *t, const int16_t *img, int n,
                            uint32_t owner, int owner_img) {
     if (!vm || n <= 0 || vm->ntarg >= WET_ILVM_GENSTACK) return 0;
-    uint32_t res[4];
-    int16_t rimg[4];
-    for (int i = 0; i < n && i < 4; i++) {
+    uint32_t res[8];
+    int16_t rimg[8];
+    for (int i = 0; i < n && i < 8; i++) {
         res[i] = t[i];
         rimg[i] = img[i];
         /* A call site INSIDE a generic type names the callee's arguments as its own parameters:
@@ -37732,9 +38006,9 @@ static int gbind_push_owned(wet_ilvm *vm, const uint32_t *t, const int16_t *img,
     (void)owner;
     (void)owner_img;
     if (!vm || n <= 0 || vm->ngbind >= WET_ILVM_GENSTACK) return 0;
-    uint32_t res[4];
-    int16_t rimg[4];
-    for (int i = 0; i < n && i < 4; i++) {
+    uint32_t res[8];
+    int16_t rimg[8];
+    for (int i = 0; i < n && i < 8; i++) {
         res[i] = t[i];
         rimg[i] = img ? img[i] : (int16_t)vm->cur;
         for (int hop = 0; hop < 4; hop++) {
@@ -40284,9 +40558,9 @@ static int cctor_run_once(wet_ilvm *vm, wet_rt *rt, uint32_t trow) {
             /* The run was triggered by a CLOSED read (`EmptyArray<object>.Value`), and no binding
              * was in flight. Without this the body's own `stsfld` names the OPEN spec and mints a
              * second key, so the value lands where the reader never looks. */
-            uint32_t tt[4];
-            int16_t ti[4];
-            int nn = vm->nkey_targ > 4 ? 4 : vm->nkey_targ;
+            uint32_t tt[8];
+            int16_t ti[8];
+            int nn = vm->nkey_targ > 8 ? 8 : vm->nkey_targ;
             for (int i = 0; i < nn; i++) { tt[i] = vm->key_targ[i]; ti[i] = vm->key_targ_img[i]; }
             tpushed = targ_push_owned(vm, tt, ti, nn, trow, (int)vm->cur);
         }
@@ -42303,8 +42577,8 @@ have_row:
         /* The call site names no instantiation (`grouped.GetEnumerator()` -- an interface
          * receiver), so the witness is the receiver itself: an object built from a TypeSpec
          * carries the arguments of that TypeSpec. */
-        uint32_t ot[4];
-        int16_t oi[4];
+        uint32_t ot[8];
+        int16_t oi[8];
         wobj *robj = obj_of(argv);
         if (!robj && np > 0 && argv->kind == ILV_ADDR) {
             /* a struct receiver passed by address: the object is behind the managed pointer
@@ -44570,8 +44844,8 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                             uint32_t own_t = (crt9 && ctarget && ctarget <= (uint32_t)crt9->nmethods)
                                              ? crt9->mtype[ctarget] : crow;
                             if (cro9 && own_t && objgen_klass_of(cro9) == own_t) {
-                                uint32_t ot9[4];
-                                int16_t oi9[4];
+                                uint32_t ot9[8];
+                                int16_t oi9[8];
                                 int on9 = objgen_of(cro9, ot9, oi9);
                                 if (on9 > 0)
                                     tpushed2 = targ_push_owned(vm, ot9, oi9, on9, own_t, cimg);
@@ -45888,8 +46162,8 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                      * is where those live. Prefer it whenever it carries MORE arguments than the
                      * token (gtest-039: the interface gave 1, the object held 3), and fall back to
                      * the token, then to the receiver, exactly as before. */
-                    uint32_t ot[4];
-                    int16_t oi[4];
+                    uint32_t ot[8];
+                    int16_t oi[8];
                     int on = objgen_of(o, ot, oi);
                     if (on > 0 && on > c.nta)
                         tpushed = targ_push_owned(vm, ot, oi, on, c.owner, c.img);
@@ -46437,9 +46711,9 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                                 int32_t sl10 = ta9 ? type_field_slot_named(vm, ta9->type_row, (int)ta9->img, "items") : -1;
                                 if (ta9 && sl10 >= 0 && sl10 < ta9->n) {
                                     wobj *ar9 = obj_of(&ta9->v[sl10]);
-                                    if (ar9 && ar9->kind == WOBJ_ARR && ar9->n > 0 && ar9->n <= 4) {
-                                        uint32_t ga9[4];
-                                        int16_t gi9[4];
+                                    if (ar9 && ar9->kind == WOBJ_ARR && ar9->n > 0 && ar9->n <= 8) {
+                                        uint32_t ga9[8];
+                                        int16_t gi9[8];
                                         int gn9 = 0;
                                         for (int32_t ei9 = 0; ei9 < ar9->n; ei9++) {
                                             wobj *ce9 = obj_of(&ar9->v[ei9]);
@@ -46460,8 +46734,8 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                             }
                         }
                         if (rcv9 && objgen_klass_of(rcv9) == c.owner) {
-                            uint32_t ot9[4];
-                            int16_t oi9[4];
+                            uint32_t ot9[8];
+                            int16_t oi9[8];
                             int on9 = objgen_of(rcv9, ot9, oi9);
                             if (on9 > 0)
                                 o->gin = (int16_t)objgen_record_class(c.owner, (int16_t)c.img, ot9, oi9, on9);
@@ -48681,8 +48955,8 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                             }
                             wobj *ib0 = obj_new(vm, rt, WOBJ_BOX, 0, 1, elem_of_kind((uint8_t)in0.kind));
                             if (!ib0) { fail(vm, "out of memory"); ok = 0; break; }
-                            uint32_t ot0[4];
-                            int16_t oi0[4];
+                            uint32_t ot0[8];
+                            int16_t oi0[8];
                             int on0 = objgen_of(vst, ot0, oi0);
                             if (on0 > 0) {
                                 if ((ot0[0] >> 24) == 0xFFu)
@@ -49085,10 +49359,20 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                 f.st[f.sp++] = ref_of(b);
                 break;
             }
-            case 0x79:                                                         /* unbox */
-                fail(vm, "unbox yields a managed pointer, which is not modelled (unbox.any is)");
-                ok = 0;
+            case 0x79: {                                                       /* unbox */
+                /* A managed pointer INTO the box: the address of its first (only) slot, the
+                 * same shape the ldind road already reads for boxed primitives. */
+                NEED(1);
+                wet_ilv uv9 = f.st[f.sp - 1];
+                wobj *ub9 = obj_of(&uv9);
+                if (!ub9 || !ub9->n) {
+                    fail(vm, !ub9 ? "unbox of a null reference" : "unbox of a value with no storage");
+                    ok = 0;
+                    break;
+                }
+                f.st[f.sp - 1] = addr_of(&ub9->v[0]);
                 break;
+            }
             case 0xA5: {                                                       /* unbox.any */
                 NEED(1);
                 if (wet_env_flag("WET_UBX") && (in.token >> 24) == 0x1Bu) {
@@ -49895,8 +50179,8 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                                 wobj *rcv9 = nargs > 0 ? obj_of(&args[0]) : NULL;
                                 uint32_t mown9 = owner_type_of_method(vm, rt, vm->mrow);
                                 if (rcv9 && mown9 && objgen_klass_of(rcv9) == mown9) {
-                                    uint32_t ot9[4];
-                                    int16_t oi9[4];
+                                    uint32_t ot9[8];
+                                    int16_t oi9[8];
                                     int on9 = objgen_of(rcv9, ot9, oi9);
                                     if ((int)idx2 < on9) {
                                         tk2 = ot9[idx2];

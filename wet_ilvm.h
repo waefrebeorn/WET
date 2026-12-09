@@ -181,14 +181,14 @@ typedef struct {
      * only means something in the image that wrote it: `Array.Sort<Color>` is a MethodSpec in the
      * program, and mscorlib forwarding that `!!0` into `Comparer<T>.Default` must not re-tag Color
      * as mscorlib row 2 (an anonymous type). */
-    struct { uint32_t t[4]; int16_t img[4]; int n; } gbind[WET_ILVM_GENSTACK];
+    struct { uint32_t t[8]; int16_t img[8]; int n; } gbind[WET_ILVM_GENSTACK];
     int ngbind;
     /* A call on a generic TYPE's instantiation (`Dictionary<int,string>::Add`): the type's
      * ARGUMENTS, which is what `!0` means inside a method that declares none of its own. Kept
      * apart from gbind because `!0` and `!!0` are different parameters and must not alias. */
     struct {
-        uint32_t t[4];
-        int16_t img[4];
+        uint32_t t[8];
+        int16_t img[8];
         int n;
         /* WHICH type this frame instantiates. `!0` is relative to the type a method is declared
          * in, and a nested `Q<A,B>` inside `C<X,Y>` pushes its own frame: without the owner,
@@ -204,8 +204,8 @@ typedef struct {
      * a key from the open parameter's name and the reader looks at a different, empty block
      * (measured: the same FieldDef with key 5424715753015577427 written and 9165206787610363357
      * read, which is why `new ArrayList().Add` saw a null `_items`). */
-    uint32_t key_targ[4];
-    int16_t key_targ_img[4];
+    uint32_t key_targ[8];
+    int16_t key_targ_img[8];
     int nkey_targ;
     uint32_t key_decl;
     int resolving_mspec; /* set while a MethodSpec's own MemberRef is being resolved */

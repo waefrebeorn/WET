@@ -375,6 +375,9 @@ int wet_netmeta_field_layout_offset(const uint8_t *buf, size_t len, uint32_t fie
 /* ClassLayout (PackingSize, ClassSize, Parent) for a TypeDef row. */
 int wet_netmeta_field_marshal(const uint8_t *buf, size_t len, uint32_t field_row, uint8_t *native,
                               uint32_t *size_const, int *found);
+/* The FieldMarshal blob itself (native type signature bytes), for MetadataImport._GetFieldMarshal. */
+int wet_netmeta_field_marshal_blob(const uint8_t *buf, size_t len, uint32_t field_row,
+                                   const uint8_t **blob, size_t *blen, int *found);
 int wet_netmeta_class_layout(const uint8_t *buf, size_t len, uint32_t typedef_row,
                             uint32_t *packing, uint32_t *class_size, int *found);
 

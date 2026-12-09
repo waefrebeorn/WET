@@ -3219,6 +3219,35 @@ int wet_netmeta_field_marshal(const uint8_t *buf, size_t len, uint32_t field_row
 }
 
 /* ClassLayout (PackingSize, ClassSize, Parent) for a TypeDef. */
+int wet_netmeta_field_marshal_blob(const uint8_t *buf, size_t len, uint32_t field_row,
+                                   const uint8_t **blob, size_t *blen, int *found) {
+    const netimg *img = NULL;
+    const char *why = "ok";
+    if (found) *found = 0;
+    if (blob) *blob = NULL;
+    if (blen) *blen = 0;
+    if (!(img = net_load(buf, len, &why))) return 0;
+    const deftables *d = &img->d;
+    if (!d->rowsize[T_FIELDMARSHAL]) return 1;
+    size_t rs = d->rowsize[T_FIELDMARSHAL];
+    size_t pw = (d->nrows[T_FIELD] < 0x8000u && d->nrows[T_PARAM] < 0x8000u) ? 2 : 4;
+    for (uint32_t r = 0; r < d->nrows[T_FIELDMARSHAL]; r++) {
+        const uint8_t *row = img->tbl + d->off[T_FIELDMARSHAL] + (size_t)r * rs;
+        uint32_t parent = (pw == 4) ? rd_le32(row) : rd_le16(row);
+        if ((parent & 1u) != 0 || (parent >> 1) != field_row) continue;
+        uint32_t bi = (pw == 4) ? rd_le32(row + 4) : rd_le16(row + 2);
+        const uint8_t *b = NULL;
+        size_t n = 0;
+        if (!wet_netmeta_blob(buf, len, bi, &b, &n)) return 1;
+        if (blob) *blob = b;
+        if (blen) *blen = n;
+        if (found) *found = 1;
+        return 1;
+    }
+    return 1;
+}
+
+/* ClassLayout (PackingSize, ClassSize, Parent) for a TypeDef. */
 int wet_netmeta_class_layout(const uint8_t *buf, size_t len, uint32_t typedef_row,
                             uint32_t *packing, uint32_t *class_size, int *found) {
     const netimg *img = NULL;
