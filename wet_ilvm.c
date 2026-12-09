@@ -39528,6 +39528,19 @@ static int resolve_call_raw(wet_ilvm *vm, wet_rt *rt, uint32_t token, call_t *ou
                 out->mimg[mi] = (var == 1) ? vm->targ[vm->ntarg - 1].img[kidx2]
                                            : vm->gbind[vm->ngbind - 1].img[kidx2];
             }
+            if (!got && var == 1 && vm->ntarg > 0 && vm->ngbind > 0) {
+                /* A nested type's flattened context: an async state machine for a generic
+                 * METHOD of a generic TYPE numbers its parameters type-first, so `!1` in
+                 * MoveNext is the method's `!!0` once the enclosing type's own arity is
+                 * passed (measured: test-async-62, Tests<X>.Delete<T>'s SM forwards !1 with
+                 * targ=[X] and gbind=[T=Model]). */
+                int tn9 = (int)vm->targ[vm->ntarg - 1].n;
+                int gi9 = kidx2 - tn9;
+                if (gi9 >= 0 && gi9 < (int)vm->gbind[vm->ngbind - 1].n) {
+                    got = vm->gbind[vm->ngbind - 1].t[gi9];
+                    out->mimg[mi] = vm->gbind[vm->ngbind - 1].img[gi9];
+                }
+            }
             if (!got) {
                 char why3[256];
                 snprintf(why3, sizeof why3,
