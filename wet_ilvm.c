@@ -35648,6 +35648,33 @@ static uint32_t decode_type_arg(wet_ilvm *vm, const uint8_t *tb, size_t tn, size
         }
         return 0xF0000000u | (uint32_t)gi;
     }
+    case 0x14: {                                               /* MDARRAY as a TYPE ARGUMENT */
+        /* `Assert<object[,]>(...)` (gtest-362) instantiates over `0A 01 14 12 ...`: element,
+         * rank, numdims, dims. Recorded like SZARRAY (klass 0x14 marks a multi-dim array of
+         * a[0]); the shape tail is skipped so the caller's cursor lands after the argument. */
+        int16_t eim = (int16_t)vm->cur;
+        uint32_t et = decode_type_arg(vm, tb, tn, o, &eim);
+        if (!et) return 0;
+        uint32_t rank2 = 0, nd2 = 0, cu2 = 0;
+        if (!rd_cu(tb, tn, o, &rank2)) return 0;
+        uint32_t k2 = 0;
+        for (k2 = 0; k2 < rank2; k2++) if (!rd_cu(tb, tn, o, &cu2)) return 0;
+        if (!rd_cu(tb, tn, o, &nd2)) return 0;
+        for (k2 = 0; k2 < nd2; k2++) { if (!rd_cu(tb, tn, o, &cu2)) return 0; if (!rd_cu(tb, tn, o, &cu2)) return 0; }
+        uint32_t ra1[1] = { et };
+        int16_t ri1[1] = { eim };
+        int gi = grec_find(0x14000000u, eim, ra1, ri1, 1);
+        if (gi < 0) {
+            if (!grec_reserve()) return 0;
+            gi = g_ngrec++;
+            g_grec[gi].klass = 0x14000000u;
+            g_grec[gi].kimg = eim;
+            g_grec[gi].n = 1;
+            g_grec[gi].a[0] = et;
+            g_grec[gi].aimg[0] = eim;
+        }
+        return 0xF0000000u | (uint32_t)gi;
+    }
     case 0x0F: {                                               /* PTR: skip the element */
         int16_t dummy2 = 0;
         (void)decode_type_arg(vm, tb, tn, o, &dummy2);
@@ -37888,7 +37915,7 @@ static int parse_geninst(wet_ilvm *vm, const uint8_t *b, size_t n, uint32_t *out
     if (!wet_sig_compressed(&r, &count) || count == 0) return 0;
     int k = 0;
     while (k < (int)count && r.i < n) {
-        if (k >= 4) return 0;
+        if (k >= 8) return 0;
         uint8_t e = b[r.i++];
         /* A primitive generic argument is legal -- `Show<string>("abcd")` instantiates over
          * ELEMENT_TYPE_STRING with no handle at all. It is recorded as 0xFF0000<element> so the
@@ -38087,8 +38114,8 @@ typedef struct {
     wet_sig_method sig;
     /* A MethodSpec call: the generic arguments the callee runs under. Resolved type tokens
      * (0x02 TypeDef / 0x01 TypeRef), not type names -- `constrained. !!T` needs the handle. */
-    uint32_t mv[4];
-    int16_t   mimg[4];                /* image each mv token indexes */
+    uint32_t mv[8];
+    int16_t   mimg[8];                /* image each mv token indexes */
     int      nmv;
     /* An ARRAY type named through a TypeSpec: `new int[2,3]` calls
      * `int32[0...,0...]::.ctor(int32,int32)`, and `m[i,j]` calls `::Get`/`::Set` on the same
@@ -39341,7 +39368,7 @@ static int resolve_call_raw(wet_ilvm *vm, wet_rt *rt, uint32_t token, call_t *ou
             /* The instantiation's own count, read before the method is resolved: it is what
              * separates `TaskFactory.StartNew(Action)` from `StartNew<TResult>(Func<TResult>)`
              * -- both arity 1, and only one of them can be what this MethodSpec means. */
-            uint32_t tmv9[4];
+            uint32_t tmv9[8];
             int tnmv9 = 0;
             vm->mspec_arity = parse_geninst(vm, inst, ilen, tmv9, &tnmv9) ? tnmv9 : 0;
         }
