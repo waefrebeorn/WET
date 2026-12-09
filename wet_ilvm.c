@@ -44936,7 +44936,25 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                         ctarget = cexp;
                         cimg = crowimg;
                     } else if (crow) {
-                        cfound = dispatch_in_image(vm, &c, crow, cximg0, &ctarget, &cimg);
+                        /* An INTERFACE crow (a generic parameter's substituted constraint) names
+                         * no body: the receiver's runtime type implements it. Dispatching on crow
+                         * searched the interface's own empty method list (gtest-182: `constrained.
+                         * a callvirt IMember::GetId` with a=IMethod dispatched on IMethod, which
+                         * declares nothing). The receiver decides; crow only picks the member. */
+                        wet_rt *crt8 = rt_for(vm, crowimg);
+                        int crow_iface = crt8 && crow <= (uint32_t)crt8->ntypes &&
+                                         (crt8->types[crow - 1].flags & 0x0020u);
+                        wobj *ro8 = NULL;
+                        if (crow_iface && f.sp >= (int)c.sig.nparams + 1) {
+                            wet_ilv *rslot8 = &f.st[f.sp - (int)c.sig.nparams - 1];
+                            wet_ilv *rc8 = cell_of(rslot8);
+                            ro8 = rc8 ? obj_of(rc8) : obj_of(rslot8);
+                            if (!ro8 && rslot8->kind == ILV_ADDR) ro8 = struct_obj_of(vm, rslot8, 0, -1);
+                        }
+                        if (ro8 && ro8->type_row && ro8->type_row != crow)
+                            cfound = dispatch_in_image(vm, &c, ro8->type_row, (int)ro8->img, &ctarget, &cimg);
+                        else
+                            cfound = dispatch_in_image(vm, &c, crow, cximg0, &ctarget, &cimg);
                     }
                     if (c_ximg >= 0) {
                         cfound = 1;
@@ -45051,6 +45069,20 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                      * that box and let the normal callvirt path run -- its intrinsic dispatch
                      * for Object::ToString then sees a box whose type is T, which is exactly
                      * what the CLR prints. */
+                    if (crow && !cprim && f.sp >= (int)c.sig.nparams + 1) {
+                        /* A REFERENCE constrained type (an interface or class substituted for a
+                         * generic parameter: `foo<a : IMember>` calling `e.GetId()` compiles to
+                         * `constrained. a callvirt IMember::GetId`, crow = IMethod) is NOT the
+                         * boxing case: ECMA-335 III.2.1 gives ordinary virtual dispatch on the
+                         * receiver, and boxing it AS the interface made dispatch search the
+                         * interface's own (empty) method list (measured: gtest-182). Only a
+                         * value-type crow boxes. */
+                        wet_rt *crt9 = rt_for(vm, crow_img_early >= 0 ? crow_img_early : (int)vm->cur);
+                        wet_ilv recv0 = f.st[f.sp - (int)c.sig.nparams - 1];
+                        if (crt9 && crow <= (uint32_t)crt9->ntypes && !crt9->isval[crow] &&
+                            recv0.kind == ILV_REF)
+                            crow = 0;
+                    }
                     if (crow || cprim) {
                         int npb = (int)c.sig.nparams;
                         if (f.sp < npb + 1) { fail(vm, "constrained. box: stack underflow"); ok = 0; break; }
