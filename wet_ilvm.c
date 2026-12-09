@@ -4813,6 +4813,32 @@ static int rth_type_of(wet_ilvm *vm, wet_ilv *v, uint32_t *row, int *img) {
     return type_handle_unwrap(vm, *v, &uo, row, img, 0) && *row != 0;
 }
 
+/* RuntimeTypeHandle.GetRuntimeType(): bodied `return m_type;` -- but this runtime's handle
+ * slot0 packs (row,img), so the bodied read returns an integer where a RuntimeType belongs
+ * and the caller's next virtual (get_IsEnum in MdConstant) null-references. Unpack here and
+ * answer the canonical type marker, the same object `this` was. */
+static int i_rth_getruntimetype(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)n;
+    uint32_t trow = 0;
+    int timg = -1;
+    if (!rth_type_of(vm, &a[0], &trow, &timg)) {
+        /* Pointer-form handle (generic-parameter types): slot0 is the type object's own
+         * address, the mint GetTypeHandleInternal made for a receiver with no row to pack. */
+        wobj *hv = obj_of(&a[0]);
+        if (!hv) { wet_ilv *cc = cell_of(&a[0]); if (cc) hv = obj_of(cc); }
+        if (hv && hv->kind == WOBJ_VAL && hv->n >= 1 && hv->v[0].kind == ILV_I8) {
+            wobj *cand = (wobj *)(intptr_t)hv->v[0].i;
+            if (cand && cand->ek == WET_EK_TYPEBOX) { *out = ref_of(cand); return 1; }
+        }
+        fail(vm, "RuntimeTypeHandle.GetRuntimeType: the handle cannot be unwrapped");
+        return 0;
+    }
+    wobj *t = mk_type_token(vm, rt, trow, timg);
+    if (!t) { fail(vm, "out of memory"); return 0; }
+    *out = ref_of(t);
+    return 1;
+}
+
 static int i_rth_firstintroduced(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     (void)n;
     uint32_t trow = 0;
@@ -14445,6 +14471,39 @@ static int i_mdimport_getpropprops(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, 
  * slot the managed wrapper reads back as the PermissionSet object. */
 /* RuntimeTypeHandle.IsEquivalentType(other): type equivalence is identity here -- the same
  * type token (row, image, shape) is equivalent, anything else is not. */
+/* Type.GetTypeHandleInternal(): RuntimeType returns its m_handle; Type.TypeHandle forwards
+ * here. The receiver in this runtime is the TYPEBOX marker itself, so the handle is the
+ * 1-slot VAL box (mhandle_val) packing (row,img) -- the shape every RuntimeTypeHandle
+ * consumer here already unpacks. MdConstant.GetValue asks exactly this of ParameterType
+ * (dtest-optional-01). */
+static int i_type_gettypehandleinternal(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)rt;
+    uint32_t row = 0;
+    int img = 0;
+    if (n < 1 || !rth_type_of(vm, &a[0], &row, &img) || !row) {
+        /* A generic-parameter Type has no TypeDef row to pack (dtest-optional-01's
+         * `T o = default(T)`): use the CLR's own pointer form -- the handle's slot0 is the
+         * address of the type object, which GetRuntimeType below reads back. */
+        wobj *rcv = n >= 1 ? obj_of(&a[0]) : NULL;
+        if (!rcv || rcv->ek != WET_EK_TYPEBOX) {
+            fail(vm, "Type.GetTypeHandleInternal on a receiver that is not a type");
+            return 0;
+        }
+        wobj *h = obj_new(vm, rt_for(vm, 1) ? rt_for(vm, 1) : vm->rt, WOBJ_VAL, 306, 1, 0);
+        if (!h) { fail(vm, "out of memory"); return 0; }
+        h->img = 1;
+        h->v[0].kind = ILV_I8;
+        h->v[0].i = (int64_t)(intptr_t)rcv;
+        h->v[0].d = 0;
+        *out = ref_of(h);
+        return 1;
+    }
+    wobj *h = mhandle_val(vm, row, img);
+    if (!h) { fail(vm, "out of memory"); return 0; }
+    *out = ref_of(h);
+    return 1;
+}
+
 static int i_rth_isequiv(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     memset(out, 0, sizeof *out);
     out->kind = ILV_I4;
@@ -14646,29 +14705,75 @@ static int i_mdimport_cattrprops(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, we
 }
 
 static int i_mdimport_getdefaultvalue(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
-    const uint8_t *b = NULL;
-    size_t l = 0;
-    if (!md_buf(vm, a[0], &b, &l)) { fail(vm, "the MetadataImport names no module this runtime loaded"); return 0; }
+    /* FX shape (MdImport.cs): static extern void _GetDefaultValue(IntPtr scope, int mdToken,
+     * out long value, out int length, out int corElementType) -- measured n=5, token at a[1],
+     * three ADDR outs after it. The scope argument arrives as an empty REF for parameters
+     * minted through the bodied GetParameters road (its m_scope load reads back nothing this
+     * runtime modelled), so when the scope names no loaded module the image is recovered from
+     * the token: the loaded image whose Param row carries a Constant wins, program image
+     * first. `value` is the constant's bits sign-extended for numeric types; for a string
+     * constant it is a host pointer into the image buffer (the EE's own answer), and MdConstant
+     * reads it back through Marshal.Copy-style roads. No Constant row: length 0, elemType 0 --
+     * MdConstant answers DBNull from that, exactly as the desktop does. */
     (void)rt;
     memset(out, 0, sizeof *out);
-    out->kind = ILV_I4;
-    out->i = 0;                                     /* false: no default value */
-    if (n < 3) { fail(vm, "MetadataImport.GetDefaultValue with too few arguments"); return 0; }
+    out->kind = ILV_VOID;
+    if (n < 5) { fail(vm, "MetadataImport._GetDefaultValue with too few arguments"); return 0; }
     uint32_t tok = (uint32_t)as_i(&a[1]);
     uint32_t prow = tok & 0x00FFFFFFu;
-    uint32_t flags = 0;
-    if ((tok >> 24) == 0x08u && prow && wet_netmeta_param_at(b, l, prow, NULL, 0, &flags, NULL) &&
-        (flags & 0x1000u)) {
-        /* 0x1000 is ParamAttributes.HasDefault (II.23.1.13): a Constant row exists and the Constant
-         * table is not parsed here. Answering `false` would be a WRONG value, so refuse instead. */
-        fail(vm, "MetadataImport.GetDefaultValue: the parameter carries a default value and the "
-                 "Constant table is not modelled");
-        return 0;
+    uint8_t et = 0;
+    const uint8_t *bp = NULL;
+    size_t bn = 0;
+    int found = 0;
+    {
+        const uint8_t *b = NULL;
+        size_t l = 0;
+        if (md_buf(vm, a[0], &b, &l) && b)
+            found = wet_netmeta_param_constant(b, l, prow, &et, &bp, &bn) && bp != NULL;
     }
-    wet_ilv *cp = cell_of(&a[2]);
-    wobj *ca = obj_of(cp ? cp : &a[2]);
-    if (ca && ca->v)
-        for (int i = 0; i < ca->n; i++) { memset(&ca->v[i], 0, sizeof ca->v[i]); ca->v[i].kind = ILV_I4; }
+    if (!found) {
+        for (int im = 0; im < vm->nimg && !found; im++) {
+            if (!vm->img[im].buf) continue;
+            /* Image 0 is the program image (runmain loads it first); framework images rarely
+             * carry Param constants for program rows, and a hit requires the row to exist. */
+            found = wet_netmeta_param_constant(vm->img[im].buf, vm->img[im].len, prow, &et, &bp, &bn) && bp != NULL;
+        }
+    }
+    wet_ilv *cv = cell_of(&a[2]), *cl = cell_of(&a[3]), *ct = cell_of(&a[4]);
+    if (found) {
+        int64_t bits = 0;
+        if (et == 0x0E) {
+            /* ELEMENT_TYPE_STRING: the FCall RETURNS the string (sig ret=0x0E -- measured:
+             * the bodied wrapper stores it at il_0010 right after the call). The blob is
+             * UTF-16LE without a length prefix. */
+            int64_t units[512];
+            size_t nu = bn / 2;
+            if (nu > 512) nu = 512;
+            for (size_t ui = 0; ui < nu; ui++)
+                units[ui] = bp[2 * ui] | ((int64_t)bp[2 * ui + 1] << 8);
+            *out = mk_str(vm, rt, units, (int)nu);
+        } else {
+            size_t nb = bn < 8 ? bn : 8;
+            memcpy(&bits, bp, nb);
+            if (bn < 8 && bn > 0) {             /* sign-extend the narrower widths */
+                int sh = 64 - (int)bn * 8;
+                bits = (int64_t)(((uint64_t)bits << sh) >> sh);
+            }
+            out->kind = ILV_REF;                /* non-string constants: null return */
+            out->i = 0;
+            out->d = 0;
+        }
+        if (cv) { cv->kind = ILV_I8; cv->i = bits; cv->d = 0; }
+        if (cl) { cl->kind = ILV_I4; cl->i = (int64_t)bn; cl->d = 0; }
+        if (ct) { ct->kind = ILV_I4; ct->i = et; ct->d = 0; }
+    } else {
+        out->kind = ILV_REF;
+        out->i = 0;
+        out->d = 0;
+        if (cv) { memset(cv, 0, sizeof *cv); cv->kind = ILV_I8; }
+        if (cl) { memset(cl, 0, sizeof *cl); cl->kind = ILV_I4; }
+        if (ct) { memset(ct, 0, sizeof *ct); ct->kind = ILV_I4; }
+    }
     return 1;
 }
 
@@ -35619,12 +35724,17 @@ static const wet_intrin g_intrin[] = {
 {"System.RuntimeMethodHandle", "_GetUtf8Name", 0, 0, i_rmh_getutf8name, 0},
 {"System.RuntimeMethodHandle", "MatchesNameHash", 0, 0, i_rmh_matchesnamehash, 0},
     {"System.RuntimeTypeHandle", "_GetMetadataImport", 1, 0, i_rth_getmetadataimport, 0},
+    {"System.RuntimeTypeHandle", "GetRuntimeType", 0, 0, i_rth_getruntimetype, 1},
     {"System.Reflection.MetadataImport", "_Enum", 4, 0, i_mdimport_enum, 0},
     {"System.Reflection.MetadataImport", "_GetSigOfMethodDef", 3, 1, i_mdimport_getsigofmethoddef, 1},
     {"System.Reflection.MetadataImport", "_GetName", 3, 0, i_mdimport_getname, 1},
     {"System.Reflection.MetadataImport", "_GetParamDefProps", 4, 0, i_mdimport_getparamdefprops, 0},
     {"System.Reflection.MetadataImport", "_GetPropertyProps", 5, 0, i_mdimport_getpropprops, 0},
     {"System.Reflection.MetadataImport", "_GetFieldMarshal", 3, 0, i_mdimport_getfieldmarshal, 0},
+    {"System.Reflection.MetadataImport", "_GetDefaultValue", 5, 0, i_mdimport_getdefaultvalue, 0},
+    {"System.Type", "GetTypeHandleInternal", 0, 0, i_type_gettypehandleinternal, 0},
+    {"System.RuntimeType", "GetTypeHandleInternal", 0, 0, i_type_gettypehandleinternal, 0},
+    {"System.RuntimeType", "get_TypeHandle", 0, 1, i_type_gettypehandleinternal, 0},
     {"System.Reflection.MetadataImport", "_GetClassLayout", 4, 0, i_mdimport_getclasslayout, 0},
     {"System.Reflection.MetadataImport", "_GetFieldOffset", 4, 0, i_mdimport_getfieldoffset, 0},
     {"System.Reflection.MethodBase", "GetCurrentMethod", 0, 0, i_mb_getcurrentmethod, 1},
