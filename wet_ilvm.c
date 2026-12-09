@@ -40483,6 +40483,20 @@ static int dispatch_once(wet_ilvm *vm, wet_rt *rt, const call_t *c, uint32_t rty
             size_t nl2 = strlen(ms[k].name), cl2 = strlen(c->name);
             if (nl2 <= cl2 + 1 || ms[k].name[nl2 - cl2 - 1] != '.') continue;
             if (strcmp(ms[k].name + nl2 - cl2, c->name)) continue;
+            /* The qualified prefix NAMES the interface: `System.Collections.IEnumerable.` vs
+             * `System.Collections.Generic.IEnumerable<System.Int32>.`. A call through an
+             * instantiated parent (c->nta > 0, the TypeSpec GENERICINST road) can only be the
+             * generic one, and a call through the plain interface only the plain one. Without
+             * this the loose pass's kind-only return compare (`class ref#` agrees with any
+             * class ref) took the FIRST explicit GetEnumerator in declaration order -- the
+             * throwing IEnumerable one -- for a foreach over IEnumerable<int> (gtest-302). */
+            {
+                size_t plen2 = nl2 - cl2 - 1;
+                int cand_gen = 0;
+                for (size_t pi = 0; pi < plen2; pi++)
+                    if (ms[k].name[pi] == '<') { cand_gen = 1; break; }
+                if (cand_gen != (c->nta > 0)) continue;
+            }
             const uint8_t *blob = NULL;
             size_t blen = 0;
             wet_sig_method sg;
