@@ -4460,11 +4460,19 @@ static int i_obj_gettype(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *o
             erow = (uint32_t)o->etok & 0x00FFFFFFu;
             eimg = o->eimg;
         } else if (o->etok && (o->etok >> 24) == 0x01u) {     /* TypeRef form: resolve it */
+            /* In the ELEMENT's image, not whatever frame happens to be running (the binder
+             * asks from System.Core while the array's tokens index the program image;
+             * measured on dtest-045). */
             int okr = 1;
             uint32_t rr = 0;
+            int save1r = (int)vm->cur;
+            int sw1r = 0;
+            int eimg1r = (o->eimg >= 0 && o->eimg < vm->nimg) ? (int)o->eimg : (int)o->img;
+            if (eimg1r != save1r && eimg1r >= 0 && eimg1r < vm->nimg && img_switch(vm, eimg1r)) sw1r = 1;
             if (!type_row_of_typeref(vm, (uint32_t)o->etok & 0x00FFFFFFu, &rr, &eimg,
                                      (char *)NULL, 0))
                 okr = 0;
+            if (sw1r) img_switch(vm, save1r);
             if (okr) erow = rr;
         } else if (o->etok && ((uint32_t)o->etok >> 24) == 0xFFu) {
             /* marker-encoded element (arr_elem_marker: String.Split's string[] and kin carry
@@ -38868,6 +38876,8 @@ static int resolve_call_raw(wet_ilvm *vm, wet_rt *rt, uint32_t token, call_t *ou
                         out->arr_rank = (uint8_t)rk;
                         out->arr_ek = 0;          /* a generic parameter names no CLI primitive */
                         out->arr_esz = 0;
+                        out->arr_spec = class_tok;
+                        out->arr_spec_img = (int16_t)vm->cur;
                         if (trace)
                             fprintf(stderr, "[resolve]   generic-parameter array .ctor: rank=%u\n",
                                     (unsigned)rk);
@@ -46248,6 +46258,29 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                      * TypeDef row -- storing it there once made `(double[,][]) foo.Clone()` answer
                      * InvalidCastException instead of refusing (measured on test-684). */
                     if (c.arr_spec) { a->stok = (int32_t)c.arr_spec; a->simg = c.arr_spec_img; }
+                    /* The ELEMENT token, substituted against the live frames (`new T[0,0]`
+                     * inside C<string>: the blob says `!0`, the array's element IS string).
+                     * GetType's etok roads name the array from it; the stok road below them
+                     * renders the raw blob's `!0` and resolves nothing (gtest-332). */
+                    if (c.arr_spec) {
+                        int savea = (int)vm->cur;
+                        int swa = 0;
+                        if ((int)c.arr_spec_img != savea && c.arr_spec_img >= 0 && c.arr_spec_img < vm->nimg &&
+                            img_switch(vm, c.arr_spec_img)) swa = 1;
+                        const uint8_t *ab = NULL;
+                        size_t an2 = 0;
+                        if (wet_netmeta_typespec_blob(vm->buf, vm->len, c.arr_spec & 0x00FFFFFFu, &ab, &an2) && an2 > 1) {
+                            size_t ao3 = 1;
+                            int16_t eimg3 = (int16_t)vm->cur;
+                            uint32_t et3 = decode_type_arg(vm, ab, an2, &ao3, &eimg3);
+                            uint8_t etb = (uint8_t)(et3 >> 24);
+                            if (etb == 0x01u || etb == 0x02u || etb == 0xFFu) {
+                                a->etok = (int32_t)et3;
+                                a->eimg = (int16_t)eimg3;
+                            }
+                        }
+                        if (swa) img_switch(vm, savea);
+                    }
                     /* The TypeSpec this array was BUILT from, recorded on the object. It is a
                      * sufficient identity for a later cast -- `(double[,][]) foo.Clone()` names
                      * the same row the array was created from, so the cast is a comparison of
@@ -50378,8 +50411,12 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                             f.st[f.sp++] = ref_of(tt4);
                             break;
                         }
-                        if (sn2 >= 2 && (sb2[0] == 0x1D || sb2[0] == 0x0F || sb2[0] == 0x10)) {
-                            /* `ldtoken int32[]`: an SZARRAY TypeSpec. The element is what the
+                        if (sn2 >= 2 && (sb2[0] == 0x1D || sb2[0] == 0x14 || sb2[0] == 0x0F || sb2[0] == 0x10)) {
+                            /* `ldtoken int32[]`: an SZARRAY TypeSpec (0x1D), and MDARRAY
+                             * (0x14, `typeof(string[,])` -- the element type rides at offset 1
+                             * exactly as SZARRAY's does; rank is not modelled on the handle,
+                             * matching the pri=2 marker GetType answers for a real array).
+                             * The element is what the
                              * handle needs -- the array's own name is the element's name plus
                              * "[]" -- so the marker records the element type and says with pri 2
                              * that it is the array of it. PTR (0x0F, pri 4: `typeof(S*)`) and
@@ -50442,7 +50479,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                                         wobj *tt5 = mk_type_token_inst(vm, rt, krow5, kimg5, g_grec[gi5].a,
                                                                        g_grec[gi5].aimg, g_grec[gi5].n);
                                         if (tt5) {
-                                            tt5->pri = (sb2[0] == 0x1D ? 2 : (sb2[0] == 0x10 ? 3 : 4 + pdepth9));
+                                            tt5->pri = (sb2[0] == 0x1D || sb2[0] == 0x14 ? 2 : (sb2[0] == 0x10 ? 3 : 4 + pdepth9));
                                             f.st[f.sp++] = ref_of(tt5);
                                             break;
                                         }
@@ -50456,7 +50493,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                             }
                             wobj *tt5 = mk_type_token_fresh(vm, rt, erow, eimg);
                             if (!tt5) { fail(vm, "out of memory"); ok = 0; break; }
-                            tt5->pri = (sb2[0] == 0x1D ? 2 : (sb2[0] == 0x10 ? 3 : 4 + pdepth9));
+                            tt5->pri = (sb2[0] == 0x1D || sb2[0] == 0x14 ? 2 : (sb2[0] == 0x10 ? 3 : 4 + pdepth9));
                             f.st[f.sp++] = ref_of(tt5);
                             break;
                         }
