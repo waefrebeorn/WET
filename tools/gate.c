@@ -82,6 +82,64 @@ static long mtime_of(const char *p) {
  * command through a POSIX shell, which answered "the filename, directory name, or volume label
  * syntax is incorrect" for a command line cmd.exe accepts and returned an empty buffer for a
  * program that had plainly printed. One process, one redirected handle, no shell in between. */
+/* The corpus carries its build recipe in its first line ("// Compiler options: -res:file,NAME"),
+ * mcs-style. /unsafe was already unconditional; -res/-linkresource/-define are translated to the
+ * csc spellings here, with relative resource files absolutized against the corpus directory
+ * (csc runs from the repo root, so a bare relative name would miss). Without this, test-464's
+ * embedded resource never reached the exe and BOTH runtimes failed the program -- a gate artifact
+ * filed as a runtime refusal. Other options (-r: to sibling libraries a one-file compile cannot
+ * have, -t:library, signing) stay untranslated and still clr-fail honestly. */
+static void src_options(const char *dir, const char *name, char *buf, size_t bufsz) {
+    char path[MAXNAME];
+    buf[0] = 0;
+    snprintf(path, sizeof path, "%s/%s", dir, name);
+    FILE *f = fopen(path, "r");
+    if (!f) return;
+    char line[1024];
+    if (!fgets(line, sizeof line, f)) { fclose(f); return; }
+    fclose(f);
+    char *p = strstr(line, "Compiler options:");
+    if (!p) return;
+    p += strlen("Compiler options:");
+    size_t used = 0;
+    char *save = NULL;
+    /* strtok_r is POSIX; gate.c already targets the WinLibs toolchain that provides it via the
+     * _POSIX_C_SOURCE define in the Makefile. Copy the tail first: fgets buffer ends at newline. */
+    char tail[900];
+    snprintf(tail, sizeof tail, "%s", p);
+    tail[strcspn(tail, "\r\n")] = 0;
+    for (char *tok = strtok_r(tail, " \t", &save); tok; tok = strtok_r(NULL, " \t", &save)) {
+        char conv[MAXNAME];
+        conv[0] = 0;
+        if (!strncmp(tok, "-res:", 5) || !strncmp(tok, "-linkresource:", 14)) {
+            const char *v = strchr(tok, ':') + 1;
+            char filepart[MAXNAME];
+            const char *comma = strchr(v, ',');
+            size_t fl = comma ? (size_t)(comma - v) : strlen(v);
+            if (fl >= sizeof filepart) continue;
+            memcpy(filepart, v, fl);
+            filepart[fl] = 0;
+            int absolute = (fl > 1 && filepart[1] == ':') || filepart[0] == '/';
+            char full[MAXNAME];
+            if (absolute) snprintf(full, sizeof full, "%s", filepart);
+            else snprintf(full, sizeof full, "%s/%s", dir, filepart);
+            nat(full, sizeof full, full);
+            snprintf(conv, sizeof conv, "%s%s%s%s", tok[1] == 'r' && tok[2] == 'e' ? "/res:" : "/linkresource:",
+                     full, comma ? comma : "", "");
+        } else if (!strncmp(tok, "-define:", 8)) {
+            snprintf(conv, sizeof conv, "/define:%s", tok + 8);
+        } else {
+            continue;   /* -unsafe is unconditional; the rest is not modelled, see above */
+        }
+        size_t cl = strlen(conv);
+        if (used + cl + 2 >= bufsz) break;
+        buf[used++] = ' ';
+        memcpy(buf + used, conv, cl);
+        used += cl;
+        buf[used] = 0;
+    }
+}
+
 static int run_capture(const char *cmd, char **out) {
     *out = NULL;
     static int seq = 0;
@@ -401,7 +459,9 @@ static int gate_programs(int keep) {
             /* /unsafe so a corpus program can take an address: a managed pointer is a real
              * address in this interpreter, and `unsafe` is a compiler switch, not a runtime
              * capability -- refusing to build the program would say nothing about the runtime. */
-            snprintf(cmd, sizeof cmd, "\"%s\" /nologo /unsafe /out:\"%s\" \"%s\"", CSC, nexe, nsrc);
+            char opts[MAXLINE];
+            src_options(dir, name, opts, sizeof opts);
+            snprintf(cmd, sizeof cmd, "\"%s\" /nologo /unsafe%s /out:\"%s\" \"%s\"", CSC, opts, nexe, nsrc);
             char *out = NULL;
             int rc = run_capture(cmd, &out);
             compiled++;
