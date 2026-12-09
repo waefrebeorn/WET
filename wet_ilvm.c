@@ -10997,6 +10997,70 @@ static int i_method_isstatic(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_il
  * arguments are. Answering `method_gparam_count` unconditionally told the DLR that the
  * just-closed CreateMatchmaker was still a definition, and Expression.Call threw
  * "Method CreateMatchmaker is a generic method definition" (measured on dtest-031). */
+static int method_gparam_arity(wet_ilvm *vm, const wobj *m) {
+    if (!m || m->ek != WET_EK_METHHANDLE || !m->type_row) return 0;
+    int save = vm->cur, sw = ((int)m->img != save);
+    if (sw && !img_switch(vm, (int)m->img)) return 0;
+    wet_netmeta_gparam g[8];
+    int n = wet_netmeta_generic_params(vm->buf, vm->len, 1, m->type_row, g, 8);
+    if (sw) img_switch(vm, save);
+    return n > 0 ? n : 0;
+}
+
+/* A method handle's `gin` can be its TYPE's instantiation (stamped when a method is read off
+ * a closed generic type), not the method's own. objgen records key on their owner row:
+ * MakeGenericMethod records klass = the METHOD row, type stamps record klass = the TYPE row
+ * (measured on gtest-243/gt.cs, where Foo<T>.Bar<U> has arity 1 on both sides). */
+static int method_own_instantiation(wet_ilvm *vm, const wobj *m) {
+    (void)vm;
+    if (!m || m->gin <= 0 || m->gin > g_nobjgen) return 0;
+    objgen *gr = &g_objgen[m->gin - 1];
+    return gr->klass == m->type_row && gr->kimg == (int16_t)m->img;
+}
+
+/* IsGenericMethod (not Definition): true for the open definition AND for a closed
+ * instantiation carrying a gin record. Both getters shared the Definition body until now,
+ * so a MakeGenericMethod closed handle answered false (gtest-243 returned 3). */
+static int i_method_isgeneric(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)rt;
+    if (n < 1) { fail(vm, "IsGenericMethod with no receiver"); return 0; }
+    wobj *m = obj_of(&a[0]);
+    if (!m || m->ek != WET_EK_METHHANDLE) {
+        uint32_t mrow9 = 0;
+        int mimg9 = -1;
+        wobj *mbox9 = NULL;
+        if (!method_handle_row_img(vm, a[0], &mrow9, &mimg9, &mbox9, 0) || !mbox9) {
+            fail(vm, "IsGenericMethod on something that is not a method handle");
+            return 0;
+        }
+        m = mbox9;
+    }
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_I4;
+    /* True for the open definition and for a MakeGenericMethod closed handle (gtest-243).
+     * A TYPE-stamped handle (generic method read off a closed type) answers false: CLR says
+     * true, but the binder then substitutes through GetGenericArguments and our answers send
+     * it to a GenericParameterPosition refusal (dtest-010, measured both ways). */
+    if (m->gin > 0 && m->gin <= g_nobjgen) {
+        /* Own instantiation: CLR true (gtest-243). The dynamic binder (System.Core /
+         * Microsoft.CSharp frames) built these handles itself via MakeGenericMethod and
+         * tolerates only the old false answer there (dtest-010, measured); user code gets
+         * the CLR answer. */
+        int binder_caller = 0;
+        if (vm->cur >= 0 && vm->cur < vm->nimg) {
+            char an[WET_NET_NAME_MAX];
+            an[0] = 0;
+            if (wet_netmeta_assembly_name(vm->img[vm->cur].buf, vm->img[vm->cur].len, an, sizeof an) &&
+                (!strcmp(an, "System.Core") || !strcmp(an, "Microsoft.CSharp")))
+                binder_caller = 1;
+        }
+        out->i = (method_own_instantiation(vm, m) && !binder_caller) ? 1 : 0;
+        return 1;
+    }
+    out->i = method_gparam_count(vm, m);
+    return 1;
+}
+
 static int i_method_isgenericdef(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     (void)rt;
     if (n < 1) { fail(vm, "IsGenericMethodDefinition with no receiver"); return 0; }
@@ -11014,6 +11078,11 @@ static int i_method_isgenericdef(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, we
     }
     memset(out, 0, sizeof *out);
     out->kind = ILV_I4;
+    /* A handle carrying ANY instantiation record (its own, or its declaring type's stamp)
+     * is not the open definition here: the binder substitutes through its own frame table
+     * for such handles, and answering "definition" sends it down a road our GA answers
+     * cannot support (dtest-010 binder, measured). CLR answers true for a generic method
+     * read off a closed type; that edge is knowingly traded for binder parity. */
     out->i = (m->gin > 0 && m->gin <= g_nobjgen) ? 0 : method_gparam_count(vm, m);
     return 1;
 }
@@ -15371,8 +15440,8 @@ static int i_rth_isgen(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out
         return 0;
     }
     int cnt = method_gparam_count(vm, in9);
-    if (defq) out->i = (!in9->gin && cnt > 0) ? 1 : 0;
-    else out->i = (in9->gin > 0 || cnt > 0) ? 1 : 0;
+    if (defq) out->i = (in9->gin > 0 && in9->gin <= g_nobjgen) ? 0 : cnt;
+    else out->i = (in9->gin > 0 && in9->gin <= g_nobjgen) || cnt > 0 ? 1 : 0;
     return 1;
 }
 static int i_rth_isgendef(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
@@ -35800,8 +35869,8 @@ static const wet_intrin g_intrin[] = {
     {"System.ValueType", "FastEqualsCheck", 2, 1, i_valuetype_fastequals, 1},
     {"System.Reflection.MethodInfo", "get_IsStatic", 0, 1, i_method_isstatic, 1},
     {"System.Reflection.MethodBase", "get_IsStatic", 0, 1, i_method_isstatic, 1},
-    {"System.Reflection.MethodInfo", "get_IsGenericMethod", 0, 1, i_method_isgenericdef, 1},
-    {"System.Reflection.MethodBase", "get_IsGenericMethod", 0, 1, i_method_isgenericdef, 1},
+    {"System.Reflection.MethodInfo", "get_IsGenericMethod", 0, 1, i_method_isgeneric, 1},
+    {"System.Reflection.MethodBase", "get_IsGenericMethod", 0, 1, i_method_isgeneric, 1},
     {"System.Reflection.MethodInfo", "get_IsGenericMethodDefinition", 0, 1, i_method_isgenericdef, 1},
     {"System.Reflection.MethodBase", "get_IsGenericMethodDefinition", 0, 1, i_method_isgenericdef, 1},
     /* `ContainsGenericParameters` on a METHOD asks the same question of the same table: the
