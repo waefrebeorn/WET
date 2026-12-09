@@ -38345,6 +38345,14 @@ static int obj_fits_name(wet_ilvm *vm, wobj *o, const char *fq) {
     if (o->kind == WOBJ_BOX && o->pri && o->ek != WET_EK_TYPEBOX) {
         int p = prim_of_name(fq);
         if (p == (int)o->pri) return 1;
+        /* A boxed primitive asked for as an interface its type implements (`unbox.any
+         * IComparable` on a boxed int): the box often carries no type row (the nullable
+         * inner box of `int?` records only the primitive kind), so the walk below would
+         * start at row 0 and answer False. Seed it from the primitive's own row. */
+        if (!r) {
+            const char *pfn = prim_full_name_e((uint8_t)o->pri);
+            if (pfn && type_row_by_fullname(vm, pfn, &r, &img)) { /* walk starts there */ }
+        }
     }
     for (int depth = 0; depth < 16 && r && !answer; depth++) {
         if (img < 0 || img >= vm->nimg || !img_switch(vm, img)) break;
@@ -48293,6 +48301,30 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                             break;
                         }
                         if (!fc.row) {
+                            /* `new EventHandler(existing)` lowers to `ldarg existing;
+                             * ldvirtftn Invoke; newobj .ctor(object, IntPtr)` -- the method
+                             * token is the delegate type's abstract Invoke, which has no body
+                             * and never will. The binding being copied is the TARGET's own:
+                             * mint the new delegate from the target delegate's method record
+                             * (measured on test-497). */
+                            wet_ilv tv9 = f.st[f.sp - 2];
+                            wobj *to9 = obj_of(&tv9);
+                            if (to9 && to9->kind == WOBJ_DELEGATE && to9->ek) {
+                                wobj *di = obj_new(vm, rt, WOBJ_DELEGATE, 0, (int32_t)to9->n, 0);
+                                if (!di) { fail(vm, "out of memory"); ok = 0; break; }
+                                di->ek = to9->ek;
+                                di->n = to9->n;
+                                di->eimg = to9->eimg;
+                                di->stok = to9->stok;
+                                di->simg = to9->simg;
+                                di->gin = to9->gin;
+                                di->type_row = c.owner ? (uint32_t)c.owner : to9->type_row;
+                                di->img = (int16_t)vm->cur;
+                                if (di->n >= 1) di->v[0] = to9->v[0];
+                                f.sp -= 2;
+                                f.st[f.sp++] = ref_of(di);
+                                break;
+                            }
                             fail(vm, "newobj delegate: the MemberRef target does not resolve to a "
                                      "method with a body");
                             ok = 0;
@@ -51521,8 +51553,23 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                 int tprim = named ? prim_of_name(tn) : 0;
                 if (b && b->kind == WOBJ_BOX) {
                     /* A box of the target value type: the value. A box asked for as `object` (or as
-                     * an interface its type implements) is the box itself -- it IS a reference. */
-                    if (!tprim || tprim == (int)b->pri || !b->pri) {
+                     * an interface its type implements) is the box itself -- it IS a reference.
+                     * `!tprim` alone cannot tell those apart: `unbox.any IComparable` on a boxed
+                     * int must keep the box (csc emits exactly that for `IComparable c = (int?)5`),
+                     * while `unbox.any SomeStruct` on a primitive box is the value reading. The
+                     * TARGET's kind decides: a named non-value type keeps the box and lets the
+                     * fits test below judge it (measured on gtest-500). */
+                    int keepbox = 0;
+                    if (!tprim) {
+                        uint32_t trow9 = 0;
+                        int timg9 = (int)vm->cur;
+                        if (open_type_of_token(vm, in.token, &trow9, &timg9) && trow9) {
+                            wet_rt *trt9 = rt_for(vm, timg9);
+                            if (trt9 && trow9 <= (uint32_t)trt9->ntypes && !trt9->isval[trow9])
+                                keepbox = 1;
+                        }
+                    }
+                    if (!keepbox && (!tprim || tprim == (int)b->pri || !b->pri)) {
                         f.st[f.sp - 1] = copy_val(vm, rt, b->v[0]);
                         break;
                     }
