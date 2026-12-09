@@ -1344,6 +1344,7 @@ static grec_ent *g_grec;
 static int g_grec_cap;
 static int g_ngrec;
 static int g_grec_committed;
+static int grec_find(uint32_t klass, int16_t kimg, const uint32_t *a, const int16_t *aimg, int n);
 static int grec_reserve(void) {
     if (g_ngrec < g_grec_committed) return 1;
 #ifdef _WIN32
@@ -11855,6 +11856,25 @@ static wobj *type_obj_from_arg_token(wet_ilvm *vm, wet_rt *rt, uint32_t tok, int
         }
         return NULL;
     }
+    if (tbl == 0xFE || tbl == 0xFD) {
+        /* a recorded parameter (`MakeGenericType(SiteDelegate1<>, [!!0])`): resolve through
+         * the top live frame the way decode does; unbound here stays unnameable */
+        uint32_t idx9 = row;
+        for (int fi = vm->ntarg - 1; fi >= 0; fi--) {
+            if (tbl == 0xFE && (int)idx9 < vm->targ[fi].n)
+                return type_obj_from_arg_token(vm, rt, vm->targ[fi].t[idx9], (int)vm->targ[fi].img[idx9]);
+            if (tbl == 0xFD && fi < vm->ngbind && (int)idx9 < vm->gbind[fi].n)
+                return type_obj_from_arg_token(vm, rt, vm->gbind[fi].t[idx9], (int)vm->gbind[fi].img[idx9]);
+            break;
+        }
+        if (tbl == 0xFD) {
+            for (int fi = vm->ngbind - 1; fi >= 0; fi--) {
+                if ((int)idx9 < vm->gbind[fi].n)
+                    return type_obj_from_arg_token(vm, rt, vm->gbind[fi].t[idx9], (int)vm->gbind[fi].img[idx9]);
+            }
+        }
+        return NULL;
+    }
     if (tbl == 0xFF) {
         static const char *const prim_names[] = {
             "System.Boolean", "System.Char", "System.SByte", "System.Byte",
@@ -17230,6 +17250,49 @@ static int i_type_makegeneric(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_i
         if (!at || at->ek != WET_EK_TYPEBOX) {
             fail(vm, "Type.MakeGenericType with an element that is not a type handle");
             return 0;
+        }
+        if (!at->type_row && at->etok > 0 && at->pri == 0) {
+            /* A generic PARAMETER as the argument (`MakeGenericType(SiteDelegate1<>, [Z])` with
+             * Z Foo<Z>'s !!0): encoding it as `0x02|type_row` recorded row ZERO, and every later
+             * reader saw an open definition instead of an instantiation over Z. The recorded
+             * slot form is the parameter's own (kind, Number) -- 0xFE/0xFD -- which the
+             * frame-substituting consumers resolve while the binding frame lives. */
+            int gimg9 = (int)at->eimg;
+            int gkind9 = -1;
+            uint32_t grow9 = 0;
+            uint16_t gnum9 = 0;
+            if (gimg9 < 0 || gimg9 >= vm->nimg ||
+                !wet_netmeta_generic_param_row(vm->img[gimg9].buf, vm->img[gimg9].len,
+                                               (uint32_t)at->etok, &gkind9, &grow9, &gnum9)) {
+                fail(vm, "Type.MakeGenericType with a generic parameter this runtime cannot name");
+                return 0;
+            }
+            ta[i] = ((gkind9 == 0 ? 0xFE000000u : 0xFD000000u) | (uint32_t)gnum9);
+            ti[i] = (int16_t)gimg9;
+            continue;
+        }
+        if (at->pri == 1 && at->n >= 2) {
+            /* a CLOSED instantiation argument rides as a grec record (0xF0|index) */
+            uint32_t ga9[8];
+            int16_t gi9[8];
+            int gn9 = (int)at->n / 2;
+            if (gn9 > 8) gn9 = 8;
+            for (int j9 = 0; j9 < gn9; j9++) {
+                ga9[j9] = (uint32_t)at->v[2 * j9].i;
+                gi9[j9] = (int16_t)at->v[2 * j9 + 1].i;
+            }
+            int gi_rec = grec_find(0x02000000u | at->type_row, (int16_t)at->img, ga9, gi9, gn9);
+            if (gi_rec < 0) {
+                if (!grec_reserve()) { fail(vm, "out of memory"); return 0; }
+                gi_rec = g_ngrec++;
+                g_grec[gi_rec].klass = 0x02000000u | at->type_row;
+                g_grec[gi_rec].kimg = (int16_t)at->img;
+                g_grec[gi_rec].n = gn9;
+                for (int j9 = 0; j9 < gn9; j9++) { g_grec[gi_rec].a[j9] = ga9[j9]; g_grec[gi_rec].aimg[j9] = gi9[j9]; }
+            }
+            ta[i] = 0xF0000000u | (uint32_t)gi_rec;
+            ti[i] = (int16_t)at->img;
+            continue;
         }
         ta[i] = 0x02000000u | at->type_row;
         ti[i] = (int16_t)at->img;
