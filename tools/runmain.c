@@ -156,6 +156,12 @@ static int run_one(const char *asm_path, const char *ref_path, const char *want_
     vm.buf = abuf;
     vm.len = alen;
     if (rbuf) wet_ilvm_add_image(&vm, rbuf, rlen);
+    /* The CLR hands the program an absolute path (Assembly.Location); a relative argv path
+     * made Path.GetFullPath(Location) throw "Absolute path information is required"
+     * (test-868). Absolutize once, here, for every caller. */
+    {   static char fullp[1024];
+        if (_fullpath(fullp, asm_path, sizeof fullp)) asm_path = fullp;
+    }
     wet_ilvm_set_asm_path(&vm, asm_path);
     /* Every assembly the program's AssemblyRef table NAMES, opened from the same directory as
      * mscorlib. Without this the only framework image is mscorlib, so `Queue<T>` and `Stack<T>`

@@ -4855,6 +4855,8 @@ static int i_rth_nextintroduced(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet
     return 1;
 }
 
+static int flattened_methods(wet_ilvm *vm, uint32_t trow, int timg, uint32_t *rows, int16_t *imgs, int cap);
+
 static int i_rth_getmethodat(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     (void)n;
     uint32_t trow = 0;
@@ -4864,19 +4866,20 @@ static int i_rth_getmethodat(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_il
         return 0;
     }
     int idx = (int)as_i(&a[1]);
+    /* Slot space is the flattened hierarchy enumeration (see flattened_methods): the slot
+     * GetInterfaceMethodImplementationSlot hands back indexes the same list, which is what
+     * makes an implementation declared on a BASE type reachable from the derived handle
+     * (Type.GetInterfaceMap over `B : A, ITest` -- measured on gtest-554). */
+    uint32_t rows[1024];
+    int16_t imgs[1024];
+    int nf = flattened_methods(vm, trow, timg, rows, imgs, 1024);
     uint32_t mrow = 0;
-    int save = (int)vm->cur;
-    if (timg >= 0 && timg < vm->nimg && img_switch(vm, timg)) {
-        wet_rt *trt = rt_for(vm, timg);
-        if (trt && trow && trow <= (uint32_t)trt->ntypes) {
-            uint32_t first = trt->types[trow - 1].methods_first;
-            uint32_t last = trt->types[trow - 1].methods_last;
-            if (idx >= 0 && first && last >= first && (uint32_t)idx < last - first + 1)
-                mrow = first + (uint32_t)idx;
-        }
-        img_switch(vm, save);
+    int mimg = timg;
+    if (nf > 0 && idx >= 0 && idx < nf && idx < 1024) {
+        mrow = rows[idx];
+        mimg = (int)imgs[idx];
     }
-    wobj *h = mhandle_val(vm, mrow, timg);
+    wobj *h = mhandle_val(vm, mrow, mimg);
     if (!h) { fail(vm, "out of memory"); return 0; }
     *out = ref_of(h);
     return 1;
@@ -5570,6 +5573,26 @@ static int i_mh_getpekind(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *
 
 /* ModuleHandle.GetMDStreamVersion: MEASURED as one argument (row 4814, `nargs=1`) answering the packed
  * (major << 16) | minor of the module's #~ stream header. */
+static wobj *bcl_obj_make(wet_ilvm *vm, wet_rt *rt, const char *full, const char *const *names,
+                          const wet_ilv *vals, int nv);
+static int make_instance_of_row(wet_ilvm *vm, wet_rt *rt, uint32_t row, int img, wet_ilv *out);
+
+static int i_mh_getloaderalloc(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)a; (void)n;
+    memset(out, 0, sizeof *out);
+    /* The default-load-context allocator for the method's assembly: one implicit domain here,
+     * so a single allocator stands for it (the caller only null-checks/compares it). */
+    uint32_t arow = 0;
+    int aimg = (int)vm->cur;
+    if (type_row_by_fullname(vm, "System.LoaderAllocator", &arow, &aimg) && arow &&
+        make_instance_of_row(vm, rt, arow, aimg, out))
+        return 1;
+    wobj *o = obj_new(vm, rt, WOBJ_OBJ, 0, 0, 0);
+    if (!o) { fail(vm, "out of memory"); return 0; }
+    *out = ref_of(o);
+    return 1;
+}
+
 static int i_mh_mdstreamversion(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     (void)rt;
     int img = img_from_module_arg(vm, a, n);
@@ -6313,6 +6336,271 @@ static int asm_image_of(wet_ilvm *vm, wobj *asm) {
  * (referencesource: _GetLocation). The program image's path is the one the host handed the VM
  * (`asm_path`); framework images were fetched by name and their host path was never recorded,
  * so they answer the empty string a memory-loaded assembly answers. */
+/* ---- bodyless InternalCalls measured in the mg36 refused list --------------------------- */
+static int assignable_walk(wet_ilvm *vm, wobj *to, uint32_t row, int img, int depth,
+                           const uint32_t *tk, const int16_t *ti, int tkn);
+static int array_assign_to_iface(wet_ilvm *vm, wet_rt *rt, wobj *to, wobj *from);
+static int sb_append_str(wet_ilvm *vm, wet_rt *rt, wobj *sb, wobj *s);
+
+/* RuntimeTypeHandle.IsSecurityCritical: full-trust framework types are critical; the one
+ * caller measured (FieldInfo.GetValue's visibility bypass) needs only the affirmative. */
+static int i_rth_securitycritical(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)vm; (void)rt; (void)a; (void)n;
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_I4; out->i = 1; out->d = 0;
+    return 1;
+}
+
+/* TextInfo.InternalCompareStringOrdinalIgnoreCase(string1, index1, string2, index2,
+ * length1, length2): ordinal comparison under simple case folding (referencesource
+ * TextInfo.cs: `InternalCompareStringOrdinalIgnoreCase(str1, 0, str2, 0, len1, len2)`).
+ * The fold here is ASCII + Latin-1 supplement, which is where the measured callers
+ * (assembly/type name comparisons) live. */
+static int64_t ord_fold(int64_t c) {
+    if (c >= 'a' && c <= 'z') return c - 32;
+    if (c >= 0xE0 && c <= 0xFE && c != 0xF7) return c - 32;
+    return c;
+}
+
+static int i_textinfo_ordignorecase(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)rt;
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_I4;
+    if (n < 6) { fail(vm, "InternalCompareStringOrdinalIgnoreCase with too few arguments"); return 0; }
+    wobj *x = obj_of(&a[0]), *y = obj_of(&a[2]);
+    int64_t ia = a[1].i, ib = a[3].i, ca = a[4].i, cb = a[5].i;
+    if (!x || !y) { fail(vm, "InternalCompareStringOrdinalIgnoreCase on a null string"); return 0; }
+    if (ia < 0 || ib < 0 || ca < 0 || cb < 0 || ia + ca > x->n || ib + cb > y->n) {
+        fail(vm, "InternalCompareStringOrdinalIgnoreCase: range outside the string");
+        return 0;
+    }
+    int64_t m = ca < cb ? ca : cb;
+    for (int64_t i = 0; i < m; i++) {
+        int64_t cx = ord_fold(x->v[ia + i].i & 0xFFFF);
+        int64_t cy = ord_fold(y->v[ib + i].i & 0xFFFF);
+        if (cx != cy) { out->i = cx < cy ? -1 : 1; return 1; }
+    }
+    out->i = ca < cb ? -1 : ca > cb ? 1 : 0;
+    return 1;
+}
+
+/* RuntimeTypeHandle.VerifyInterfaceIsImplemented(IntPtr, IntPtr) QCall: throws
+ * ArgumentException unless `type` implements `iface` (referencesource runtimehandles.cpp:
+ * cheap interface-map check, then CanCastTo). Handled here as the same assignability walk
+ * the castclass road uses; the two arguments arrive as native pointers to type objects. */
+static wobj *native_handle_obj(wet_ilv *v) {
+    wobj *o = obj_of(v);
+    if (o) return o;
+    if (v->kind == ILV_I8 && v->i) return (wobj *)(uintptr_t)v->i;
+    wet_ilv *c = cell_of(v);
+    return c ? obj_of(c) : NULL;
+}
+
+/* A RuntimeTypeHandle VALUE wraps the type in its single slot (m_value): descend while the
+ * object is a plain struct-shaped box whose slot leads to a type token (measured:
+ * gtest-554 arrived as ek=0/row=305 twice over). */
+static wobj *rth_unwrap_type(wet_ilv *v) {
+    wobj *o = native_handle_obj(v);
+    for (int depth = 0; o && o->ek != WET_EK_TYPEBOX && o->ek != WET_EK_METHHANDLE && o->ek != WET_EK_FLDHANDLE && o->n > 0 && depth < 4; depth++) {
+        wobj *inner = native_handle_obj(&o->v[0]);
+        if (!inner) break;
+        o = inner;
+    }
+    return o;
+}
+
+/* Flattened method enumeration of a type's hierarchy, root first, constructors skipped --
+ * the slot space GetInterfaceMethodImplementationSlot and GetMethodAt must agree on (the
+ * CLR's are MethodTable vtable slots; ours are this enumeration's indices, which round-trip
+ * the same way). Fills (row,img) pairs; returns the count, or -1 to refuse. */
+static int flattened_methods(wet_ilvm *vm, uint32_t trow, int timg, uint32_t *rows, int16_t *imgs, int cap) {
+    uint32_t chain[32];
+    int cimg[32];
+    int nc = 0;
+    int save = (int)vm->cur;
+    uint32_t crow = trow;
+    int cim = timg;
+    while (crow && nc < 32) {
+        chain[nc] = crow;
+        cimg[nc] = cim;
+        nc++;
+        if (cim < 0 || cim >= vm->nimg) break;
+        if (!img_switch(vm, cim)) break;
+        uint32_t ext = wet_netmeta_type_extends_token(vm->buf, vm->len, crow);
+        if (!ext) break;
+        if ((ext >> 24) == 0x02u) {
+            crow = ext & 0x00FFFFFFu;
+        } else if ((ext >> 24) == 0x01u) {
+            uint32_t nrow = 0;
+            int nimg = cim;
+            if (!type_row_of_typeref(vm, ext & 0x00FFFFFFu, &nrow, &nimg, (char *)NULL, 0)) break;
+            crow = nrow;
+            cim = nimg;
+        } else break;
+    }
+    int no = 0;
+    for (int ci = nc - 1; ci >= 0; ci--) {
+        int tim = cimg[ci];
+        if (tim < 0 || tim >= vm->nimg) continue;
+        if (!img_switch(vm, tim)) continue;
+        wet_netmeta_type ty;
+        if (!wet_netmeta_type_at(vm->buf, vm->len, chain[ci], &ty)) continue;
+        wet_netmeta_method ms[512];
+        int nm = wet_netmeta_methods(vm->buf, vm->len, &ty, ms, 512);
+        for (int i = 0; i < nm; i++) {
+            if (!strcmp(ms[i].name, ".ctor") || !strcmp(ms[i].name, ".cctor")) continue;
+            if (no < cap) { rows[no] = ms[i].row; imgs[no] = (int16_t)tim; }
+            no++;
+        }
+    }
+    img_switch(vm, save);
+    return no;
+}
+
+static int i_rth_getifaceslot(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)rt;
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_I4;
+    out->i = -1;
+    if (n < 3) { fail(vm, "GetInterfaceMethodImplementationSlot without three handles"); return 0; }
+    uint32_t trow = 0, irow = 0, mrow = 0;
+    int timg = -1, iimg = -1, mimg = -1;
+    if (!rth_type_of(vm, &a[0], &trow, &timg) || !rth_type_of(vm, &a[1], &irow, &iimg)) {
+        fail(vm, "GetInterfaceMethodImplementationSlot: a type handle cannot be unwrapped");
+        return 0;
+    }
+    {
+        wobj *mh = obj_of(&a[2]);
+        if (mh && mh->n > 0 && mh->v[0].kind == ILV_I8)
+            handle_ptr_unpack((uint64_t)mh->v[0].i, &mrow, &mimg);
+        else if (a[2].kind == ILV_I8)
+            handle_ptr_unpack((uint64_t)a[2].i, &mrow, &mimg);
+        else if (mh && mh->ek == WET_EK_METHHANDLE) {
+            mrow = mh->type_row;
+            mimg = (int)mh->img;
+        }
+    }
+    if (!mrow) {
+        fail(vm, "GetInterfaceMethodImplementationSlot: the method handle cannot be unwrapped");
+        return 0;
+    }
+    int save = (int)vm->cur;
+    char mname[WET_NET_NAME_MAX];
+    mname[0] = 0;
+    char ifname[WET_NET_NAME_MAX * 2];
+    ifname[0] = 0;
+    if (iimg >= 0 && iimg < vm->nimg && img_switch(vm, iimg)) {
+        wet_netmeta_method mm;
+        if (wet_netmeta_method_at(vm->buf, vm->len, mrow, &mm))
+            snprintf(mname, sizeof mname, "%s", mm.name);
+        wet_netmeta_token_name(vm->buf, vm->len, 0x02000000u | irow, ifname, sizeof ifname);
+    }
+    img_switch(vm, save);
+    if (!mname[0]) { fail(vm, "GetInterfaceMethodImplementationSlot: interface method unnamed"); return 0; }
+    char expl[WET_NET_NAME_MAX * 2 + 128];
+    snprintf(expl, sizeof expl, "%s.%s", ifname, mname);
+    size_t el = strlen(expl);
+    uint32_t rows[1024];
+    int16_t imgs[1024];
+    int nf = flattened_methods(vm, trow, timg, rows, imgs, 1024);
+    if (nf < 0) { fail(vm, "GetInterfaceMethodImplementationSlot: hierarchy unreadable"); return 0; }
+    /* Implicit mapping first (name equality), then the explicit form (name ends with
+     * ".<iface>.<method>"): the CLR tries the explicit name before the implicit one per
+     * ECMA-335 III.?? interface mapping, but a type declares at most one of the two for a
+     * given interface method, so the order only matters for a pathological type. */
+    int found = -1;
+    for (int pass = 0; pass < 2 && found < 0; pass++) {
+        for (int i = 0; i < nf && i < 1024; i++) {
+            if (!img_switch(vm, (int)imgs[i])) continue;
+            wet_netmeta_method mm;
+            if (!wet_netmeta_method_at(vm->buf, vm->len, rows[i], &mm)) continue;
+            size_t nl = strlen(mm.name);
+            int hit = (pass == 0)
+                ? (nl > el && mm.name[nl - el - 1] == '.' && !strcmp(mm.name + nl - el, expl))
+                : (!strcmp(mm.name, mname));
+            img_switch(vm, save);
+            if (hit) { found = i; break; }
+        }
+    }
+    img_switch(vm, save);
+    out->i = found;
+    return 1;
+}
+
+static int i_rth_verifyiface(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_VOID;
+    if (n < 2) { fail(vm, "VerifyInterfaceIsImplemented without two handles"); return 0; }
+    wobj *ty = rth_unwrap_type(&a[0]);
+    wobj *iface = rth_unwrap_type(&a[1]);
+    if (wet_tr())
+        fprintf(stderr, "[viface] ty=%p(%d,%u,%d) iface=%p(%d,%u,%d) a0k=%d a1k=%d\n",
+                (void *)ty, ty ? (int)ty->ek : -1, ty ? (unsigned)ty->type_row : 0, ty ? (int)ty->img : -1,
+                (void *)iface, iface ? (int)iface->ek : -1, iface ? (unsigned)iface->type_row : 0, iface ? (int)iface->img : -1,
+                (int)a[0].kind, (int)a[1].kind);
+    if (!ty || !iface || !ty->type_row || !iface->type_row) {
+        fail(vm, "VerifyInterfaceIsImplemented: a handle is not a type here");
+        return 0;
+    }
+    int rc = assignable_walk(vm, iface, ty->type_row, (int)ty->img, 0, NULL, NULL, 0);
+    if (rc < 0) rc = array_assign_to_iface(vm, rt, iface, ty);
+    if (rc == 1) return 1;
+    fail(vm, "VerifyInterfaceIsImplemented: the type does not implement the interface (Arg_NotFoundIFace)");
+    return 0;
+}
+
+/* PseudoCustomAttribute._GetSecurityAttributes: declarative security blobs for a token.
+ * This runtime applies no CAS policy, so the packed set is empty; the out cell (whichever
+ * argument is the byref) receives an empty byte[][]. */
+static int i_pseudo_getsecattrs(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_VOID;
+    if (wet_tr()) {
+        for (int i = 0; i < n; i++) {
+            wobj *o = obj_of(&a[i]);
+            fprintf(stderr, "[getsec] a%d k=%d i=%lld obj=%d row=%u img=%d cell=%d\n", i,
+                    (int)a[i].kind, (long long)a[i].i, o ? (int)o->kind : -1,
+                    o ? (unsigned)o->type_row : 0, o ? (int)o->img : -1, cell_of(&a[i]) ? 1 : 0);
+        }
+    }
+    wobj *arr = obj_new(vm, rt, WOBJ_ARR, 0, 0, ILV_REF);
+    if (!arr) { fail(vm, "out of memory"); return 0; }
+    for (int i = 0; i < n; i++) {
+        wet_ilv *cell = cell_of(&a[i]);
+        if (cell) { *cell = ref_of(arr); return 1; }
+    }
+    return 1;
+}
+
+/* Microsoft.Win32.Win32Native.GetCurrentDirectory(StringBuilder, int): the host cwd into
+ * the caller's buffer (the same GetCurrentDirectoryW the P/Invoke would end at). */
+static int i_win32_getcwddir(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_I4;
+    char cwdbuf[1024];
+    const char *cwd = "";
+#ifdef _WIN32
+    if (_getcwd(cwdbuf, sizeof cwdbuf)) cwd = cwdbuf;
+#else
+    if (getcwd(cwdbuf, sizeof cwdbuf)) cwd = cwdbuf;
+#endif
+    for (int i = 0; i < n; i++) {
+        wobj *sb = obj_of(&a[i]);
+        wobj *arr = NULL;
+        int32_t len = 0;
+        if (!sb || !sb_state(vm, rt, sb, &arr, &len)) continue;
+        wet_ilv sv = mk_str_c(vm, rt, cwd);
+        wobj *so = obj_of(&sv);
+        if (!so || !sb_append_str(vm, rt, sb, so)) { fail(vm, "GetCurrentDirectory: cannot append"); return 0; }
+        int32_t nlen = 0;
+        sb_state(vm, rt, sb, &arr, &nlen);
+        out->i = (int64_t)nlen;
+        return 1;
+    }
+    fail(vm, "GetCurrentDirectory: no StringBuilder argument");
+    return 0;
+}
+
 static int i_asm_getlocation(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     memset(out, 0, sizeof *out);
     out->kind = ILV_I4;
@@ -13597,6 +13885,38 @@ static int i_asm_aptcacheck(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv
     return 1;
 }
 
+/* The image a ModuleHandle/RuntimeModule receiver names (m_ptr module's pri, or the module
+ * object's own pri). Shared by ResolveType/ResolveMethod. */
+static int module_image_of_receiver(wet_ilvm *vm, wet_rt *rt, wet_ilv *rcv0) {
+    int img = (int)vm->cur;
+    uint32_t rmodrow = 0;
+    int rmodimg = 0;
+    if (type_row_by_fullname(vm, "System.Reflection.RuntimeModule", &rmodrow, &rmodimg)) {
+        wobj *rcv = NULL;
+        wet_ilv *rd = NULL;
+        wet_rt *rrt = ((int)vm->cur == rmodimg) ? rt : rt_for(vm, rmodimg);
+        if (resolve_obj(vm, rrt ? rrt : rt, rcv0, rmodrow, &rcv, &rd) && rcv && rcv->ek == 0 &&
+            rcv->type_row == rmodrow)
+            img = (int)rcv->pri;
+    }
+    uint32_t mrow = 0;
+    int mimg = 0;
+    if (type_row_by_fullname(vm, "System.ModuleHandle", &mrow, &mimg)) {
+        wobj *mh = NULL;
+        wet_ilv *direct = NULL;
+        wet_rt *mrt2 = ((int)vm->cur == mimg) ? rt : rt_for(vm, mimg);
+        if (!resolve_obj(vm, mrt2 ? mrt2 : rt, rcv0, mrow, &mh, &direct)) mh = deref_obj(*rcv0);
+        wet_ilv mv;
+        int got = (mh && mh->type_row == mrow) ? struct_field_of(vm, mh, mrow, mimg, "m_ptr", &mv) : -1;
+        if (mh && got == 1) {
+            wobj *mod = obj_of(&mv);
+            if (!mod && mv.kind == ILV_I8 && mv.i) mod = md_module_obj(vm, (intptr_t)mv.i);
+            if (mod) img = (int)mod->pri;
+        }
+    }
+    return img;
+}
+
 static int i_modhandle_resolvetype(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     memset(out, 0, sizeof *out);
     out->kind = ILV_REF;
@@ -18501,6 +18821,9 @@ static int i_type_name(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out
         if (d9) return mk_str_u8(vm, rt, d9->name, out);
     }
     if (mo0 && mo0->kind == WOBJ_BOX && mo0->ek == WET_EK_METHHANDLE) return i_method_name(vm, rt, a, n, out);
+    /* GetMethodAt's handle is a VAL box over row 306 whose slot packs (row,img): the same
+     * receiver, minted by the other road (measured on gtest-554's GetInterfaceMap names). */
+    if (mo0 && mo0->type_row == 306 && mo0->n > 0 && mo0->v[0].kind == ILV_I8) return i_method_name(vm, rt, a, n, out);
     if (mo0 && mo0->kind == WOBJ_BOX && mo0->ek == WET_EK_TYPEBOX && !mo0->type_row && mo0->etok > 0) {
         /* a generic parameter: its NAME is the one the GenericParam row carries ("T", "TKey"). */
         int gi = (int)mo0->eimg;
@@ -18526,7 +18849,18 @@ static int i_type_name(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out
     (void)n;
     wobj *tt = type_token(a[0], 0xFF);
     if (!tt) { wobj *hin9; uint32_t hr9; int hi9; if (type_handle_unwrap(vm, a[0], &hin9, &hr9, &hi9, 0)) tt = hin9; }
-    if (!tt) { fail(vm, "get_Name on a receiver that is not a type token from GetType"); return 0; }
+    if (!tt) { uint32_t mr9; int mi9; if (method_handle_row_img(vm, a[0], &mr9, &mi9, NULL, 0) && mr9) {
+        int gs9 = (int)vm->cur;
+        if (mi9 != gs9 && !img_switch(vm, mi9)) { fail(vm, "get_Name: cannot switch image"); return 0; }
+        wet_netmeta_method mm9;
+        int ok9 = wet_netmeta_method_at(vm->buf, vm->len, mr9, &mm9);
+        char nm9[WET_NET_NAME_MAX];
+        nm9[0] = 0;
+        if (ok9) snprintf(nm9, sizeof nm9, "%s", mm9.name);
+        if (mi9 != gs9) img_switch(vm, gs9);
+        if (ok9) return mk_str_u8(vm, rt, nm9, out);
+    } }
+    if (!tt) { char dm9[220]; snprintf(dm9, sizeof dm9, "get_Name on a receiver that is not a type token from GetType [kind=%d ek=0x%02X tr=%u img=%d n=%d ak=%d v0k=%d]", mo0 ? (int)mo0->kind : -1, mo0 ? (unsigned)mo0->ek : 0u, mo0 ? (unsigned)mo0->type_row : 0u, mo0 ? (int)mo0->img : -1, mo0 ? mo0->n : -1, (int)a[0].kind, (mo0 && mo0->n > 0) ? (int)mo0->v[0].kind : -1); fail(vm, dm9); return 0; }
     char full[WET_NET_NAME_MAX * 2];
     if (!full_name_of(vm, tt, full, sizeof full)) {
         fail(vm, "get_Name: the type's name is not in any loaded image's metadata");
@@ -31983,6 +32317,82 @@ static int i_appcontext_overrides(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, w
  * running assembly, with a trailing separator as the desktop reports it, and `_ConfigurationFile`
  * set only when that file actually exists -- the host leaves it null otherwise. The getters read
  * these fields directly, so no constructor has to run. */
+static int i_appdomain_get_evidence(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)a; (void)n;
+    memset(out, 0, sizeof *out);
+    /* The host assembly's evidence set: unsupervised host, empty policy -- an empty
+     * Evidence object (no zones/groups) is what CreateDomain's evidence argument reads.
+     * m_evidence must be a live (empty) Dictionary: Evidence.GetEvidenceTypeDescriptor
+     * calls TryGetValue on it (measured on test-795). */
+    uint32_t drow = 0;
+    int dimg = (int)vm->cur;
+    wet_ilv dval;
+    memset(&dval, 0, sizeof dval);
+    if (type_row_by_fullname(vm, "System.Collections.Generic.Dictionary`2", &drow, &dimg) && drow &&
+        make_instance_of_row(vm, rt, drow, dimg, &dval)) {
+        const char *names[1] = { "m_evidence" };
+        wet_ilv vals[1];
+        vals[0] = dval;
+        wobj *o = bcl_obj_make(vm, rt, "System.Security.Policy.Evidence", names, vals, 1);
+        if (!o) { fail(vm, "get_Evidence: System.Security.Policy.Evidence not found"); return 0; }
+        *out = ref_of(o);
+        return 1;
+    }
+    wobj *o = bcl_obj_make(vm, rt, "System.Security.Policy.Evidence", NULL, NULL, 0);
+    if (!o) { fail(vm, "get_Evidence: System.Security.Policy.Evidence not found"); return 0; }
+    *out = ref_of(o);
+    return 1;
+}
+
+static int i_appdomain_false(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)vm; (void)rt; (void)a; (void)n;
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_I4;
+    out->i = 0;
+    return 1;
+}
+
+static int i_appdomain_get_secdesc(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)a; (void)n;
+    memset(out, 0, sizeof *out);
+    /* No CAS descriptor on the host domain: an empty byte[] (CreateDomain copies it). */
+    wobj *arr = obj_new(vm, rt, WOBJ_ARR, 0, 0, 0x03);
+    if (!arr) { fail(vm, "out of memory"); return 0; }
+    *out = ref_of(arr);
+    return 1;
+}
+
+static int i_appdomain_createunwrap(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    memset(out, 0, sizeof *out);
+    if (n < 3) { fail(vm, "CreateInstanceAndUnwrap without assembly/type names"); return 0; }
+    wobj *tn = obj_of(&a[2]);
+    if (!tn || tn->kind != WOBJ_STR) { fail(vm, "CreateInstanceAndUnwrap: type name is not a string"); return 0; }
+    char tname[WET_NET_NAME_MAX * 2];
+    int64_t m = tn->n < (int64_t)sizeof tname - 1 ? tn->n : (int64_t)sizeof tname - 1;
+    for (int64_t i = 0; i < m; i++) {
+        int64_t c = tn->v[i].i;
+        tname[i] = (char)(c >= 32 && c < 127 ? c : '?');
+    }
+    tname[m] = 0;
+    uint32_t trow = 0;
+    int timg = (int)vm->cur;
+    if (!type_row_by_fullname(vm, tname, &trow, &timg) || !trow) {
+        char dm[300];
+        snprintf(dm, sizeof dm, "CreateInstanceAndUnwrap: type '%s' is in no loaded assembly", tname);
+        fail(vm, dm);
+        return 0;
+    }
+    return make_instance_of_row(vm, rt, trow, timg, out);
+}
+
+static int i_appdomain_get_tfm(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)vm; (void)a; (void)n;
+    memset(out, 0, sizeof *out);
+    /* This runtime implements the .NET Framework 4.0 profile surface (mscorlib 4.0 images
+     * throughout); the TFM AppDomain reports for it is the FX 4.0 one. */
+    return mk_str_u8(vm, rt, ".NETFramework,Version=v4.0.30319", out);
+}
+
 static int i_appdomain_get_setupinfo(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     (void)a; (void)n;
     memset(out, 0, sizeof *out);
@@ -34008,6 +34418,8 @@ rfh_refuse:
     return 0;
 }
 
+static int i_modhandle_resolvemethod(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out);
+static int i_ca_createobject(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out);
 static const wet_intrin g_intrin[] = {
     {"System.Diagnostics.Debugger", "get_IsAttached", 0, 1, i_dbg_isattached, 0},
     {"System.Runtime.CompilerServices.RuntimeHelpers", "GetHashCode", 1, 0, i_rt_hash, 1},
@@ -34434,6 +34846,13 @@ static const wet_intrin g_intrin[] = {
      * every call, so registering it turned a passing perf program into a 30-second timeout.
      * Re-enable with a cached type row + slot map. */
     {"System.AppDomain", "get_SetupInformation", 0, 1, i_appdomain_get_setupinfo, 1},
+    {"System.AppDomain", "get_Evidence", 0, 1, i_appdomain_get_evidence, 1},
+    {"System.AppDomain", "GetTargetFrameworkName", 0, 1, i_appdomain_get_tfm, 1},
+    {"System.AppDomain", "get_IsLegacyCasPolicyEnabled", 0, 1, i_appdomain_false, 1},
+    {"System.AppDomain", "get_EvidenceNoDemand", 0, 1, i_appdomain_get_evidence, 1},
+    {"System.AppDomain", "GetSecurityDescriptor", 0, 1, i_appdomain_get_secdesc, 1},
+    {"System.AppDomain", "nCreateDomain", 5, 0, i_get_domain, 0},
+    {"System.AppDomain", "CreateInstanceAndUnwrap", 2, 1, i_appdomain_createunwrap, 1},
     /* The body lives on `System.Runtime.Versioning.CompatibilitySwitch`, not on `AppContext` --
      * the trace said so: [nobody] row=20846 fq='System.Runtime.Versioning.CompatibilitySwitch'. */
     {"System.Runtime.Versioning.CompatibilitySwitch", "GetAppContextOverridesInternalCall", 0, 0, i_appcontext_overrides, 0},
@@ -34640,6 +35059,10 @@ static const wet_intrin g_intrin[] = {
      {"System.Reflection.MetadataImport", "GetParentToken", 1, 0, i_mdimport_getparenttoken, 1},
      {"System.Reflection.MetadataImport", "IsValidToken", 1, 0, i_mdimport_isvalidtoken, 1},
      {"System.ModuleHandle", "ResolveType", 3, 0, i_modhandle_resolvetype, 1},
+     {"System.ModuleHandle", "ResolveMethod", 3, 0, i_modhandle_resolvemethod, 1},
+    {"System.RuntimeMethodHandle", "GetLoaderAllocator", 1, 0, i_mh_getloaderalloc, 0},
+    {"System.Reflection.CustomAttribute", "_CreateCaObject", 5, 0, i_ca_createobject, 0},
+     {"System.Reflection.RuntimeModule", "ResolveMethod", 3, 0, i_modhandle_resolvemethod, 1},
      {"System.Reflection.RuntimeModule", "ResolveType", 3, 0, i_modhandle_resolvetype, 1},
      {"System.Reflection.RuntimeAssembly", "AptcaCheck", 2, 0, i_asm_aptcacheck, 0},
      {"System.IntPtr", "ToPointer", 0, 0, i_intptr_topointer, 1},
@@ -34991,6 +35414,18 @@ static const wet_intrin g_intrin[] = {
     {"System.Reflection.RuntimeAssembly", "GetModule", 2, 1, i_asm_getmodule, 0},
     {"System.Reflection.Assembly", "GetModule", 2, 1, i_asm_getmodule, 0},
     {"System.Reflection.RuntimeAssembly", "GetLocation", 2, 1, i_asm_getlocation, 0},
+    {"System.RuntimeTypeHandle", "IsSecurityCritical", 0, 1, i_rth_securitycritical, 0},
+    {"System.RuntimeTypeHandle", "IsSecuritySafeCritical", 0, 1, i_rth_securitycritical, 0},
+    {"System.GC", "_Collect", 2, 0, i_void_, 1},
+    {"System.GC", "_WaitForPendingFinalizers", 0, 0, i_void_, 1},
+    {"System.Globalization.TextInfo", "InternalCompareStringOrdinalIgnoreCase", 6, 0, i_textinfo_ordignorecase, 0},
+    {"System.RuntimeTypeHandle", "VerifyInterfaceIsImplemented", 2, 0, i_rth_verifyiface, 0},
+    {"System.RuntimeTypeHandle", "GetInterfaceMethodImplementationSlot", 3, 0, i_rth_getifaceslot, 0},
+    {"System.Runtime.CompilerServices.RuntimeHelpers", "PrepareContractedDelegate", 1, 0, i_void_, 1},
+    {"System.Runtime.CompilerServices.RuntimeHelpers", "PrepareDelegate", 1, 0, i_void_, 1},
+    {"System.Reflection.PseudoCustomAttribute", "_GetSecurityAttributes", 4, 0, i_pseudo_getsecattrs, 0},
+    {"System.Reflection.PseudoCustomAttribute", "_GetSecurityAttributes", 3, 1, i_pseudo_getsecattrs, 0},
+    {"Microsoft.Win32.Win32Native", "GetCurrentDirectory", 2, 0, i_win32_getcwddir, 1},
     {"System.Enum", "InternalGetUnderlyingType", 1, 0, i_enum_underlying, 0},
     {"System.Diagnostics.FileVersionInfo", "GetVersionInfo", 1, 1, i_fvi_getversioninfo, 1},
     {"System.Diagnostics.FileVersionInfo", ".ctor", 1, 1, i_fvi_ctor, 1},
@@ -42246,6 +42681,214 @@ static int attrs_build(wet_ilvm *vm, wet_rt *rt, uint32_t ptag, uint32_t prow, i
     return attrs_build_f(vm, rt, ptag, prow, timg, NULL, out);
 }
 
+/* ModuleHandle.ResolveMethod(int token, IntPtr[] typeArgs, IntPtr[] methodArgs) ->
+ * RuntimeMethodHandle. MethodDef answers directly; MethodSpec/MemberRef resolve through
+ * resolve_call in the module's image (the caller supplies the generic context in the two
+ * arrays, which the measured caller chain -- CustomAttributeData's ctor resolution --
+ * leaves empty; a supplied context on a MethodSpec is refused, never guessed). */
+static int i_modhandle_resolvemethod(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    memset(out, 0, sizeof *out);
+    if (n < 2) { fail(vm, "ModuleHandle.ResolveMethod with too few arguments"); return 0; }
+    int img = module_image_of_receiver(vm, rt, &a[0]);
+    uint32_t tok = (uint32_t)as_i(&a[1]);
+    uint32_t table = tok >> 24, row = tok & 0x00FFFFFFu;
+    if (!row) { fail(vm, "ModuleHandle.ResolveMethod: not a token"); return 0; }
+    wobj *h = NULL;
+    if (table == 0x06u) {
+        h = mhandle_val(vm, row, img);
+    } else if (table == 0x2Bu || table == 0x0Au) {
+        int save = (int)vm->cur;
+        wet_rt *rimg = (img == save) ? rt : rt_for(vm, img);
+        if (!rimg || !img_switch(vm, img)) { fail(vm, "ResolveMethod: module image unavailable"); return 0; }
+        call_t mc;
+        int ok = resolve_call(vm, rimg, tok, &mc);
+        img_switch(vm, save);
+        if (!ok || !mc.row || mc.intrin) {
+            fail(vm, "ResolveMethod: the token does not resolve to a method with a body here");
+            return 0;
+        }
+        h = mk_row_token(vm, rimg, mc.row, mc.img >= 0 ? mc.img : img, 0xFD);
+        if (h && mc.nmv > 0) h->gin = (int16_t)objgen_record(mc.mv, mc.mimg, mc.nmv);
+    } else {
+        fail(vm, "ModuleHandle.ResolveMethod: token is not a method token");
+        return 0;
+    }
+    if (!h) { fail(vm, "out of memory"); return 0; }
+    *out = ref_of(h);
+    return 1;
+}
+
+/* System.Reflection.CustomAttribute._CreateCaObject(scope, caType, ctor, blob, token):
+ * materialise one attribute instance the way attrs_build_f does -- run the ctor over the
+ * blob's fixed arguments, then apply its named FIELD/PROPERTY arguments -- answering the
+ * calls PseudoCustomAttribute's reader makes (measured on gtest-214). */
+static int i_ca_createobject(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    memset(out, 0, sizeof *out);
+    if (n < 4) { fail(vm, "_CreateCaObject with too few arguments"); return 0; }
+    /* Candidate resolution (measured on gtest-214): the ctor handle and the blob pointer
+     * arrive packed/byref in slots whose exact positions vary by caller shape; accept the
+     * first candidate that validates (readable ctor sig; blob with the 0x0001 prolog). */
+    uint32_t crow = 0;
+    int cimg = -1;
+    {
+        wet_ilv cands[16];
+        int nc = 0;
+        cands[nc++] = a[2];
+        wet_ilv dv = a[2];
+        wet_ilv *dc = cell_of(&dv);
+        if (dc) cands[nc++] = *dc;
+        cands[nc++] = a[1];
+        wobj *o1 = obj_of(&a[1]);
+        if (o1) {
+            for (int si = 0; si < o1->n && nc < 16; si++) cands[nc++] = o1->v[si];
+        }
+        for (int ci = 0; ci < nc && !crow; ci++) {
+            uint32_t r2 = 0;
+            int i2 = -1;
+            wet_ilv cv = cands[ci];
+            wet_ilv *cc = cell_of(&cv);
+            if (cc) cv = *cc;
+            if (!method_handle_row_img(vm, cv, &r2, &i2, NULL, 0) || !r2) continue;
+            int sv = (int)vm->cur;
+            int ok = 0;
+            for (int im = 0; im < vm->nimg && !ok; im++) {
+                if (!img_switch(vm, (int16_t)im)) continue;
+                const uint8_t *sb = NULL;
+                size_t sbn = 0;
+                ok = wet_netmeta_method_sig_blob(vm->buf, vm->len, 0x06000000u | r2, &sb, &sbn) && sbn >= 2;
+                if (ok) i2 = im;
+            }
+            img_switch(vm, sv);
+            if (ok) { crow = r2; cimg = i2; }
+        }
+        if (!crow) {
+            fail(vm, "_CreateCaObject: the constructor argument is not a method handle");
+            return 0;
+        }
+    }
+    uint32_t decl = 0;
+    int dimg = cimg;
+    {
+        wet_rt *crt = rt_for(vm, cimg);
+        if (crt) {
+            for (uint32_t ti = 0; ti < (uint32_t)crt->ntypes; ti++) {
+                if (crt->types[ti].methods_first && crow >= crt->types[ti].methods_first &&
+                    crow <= crt->types[ti].methods_last) { decl = ti + 1; break; }
+            }
+        }
+        if (!decl) {
+            fail(vm, "_CreateCaObject: the constructor's declaring type cannot be found");
+            return 0;
+        }
+        dimg = cimg;
+    }
+    const uint8_t *blob = NULL;
+    size_t bn = 0;
+    {
+        const uint8_t *starts[3];
+        int ns = 0;
+        wet_ilv bv = a[2];
+        wet_ilv *bcell = cell_of(&bv);
+        if (bcell && bcell->kind == ILV_I8) starts[ns++] = (const uint8_t *)(uintptr_t)bcell->i;
+        if (a[3].kind == ILV_I8) starts[ns++] = (const uint8_t *)(uintptr_t)a[3].i;
+        if (bv.kind == ILV_I8) starts[ns++] = (const uint8_t *)(uintptr_t)bv.i;
+        for (int si = 0; si < ns && !blob; si++) {
+            const uint8_t *start = starts[si];
+            for (int im = 0; im < vm->nimg; im++) {
+                const uint8_t *base = vm->img[im].buf;
+                if (start >= base && start + 4 <= base + vm->img[im].len && start[0] == 0x01 &&
+                    start[1] == 0x00) {
+                    bn = vm->img[im].len - (size_t)(start - base);
+                    if (bn > 65536) bn = 65536;
+                    blob = start;
+                    break;
+                }
+            }
+        }
+    }
+    if (!blob) {
+        wobj *barr = obj_of(&a[3]);
+        if (!barr || barr->kind != WOBJ_ARR || barr->n < 2 || barr->n > 65536) {
+            fail(vm, "_CreateCaObject: the blob arguments are not a byte range");
+            return 0;
+        }
+        static uint8_t blobbuf[65536];
+        bn = (size_t)barr->n;
+        for (size_t i = 0; i < bn; i++) blobbuf[i] = (uint8_t)(barr->v[i].i & 0xFF);
+        blob = blobbuf;
+    }
+    if (blob[0] != 0x01 || blob[1] != 0x00) { fail(vm, "_CreateCaObject: blob has no 0x0001 prolog"); return 0; }
+    int save = (int)vm->cur;
+    if (!img_switch(vm, cimg)) { fail(vm, "_CreateCaObject: ctor image unavailable"); return 0; }
+    const uint8_t *cb = NULL;
+    size_t cbn = 0;
+    int okcb = wet_netmeta_method_sig_blob(vm->buf, vm->len, 0x06000000u | crow, &cb, &cbn) && cbn >= 2;
+    wet_rt *drt = rt_for(vm, cimg);
+    int need = (drt && decl && decl <= (uint32_t)drt->ntypes) ? base_slots(vm, drt, cimg, decl) : 0;
+    img_switch(vm, save);
+    if (!okcb) { fail(vm, "_CreateCaObject: the constructor has no readable signature"); return 0; }
+    wobj *inst = obj_new(vm, rt, WOBJ_OBJ, decl, need > 0 ? need : 1, 0);
+    if (!inst) { fail(vm, "out of memory"); return 0; }
+    inst->img = (uint8_t)cimg;
+    wet_ilv cargs[16];
+    memset(cargs, 0, sizeof cargs);
+    cargs[0] = ref_of(inst);
+    size_t vo = 2;
+    size_t po = 2;
+    uint8_t retk = 0;
+    if (!sig_skip_elem(cb, cbn, &po, &retk)) { fail(vm, "_CreateCaObject: signature unreadable"); return 0; }
+    int npar = (int)cb[1];
+    for (int k = 0; k < npar && k < 15; k++) {
+        uint8_t ek2 = 0, elem2 = 0;
+        if (po < cbn && (cb[po] == 0x1D || cb[po] == 0x14) && po + 1 < cbn) elem2 = cb[po + 1];
+        size_t po0 = po;
+        if (!sig_skip_elem(cb, cbn, &po, &ek2)) { fail(vm, "_CreateCaObject: argument type unreadable"); return 0; }
+        (void)po0;
+        if (!ca_arg(vm, rt, blob, bn, &vo, ek2, elem2, &cargs[k + 1])) {
+            char dm[160];
+            snprintf(dm, sizeof dm, "_CreateCaObject: fixed argument %d (element 0x%02X) does not decode", k, (unsigned)ek2);
+            fail(vm, dm);
+            return 0;
+        }
+    }
+    wet_ilv res;
+    memset(&res, 0, sizeof res);
+    if (!run_in_image(vm, cimg, crow, cargs, npar + 1, &res)) return 0;
+    uint32_t named = (vo + 2 <= bn) ? (uint32_t)blob[vo] | ((uint32_t)blob[vo + 1] << 8) : 0;
+    vo += 2;
+    for (uint32_t ni = 0; ni < named; ni++) {
+        if (vo >= bn) { fail(vm, "_CreateCaObject: named argument overruns the blob"); return 0; }
+        uint8_t skind = blob[vo++];
+        uint8_t sek = 0, selem = 0;
+        if (!ca_fieldorprop_type(vm, blob, bn, &vo, &sek, &selem)) { fail(vm, "_CreateCaObject: named argument type does not decode"); return 0; }
+        char pn[WET_NET_NAME_MAX];
+        if (!rd_ser_str(blob, bn, &vo, pn, sizeof pn)) { fail(vm, "_CreateCaObject: named argument name does not decode"); return 0; }
+        wet_ilv nv;
+        if (!ca_arg(vm, rt, blob, bn, &vo, sek, selem, &nv)) { fail(vm, "_CreateCaObject: named argument value does not decode"); return 0; }
+        if (skind == 0x53 && pn[0] && ca_field_set(vm, rt, inst, decl, cimg, pn, &nv)) continue;
+        if (skind == 0x54 && pn[0] && ca_prop_set(vm, rt, inst, decl, cimg, pn, &nv)) continue;
+        fail(vm, "_CreateCaObject: a named argument was not applied (refusing a silent default)");
+        return 0;
+    }
+    if (n > 4) {
+        wet_ilv nv9 = a[4];
+        wet_ilv *ncell = cell_of(&nv9);
+        if (ncell) { ncell->kind = ILV_I4; ncell->i = (int64_t)named; }
+    }
+    /* The CLR advances *ppBlob to pEndBlob on success; the managed caller compares the two
+     * IntPtrs and throws CustomAttributeFormatException when the blob was not consumed. */
+    {
+        wet_ilv bv9 = a[2];
+        wet_ilv *bcell9 = cell_of(&bv9);
+        if (bcell9) {
+            bcell9->kind = ILV_I8;
+            bcell9->i = (int64_t)(uintptr_t)(blob + vo);
+        }
+    }
+    *out = ref_of(inst);
+    return 1;
+}
+
 static int i_field_getattrs(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     if (n < 1) { fail(vm, "GetCustomAttributes with no receiver"); return 0; }
     wobj *b = obj_of(&a[0]);
@@ -47456,8 +48099,8 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                         dv = copy_val(vm, rt, o->v[slot]);
                     if (dv.kind == ILV_VOID) dv.kind = (uint8_t)rt->fkind[frow];
                     if (wet_env_flag("WET_FLDDBG"))
-                        fprintf(stderr, "[ldfldf] frow=%u slot=%d final_kind=%d\n", frow, (int)slot,
-                                (int)dv.kind);
+                        fprintf(stderr, "[ldfldf] frow=%u slot=%d final_kind=%d i=%lld\n", frow, (int)slot,
+                                (int)dv.kind, (long long)dv.i);
                     f.st[f.sp - 1] = dv;
                     if (wet_env_flag("WET_LDV")) {
                         wobj *vo2 = obj_of(&dv);
