@@ -656,6 +656,45 @@ static int gate_programs(int keep) {
             FILE *rf = fopen(refpath, "w");
             if (rf) { fputs(ref, rf); fclose(rf); }
         }
+        /* Exception parity: when the CLR itself dies with an unhandled exception, WET dying
+         * with the SAME exception type (and message, when ours carries one) is parity, not a
+         * refusal -- the CLR prints its own stack format and exits 0xE0434352, neither of
+         * which this runtime mimics, so the type is the comparable contract. Programs whose
+         * CLR twin completes normally still refuse below (gtest-512/gtest-614 both throw on
+         * the desktop: (bool)null unbox -> NRE, explicit Nullable conversion -> the user's
+         * ApplicationException). */
+        if (strstr(ours, "UNHANDLED: ")) {
+            const char *rp = strstr(ref, "Unhandled Exception: ");
+            const char *op = strstr(ours, "UNHANDLED: ");
+            if (rp && op) {
+                const char *rt2 = rp + strlen("Unhandled Exception: ");
+                const char *ot2 = op + strlen("UNHANDLED: ");
+                size_t rl = strcspn(rt2, ":\r\n");
+                size_t ol = strcspn(ot2, "\r\n");
+                int type_match = (rl == ol) && !strncmp(rt2, ot2, rl);
+                int msg_match = 1;
+                const char *om = strstr(ours, "\n  message: ");
+                if (type_match && om) {
+                    const char *rtm = rt2 + rl;
+                    if (*rtm == ':') rtm++;
+                    while (*rtm == ' ') rtm++;
+                    const char *omm = om + strlen("\n  message: ");
+                    size_t ml = strcspn(omm, "\r\n");
+                    size_t rl2 = strcspn(rtm, "\r\n");
+                    if (ml != rl2) msg_match = 0;
+                    else {
+                        while (ml && omm[ml - 1] == ' ') ml--;
+                        while (rl2 && rtm[rl2 - 1] == ' ') rl2--;
+                        msg_match = (ml == rl2) && !strncmp(omm, rtm, ml);
+                    }
+                }
+                if (type_match && msg_match) {
+                    note_add(same, &nsame, name, "");
+                    free(ref); free(ours);
+                    continue;
+                }
+            }
+        }
         /* runmain prints "REFUSED: ..." (or "UNHANDLED: ...") and exits non-zero; the text names
          * the obstacle, so the text is what gets reported. */
         if (strstr(ours, "REFUSED:") || strstr(ours, "UNHANDLED:")) {
