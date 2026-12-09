@@ -6222,6 +6222,67 @@ static int i_asm_executing(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv 
     return 1;
 }
 
+/* The image an Assembly object REPRESENTS: asm_obj_for_image records it in `pri` (its own
+ * type row lives in mscorlib, so `img` is the wrong field -- GetManifestResourceNames on the
+ * executing assembly read mscorlib's resources). The g_asm_objs identity cache is the
+ * authoritative map; `pri` is the fallback for objects the cache has not seen. */
+static int asm_image_of(wet_ilvm *vm, wobj *asm) {
+    if (!asm) return -1;
+    for (int i = 0; i < 64; i++)
+        if (g_asm_objs[i] == asm) return i;
+    if (asm->pri >= 0 && asm->pri < vm->nimg) return (int)asm->pri;
+    return (int)asm->img;
+}
+
+/* Assembly.GetManifestResourceNames(): every ManifestResource row's name, in table order --
+ * the reference answers from the same table (RuntimeAssembly iterates its manifest
+ * resources), so two passes over wet_netmeta_manifest_resource suffice. */
+static int i_asm_getresnames(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    wobj *asm = (n >= 1) ? obj_of(&a[0]) : NULL;
+    if (!asm) {
+        fail(vm, "GetManifestResourceNames without an assembly");
+        return 0;
+    }
+    int aimg = asm_image_of(vm, asm);
+    if (aimg < 0 || aimg >= vm->nimg) {
+        fail(vm, "GetManifestResourceNames: the assembly object names no loaded image");
+        return 0;
+    }
+    int save = (int)vm->cur;
+    int sw = (aimg != save);
+    if (sw && !img_switch(vm, (int16_t)aimg)) {
+        fail(vm, "GetManifestResourceNames: cannot switch to the assembly's image");
+        return 0;
+    }
+    char names[64][128];
+    int cnt = 0;
+    for (uint32_t row = 1; row <= 64; row++) {
+        uint32_t roff = 0, flags = 0, itag = 0, irow = 0;
+        char nm[300];
+        if (!wet_netmeta_manifest_resource(vm->img[aimg].buf, vm->img[aimg].len, row, &roff, &flags,
+                                           nm, sizeof nm, &itag, &irow))
+            break;
+        if (cnt < 64) {
+            size_t ln = strlen(nm);
+            if (ln > 127) ln = 127;
+            memcpy(names[cnt], nm, ln);
+            names[cnt][ln] = 0;
+        }
+        cnt++;
+    }
+    if (sw) img_switch(vm, save);
+    if (cnt > 64) cnt = 64;
+    wobj *arr = obj_new_mdarr(vm, rt, ILV_REF, 8, 1, (const int32_t[]){ cnt }, cnt);
+    if (!arr) { fail(vm, "out of memory"); return 0; }
+    for (int i = 0; i < cnt; i++) {
+        wet_ilv sv = mk_str_c(vm, rt, names[i]);
+        arr->v[i] = sv;
+    }
+    arr_elem_type(vm, arr, "System", "String");
+    *out = ref_of(arr);
+    return 1;
+}
+
 /* Assembly.GetManifestResourceStream(name): an EMBEDDED manifest resource is bytes inside this
  * image's CLI header Resources block, and ECMA-335 II.22.24 gives each one only an OFFSET -- the
  * length is the distance to the next resource's offset, or the end of the block for the last one.
@@ -6241,14 +6302,15 @@ static int i_asm_getresstream(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_i
     for (int i = 0; i < sarg->n && k < (int)sizeof nmb - 1; i++)
         nmb[k++] = (char)(unsigned char)sarg->v[i].i;
     nmb[k] = 0;
+    int aimg9 = asm_image_of(vm, asm);
     int save = (int)vm->cur;
-    int sw = asm && (int)asm->img != save;
-    if (sw && !img_switch(vm, (int)asm->img)) {
+    int sw = (aimg9 >= 0 && aimg9 != save);
+    if (sw && !img_switch(vm, (int16_t)aimg9)) {
         fail(vm, "GetManifestResourceStream: cannot switch to the assembly's image");
         return 0;
     }
     char why[352];
-#define RESFAIL(...) do { snprintf(why, sizeof why, __VA_ARGS__); if (sw) img_switch(vm, save); \
+#define RESFAIL(...) do { snprintf(why, sizeof why, __VA_ARGS__); if ((int)vm->cur != save) img_switch(vm, (int16_t)save); \
                           fail(vm, why); return 0; } while (0)
     uint32_t row = wet_netmeta_manifest_resource_find(vm->buf, vm->len, nmb);
     if (!row) {
@@ -6372,7 +6434,10 @@ static int i_asm_getresstream(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_i
         fprintf(stderr, "[res] '%s' row=%u off=%u len=%zu img=%d -> UnmanagedMemoryStream row=%u "
                 "slots=%d mem=%p\n", nmb, (unsigned)row, (unsigned)roff, blen, (int)vm->cur,
                 (unsigned)msrow, need, (void *)(vm->buf + foff));
-    if (sw) img_switch(vm, save);
+    /* Restore keyed on the CURRENT image, not `sw`: when the assembly image already was the
+     * caller's (sw == 0) the UnmanagedMemoryStream switch above still moved cur, and the old
+     * `if (sw)` left the caller executing in mscorlib (measured on test-464). */
+    if ((int)vm->cur != save) img_switch(vm, (int16_t)save);
 #undef RESFAIL
     *out = ref_of(ms);
     return 1;
@@ -32865,6 +32930,71 @@ static int i_mdimport_getparamdefprops(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int
     return 1;
 }
 
+/* MetadataImport._GetClassLayout(scope, typeTokenDef, out packSize, out classSize):
+ * the ClassLayout table (II.22.8) answers both; no row means pack 0 (the managed wrapper
+ * in StructLayoutAttribute.GetCustomAttribute defaults 0 to 8) and class size 0. */
+static int i_mdimport_getclasslayout(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)rt; (void)out;
+    int simg = -1;
+    if (n < 4 || !md_scope_img(vm, a[0], &simg)) {
+        fail(vm, "MetadataImport._GetClassLayout: the scope is not a metadata import this runtime issued");
+        return 0;
+    }
+    wet_ilv *op = arg_byref_slot(&a[2]);
+    wet_ilv *oc = arg_byref_slot(&a[3]);
+    if (!op || !oc) { fail(vm, "MetadataImport._GetClassLayout: an out argument is not an address"); return 0; }
+    uint32_t trow = (uint32_t)a[1].i & 0xFFFFFFu;
+    int save = (int)vm->cur, sw = (simg != save);
+    if (sw && !img_switch(vm, simg)) { fail(vm, "MetadataImport._GetClassLayout: cannot switch to the scope image"); return 0; }
+    uint32_t pack = 0, csize = 0;
+    int found = 0;
+    int okc = (trow != 0) && wet_netmeta_class_layout(vm->buf, vm->len, trow, &pack, &csize, &found);
+    if (sw) img_switch(vm, save);
+    if (!okc) {
+        char wz[200];
+        snprintf(wz, sizeof wz, "MetadataImport._GetClassLayout: TypeDef row %u does not exist in the scope image", trow);
+        fail(vm, wz);
+        return 0;
+    }
+    memset(op, 0, sizeof *op);
+    op->kind = ILV_I4; op->i = found ? (int64_t)pack : 0;
+    memset(oc, 0, sizeof *oc);
+    oc->kind = ILV_I4; oc->i = found ? (int64_t)csize : 0;
+    return 1;
+}
+
+/* MetadataImport._GetFieldOffset(scope, typeTokenDef, fieldTokenDef, out offset) -> bool:
+ * the FieldLayout table (II.22.16) answers the offset; absence is false, not an error
+ * (FieldOffsetAttribute.GetCustomAttribute relies on exactly that). */
+static int i_mdimport_getfieldoffset(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)rt;
+    int simg = -1;
+    if (n < 4 || !md_scope_img(vm, a[0], &simg)) {
+        fail(vm, "MetadataImport._GetFieldOffset: the scope is not a metadata import this runtime issued");
+        return 0;
+    }
+    wet_ilv *oo = arg_byref_slot(&a[3]);
+    if (!oo) { fail(vm, "MetadataImport._GetFieldOffset: the out argument is not an address"); return 0; }
+    uint32_t frow = (uint32_t)a[2].i & 0xFFFFFFu;
+    int save = (int)vm->cur, sw = (simg != save);
+    if (sw && !img_switch(vm, simg)) { fail(vm, "MetadataImport._GetFieldOffset: cannot switch to the scope image"); return 0; }
+    uint32_t off = 0;
+    int found = 0;
+    int okf = (frow != 0) && wet_netmeta_field_layout_offset(vm->buf, vm->len, frow, &off, &found);
+    if (sw) img_switch(vm, save);
+    if (!okf) {
+        char wz[200];
+        snprintf(wz, sizeof wz, "MetadataImport._GetFieldOffset: FieldDef row %u does not exist in the scope image", frow);
+        fail(vm, wz);
+        return 0;
+    }
+    memset(oo, 0, sizeof *oo);
+    oo->kind = ILV_I4; oo->i = found ? (int64_t)off : 0;
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_I4; out->i = found ? 1 : 0;
+    return 1;
+}
+
 /* CodeAccessSecurityEngine.Check: a stack walk for a demand. No assembly this runtime loads
  * carries declarative security and every program runs with full trust here -- the same position
  * the desktop takes when it runs an unsigned local exe with no CAS policy -- so the demand is
@@ -33599,6 +33729,8 @@ static const wet_intrin g_intrin[] = {
     {"System.Reflection.MetadataImport", "_GetSigOfMethodDef", 3, 1, i_mdimport_getsigofmethoddef, 1},
     {"System.Reflection.MetadataImport", "_GetName", 3, 0, i_mdimport_getname, 1},
     {"System.Reflection.MetadataImport", "_GetParamDefProps", 4, 0, i_mdimport_getparamdefprops, 0},
+    {"System.Reflection.MetadataImport", "_GetClassLayout", 4, 0, i_mdimport_getclasslayout, 0},
+    {"System.Reflection.MetadataImport", "_GetFieldOffset", 4, 0, i_mdimport_getfieldoffset, 0},
     {"System.Reflection.MethodBase", "GetCurrentMethod", 0, 0, i_mb_getcurrentmethod, 1},
     {"System.Security.CodeAccessSecurityEngine", "Check", 0, 0, i_cas_check, 0},
     {"System.RuntimeMethodHandle", "CheckLinktimeDemands", 3, 0, i_cas_check, 1},
@@ -34203,6 +34335,8 @@ static const wet_intrin g_intrin[] = {
     {"System.Reflection.RuntimeAssembly", "get_CodeBase", 0, 0, i_asm_getcodebase, 0},
     {"System.Type", "get_Assembly", 0, 1, i_type_assembly, 1},
     {"System.Reflection.Assembly", "GetManifestResourceStream", 1, 1, i_asm_getresstream, 0},
+    {"System.Reflection.Assembly", "GetManifestResourceNames", 1, 1, i_asm_getresnames, 0},
+    {"System.Reflection.RuntimeAssembly", "GetManifestResourceNames", 1, 1, i_asm_getresnames, 0},
     {"System.RuntimeType", "get_Assembly", 0, 1, i_type_assembly, 1},
     {"System.Type", "get_Namespace", 0, 1, i_type_namespace, 1},
     {"System.RuntimeType", "get_Namespace", 0, 1, i_type_namespace, 1},
@@ -41221,16 +41355,24 @@ static int attrs_build_f(wet_ilvm *vm, wet_rt *rt, uint32_t ptag, uint32_t prow,
         size_t vo = 2;
         int npar = (int)cb[1];
         wet_netmeta_field fs[128];
-        int nf2 = wet_netmeta_fields(vm->buf, vm->len, &trt->types[decl - 1], fs, 128);
+        /* `trt` is the ANNOTATED member's image table (timg), not the attribute ctor's:
+         * indexing it with `decl` (a cc.img row) read out of bounds -- need came out 0 and
+         * the ctor's first stfld refused, with occasional garbage-driven crashes. The
+         * attribute type's own image table and buffer are the only correct sources. */
+        wet_rt *drt9 = rt_for(vm, (int)cc.img);
+        int nf2 = (drt9 && decl && decl <= (uint32_t)drt9->ntypes)
+                      ? wet_netmeta_fields(vm->img[cc.img].buf, vm->img[cc.img].len,
+                                           &drt9->types[decl - 1], fs, 128)
+                      : 0;
         /* The instance must have room for the WHOLE chain, not just the declared type's own
          * fields: `My2Attribute : MyAttribute` runs MyAttribute's ctor first, and that ctor writes
          * the BASE's field through a slot index that field_slot computes as base_slots + own. Sizing
          * by the declared type alone put a real write outside the object. */
-        int need = base_slots(vm, trt, (int)cc.img, decl);
+        int need = drt9 ? base_slots(vm, drt9, (int)cc.img, decl) : 0;
         for (int k3 = 0; k3 < nf2; k3++) {
             uint32_t fr3 = fs[k3].row;
-            if (!fr3 || fr3 > (uint32_t)trt->nfields || trt->fstatic[fr3]) continue;
-            int top3 = base_slots(vm, trt, (int)cc.img, decl) + rt->fslot[fr3] + 1;
+            if (!drt9 || !fr3 || fr3 > (uint32_t)drt9->nfields || drt9->fstatic[fr3]) continue;
+            int top3 = base_slots(vm, drt9, (int)cc.img, decl) + drt9->fslot[fr3] + 1;
             if (top3 > need) need = top3;
         }
         wobj *inst = obj_new(vm, rt, WOBJ_OBJ, decl, need > 0 ? need : 1, 0);
