@@ -20024,9 +20024,59 @@ static int type_args_equal9(wet_ilvm *vm, wobj *x, wobj *y) {
                 return 0;
         return 1;
     }
-    if ((x->pri == 2) == (y->pri == 2) && x->pri == 2 && x->n >= 2 && y->n >= 2)
-        return type_arg_tok_equal(vm, (uint32_t)x->v[0].i, (int)x->v[1].i,
-                                  (uint32_t)y->v[0].i, (int)y->v[1].i, 0);
+    if (x->pri == 2 && y->pri == 2) {
+        /* An array token's identity is its element's instantiation, and the roads that
+         * mint array tokens record that instantiation in different places: slots copied
+         * from the element token (MakeArray on a closed element), a gin record (the
+         * newarr/GetType roads), or etok alone (a bare element). Comparing slot 0 (the
+         * old rule) therefore missed real matches: measured on dtest-059, the same
+         * SiteDelegate1[T][] arrived once slot-shaped (n=2, etok=0) and once gin-shaped
+         * (n=5, etok=element row), and Assign refused it. Compare semantically: gin
+         * records where both sides have them, slot pairs against the record where only
+         * one does, etok where neither does. */
+        uint32_t ax[8], ay[8];
+        int16_t aix[8], aiy[8];
+        int nx = x->gin > 0 ? objgen_of(x, ax, aix) : 0;
+        int ny = y->gin > 0 ? objgen_of(y, ay, aiy) : 0;
+        if (nx > 0 && ny > 0) {
+            if (nx != ny) return 0;
+            for (int i = 0; i < nx; i++)
+                if (!type_arg_tok_equal(vm, ax[i], (int)aix[i], ay[i], (int)aiy[i], 0)) return 0;
+            return 1;
+        }
+        if (nx > 0 || ny > 0) {
+            wobj *g = nx > 0 ? x : y, *s = nx > 0 ? y : x;
+            uint32_t *ag = nx > 0 ? ax : ay;
+            int16_t *aig = nx > 0 ? aix : aiy;
+            int ng = nx > 0 ? nx : ny;
+            (void)g;
+            if (s->n >= 2 && (s->n % 2) == 0 && s->n / 2 == ng) {
+                for (int i = 0; i < ng; i++)
+                    if (!type_arg_tok_equal(vm, ag[i], (int)aig[i],
+                                            (uint32_t)s->v[2 * i].i, (int)s->v[2 * i + 1].i, 0)) return 0;
+                return 1;
+            }
+            return 0;
+        }
+        if (x->etok || y->etok) {
+            /* One road stamps etok with the bare element token, another leaves it 0
+             * (the element then reads as the bare row itself). Compare effective keys:
+             * measured on dtest-059 -- Object[] arrived once with etok=TypeDef61 and
+             * once with etok=0, same row/img, and IsCompatible refused the match. */
+            uint32_t ex = x->etok ? x->etok : (0x02000000u | x->type_row);
+            uint32_t ey = y->etok ? y->etok : (0x02000000u | y->type_row);
+            int ix = x->etok ? (int)x->eimg : (int)x->img;
+            int iy = y->etok ? (int)y->eimg : (int)y->img;
+            return ex == ey && ix == iy;
+        }
+        if (x->n >= 2 && y->n >= 2 && (x->n % 2) == 0 && x->n == y->n) {
+            for (int i = 0; i + 1 < x->n; i += 2)
+                if (!type_arg_tok_equal(vm, (uint32_t)x->v[i].i, (int)x->v[i + 1].i,
+                                        (uint32_t)y->v[i].i, (int)y->v[i + 1].i, 0)) return 0;
+            return 1;
+        }
+        return 1;
+    }
     return 1;
 }
 
