@@ -13640,7 +13640,19 @@ static int i_method_invoke(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv 
     }
     wet_ilv rv;
     memset(&rv, 0, sizeof rv);
+    /* Push the handle's method instantiation, mirroring the InvokeMethod road: without it a
+     * binder-closed generic method (MakeGenericMethod -> Invoke) enters with NO gbind frame,
+     * and its `!!n` answers borrow the innermost unrelated frame by index -- measured on
+     * zzgen23: dynamic M3<int,int> answered typeof(T)=System.Type, typeof(U)=System.Object
+     * from a binder frame while MakeGenericMethod's own args were correct. */
+    int gpushed9 = 0;
+    if (mbox && mbox->gin > 0 && mbox->gin <= g_nobjgen) {
+        objgen *gr9 = &g_objgen[mbox->gin - 1];
+        if (gr9->klass == mrow)
+            gpushed9 = gbind_push_owned(vm, gr9->t, gr9->img, gr9->n, mrow, mimg);
+    }
     int rc = run_in_image(vm, mimg, mrow, av, np, &rv);
+    if (gpushed9) gen_pop(vm);
 
     if (rc < 0) { fail(vm, "Invoke: the called method did not finish"); return 0; }
     if (rc == 2) {
@@ -18153,6 +18165,13 @@ static int i_method_makegeneric(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet
     }
     wobj *nm = mk_row_token(vm, rt, mrow, mimg, 0xFD);
     if (!nm) { fail(vm, "out of memory"); return 0; }
+    if (wet_env_flag("WET_FN9")) {
+        const char *mn = (mimg >= 0 && mimg < vm->nimg)
+            ? wet_netmeta_method_name_ptr(vm->img[mimg].buf, vm->img[mimg].len, mrow) : NULL;
+        if (mn && (!strcmp(mn, "M3") || !strcmp(mn, "M2"))) {
+            fprintf(stderr, "\n");
+        }
+    }
     {
         /* MEASURED (dtest-031): nm is the SHARED canonical (row,image,0) box; stamping its
          * gin in place poisoned every later definition query -- FindMethod's second
@@ -41019,6 +41038,9 @@ static int gbind_push_owned(wet_ilvm *vm, const uint32_t *t, const int16_t *img,
     }
     vm->gbind[vm->ngbind].n = n;
     memset(vm->gbind[vm->ngbind].t, 0, sizeof vm->gbind[vm->ngbind].t);
+    if (wet_env_flag("WET_FN9") && owner == 2 && owner_img == 0) {
+        fprintf(stderr, "\n");
+    }
     for (int i = 0; i < n && i < 4; i++) {
         vm->gbind[vm->ngbind].t[i] = res[i];
         vm->gbind[vm->ngbind].img[i] = rimg[i];
@@ -46059,6 +46081,13 @@ have_row:
             ownimg = bimg;
         }
         if (on > 0) tpushed = targ_push_owned(vm, ot, oi, on, own, ownimg);
+    }
+    if (!pushed && c.nmv == 0 && tpushed && vm->ntarg > 0) {
+        /* Synth-rule inherit, after the receiver push: see the have_row note. */
+        wet_netmeta_gparam gp9[16];
+        int arity9 = wet_netmeta_generic_params(vm->img[dimg].buf, vm->img[dimg].len, 1, row, gp9, 16);
+        if (arity9 > 0 && vm->targ[vm->ntarg - 1].n == arity9)
+            pushed = gbind_push_owned(vm, vm->targ[vm->ntarg - 1].t, vm->targ[vm->ntarg - 1].img, arity9, row, dimg);
     }
     int rr = run_in_image(vm, dimg, row, argv, np, &rv);
     if (tpushed) targ_pop(vm);
