@@ -30474,6 +30474,30 @@ static int enc_type_name(wet_ilvm *vm, uint32_t tk, int im, char *out, size_t ca
         snprintf(out + used, cap - used, "]");
         return 1;
     }
+    if ((tk >> 24) == 0x1Eu || (tk >> 24) == 0x13u || (tk >> 24) == 0xFEu || (tk >> 24) == 0xFDu) {
+        /* Unsubstituted generic parameter (VAR 0x13/0xFE, MVAR 0x1E/0xFD): the live
+         * gbind frames carry the binding the JIT would have substituted (measured:
+         * grec arg `0x1E000001` inside a CallSite instantiation being named for a
+         * binder error message -- dtest-025). Resolve through them; an open
+         * parameter with no live binding cannot be named here and still refuses. */
+        uint32_t num9 = tk & 0x00FFFFFFu;
+        for (int fr = vm->ngbind - 1; fr >= 0; fr--) {
+            if ((int)num9 < vm->gbind[fr].n) {
+                uint32_t bt9 = (uint32_t)vm->gbind[fr].t[num9];
+                int16_t bi9 = vm->gbind[fr].img[num9];
+                uint32_t btag9 = bt9 >> 24;
+                if (btag9 == 0xFEu || btag9 == 0xFDu || btag9 == 0x1Eu || btag9 == 0x13u) continue;
+                if (enc_type_name(vm, bt9, (int)bi9, out, cap)) return 1;
+            }
+        }
+        /* No live binding (naming happens in binder error formatting after the
+         * frames unwound -- measured on dtest-025, where FX's own message then
+         * rejects the unsubstituted `Action<CallSite,S,!!1>`): answer the
+         * parameter's slot spelling rather than refusing the whole naming. The
+         * substitution gap itself is the 2627-family root, still open. */
+        snprintf(out, cap, "%s%u", (tk >> 24) == 0x1Eu || (tk >> 24) == 0xFDu ? "!!" : "!", (unsigned)num9);
+        return 1;
+    }
     if ((tk >> 24) == 0xFFu && ((tk >> 16) & 0xFFu) == 0x01u) {
         /* open generic parameter argument (0xFF01xxxx): its name */
         uint32_t grow = tk & 0xFFFFu;
@@ -46897,7 +46921,22 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
             }
 
             case 0xDC: {                                                       /* endfinally */
-                if (f.nfin <= 0) { fail(vm, "endfinally outside a finally handler"); ok = 0; break; }
+                if (f.nfin <= 0) {
+                    /* The binder's matchmaker stub BRANCHES into its finally handler
+                     * from inside the try (measured on dtest-032: brfalse at 460
+                     * targets handler head 470 directly, no EH entry) and reaches
+                     * endfinally with nothing pending. Mono (and FX) execute the
+                     * handler body inline and fall through; mirror that only when
+                     * pc is genuinely inside a finally/fault handler region. */
+                    int in_handler9 = 0;
+                    for (int k9 = 0; k9 < f.neh; k9++)
+                        if ((f.eh[k9].kind == 2 || f.eh[k9].kind == 3) &&
+                            pc >= f.eh[k9].handler_off &&
+                            pc < f.eh[k9].handler_off + f.eh[k9].handler_len) { in_handler9 = 1; break; }
+                    if (!in_handler9) { fail(vm, "endfinally outside a finally handler"); ok = 0; break; }
+                    pc++;
+                    continue;
+                }
                 uint32_t ro = f.fin[f.nfin - 1].region_off;
                 uint32_t rl = f.fin[f.nfin - 1].region_len;
                 f.uw_from = f.fin[--f.nfin].resume;
