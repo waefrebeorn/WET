@@ -13908,7 +13908,24 @@ static int i_method_getparameters(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, w
          * and the DLR's `pis[0].ParameterType == typeof(CallSite)` was false, which made
          * ContractUtils.Requires throw ArgumentException("Invalid argument value") in every
          * dynamic program. */
-        p->gin = mbox ? mbox->gin : 0;
+        /* The canonical pi box is SHARED across instantiations, and stamping it in place
+         * means a later GetParameters on a DIFFERENT instantiation finds the earlier
+         * instantiation's gin still on it when bodied code reuses a cached ParameterInfo[]
+         * -- measured on dtest-030: Action`4.Invoke params stamped from one closed delegate
+         * (gin135) were validated against another (gin113), so ParameterType substituted
+         * the wrong argument (A<int> for IEquatable<int>). Clone on mismatch instead. */
+        int want_gin = mbox ? mbox->gin : 0;
+        if (p->gin != want_gin) {
+            wobj *cl = obj_new(vm, rt, WOBJ_BOX, p->type_row, p->n, WET_EK_PARAMHANDLE);
+            if (!cl) { fail(vm, "out of memory"); return 0; }
+            cl->img = p->img;
+            cl->pri = p->pri;
+            cl->mowner = p->mowner;
+            cl->mowner_img = p->mowner_img;
+            for (int32_t q = 0; q < p->n; q++) cl->v[q] = p->v[q];
+            cl->gin = want_gin;
+            p = cl;
+        }
         arr->v[i] = ref_of(p);
     }
     *out = ref_of(arr);
