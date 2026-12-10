@@ -39,7 +39,7 @@
  * marked, which is what makes "continue outward" terminate.
  */
 #define EHMAX 64
-#define FINMAX 8
+#define FINMAX 64
 
 typedef struct {
     const uint8_t *buf;
@@ -67,7 +67,7 @@ typedef struct {
     int has_cur_exc;
     uint32_t row;               /* the MethodDef row this frame runs: a FILTER body needs it, because
                                  * it is entered by a second run_body of the SAME method */
-    struct { uint32_t resume, region_off, region_len; } fin[FINMAX];
+    struct { uint32_t resume, region_off, region_len, hoff, hlen; } fin[FINMAX];
     int nfin;
 } frame;
 
@@ -4993,6 +4993,7 @@ static int i_type_makebyreftype(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet
         tk->img = (int16_t)timg;
         tk->gin = tin->gin;
         tk->etok = tin->etok;
+        tk->eimg = tin->eimg;
         for (int32_t i2 = 0; i2 < tin->n && i2 < tk->n; i2++) tk->v[i2] = tin->v[i2];
     } else if (tin && (tin->gin > 0 || tin->pri == 1 || tin->pri == 2)) {
         tk = obj_new(vm, rt, WOBJ_BOX, trow, tin->n, WET_EK_TYPEBOX);
@@ -5000,11 +5001,16 @@ static int i_type_makebyreftype(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet
         tk->img = (int16_t)timg;
         tk->gin = tin->gin;
         tk->etok = tin->pri ? tin->etok : (int32_t)(0x02000000u | trow);
+        tk->eimg = tin->pri ? tin->eimg : (int16_t)timg;
         for (int32_t i2 = 0; i2 < tin->n && i2 < tk->n; i2++) tk->v[i2] = tin->v[i2];
     } else {
         tk = mk_type_token_fresh(vm, rt, trow, timg);
         if (!tk) { fail(vm, "out of memory"); return 0; }
         tk->etok = (int32_t)(0x02000000u | trow);
+        /* eimg rides with etok: leaving it 0 minted the element (252, program-img)
+         * at GetElementType and the binder named it ErrArgIds (measured on
+         * zzdevil-dynoutref/dtest-059: 'ref int' to 'ref ...ErrArgIds'). */
+        tk->eimg = (int16_t)timg;
     }
    tk->pri = 3;
    *out = ref_of(tk);
@@ -10218,6 +10224,17 @@ static int i_ilg_endexception(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_i
     dynmeth *d = dm_from(a[0]);
     if (!d || d->nehst <= 0) { fail(vm, "ILGenerator.EndExceptionBlock without a block"); return 0; }
     int idx = --d->nehst;
+    /* ILGenerator.EndExceptionBlock emits OpCodes.Endfinally for finally/fault
+     * blocks (referencesource ILGenerator.cs: state Finally/Fault -> Emit), and
+     * Done() then measures the handler INCLUDING it. Omitting it left the handler
+     * unterminated: execution fell through into the code after the block with the
+     * finally still pending (measured on zzdevil-dynoutref: the binder stub's
+     * matchmaker finally ran, then looped back to its retry head 64 deep). */
+    for (int i = d->ehst[idx].ehbase; i < d->neh; i++)
+        if (d->eh[i].flags == 2 || d->eh[i].flags == 4) {
+            if (!dm_put(d, 0xDC)) { fail(vm, "out of memory (IL stream)"); return 0; }
+            break;
+        }
     for (int i = d->ehst[idx].ehbase; i < d->neh; i++)
         d->eh[i].handlerlen = d->iln - d->eh[i].handleroff;
     if (d->ehst[idx].state == 0)
@@ -43157,6 +43174,8 @@ static int eh_advance(wet_ilvm *vm, wet_rt *rt, frame *f, uint32_t *pc) {
             f->fin[f->nfin].resume = c->try_off;
             f->fin[f->nfin].region_off = c->try_off;
             f->fin[f->nfin].region_len = c->try_len;
+            f->fin[f->nfin].hoff = c->handler_off;
+            f->fin[f->nfin].hlen = c->handler_len;
             f->nfin++;
             f->sp = 0;
             *pc = c->handler_off;
@@ -46063,6 +46082,33 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
         wet_g_nins++;
         if (--vm->budget <= 0) { fail(vm, "instruction budget exhausted"); ok = 0; break; }
         if (f.sp < 0 || f.sp >= STACKMAX) { fail(vm, "operand stack overflow"); ok = 0; break; }
+        /* Branch out of a finally handler without endfinally: the CLR inlines finally
+         * bodies on every exit path, and the binder's matchmaker stub branches from
+         * inside its finally back to the retry head (measured on zzdevil-dynoutref:
+         * try{invoke} finally{ if(!match) goto retry; } -- the handler's last op is
+         * br.s to the try's head, no endfinally executed). Leaving the handler region
+         * pops the pending finally exactly as endfinally would: a leave unwind is
+         * replaced by the branch target, a throw unwind continues outward. */
+        while (f.nfin > 0) {
+            int ti9 = f.nfin - 1;
+            if (pc >= f.fin[ti9].hoff && pc < f.fin[ti9].hoff + f.fin[ti9].hlen) break;
+            uint32_t ro9 = f.fin[ti9].region_off, rl9 = f.fin[ti9].region_len, rs9 = f.fin[ti9].resume;
+            f.nfin--;
+            if (f.uw_kind == 1) {
+                f.uw_from = rs9;
+                for (int k9 = 0; k9 < f.neh; k9++)
+                    if (f.eh[k9].try_off >= ro9 && f.eh[k9].try_off + f.eh[k9].try_len <= ro9 + rl9)
+                        f.eh_done[k9] = 1;
+                uint32_t npc9 = pc;
+                int h9 = eh_advance(vm, rt, &f, &npc9);
+                if (h9 < 0) { ok = 0; break; }
+                if (h9 == 0) { esc = f.uw_exc; ok = 3; break; }
+                pc = npc9;
+                break;
+            }
+            f.uw_active = 0;
+        }
+        if (ok != 1) break;
         wet_cil_ins in;
         int sz = wet_cil_decode(vm->buf, vm->len, &body, pc, &in);
         if (sz <= 0) { fail(vm, "decode failure"); ok = 0; break; }
