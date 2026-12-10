@@ -834,23 +834,74 @@ static int objgen_record(const uint32_t *t, const int16_t *img, int n) {
  * a body in a derived one -- see the `EnumerableSorter`2<string,string>` trace in
  * docs/net-parity.md. Dedupe includes the class, so two classes closed over the same arguments do
  * not share an entry. */
+/* Hash index over g_objgen (slot = record index + 1, 0 = empty) so dedupe is O(1) instead
+ * of a linear scan from record 0 on every mint. The binder mints the same instantiations
+ * (Dictionary<IRuntimeMethodInfo,AppDomainSetup> and kin) thousands of times during preload;
+ * the scan made total work quadratic in the record count (measured zzgen79: 14k method
+ * enters in 20s, the rest burned here). Gin numbers stay index+1 into g_objgen, so existing
+ * handles are unaffected; the table is rebuilt on growth. */
+static uint32_t *g_objgen_idx;
+static int g_objgen_idx_cap;
+static int g_objgen_idx_n;
+
+static uint32_t objgen_hash9(uint32_t klass, int16_t kimg, const uint32_t *t, const int16_t *img, int n) {
+    uint32_t h = 2166136261u ^ klass * 16777619u ^ (uint32_t)(kimg + 2) * 16777619u ^ (uint32_t)n;
+    for (int j = 0; j < n; j++) {
+        h = (h ^ t[j]) * 16777619u;
+        h = (h ^ (uint32_t)(img[j] + 2)) * 16777619u;
+    }
+    return h;
+}
+
+static int objgen_idx_grow9(void) {
+    int nc = g_objgen_idx_cap ? g_objgen_idx_cap * 2 : 8192;
+    uint32_t *nt = (uint32_t *)calloc((size_t)nc, sizeof(uint32_t));
+    if (!nt) return 0;
+    for (int i = 0; i < g_nobjgen; i++) {
+        objgen *g = &g_objgen[i];
+        uint32_t h = objgen_hash9(g->klass, g->kimg, g->t, g->img, g->n);
+        int si = (int)(h & (uint32_t)(nc - 1));
+        while (nt[si]) si = (si + 1) & (nc - 1);
+        nt[si] = (uint32_t)(i + 1);
+    }
+    free(g_objgen_idx);
+    g_objgen_idx = nt;
+    g_objgen_idx_cap = nc;
+    g_objgen_idx_n = g_nobjgen;
+    return 1;
+}
+
 static int objgen_record_class(uint32_t klass, int16_t kimg, const uint32_t *t, const int16_t *img,
                                int n) {
     if (n <= 0 || n > 8) return 0;
-    for (int i = 0; i < g_nobjgen; i++) {
-        if (g_objgen[i].n != n || g_objgen[i].klass != klass || g_objgen[i].kimg != kimg) continue;
-        int same = 1;
-        for (int j = 0; j < n; j++)
-            if (g_objgen[i].t[j] != t[j] || g_objgen[i].img[j] != img[j]) { same = 0; break; }
-        if (same) return i + 1;
+    if (!g_objgen_idx && !objgen_idx_grow9()) return 0;
+    if (g_objgen_idx_n * 10 > g_objgen_idx_cap * 7) {
+        if (!objgen_idx_grow9()) return 0;
     }
-    if (!objgen_reserve()) return 0;
-    objgen *g = &g_objgen[g_nobjgen];
-    g->klass = klass;
-    g->kimg = kimg;
-    g->n = n;
-    for (int j = 0; j < n; j++) { g->t[j] = t[j]; g->img[j] = img[j]; }
-    return ++g_nobjgen;
+    {
+        uint32_t h = objgen_hash9(klass, kimg, t, img, n);
+        int mask = g_objgen_idx_cap - 1;
+        int si = (int)(h & (uint32_t)mask);
+        while (g_objgen_idx[si]) {
+            objgen *g = &g_objgen[g_objgen_idx[si] - 1];
+            if (g->n == n && g->klass == klass && g->kimg == kimg) {
+                int same = 1;
+                for (int j = 0; j < n; j++)
+                    if (g->t[j] != t[j] || g->img[j] != img[j]) { same = 0; break; }
+                if (same) return (int)g_objgen_idx[si];
+            }
+            si = (si + 1) & mask;
+        }
+        if (!objgen_reserve()) return 0;
+        objgen *g = &g_objgen[g_nobjgen];
+        g->klass = klass;
+        g->kimg = kimg;
+        g->n = n;
+        for (int j = 0; j < n; j++) { g->t[j] = t[j]; g->img[j] = img[j]; }
+        g_objgen_idx[si] = (uint32_t)(g_nobjgen + 1);
+        g_objgen_idx_n++;
+        return ++g_nobjgen;
+    }
 }
 
 /* Which class an object's recorded arguments belong to (0 = unknown). */
@@ -1351,6 +1402,7 @@ static int g_grec_cap;
 static int g_ngrec;
 static int g_grec_committed;
 static int grec_find(uint32_t klass, int16_t kimg, const uint32_t *a, const int16_t *aimg, int n);
+static void grec_idx9_insert(int gi);
 static int grec_reserve(void) {
     if (g_ngrec < g_grec_committed) return 1;
 #ifdef _WIN32
@@ -18854,6 +18906,7 @@ static int i_type_makegeneric(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_i
                 g_grec[gi_rec].kimg = (int16_t)at->img;
                 g_grec[gi_rec].n = gn9;
                 for (int j9 = 0; j9 < gn9; j9++) { g_grec[gi_rec].a[j9] = ga9[j9]; g_grec[gi_rec].aimg[j9] = gi9[j9]; }
+                grec_idx9_insert(gi_rec);
             }
             ta[i] = 0xF0000000u | (uint32_t)gi_rec;
             ti[i] = (int16_t)at->img;
@@ -31635,7 +31688,71 @@ static int i_str_compareordinal(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet
 
 
 /* Find an identical record, so a table that never repeats itself cannot fill up. */
+/* Hash index over g_grec (slot = record index + 1) so dedupe is O(1): grec_find used to
+ * scan from record 0 on every mint, and binder preload mints the same instantiations
+ * thousands of times (measured zzgen79: [key] decl repeats in the tens of thousands), which
+ * made the total work quadratic in the record count. The hash covers only the first
+ * min(n,4) arguments because that is all grec_find compares. Append sites call
+ * grec_idx9_insert AFTER the record's fields are written. */
+static uint32_t *g_grec_idx;
+static int g_grec_idx_cap;
+static int g_grec_idx_n;
+
+static uint32_t grec_hash9(uint32_t klass, int16_t kimg, const uint32_t *a, const int16_t *aimg, int n) {
+    uint32_t h = 2166136261u ^ klass * 16777619u ^ (uint32_t)(kimg + 2) * 16777619u ^ (uint32_t)n;
+    int m = n < 4 ? n : 4;
+    for (int q = 0; q < m; q++) {
+        h = (h ^ a[q]) * 16777619u;
+        h = (h ^ (uint32_t)(aimg[q] + 2)) * 16777619u;
+    }
+    return h;
+}
+
+static void grec_idx9_insert(int gi) {
+    if (!g_grec || gi < 0) return;
+    if (!g_grec_idx || (g_grec_idx_n + 1) * 10 > g_grec_idx_cap * 7) {
+        int nc = g_grec_idx_cap ? g_grec_idx_cap * 2 : 8192;
+        uint32_t *nt = (uint32_t *)calloc((size_t)nc, sizeof(uint32_t));
+        if (!nt) return;
+        for (int i = 0; i < g_ngrec; i++) {
+            uint32_t h = grec_hash9(g_grec[i].klass, g_grec[i].kimg, g_grec[i].a, g_grec[i].aimg, g_grec[i].n);
+            int si = (int)(h & (uint32_t)(nc - 1));
+            while (nt[si]) si = (si + 1) & (nc - 1);
+            nt[si] = (uint32_t)(i + 1);
+        }
+        free(g_grec_idx);
+        g_grec_idx = nt;
+        g_grec_idx_cap = nc;
+        g_grec_idx_n = g_ngrec;
+        return;
+    }
+    {
+        grec_ent *g = &g_grec[gi];
+        uint32_t h = grec_hash9(g->klass, g->kimg, g->a, g->aimg, g->n);
+        int mask = g_grec_idx_cap - 1;
+        int si = (int)(h & (uint32_t)mask);
+        while (g_grec_idx[si] && g_grec_idx[si] != (uint32_t)(gi + 1)) si = (si + 1) & mask;
+        if (!g_grec_idx[si]) { g_grec_idx[si] = (uint32_t)(gi + 1); g_grec_idx_n++; }
+    }
+}
+
 static int grec_find(uint32_t klass, int16_t kimg, const uint32_t *a, const int16_t *aimg, int n) {
+    if (g_grec_idx) {
+        uint32_t h = grec_hash9(klass, kimg, a, aimg, n);
+        int mask = g_grec_idx_cap - 1;
+        int si = (int)(h & (uint32_t)mask);
+        while (g_grec_idx[si]) {
+            int i = (int)g_grec_idx[si] - 1;
+            if (g_grec[i].klass == klass && g_grec[i].kimg == kimg && g_grec[i].n == n) {
+                int same = 1;
+                for (int q = 0; q < n && q < 4; q++)
+                    if (g_grec[i].a[q] != a[q] || g_grec[i].aimg[q] != aimg[q]) { same = 0; break; }
+                if (same) return i;
+            }
+            si = (si + 1) & mask;
+        }
+        return -1;
+    }
     for (int i = 0; i < g_ngrec; i++) {
         if (g_grec[i].klass != klass || g_grec[i].kimg != kimg || g_grec[i].n != n) continue;
         int same = 1;
@@ -31661,6 +31778,7 @@ static uint32_t grec_token_for(uint32_t klass, int16_t kimg, const uint32_t *a, 
     g_grec[gi].mowner = 0;
     g_grec[gi].mowner_img = -1;
     for (int q = 0; q < n; q++) { g_grec[gi].a[q] = a[q]; g_grec[gi].aimg[q] = aimg[q]; }
+    grec_idx9_insert(gi);
     return 0xF0000000u | (uint32_t)gi;
 }
 
@@ -38774,6 +38892,7 @@ static uint32_t decode_type_arg(wet_ilvm *vm, const uint8_t *tb, size_t tn, size
             g_grec[gi].kimg = kimg;
             g_grec[gi].n = (int)argc2;
             for (uint32_t i = 0; i < argc2; i++) { g_grec[gi].a[i] = ra[i]; g_grec[gi].aimg[i] = ri[i]; }
+            grec_idx9_insert(gi);
         }
         if (wet_tr())
             fprintf(stderr, "[grec] new #%d klass=0x%08X n=%u arg0=0x%08X mrow=%u mimg=%d ntarg=%d "
@@ -38801,6 +38920,7 @@ static uint32_t decode_type_arg(wet_ilvm *vm, const uint8_t *tb, size_t tn, size
             g_grec[gi].n = 1;
             g_grec[gi].a[0] = et;
             g_grec[gi].aimg[0] = eim;
+            grec_idx9_insert(gi);
         }
         return 0xF0000000u | (uint32_t)gi;
     }
@@ -38828,6 +38948,7 @@ static uint32_t decode_type_arg(wet_ilvm *vm, const uint8_t *tb, size_t tn, size
             g_grec[gi].n = 1;
             g_grec[gi].a[0] = et;
             g_grec[gi].aimg[0] = eim;
+            grec_idx9_insert(gi);
         }
         return 0xF0000000u | (uint32_t)gi;
     }
