@@ -5454,7 +5454,14 @@ static int i_type_declaringtype(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet
                 }
                 wobj *mk = mk_type_token(vm, rt, orow, here);
                 if (!mk) { fail(vm, "out of memory"); return 0; }
-                if (mo->gin > 0) mk->gin = mo->gin;   /* a closed method's declaring type is closed */
+                if (mo->gin > 0) {
+                    uint32_t ga9[8];
+                    int16_t gi9[8];
+                    int gn9 = objgen_of(mo, ga9, gi9);
+                    wobj *mi9 = gn9 > 0 ? mk_type_token_inst(vm, rt, orow, here, ga9, gi9, gn9) : NULL;
+                    if (mi9) mk = mi9;
+                    else mk->gin = mo->gin;   /* a closed method's declaring type is closed */
+                }
                 *out = ref_of(mk);
                 return 1;
             }
@@ -5478,6 +5485,20 @@ static int i_type_declaringtype(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet
                 }
                 wobj *mk = mk_type_token(vm, rt, orow, fhere);
                 if (!mk) { fail(vm, "out of memory"); return 0; }
+                /* A field reflected from an INSTANTIATION declares on the instantiation:
+                 * `typeof(CallSite<Func<int,int>>).GetField("Target").DeclaringType ==
+                 * typeof(CallSite<Func<int,int>>)` on FX (measured zzgen11), and the DLR's
+                 * Expression.Field validation depends on that identity. Answering the open
+                 * definition made every such validation throw (dtest-041 family under
+                 * strict Type equality). */
+                if (mo->gin > 0) {
+                    uint32_t ga9[8];
+                    int16_t gi9[8];
+                    int gn9 = objgen_of(mo, ga9, gi9);
+                    wobj *mi9 = gn9 > 0 ? mk_type_token_inst(vm, rt, orow, fhere, ga9, gi9, gn9) : NULL;
+                    if (mi9) mk = mi9;
+                    else mk->gin = mo->gin;
+                }
                 *out = ref_of(mk);
                 return 1;
             }
@@ -5513,7 +5534,14 @@ static int i_type_declaringtype(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet
                     if (!orow9) { fail(vm, "get_DeclaringType: the method row belongs to no type in its image"); return 0; }
                     wobj *mk9 = mk_type_token(vm, rt, orow9, mimg9);
                     if (!mk9) { fail(vm, "out of memory"); return 0; }
-                    if (mbox9 && mbox9->gin > 0) mk9->gin = mbox9->gin;
+                    if (mbox9 && mbox9->gin > 0) {
+                        uint32_t ga9[8];
+                        int16_t gi9[8];
+                        int gn9 = objgen_of(mbox9, ga9, gi9);
+                        wobj *mi9 = gn9 > 0 ? mk_type_token_inst(vm, rt, orow9, mimg9, ga9, gi9, gn9) : NULL;
+                        if (mi9) mk9 = mi9;
+                        else mk9->gin = mbox9->gin;
+                    }
                     *out = ref_of(mk9);
                     return 1;
                 }
@@ -15734,8 +15762,11 @@ static wobj *mk_prop_handle(wet_ilvm *vm, wet_rt *rt, uint32_t prow, int pimg,
         }
         sl = prop_field_slot(vm, timg, trow, "m_declaringType");
         if (sl >= 0 && sl < b->n && owner_trow) {
-            wobj *tt = mk_type_token(vm, rt, owner_trow, pimg);
-            if (tt) b->v[sl] = ref_of(tt);
+            /* The declaring type of a member reflected from an instantiation is the
+             * instantiation (measured zzgen11 for fields; the DLR's Expression.Property
+             * validation makes the same identity demand of properties). */
+            wobj *dt9 = (tt && tt->type_row == owner_trow) ? tt : mk_type_token(vm, rt, owner_trow, pimg);
+            if (dt9) b->v[sl] = ref_of(dt9);
         }
         if (pp) {
             sl = prop_field_slot(vm, timg, trow, "m_getterMethod");
@@ -19720,6 +19751,111 @@ static int i_type_isassignable(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_
     return 1;
 }
 
+/* Token-pair equality for instantiation arguments (and array elements),
+ * SEMANTIC: the same type minted by different roads carries different stamps
+ * (0xFF000008/0 vs 0x0200003D/1 for int, raw 0x1E vs slot 0xFD for a method
+ * parameter), so compare what each token NAMES -- (row, image) for named
+ * types, (parameter kind, number) for parameter slots, recursive records
+ * for generic-record tokens. */
+static int type_arg_tok_equal(wet_ilvm *vm, uint32_t ta, int ia, uint32_t tb, int ib, int depth) {
+    if (ta == tb && ia == ib) return 1;
+    if (depth > 64) return 0;
+    uint32_t ha = ta >> 24, hb = tb >> 24;
+    int sa = (ha == 0x13u || ha == 0xFEu) ? 0 : (ha == 0x1Eu || ha == 0xFDu) ? 1 : -1;
+    int sb = (hb == 0x13u || hb == 0xFEu) ? 0 : (hb == 0x1Eu || hb == 0xFDu) ? 1 : -1;
+    if (sa >= 0 || sb >= 0)
+        return sa >= 0 && sb >= 0 && sa == sb && (ta & 0x00FFFFFFu) == (tb & 0x00FFFFFFu);
+    if (ha == 0xFFu || hb == 0xFFu) {
+        /* A primitive marker and a named type name the same type when the marker's
+         * element resolves to that row (measured: 0xFF000003 vs the Char TypeDef row
+         * in CallSite shape comparisons inside MakeUpdateDelegate). */
+        uint32_t tp = ha == 0xFFu ? ta : tb, tn = ha == 0xFFu ? tb : ta;
+        int inp = ha == 0xFFu ? ia : ib, inn = ha == 0xFFu ? ib : ia;
+        const char *full = prim_full_of_elem(tp & 0xFFu);
+        if (!full) {
+            (void)inp;
+            return ha == hb && (ta & 0xFFu) == (tb & 0xFFu);
+        }
+        uint32_t hn = tn >> 24;
+        if (hn == 0x02u || hn == 0x01u) {
+            uint32_t rn = 0;
+            int in2 = inn;
+            if (!open_type_of_token(vm, tn, &rn, &in2)) return 0;
+            int im2 = in2;
+            uint32_t rp = prim_typedef_row(vm, full, &im2);
+            return rp && rp == rn && im2 == in2;
+        }
+        if (hn == 0xF0u) {
+            uint32_t gg = tn & 0x00FFFFFFu;
+            if (gg >= (uint32_t)g_ngrec || g_grec[gg].n != 0) return 0;
+            uint32_t rg = 0;
+            int ig = (int)g_grec[gg].kimg;
+            if (!open_type_of_token(vm, g_grec[gg].klass, &rg, &ig)) return 0;
+            int im2 = ig;
+            uint32_t rp = prim_typedef_row(vm, full, &im2);
+            return rp && rp == rg && im2 == ig;
+        }
+        return 0;
+    }
+    if (ha == 0xF0u && hb == 0xF0u) {
+        uint32_t ga = ta & 0x00FFFFFFu, gb = tb & 0x00FFFFFFu;
+        if (ga >= (uint32_t)g_ngrec || gb >= (uint32_t)g_ngrec) return 0;
+        uint32_t ra = 0, rb = 0;
+        int ia2 = (int)g_grec[ga].kimg, ib2 = (int)g_grec[gb].kimg;
+        if (!open_type_of_token(vm, g_grec[ga].klass, &ra, &ia2) ||
+            !open_type_of_token(vm, g_grec[gb].klass, &rb, &ib2))
+            return 0;
+        if (ra != rb || ia2 != ib2 || g_grec[ga].n != g_grec[gb].n) return 0;
+        for (int i = 0; i < g_grec[ga].n; i++)
+            if (!type_arg_tok_equal(vm, g_grec[ga].a[i], (int)g_grec[ga].aimg[i],
+                                    g_grec[gb].a[i], (int)g_grec[gb].aimg[i], depth + 1))
+                return 0;
+        return 1;
+    }
+    if ((ha == 0x02u || ha == 0x01u) && (hb == 0x02u || hb == 0x01u)) {
+        uint32_t ra = 0, rb = 0;
+        int ia2 = ia, ib2 = ib;
+        if (!open_type_of_token(vm, ta, &ra, &ia2) || !open_type_of_token(vm, tb, &rb, &ib2))
+            return 0;
+        return ra == rb && ia2 == ib2;
+    }
+    /* One side a generic record, the other a plain named type: equal only when
+     * the record names that row with no arguments (defensive; minting roads
+     * normally keep instantiations in records on both sides). */
+    if ((ha == 0xF0u && (hb == 0x02u || hb == 0x01u)) || (hb == 0xF0u && (ha == 0x02u || ha == 0x01u))) {
+        uint32_t tg = ha == 0xF0u ? ta : tb, tn = ha == 0xF0u ? tb : ta;
+        int in2 = ha == 0xF0u ? ib : ia;
+        uint32_t gg = tg & 0x00FFFFFFu;
+        if (gg >= (uint32_t)g_ngrec || g_grec[gg].n != 0) return 0;
+        uint32_t rg = 0, rn = 0;
+        int ig = (int)g_grec[gg].kimg, in3 = in2;
+        return open_type_of_token(vm, g_grec[gg].klass, &rg, &ig) &&
+               open_type_of_token(vm, tn, &rn, &in3) && rg == rn && ig == in3;
+    }
+    return 0;
+}
+
+/* Argument-list equality for two type tokens: instantiations compare their
+ * (token, image) argument pairs; arrays compare their element pair. Measured
+ * divergence this fixes: `typeof(A<int>) == typeof(A<string>)` answered True
+ * here (Mono: False) -- equality ignored instantiation arguments entirely,
+ * which corrupts every identity test the binder bases on Type equality. */
+static int type_args_equal9(wet_ilvm *vm, wobj *x, wobj *y) {
+    if (x->pri == 1 || y->pri == 1) {
+        if (x->pri != 1 || y->pri != 1) return 0;
+        if (x->n != y->n) return 0;
+        for (int i = 0; i + 1 < x->n; i += 2)
+            if (!type_arg_tok_equal(vm, (uint32_t)x->v[i].i, (int)x->v[i + 1].i,
+                                    (uint32_t)y->v[i].i, (int)y->v[i + 1].i, 0))
+                return 0;
+        return 1;
+    }
+    if ((x->pri == 2) == (y->pri == 2) && x->pri == 2 && x->n >= 2 && y->n >= 2)
+        return type_arg_tok_equal(vm, (uint32_t)x->v[0].i, (int)x->v[1].i,
+                                  (uint32_t)y->v[0].i, (int)y->v[1].i, 0);
+    return 1;
+}
+
 /* Type.op_Equality(Type, Type): two tokens name the same type when they name the same row of the
  * same image. `null == null` is true, null against a token is false. This is the identity test
  * EqualityComparer.CreateComparer runs against `typeof(IByteEquatable)` and friends, so it has to
@@ -19740,7 +19876,8 @@ static int i_type_op_eq(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *ou
         if (eq && !x->type_row && (x->etok > 0 || y->etok > 0))
             eq = (x->etok == y->etok && x->eimg == y->eimg);
         if (eq)
-            eq = ((x->pri == 2) == (y->pri == 2)) && ((x->pri == 3) == (y->pri == 3));
+            eq = ((x->pri == 2) == (y->pri == 2)) && ((x->pri == 3) == (y->pri == 3)) &&
+                 type_args_equal9(vm, x, y);
         if (!eq && wet_tr())
             fprintf(stderr,
                     "[typeeq] x row=%u img=%d n=%d pri=%d etok=%d  y row=%u img=%d n=%d pri=%d "
@@ -19775,7 +19912,8 @@ static int i_type_equals(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *o
         if (eq && !x->type_row && (x->etok > 0 || y->etok > 0))
             eq = (x->etok == y->etok && x->eimg == y->eimg);
         if (eq)
-            eq = ((x->pri == 2) == (y->pri == 2)) && ((x->pri == 3) == (y->pri == 3));
+            eq = ((x->pri == 2) == (y->pri == 2)) && ((x->pri == 3) == (y->pri == 3)) &&
+                 type_args_equal9(vm, x, y);
     }
     /* `obj is RuntimeType` is false for a non-handle, which the CLR answers false -- not a failure. */
     out->kind = ILV_I4;
@@ -30841,6 +30979,130 @@ static int i_obj_tostring(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *
         /* MethodBase.ToString() is the method's name; a method handle's type_row is a
          * MethodDef row, and treating it as a type row named some other type (or refused). */
         return i_method_name(vm, rt, a, n, out);
+    }
+    if (o->ek == WET_EK_FLDHANDLE) {
+        /* RuntimeFieldInfo.ToString(): "{FieldType.FullName} {Name}" (measured FX:
+         * "System.Func`2[System.Int32,System.Int32] Target" for CallSite<T>.Target).
+         * The handle's type_row is a FieldDef row; reading it as a TypeDef refused
+         * outright (zzgen9) and broke binder error formatting on the dtest family. */
+        char why9[192];
+        why9[0] = 0;
+        wobj *tf9 = field_type_handle(vm, rt, o, why9, sizeof why9);
+        if (!tf9) return 0;
+        char fnm9[256];
+        fnm9[0] = 0;
+        {
+            int save9 = vm->cur, sw9 = ((int)o->img != save9);
+            if (sw9 && !img_switch(vm, (int)o->img)) sw9 = 0;
+            (void)wet_netmeta_field_name(vm->buf, vm->len, o->type_row, fnm9, sizeof fnm9);
+            if (sw9) img_switch(vm, save9);
+        }
+        char tbuf9[WET_NET_NAME_MAX * 6];
+        tbuf9[0] = 0;
+        {
+            wet_ilv sv9;
+            memset(&sv9, 0, sizeof sv9);
+            if (!type_token_tostring(vm, rt, tf9, &sv9)) return 0;
+            wobj *so9 = obj_of(&sv9);
+            if (so9 && so9->kind == WOBJ_STR)
+                for (int64_t q9 = 0; q9 < so9->n && q9 < (int64_t)sizeof tbuf9 - 1; q9++)
+                    tbuf9[q9] = (char)so9->v[q9].i;
+        }
+        char msg9[WET_NET_NAME_MAX * 6 + 256];
+        snprintf(msg9, sizeof msg9, "%s %s", tbuf9, fnm9[0] ? fnm9 : "?");
+        int64_t u9[WET_NET_NAME_MAX * 6 + 256];
+        int nA9 = (int)strlen(msg9);
+        if (nA9 > (int)(sizeof u9 / sizeof u9[0])) nA9 = (int)(sizeof u9 / sizeof u9[0]);
+        for (int k9 = 0; k9 < nA9; k9++) u9[k9] = (unsigned char)msg9[k9];
+        *out = mk_str(vm, rt, u9, nA9);
+        return 1;
+    }
+    if (o->ek == WET_EK_PROPHANDLE) {
+        /* RuntimePropertyInfo.ToString() = FormatNameAndSig(false): "{PropertyType} {Name}"
+         * plus " [index params]" for indexers. Without this case the handle's type_row (a
+         * PropertyDef row) was read as a TypeDef row and `pi.ToString()` printed "<Module>"
+         * (measured zzgen8) -- and inside the FX binder's error formatting
+         * (SR.GetString -> String.Format -> arg.ToString()) it dispatched the PropertyInfo
+         * to Expression.ToString and refused the whole bind (dtest-041 family). */
+        wet_netmeta_prop pp9;
+        int pimg9 = -1;
+        if (!prop_handle(vm, &a[0], &pp9, &pimg9)) return 0;
+        wet_ilv tv9;
+        memset(&tv9, 0, sizeof tv9);
+        if (!i_prop_type(vm, rt, a, n, &tv9)) return 0;
+        wobj *to9 = obj_of(&tv9);
+        char tbuf9[WET_NET_NAME_MAX * 6];
+        tbuf9[0] = 0;
+        if (to9 && to9->ek == WET_EK_TYPEBOX) {
+            wet_ilv sv9;
+            memset(&sv9, 0, sizeof sv9);
+            if (!type_token_tostring(vm, rt, to9, &sv9)) return 0;
+            wobj *so9 = obj_of(&sv9);
+            if (so9 && so9->kind == WOBJ_STR)
+                for (int64_t q9 = 0; q9 < so9->n && q9 < (int64_t)sizeof tbuf9 - 1; q9++)
+                    tbuf9[q9] = (char)so9->v[q9].i;
+        }
+        /* FormatTypeName(false): drop the namespace (a primitive prints "Int32", not
+         * "System.Int32" -- measured on FX CLR). Variables/params keep their slot names. */
+        char short9[WET_NET_NAME_MAX * 6];
+        {
+            const char *dot9 = NULL, *s9 = tbuf9;
+            for (const char *c9 = tbuf9; *c9 && *c9 != '`' && *c9 != '['; c9++)
+                if (*c9 == '.') dot9 = c9;
+            if (dot9) s9 = dot9 + 1;
+            snprintf(short9, sizeof short9, "%s", s9);
+        }
+        char msg9[WET_NET_NAME_MAX * 6 + 512];
+        snprintf(msg9, sizeof msg9, "%s %s", short9, pp9.name ? pp9.name : "?");
+        /* index parameters: PropertySig [conv][count][type][params...] */
+        {
+            int save9 = vm->cur, sw9 = ((int)o->img != save9);
+            if (sw9 && !img_switch(vm, (int)o->img)) sw9 = 0;
+            const uint8_t *sb9 = NULL;
+            size_t sn9 = 0;
+            if (wet_netmeta_blob(vm->buf, vm->len, pp9.blob, &sb9, &sn9) && sn9 >= 2) {
+                size_t so9 = 1;
+                uint32_t pcnt9 = 0;
+                if (rd_cu(sb9, sn9, &so9, &pcnt9) && pcnt9 > 0) {
+                    /* skip the return type element */
+                    size_t keep9 = so9;
+                    (void)type_obj_of_sig(vm, rt, sb9, sn9, &so9, pimg9, 0);
+                    (void)keep9;
+                    size_t ml9 = strlen(msg9);
+                    snprintf(msg9 + ml9, sizeof msg9 - ml9, " [");
+                    for (uint32_t cx9 = 0; cx9 < pcnt9 && so9 < sn9; cx9++) {
+                        wobj *pt9 = type_obj_of_sig(vm, rt, sb9, sn9, &so9, pimg9, 0);
+                        char pb9[WET_NET_NAME_MAX * 2];
+                        pb9[0] = 0;
+                        if (pt9 && pt9->ek == WET_EK_TYPEBOX) {
+                            wet_ilv sv9;
+                            memset(&sv9, 0, sizeof sv9);
+                            if (type_token_tostring(vm, rt, pt9, &sv9)) {
+                                wobj *soo9 = obj_of(&sv9);
+                                if (soo9 && soo9->kind == WOBJ_STR)
+                                    for (int64_t q9 = 0; q9 < soo9->n && q9 < (int64_t)sizeof pb9 - 1; q9++)
+                                        pb9[q9] = (char)soo9->v[q9].i;
+                            }
+                        }
+                        const char *dot9 = NULL, *sp9 = pb9;
+                        for (const char *c9 = pb9; *c9 && *c9 != '`' && *c9 != '['; c9++)
+                            if (*c9 == '.') dot9 = c9;
+                        if (dot9) sp9 = dot9 + 1;
+                        ml9 = strlen(msg9);
+                        snprintf(msg9 + ml9, sizeof msg9 - ml9, "%s%s", cx9 ? ", " : "", sp9);
+                    }
+                    ml9 = strlen(msg9);
+                    snprintf(msg9 + ml9, sizeof msg9 - ml9, "]");
+                }
+            }
+            if (sw9) img_switch(vm, save9);
+        }
+        int64_t u9[WET_NET_NAME_MAX * 6 + 512];
+        int nA9 = (int)strlen(msg9);
+        if (nA9 > (int)(sizeof u9 / sizeof u9[0])) nA9 = (int)(sizeof u9 / sizeof u9[0]);
+        for (int k9 = 0; k9 < nA9; k9++) u9[k9] = (unsigned char)msg9[k9];
+        *out = mk_str(vm, rt, u9, nA9);
+        return 1;
     }
     if (o->type_row) {
         /* The row is an index into the metadata of the image the OBJECT came from: a TimeSpan
@@ -47601,7 +47863,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
             case 0x6F: {                                                       /* callvirt */
                 call_t c;
                 if (!resolve_call(vm, rt, in.token, &c)) { ok = 0; break; }
-                /* MEASURED NON-FIX, reverted: running a delegate's `Invoke` through `dl_run_now` at
+                                /* MEASURED NON-FIX, reverted: running a delegate's `Invoke` through `dl_run_now` at
                  * the top of callvirt costs 9 fixtures (corpus 505 -> 503, suite 92 -> 84; the
                  * regressions are test-anon-124, test-async-21 and dtest-050, which all work today).
                  * The existing dispatch already handles those delegates correctly, so this hook must
