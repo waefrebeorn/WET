@@ -7301,6 +7301,7 @@ static int i_type_namespace(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv
                 if (wet_netmeta_type_row(vm->img[oimg].buf, vm->img[oimg].len, trow9, &ot9)) {
                     char ns9[WET_NET_NAME_MAX];
                     snprintf(ns9, sizeof ns9, "%s", ot9.ns ? ot9.ns : "");
+                    if (!ns9[0]) { *out = (wet_ilv){ .kind = ILV_REF, .i = 0 }; return 1; }
                     int len9 = (int)strlen(ns9);
                     int64_t u9[WET_NET_NAME_MAX];
                     for (int i9 = 0; i9 < len9; i9++) u9[i9] = (unsigned char)ns9[i9];
@@ -7355,6 +7356,7 @@ static int i_type_namespace(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv
                 wet_netmeta_type_row(vm->img[found9].buf, vm->img[found9].len, row, &t9);
                 snprintf(ns, sizeof ns, "%s", t9.ns ? t9.ns : "");
                 if (sw) {  img_switch(vm, save); }
+                if (!ns[0]) { *out = (wet_ilv){ .kind = ILV_REF, .i = 0 }; return 1; }
                 {
                     int len9 = (int)strlen(ns);
                     int64_t u9[WET_NET_NAME_MAX];
@@ -7370,6 +7372,11 @@ static int i_type_namespace(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv
         snprintf(ns, sizeof ns, "%s", t.ns ? t.ns : "");
     }
     if (sw) {  img_switch(vm, save); }
+    /* No namespace answers null on the CLR -- an empty string here made the
+     * binder's declaration-chain walk mint a "" namespace element and broke
+     * symbol identity for global-namespace types (measured on zzgen5 vs Mono:
+     * pt.Namespace null there, "" here; dtest-030 M3 inference). */
+    if (!ns[0]) { *out = (wet_ilv){ .kind = ILV_REF, .i = 0 }; return 1; }
     int len = (int)strlen(ns);
     int64_t u[WET_NET_NAME_MAX];
     for (int i = 0; i < len; i++) u[i] = (unsigned char)ns[i];
@@ -13675,6 +13682,35 @@ static int i_method_getreturnparameter(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int
     *out = ref_of(p9);
     return 1;
 }
+/* MemberInfo.HasSameMetadataDefinitionAs(other): true when receiver and argument are the
+ * same metadata DEFINITION (same row in the same image), ignoring generic instantiation.
+ * The FX binder's declaration-chain walk asks exactly this to find a method's own
+ * MethodInfo among its declaring type's methods (`methinfo.HasSameMetadataDefinitionAs(
+ * methodBase)`, SymbolTable.BuildDeclarationChain) -- with no intrinsic answering, the
+ * walk never matched and method type parameters lost their method symbol, surfacing as
+ * "type arguments cannot be inferred" on dtest-030's M3. */
+static int i_member_hassame(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)rt;
+    if (n < 2) { fail(vm, "HasSameMetadataDefinitionAs with no argument"); return 0; }
+    uint32_t r1 = 0, r2 = 0;
+    int i1 = -1, i2 = -1;
+    wobj *b1 = NULL, *b2 = NULL;
+    if (method_handle_row_img(vm, a[0], &r1, &i1, &b1, 0) &&
+        method_handle_row_img(vm, a[1], &r2, &i2, &b2, 0)) {
+        out->kind = ILV_I4;
+        out->i = (r1 == r2 && i1 == i2) ? 1 : 0;
+        return 1;
+    }
+    wobj *t1 = obj_of(&a[0]), *t2 = obj_of(&a[1]);
+    if (t1 && t2 && t1->ek == WET_EK_TYPEBOX && t2->ek == WET_EK_TYPEBOX && t1->type_row) {
+        out->kind = ILV_I4;
+        out->i = (t1->type_row == t2->type_row && (int)t1->img == (int)t2->img) ? 1 : 0;
+        return 1;
+    }
+    fail(vm, "HasSameMetadataDefinitionAs on receivers this runtime cannot name");
+    return 0;
+}
+
 static int i_method_getparameters(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     (void)n;
     uint32_t mrow = 0; int mimg = -1; wobj *mbox = NULL;
@@ -37325,6 +37361,12 @@ static const wet_intrin g_intrin[] = {
     {"System.Reflection.MethodInfo", "get_IsStatic", 0, 1, i_method_isstatic, 1},
     {"System.Reflection.MethodBase", "get_IsStatic", 0, 1, i_method_isstatic, 1},
     {"System.Reflection.MethodInfo", "get_IsGenericMethod", 0, 1, i_method_isgeneric, 1},
+    {"System.Reflection.MemberInfo", "HasSameMetadataDefinitionAs", 0, 1, i_member_hassame, 1},
+    {"System.Reflection.MethodBase", "HasSameMetadataDefinitionAs", 0, 1, i_member_hassame, 1},
+    {"System.Reflection.MethodInfo", "HasSameMetadataDefinitionAs", 0, 1, i_member_hassame, 1},
+    {"System.Reflection.RuntimeMethodInfo", "HasSameMetadataDefinitionAs", 0, 1, i_member_hassame, 1},
+    {"System.Type", "HasSameMetadataDefinitionAs", 0, 1, i_member_hassame, 1},
+    {"System.RuntimeType", "HasSameMetadataDefinitionAs", 0, 1, i_member_hassame, 1},
     {"System.Reflection.MethodBase", "get_IsGenericMethod", 0, 1, i_method_isgeneric, 1},
     {"System.Reflection.MethodInfo", "get_IsGenericMethodDefinition", 0, 1, i_method_isgenericdef, 1},
     {"System.Reflection.MethodBase", "get_IsGenericMethodDefinition", 0, 1, i_method_isgenericdef, 1},
