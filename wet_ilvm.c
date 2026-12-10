@@ -55402,11 +55402,18 @@ void wet_ilvm_free(wet_ilvm *vm) {
      * across programs and filled it in ~24 fixtures, after which every generic binding
      * silently became gin 0 (measured: test-async-20 Add_1 FAILED only in batch). */
     g_nobjgen = 0;
+    /* The dedupe hash indexes MUST reset with the tables: their slots hold record indices,
+     * and serving a stale slot after the reset mints gins/grec tokens past the (new, empty)
+     * table end -- measured: batch gate refused "ldtoken !T: a generic record index past
+     * the table" on dtest-named-01/02, dtest-065, dtest-error-04 and collectioninit-01
+     * while every one passed standalone. */
+    free(g_objgen_idx); g_objgen_idx = NULL; g_objgen_idx_cap = 0; g_objgen_idx_n = 0;
     if (g_typename) memset(g_typename, 0, (size_t)g_typename_cap * sizeof *g_typename);
     if (g_gate) memset(g_gate, 0, (size_t)g_gate_cap * sizeof *g_gate);
     g_gate_n = 0;
     g_typename_n = 0;
     g_ngrec = 0;
+    free(g_grec_idx); g_grec_idx = NULL; g_grec_idx_cap = 0; g_grec_idx_n = 0;
     /* Process-wide OBJECT caches must not outlive the VM: their entries point into this
      * VM's arena, which the free below returns to malloc. (They survived the old
      * per-object-calloc heap only because other images' objects leaked intact; batch
