@@ -9573,9 +9573,38 @@ static int i_param_ptype(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *o
                         uint32_t kl4 = g_grec[gi4].klass;
                         int kimg4 = (int)g_grec[gi4].kimg;
                         uint32_t krow4 = 0;
+                        uint8_t kcls4 = (uint8_t)(kl4 >> 24);
+                        if ((kcls4 == 0x1D || kcls4 == 0x0F || kcls4 == 0x10) &&
+                            g_grec[gi4].n >= 1) {
+                            /* Element-form klass (`int[]` recorded as SZARRAY klass=0x1D000000
+                             * with the element as argument 0 -- measured grec15 in zzgen50):
+                             * the answer is the array/ptr/byref OF the argument. */
+                            wobj *el4 = type_obj_from_arg_token(vm, rt, g_grec[gi4].a[0],
+                                                                (int)g_grec[gi4].aimg[0]);
+                            if (el4) {
+                                wobj *at4 = mk_type_token_fresh(vm, rt, el4->type_row, (int)el4->img);
+                                if (at4) {
+                                    at4->pri = (kcls4 == 0x1D) ? 2 : (kcls4 == 0x0F) ? 4 : 3;
+                                    at4->etok = el4->type_row ? (int32_t)(0x02000000u | el4->type_row) : el4->etok;
+                                    at4->eimg = el4->img;
+                                    if (sw3) { img_switch(vm, cur3); }
+                                    if (sw) {  img_switch(vm, save); }
+                                    *out = ref_of(at4);
+                                    return 1;
+                                }
+                            }
+                        }
                         if ((kl4 >> 24) == 0x02u) krow4 = kl4 & 0x00FFFFFFu;
                         else if ((kl4 >> 24) == 0x01u)
                             open_type_of_token(vm, kl4, &krow4, &kimg4);
+                        else
+                            /* Bare-row klass (`0x00000054`): some mints record the untagged
+                             * TypeDef row (same family as the open_type_of_token bare road).
+                             * Without this the substitution fell through to the OPEN param
+                             * (measured zzgen50: ot[2]=grec15 with bare klass, answer bare
+                             * T3, ValidateType refused the update-delegate types). */
+                            open_type_of_token(vm, kl4, &krow4, &kimg4);
+                        if (krow4 && kimg4 < 0) kimg4 = (int)g_grec[gi4].kimg;
                         if (krow4) {
                             wobj *ti4 = mk_type_token_inst(vm, rt, krow4, kimg4, g_grec[gi4].a,
                                                            g_grec[gi4].aimg, g_grec[gi4].n);
