@@ -9396,6 +9396,22 @@ static wobj *wrap_byref9(wet_ilvm *vm, wet_rt *rt, wobj *el, int pri) {
     tk->mowner_img = el->mowner_img;
     tk->pri = pri;
     for (int32_t i2 = 0; i2 < el->n && i2 < tk->n; i2++) tk->v[i2] = el->v[i2];
+    /* A slot-form instantiation (pri 1, gin 0 -- mk_type_token_inst) wrapped as byref lost
+     * its arguments to GetElementType: with no gin record the element road answered the
+     * BARE TypeDef token, and ValidateType then refused `Nullable<int>&`'s element as the
+     * open definition (measured on dtest-025: elem355 pri=3 gin=0 etok=0). Record the
+     * slot arguments as a gin so the element rebuilds closed. */
+    if (!tk->gin && el->pri == 1 && el->n >= 2 && el->type_row) {
+        uint32_t at9[8];
+        int16_t ai9[8];
+        int na9 = el->n / 2;
+        if (na9 > 8) na9 = 8;
+        for (int i9 = 0; i9 < na9; i9++) {
+            at9[i9] = (uint32_t)el->v[2 * i9].i;
+            ai9[i9] = (int16_t)el->v[2 * i9 + 1].i;
+        }
+        tk->gin = (int16_t)objgen_record_class(el->type_row, el->img, at9, ai9, na9);
+    }
     return tk;
 }
 
