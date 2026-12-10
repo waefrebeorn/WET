@@ -11064,7 +11064,11 @@ static int synth_build_image(synthb *b, dynmeth *d, int *imgout) {
     /* EH section (fat clauses, 24 bytes each) */
     sbuf eh = {0};
     if (d->neh > 0) {
-        ok = sb_b(&eh, 0x45) && sb_u32(&eh, 0) && sb_u32(&eh, 0) && sb_u32(&eh, 0);
+        /* ECMA-335 II.25.4.6: the EH section header is ONE kind byte plus a THREE-byte
+         * data size. Writing a u32 size made the section 5 bytes and shifted every
+         * clause by one byte (measured on dtest-059: catch token read back 0x00012B00
+         * for the builder's 0x2B00012B MethodSpec). */
+        ok = sb_b(&eh, 0x45) && sb_b(&eh, 0) && sb_b(&eh, 0) && sb_b(&eh, 0);
         for (int i = 0; ok && i < d->neh; i++) {
             dyneh *e = &d->eh[i];
             uint32_t ct = 0;
@@ -11085,7 +11089,7 @@ static int synth_build_image(synthb *b, dynmeth *d, int *imgout) {
                  sb_u32(&eh, (uint32_t)(map[e->handleroff + e->handlerlen] - map[e->handleroff])) &&
                  sb_u32(&eh, ct);
         }
-        if (ok) sb_patch32(&eh, 1, (uint32_t)eh.n);
+        if (ok) { eh.b[1] = (uint8_t)eh.n; eh.b[2] = (uint8_t)(eh.n >> 8); eh.b[3] = (uint8_t)(eh.n >> 16); }
         if (!ok) { free(il.b); free(map); free(eh.b); return synth_fail(b, vm); }
     }
     /* body: fat header + code + pad + EH */
