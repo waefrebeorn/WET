@@ -9562,6 +9562,21 @@ static int i_param_ptype(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *o
             if (cl9) { *out = ref_of(cl9); return 1; }
         }
         if (type_row_by_fullname(vm, full, &row, &rimg)) {
+            /* The signature names the ELEMENT for a byref/pointer parameter (`System.Int32&`
+             * after norm strips the `&`); the answer must be the byref Type. Answering the
+             * element dropped the `&` from ParameterType.FullName (measured zzdevil-paramtype:
+             * WET 'System.Int32' vs CLR 'System.Int32&'). Detected on the raw `nm` suffix. */
+            size_t fl9 = strlen(nm);
+            if (fl9 && (nm[fl9 - 1] == '&' || nm[fl9 - 1] == '*')) {
+                wobj *at9 = mk_type_token_fresh(vm, rt, row, rimg);
+                if (at9) {
+                    at9->pri = (nm[fl9 - 1] == '*') ? 4 : 3;
+                    at9->etok = 0x02000000u | row;
+                    at9->eimg = (int16_t)rimg;
+                    *out = ref_of(at9);
+                    return 1;
+                }
+            }
             wobj *th = mk_type_token(vm, rt, row, rimg);
             if (!th) { fail(vm, "out of memory"); return 0; }
             *out = ref_of(th);
@@ -9610,6 +9625,21 @@ static int i_param_ptype(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *o
             if (cl9) { *out = ref_of(cl9); return 1; }
         }
         if (type_row_by_fullname(vm, full, &row, &rimg)) {
+            /* The signature names the ELEMENT for a byref/pointer parameter (`System.Int32&`
+             * after norm strips the `&`); the answer must be the byref Type. Answering the
+             * element dropped the `&` from ParameterType.FullName (measured zzdevil-paramtype:
+             * WET 'System.Int32' vs CLR 'System.Int32&'). Detected on the raw `nm` suffix. */
+            size_t fl9 = strlen(nm);
+            if (fl9 && (nm[fl9 - 1] == '&' || nm[fl9 - 1] == '*')) {
+                wobj *at9 = mk_type_token_fresh(vm, rt, row, rimg);
+                if (at9) {
+                    at9->pri = (nm[fl9 - 1] == '*') ? 4 : 3;
+                    at9->etok = 0x02000000u | row;
+                    at9->eimg = (int16_t)rimg;
+                    *out = ref_of(at9);
+                    return 1;
+                }
+            }
             wobj *th = mk_type_token(vm, rt, row, rimg);
             if (!th) { fail(vm, "out of memory"); return 0; }
             *out = ref_of(th);
