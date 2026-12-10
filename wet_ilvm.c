@@ -18242,7 +18242,12 @@ static int i_method_returntype(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_
                                 uint32_t num9 = 0;
                                 if (!rd_cu(b, bl, &oo9, &num9)) { aok9 = 0; break; }
                                 /* method record (klass == mrow) binds !!n; type record binds !n */
-                                int bound9 = (ae9 == 0x1E) ? (gklass9 == mrow) : (gklass9 != mrow);
+                                /* `!!n` binds from the handle's method instantiation. The record's
+                                 * klass is the method row on the ldtoken-MethodSpec road but 0 on
+                                 * others (measured Select<long,long> via ldtoken: gklass=0, args
+                                 * correct) -- an unknown klass with a slot present binds. `!n`
+                                 * binds from the declaring TYPE's instantiation (klass != mrow). */
+                                int bound9 = (ae9 == 0x1E) ? (gklass9 == mrow || gklass9 == 0) : (gklass9 != mrow);
                                 if (bound9 && (int)num9 < on9 && ot9[num9]) {
                                     ar9[a9] = ot9[num9];
                                     ai9[a9] = oi9[num9];
