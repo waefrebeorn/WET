@@ -5303,6 +5303,7 @@ static int type_field_slot_named(wet_ilvm *vm, uint32_t trow, int timg, const ch
 
 static int method_handle_row_img(wet_ilvm *vm, wet_ilv v, uint32_t *row, int *img, wobj **boxout, int depth);
 
+static int token_full_name(wet_ilvm *vm, wobj *tt, char *out, size_t cap);
 static int i_type_declaringtype(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     if (n < 1) { fail(vm, "Type.get_DeclaringType with no receiver"); return 0; }
     /* A GENERIC PARAMETER handle (!0 with a GenericParam row in etok): its DeclaringType is the
@@ -5430,7 +5431,7 @@ static int i_type_declaringtype(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet
             if (mrt) {
                 if (save != here) img_switch(vm, here);
                 uint32_t orow = owner_type_of_method(vm, mrt, mo->type_row);
-                if (save != here) img_switch(vm, save);
+                                if (save != here) img_switch(vm, save);
                 if (!orow) {
                     fail(vm, "get_DeclaringType: the method row belongs to no type in its image");
                     return 0;
@@ -5480,7 +5481,7 @@ static int i_type_declaringtype(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet
                 if (o9 && o9->type_row) {
                     int32_t dsl9 = type_field_slot_named(vm, o9->type_row, (int)o9->img, "m_declaringType");
                     if (dsl9 >= 0 && dsl9 < o9->n && o9->v[dsl9].kind == ILV_REF && o9->v[dsl9].i) {
-                        *out = o9->v[dsl9];
+                                                *out = o9->v[dsl9];
                         return 1;
                     }
                 }
@@ -5492,7 +5493,7 @@ static int i_type_declaringtype(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet
                     int ssave9 = (int)vm->cur;
                     if (ssave9 != mimg9) img_switch(vm, (int16_t)mimg9);
                     uint32_t orow9 = owner_type_of_method(vm, mrt9, mrow9);
-                    if (ssave9 != mimg9) {  img_switch(vm, (int16_t)ssave9); }
+                                        if (ssave9 != mimg9) {  img_switch(vm, (int16_t)ssave9); }
                     if (!orow9) { fail(vm, "get_DeclaringType: the method row belongs to no type in its image"); return 0; }
                     wobj *mk9 = mk_type_token(vm, rt, orow9, mimg9);
                     if (!mk9) { fail(vm, "out of memory"); return 0; }
@@ -19430,7 +19431,7 @@ static int i_type_isassignable(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_
     (void)rt;
     if (n < 2) { fail(vm, "Type.IsAssignableFrom with fewer than two arguments"); return 0; }
     wobj *to = obj_of(&a[0]), *from = obj_of(&a[1]);
-    if (!to || !from) { fail(vm, "Type.IsAssignableFrom with a null type"); return 0; }
+        if (!to || !from) { fail(vm, "Type.IsAssignableFrom with a null type"); return 0; }
     if (to->ek != WET_EK_TYPEBOX || from->ek != WET_EK_TYPEBOX) {
         fail(vm, "Type.IsAssignableFrom on something that is not a type handle");
         return 0;
@@ -19460,8 +19461,26 @@ static int i_type_isassignable(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_
             return 1;
         }
     }
+    int gp_rc = -1;
+    if (!from->type_row && from->etok > 0 && from->ek == WET_EK_TYPEBOX) {
+        /* A generic-parameter type: IsAssignableFrom answers over its effective base type.
+         * Unconstrained, that base is Object -- the binder's ValidateCallInstanceType asks
+         * Object.IsAssignableFrom(Z) for a GetType call on a Z-typed expression and the CLR
+         * passes (measured on dtest-031: ours answered false and threw
+         * InstanceAndMethodTypeMismatch). Identity answers true as for any type. */
+        if (!to->type_row && to->etok == from->etok && to->eimg == from->eimg && to->pri == from->pri)
+            gp_rc = 1;
+        else if (to->type_row && !to->pri) {
+            char nm9[WET_NET_NAME_MAX];
+            nm9[0] = 0;
+            if (token_full_name(vm, to, nm9, sizeof nm9) && !strcmp(nm9, "System.Object"))
+                gp_rc = 1;
+        }
+    }
     int rc;
-    if (inst_eq) {
+    if (gp_rc >= 0) {
+        rc = gp_rc;
+    } else if (inst_eq) {
         rc = 1;
     } else if (to->type_row == from->type_row && to->img == from->img && !to->pri && !from->pri) {
         rc = 1;
@@ -47764,6 +47783,28 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                         c.img = (int)o->img;
                     }
                 }
+                if (!o && self.kind == ILV_ADDR) {
+                    /* A managed pointer receiver (`constrained.`-style or a value cell that
+                     * travelled as &slot): resolve the owning value object instead of
+                     * reading it as a null reference. Measured on dtest-031: the binder's
+                     * DynamicMetaObject._value held the A<Z> instance as &slot0 of its VAL
+                     * box, and Value.GetType() refused as a null callvirt. */
+                    o = struct_obj_of(vm, &self, 0, -1);
+                    if (!o) {
+                        wet_ilv *c9 = cell_of(&self);
+                        if (c9) {
+                            for (int ii9 = 0; ii9 < vm->nimg && !o; ii9++) {
+                                wet_rt *rr9 = rt_for(vm, ii9);
+                                if (!rr9) continue;
+                                for (int32_t q9 = 0; q9 < rr9->nheap; q9++) {
+                                    wobj *o2 = rr9->heap[q9];
+                                    if (o2 && o2->kind == WOBJ_VAL && c9 >= o2->v &&
+                                        c9 < o2->v + (o2->n > 0 ? o2->n : 1)) { o = o2; break; }
+                                }
+                            }
+                        }
+                    }
+                                    }
                 if (!o) {
                     if (wet_tr())
                         fprintf(stderr, "[callvirt] null receiver for '%s' np=%d kind=%d i=%lld off=%u\n",
