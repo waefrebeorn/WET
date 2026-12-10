@@ -9223,10 +9223,17 @@ static wobj *type_token_of_generic_name(wet_ilvm *vm, wet_rt *rt, const char *fu
         own_row = ginbox->type_row;
         own_img = (int)ginbox->img;
     } else if (ginbox && ginbox->ek == WET_EK_PARAMHANDLE) {
-        /* the fresh-parameter mint carries the METHOD row in type_row (param_ref_resolve);
-         * measured ginbox row=2 img=0 on dtest-044's Test<T,U> */
-        own_row = ginbox->type_row;
-        own_img = (int)ginbox->img;
+        /* The fresh-parameter mint carries the PARAMDEF row in type_row (param_ref_resolve
+         * reads the owner back out of it); stamping it as the method row answered garbage
+         * whenever the two rows diverged -- measured zzgen34: M3's A<U> stamped mowner=4
+         * (a ParamDef row) and GetGenericArguments then refused !!1. */
+        uint32_t mrow9 = 0;
+        int seq9 = 0;
+        if (wet_netmeta_param_owner(vm->img[(int)ginbox->img].buf, vm->img[(int)ginbox->img].len,
+                                     ginbox->type_row, &mrow9, &seq9)) {
+            own_row = mrow9;
+            own_img = (int)ginbox->img;
+        }
     } else if (ginbox) {
         uint32_t mr9 = 0;
         int mi9 = -1;
@@ -18165,13 +18172,6 @@ static int i_method_makegeneric(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet
     }
     wobj *nm = mk_row_token(vm, rt, mrow, mimg, 0xFD);
     if (!nm) { fail(vm, "out of memory"); return 0; }
-    if (wet_env_flag("WET_FN9")) {
-        const char *mn = (mimg >= 0 && mimg < vm->nimg)
-            ? wet_netmeta_method_name_ptr(vm->img[mimg].buf, vm->img[mimg].len, mrow) : NULL;
-        if (mn && (!strcmp(mn, "M3") || !strcmp(mn, "M2"))) {
-            fprintf(stderr, "\n");
-        }
-    }
     {
         /* MEASURED (dtest-031): nm is the SHARED canonical (row,image,0) box; stamping its
          * gin in place poisoned every later definition query -- FindMethod's second
@@ -37690,16 +37690,16 @@ static const wet_intrin g_intrin[] = {
     {"System.Reflection.MethodInfo", "get_IsStatic", 0, 1, i_method_isstatic, 1},
     {"System.Reflection.MethodBase", "get_IsStatic", 0, 1, i_method_isstatic, 1},
     {"System.Reflection.MethodInfo", "get_IsGenericMethod", 0, 1, i_method_isgeneric, 1},
-    {"System.Reflection.MemberInfo", "HasSameMetadataDefinitionAs", 0, 1, i_member_hassame, 1},
-    {"System.Reflection.MethodBase", "IsEquivalentTo", 0, 1, i_member_hassame, 1},
-    {"System.Reflection.MethodInfo", "IsEquivalentTo", 0, 1, i_member_hassame, 1},
-    {"System.Reflection.MemberInfo", "IsEquivalentTo", 0, 1, i_member_hassame, 1},
-    {"System.Reflection.RuntimeMethodInfo", "IsEquivalentTo", 0, 1, i_member_hassame, 1},
-    {"System.Reflection.MethodBase", "HasSameMetadataDefinitionAs", 0, 1, i_member_hassame, 1},
-    {"System.Reflection.MethodInfo", "HasSameMetadataDefinitionAs", 0, 1, i_member_hassame, 1},
-    {"System.Reflection.RuntimeMethodInfo", "HasSameMetadataDefinitionAs", 0, 1, i_member_hassame, 1},
-    {"System.Type", "HasSameMetadataDefinitionAs", 0, 1, i_member_hassame, 1},
-    {"System.RuntimeType", "HasSameMetadataDefinitionAs", 0, 1, i_member_hassame, 1},
+    {"System.Reflection.MemberInfo", "HasSameMetadataDefinitionAs", 1, 1, i_member_hassame, 1},
+    {"System.Reflection.MethodBase", "IsEquivalentTo", 1, 1, i_member_hassame, 1},
+    {"System.Reflection.MethodInfo", "IsEquivalentTo", 1, 1, i_member_hassame, 1},
+    {"System.Reflection.MemberInfo", "IsEquivalentTo", 1, 1, i_member_hassame, 1},
+    {"System.Reflection.RuntimeMethodInfo", "IsEquivalentTo", 1, 1, i_member_hassame, 1},
+    {"System.Reflection.MethodBase", "HasSameMetadataDefinitionAs", 1, 1, i_member_hassame, 1},
+    {"System.Reflection.MethodInfo", "HasSameMetadataDefinitionAs", 1, 1, i_member_hassame, 1},
+    {"System.Reflection.RuntimeMethodInfo", "HasSameMetadataDefinitionAs", 1, 1, i_member_hassame, 1},
+    {"System.Type", "HasSameMetadataDefinitionAs", 1, 1, i_member_hassame, 1},
+    {"System.RuntimeType", "HasSameMetadataDefinitionAs", 1, 1, i_member_hassame, 1},
     {"System.Reflection.MethodBase", "get_IsGenericMethod", 0, 1, i_method_isgeneric, 1},
     {"System.Reflection.MethodInfo", "get_IsGenericMethodDefinition", 0, 1, i_method_isgenericdef, 1},
     {"System.Reflection.MethodBase", "get_IsGenericMethodDefinition", 0, 1, i_method_isgenericdef, 1},
