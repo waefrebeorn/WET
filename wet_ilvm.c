@@ -18909,6 +18909,18 @@ static int i_type_getgenericargs(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, we
         *out = ref_of(arr);
         return 1;
     }
+    if (is_gparam_token(tt)) {
+        /* A generic PARAMETER type (`T`): no generic arguments of its own. Measured
+         * on zzgen3 -- the binder's inference calls GetGenericArguments on every
+         * parameter type and Mono answers an empty array; refusing here surfaced
+         * as "type arguments cannot be inferred" on dtest-030's M3. */
+        wobj *arr = obj_new(vm, rt, WOBJ_ARR, 0, 0, ILV_REF);
+        if (!arr) { fail(vm, "out of memory"); return 0; }
+        arr_elem_type(vm, arr, "System", "Type");
+        arr->n = 0;
+        *out = ref_of(arr);
+        return 1;
+    }
     if (!tt->pri) {
         /* AN OPEN DEFINITION'S ARGUMENTS ARE ITS OWN GENERIC PARAMETERS, and this runtime already
          * builds Type objects for those -- the same ones `MethodInfo.GetGenericArguments` answers
