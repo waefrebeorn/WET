@@ -19151,6 +19151,25 @@ static int i_type_getgenericargs(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, we
                     arg = type_obj_from_arg_token(vm, rt, bt, (int)bi);
                 }
             }
+            /* Last road: the mint that built this type lost its declaring method
+             * (measured dtest-025: Action<CallSite,S,!!1> with mowner 0/0, frames
+             * unwound). The binder calls this from inside its own generic-helper
+             * frames; the innermost callring method that DECLARES a parameter with
+             * this number owns the answer. */
+            for (int k9 = vm->callringn - 1; k9 >= 0 && !arg; k9--) {
+                uint32_t mrow9 = vm->callring[k9 % WET_CRING];
+                int mimg9 = (int)vm->callringimg[k9 % WET_CRING];
+                if (!mrow9 || mimg9 < 0 || mimg9 >= vm->nimg) continue;
+                int save9 = (int)vm->cur;
+                int sw9 = (mimg9 != save9 && img_switch(vm, mimg9));
+                wet_netmeta_gparam gg9[32];
+                int ng9 = wet_netmeta_generic_params(vm->buf, vm->len, 1, mrow9, gg9, 32);
+                uint32_t grow9 = 0;
+                for (int gi9 = 0; gi9 < ng9; gi9++)
+                    if (gg9[gi9].number == num) { grow9 = gg9[gi9].row; break; }
+                if (sw9) img_switch(vm, save9);
+                if (grow9) arg = mk_gparam_token(vm, rt, grow9, mimg9);
+            }
         }
         if (!arg) {
             char am[240];
