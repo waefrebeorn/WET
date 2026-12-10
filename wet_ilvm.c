@@ -10725,6 +10725,15 @@ static int synth_elem_inst_tokens(synthb *b, sbuf *out, uint32_t klass, int kimg
     uint32_t krow = 0;
     int kimg2 = kimg;
     uint32_t ktbl = (klass >> 24) & 0xFF;
+    if (ktbl == 0x1D) {
+        /* SZARRAY record (klass 0x1D000000, a[0] = element): the element type re-emits
+         * behind the 0x1D prefix. Without this branch every dynamic call whose site
+         * signature mentions an array type refused here (measured dtest-044 /
+         * zzgen50: Test_2(new int[0], d) -- the static leg answers, the dynamic leg
+         * builds its update delegate over IList<int>[int[]] and dies). */
+        if (n < 1) { b->err = "a recorded array type has no element"; return 0; }
+        return sb_b(out, 0x1D) && synth_elem_token32(b, out, atoks[0], (int)aimgs[0]);
+    }
     if (ktbl == 0x02) krow = klass & 0xFFFFFFu;
     else if (ktbl == 0x01) {
         int save = (int)b->vm->cur;
