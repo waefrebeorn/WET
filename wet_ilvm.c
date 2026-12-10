@@ -4124,12 +4124,21 @@ static void fill_type_token_handle(wet_ilvm *vm, wet_rt *rt, wobj *tt) {
 }
 
 static wobj *mk_type_token_fresh(wet_ilvm *vm, wet_rt *rt, uint32_t row, int img) {
-    if (wet_env_flag("WET_PDBG") && row == 346 && img == 3) {
-        fprintf(stderr, "[mint346] cur=%d mrow=%u depth=%d chain=", (int)vm->cur, (unsigned)vm->mrow, vm->depth);
-        for (int d9 = vm->depth; d9 >= 0 && d9 > vm->depth - 8; d9--)
-            fprintf(stderr, "%u(%d),", (unsigned)vm->stkrow[d9], (int)vm->stkimg[d9]);
-        fprintf(stderr, "\n");
+    /* A caller holding image K's runtime but stamping img=0 (measured on dtest-059:
+     * Microsoft.CSharp row 252 minted img 0 from an img-3 frame) poisons every later
+     * name/namespace/GetMethods lookup on the token. The runtime argument is the
+     * caller's own image; when the stamped image cannot carry the row and the
+     * runtime's image can, the stamp is wrong -- use the runtime's image. */
+    if (img != 0 && (img < 0 || img >= vm->nimg)) img = 0;
+    if (row && rt) {
+        int rimg9 = -1;
+        for (int k9 = 0; k9 < vm->nimg; k9++) if (vm->img[k9].buf == rt->for_buf) { rimg9 = k9; break; }
+        if (rimg9 >= 0 && rimg9 != img) {
+            wet_rt *irt9 = rt_for(vm, img);
+            if (irt9 && row > irt9->ntypes && row <= rt->ntypes) img = rimg9;
+        }
     }
+    
     /* ek 0xFF marks a type token; the slots are the ones every RuntimeType member touches. */
     wobj *tt = obj_new(vm, rt, WOBJ_BOX, row, (uint16_t)rtype_slots(vm), 0xFF);
     if (!tt) return NULL;
@@ -4139,6 +4148,7 @@ static wobj *mk_type_token_fresh(wet_ilvm *vm, wet_rt *rt, uint32_t row, int img
     return tt;
 }
 static wobj *mk_type_token(wet_ilvm *vm, wet_rt *rt, uint32_t row, int img) {
+    
     if (wet_env_flag("WET_NO_TOKCACHE")) return mk_type_token_fresh(vm, rt, row, img);
     uint32_t h = (row * 2654435761u) ^ (uint32_t)(img + 0x9E37) * 97u;
     uint32_t at = h & (TOKCACHE_N - 1);
@@ -7315,6 +7325,38 @@ static int i_type_namespace(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv
     ns[0] = 0;
     if (row) {
         if (!wet_netmeta_type_row(vm->buf, vm->len, row, &t)) {
+            /* A token minted with a stale img=0 (measured on dtest-059: binder priming
+             * ErrArgIds row 252 of Microsoft.CSharp through a token stamped img 0) must
+             * not refuse here when exactly the row's home image is unambiguous: scan
+             * the other images for the row before failing. */
+            int found9 = -1;
+            {
+                wet_netmeta_type t9;
+                if (save >= 0 && save < vm->nimg &&
+                    wet_netmeta_type_row(vm->img[save].buf, vm->img[save].len, row, &t9))
+                    found9 = save;
+            }
+            if (found9 < 0) for (int k9 = 0; k9 < vm->nimg; k9++) {
+                if (k9 == (int)vm->cur || k9 == save) continue;
+                wet_netmeta_type t9;
+                if (wet_netmeta_type_row(vm->img[k9].buf, vm->img[k9].len, row, &t9)) {
+                    if (found9 >= 0) { found9 = -2; break; }
+                    found9 = k9;
+                }
+            }
+            if (found9 >= 0) {
+                wet_netmeta_type t9;
+                wet_netmeta_type_row(vm->img[found9].buf, vm->img[found9].len, row, &t9);
+                snprintf(ns, sizeof ns, "%s", t9.ns ? t9.ns : "");
+                if (sw) {  img_switch(vm, save); }
+                {
+                    int len9 = (int)strlen(ns);
+                    int64_t u9[WET_NET_NAME_MAX];
+                    for (int i9 = 0; i9 < len9; i9++) u9[i9] = (unsigned char)ns[i9];
+                    *out = mk_str(vm, rt, u9, len9);
+                    return 1;
+                }
+            }
             if (sw) {  img_switch(vm, save); }
             { char w9[200]; snprintf(w9, sizeof w9, "get_Namespace: the type's row is not in this image's metadata [row=%u ttimg=%d cur=%d pri=%d gin=%d etok=0x%08X mrow=%u]", row, (int)tt->img, save, (int)tt->pri, (int)tt->gin, (unsigned)tt->etok, (unsigned)vm->mrow, g_rtb_why); fail(vm, w9); }
             return 0;
@@ -19683,8 +19725,26 @@ static int i_type_name(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out
     if (!tt) { char dm9[220]; snprintf(dm9, sizeof dm9, "get_Name on a receiver that is not a type token from GetType [kind=%d ek=0x%02X tr=%u img=%d n=%d ak=%d v0k=%d]", mo0 ? (int)mo0->kind : -1, mo0 ? (unsigned)mo0->ek : 0u, mo0 ? (unsigned)mo0->type_row : 0u, mo0 ? (int)mo0->img : -1, mo0 ? mo0->n : -1, (int)a[0].kind, (mo0 && mo0->n > 0) ? (int)mo0->v[0].kind : -1); fail(vm, dm9); return 0; }
     char full[WET_NET_NAME_MAX * 2];
     if (!full_name_of(vm, tt, full, sizeof full)) {
-        fail(vm, "get_Name: the type's name is not in any loaded image's metadata");
-        return 0;
+        /* Stale-img token (measured on dtest-059: row 252 stamped img 0, minted from a
+         * Microsoft.CSharp frame): retry the name lookup under the caller's image, then
+         * under any sole other image that carries the row. */
+        int ok9 = 0;
+        if (tt->type_row) {
+            int cand9[16]; int nc9 = 0;
+            cand9[nc9++] = (int)vm->cur;
+            for (int k9 = 0; k9 < vm->nimg && nc9 < 16; k9++) if (k9 != (int)vm->cur) cand9[nc9++] = k9;
+            for (int ci9 = 0; ci9 < nc9 && !ok9; ci9++) {
+                int k9 = cand9[ci9];
+                wet_netmeta_type t9;
+                if (!wet_netmeta_type_row(vm->img[k9].buf, vm->img[k9].len, tt->type_row, &t9)) continue;
+                wobj tc9 = *tt; tc9.img = (uint8_t)k9;
+                if (full_name_of(vm, &tc9, full, sizeof full)) ok9 = 1;
+            }
+        }
+        if (!ok9) {
+            fail(vm, "get_Name: the type's name is not in any loaded image's metadata");
+            return 0;
+        }
     }
     const char *shortn = full;
     for (const char *p = full; *p; p++)
@@ -19833,8 +19893,21 @@ static int i_type_fullname(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv 
     }
     char full[WET_NET_NAME_MAX * 2];
     if (!type_full_in(vm, (int)tt->img, tt->type_row, full, sizeof full)) {
-        fail(vm, "get_FullName: the type's name is not in any loaded image's metadata");
-        return 0;
+        /* Stale-img token (dtest-059 row 252 img 0): retry under the caller's image,
+         * then any other image carrying the row (same fallback as get_Name). */
+        int ok9 = 0;
+        if (tt->type_row) {
+            int cand9[16]; int nc9 = 0;
+            cand9[nc9++] = (int)vm->cur;
+            for (int k9 = 0; k9 < vm->nimg && nc9 < 16; k9++)
+                if (k9 != (int)vm->cur && k9 != (int)tt->img) cand9[nc9++] = k9;
+            for (int ci9 = 0; ci9 < nc9 && !ok9; ci9++)
+                if (type_full_in(vm, cand9[ci9], tt->type_row, full, sizeof full)) ok9 = 1;
+        }
+        if (!ok9) {
+            fail(vm, "get_FullName: the type's name is not in any loaded image's metadata");
+            return 0;
+        }
     }
     if (tt->pri == 2) {
         size_t fl9 = strlen(full);
@@ -41690,6 +41763,24 @@ static int resolve_call_raw(wet_ilvm *vm, wet_rt *rt, uint32_t token, call_t *ou
                 if (gi9 >= 0 && gi9 < (int)vm->gbind[vm->ngbind - 1].n) {
                     got = vm->gbind[vm->ngbind - 1].t[gi9];
                     out->mimg[mi] = vm->gbind[vm->ngbind - 1].img[gi9];
+                }
+            }
+            if (!got && var == 2 && vm->ntarg > 0) {
+                /* A synth site stub forwards the DELEGATE type's own instantiation
+                 * argument: the frame in flight is a targ frame (ngbind=0), owned by the
+                 * stub's declaring type (measured on dtest-059: ntarg=2 ngbind=0 at
+                 * GetRuleCache). Answer from the topmost targ frame that frame owns. */
+                wet_rt *crt3 = rt_for(vm, vm->cur);
+                uint32_t cown3 = (crt3 && vm->mrow && vm->mrow <= (uint32_t)crt3->nmethods)
+                                   ? crt3->mtype[vm->mrow] : 0;
+                for (int ti3 = vm->ntarg - 1; ti3 >= 0; ti3--) {
+                    if (cown3 && vm->targ[ti3].owner == cown3 &&
+                        (int)vm->targ[ti3].owner_img == (int)vm->cur &&
+                        kidx2 < (int)vm->targ[ti3].n && vm->targ[ti3].t[kidx2]) {
+                        got = vm->targ[ti3].t[kidx2];
+                        out->mimg[mi] = vm->targ[ti3].img[kidx2];
+                        break;
+                    }
                 }
             }
             if (!got) {
