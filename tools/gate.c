@@ -140,11 +140,28 @@ static void src_options(const char *dir, const char *name, char *buf, size_t buf
     }
 }
 
+/* WET_GATE_SHARD=i/n: run only the i-th of n strided slices of the corpus (0-based), so
+ * `make gatefast` can run n gate processes at once. Every scratch path a shard writes gets
+ * its tag; the compile cache and the reference cache are per-program files, so disjoint
+ * slices never touch the same path. The tally counts the slice; `make gatefast` sums. */
+static int g_shard_i = -1, g_shard_n = 1;
+static char g_shard_tag[16] = "";
+static void shard_parse(void) {
+    const char *s = getenv("WET_GATE_SHARD");
+    if (!s || !*s) return;
+    int i = -1, n = 1;
+    if (sscanf(s, "%d/%d", &i, &n) == 2 && n > 0 && i >= 0 && i < n) {
+        g_shard_i = i;
+        g_shard_n = n;
+        snprintf(g_shard_tag, sizeof g_shard_tag, "s%d_", i);
+    }
+}
+
 static int run_capture(const char *cmd, char **out) {
     *out = NULL;
     static int seq = 0;
     char tmpfile[MAXNAME], ntmp[MAXNAME];
-    snprintf(tmpfile, sizeof tmpfile, "%s/build/cache/cap%d.txt", REPO, seq++);
+    snprintf(tmpfile, sizeof tmpfile, "%s/build/cache/cap%s%d.txt", REPO, g_shard_tag, seq++);
     nat(ntmp, sizeof ntmp, tmpfile);
     if (getenv("WET_GATE_VERBOSE")) fprintf(stderr, "[cmd] %s\n", cmd);
 #ifdef _WIN32
@@ -343,6 +360,7 @@ static int is_excluded(const char *dir, const char *name, char *why, size_t whyc
 }
 
 static int gate_programs(int keep) {
+    shard_parse();
     char dir[MAXNAME], progs[MAXNAME];
     /* The corpus is a DIRECTORY, and there is more than one: the hand-written programs that grew
      * one refusal at a time, and an EXTERNAL set (Mono's mcs/tests) taken from a compiler's own
@@ -363,7 +381,7 @@ static int gate_programs(int keep) {
      * snapshot once, here, and run the snapshot for the rest of the run. */
     {
         char snap[MAXNAME];
-        snprintf(snap, sizeof snap, "%s/build/runmain.snap.exe", REPO);
+        snprintf(snap, sizeof snap, "%s/build/runmain.%ssnap.exe", REPO, g_shard_tag);
         FILE *in = fopen(progs, "rb"), *out = in ? fopen(snap, "wb") : NULL;
         if (!in || !out) {
             fprintf(stderr, "gate: cannot snapshot the runner to %s (running the live binary; a "
@@ -417,7 +435,7 @@ static int gate_programs(int keep) {
     /* Compile everything first, then run the interpreter ONCE for the whole list: mscorlib's
      * parse is paid per process, and it is ~1 s of the ~1.1 s a program costs. */
     char listpath[MAXNAME];
-    snprintf(listpath, sizeof listpath, "%s/build/cache/progs.list", REPO);
+    snprintf(listpath, sizeof listpath, "%s/build/cache/progs%s.list", REPO, g_shard_tag);
     {
         char refdir[MAXNAME];
         snprintf(refdir, sizeof refdir, "%s/build/cache/ref", REPO);
@@ -437,6 +455,13 @@ static int gate_programs(int keep) {
         for (int i = 0; i < n; i++)
             if (names[i] && !strstr(names[i], only)) { names[i] = NULL; filtered++; }
     if (filtered) fprintf(stderr, "[gate] WET_GATE_ONLY=%s skips %d program(s)\n", only, filtered);
+    if (g_shard_n > 1) {
+        int sf = 0;
+        for (int i = 0; i < n; i++)
+            if (names[i] && (i % g_shard_n) != g_shard_i) { names[i] = NULL; sf++; }
+        filtered += sf;
+        fprintf(stderr, "[gate] WET_GATE_SHARD=%d/%d skips %d program(s)\n", g_shard_i, g_shard_n, sf);
+    }
 
     for (int i = 0; i < n; i++) {
         const char *name = names[i];
@@ -497,7 +522,7 @@ static int gate_programs(int keep) {
         if (nchunk > total) nchunk = total ? total : 1;
         for (int c = 0; c < nchunk; c++) {
             char path[MAXNAME];
-            snprintf(path, sizeof path, "%s/build/cache/chunk%d.list", REPO, c);
+            snprintf(path, sizeof path, "%s/build/cache/chunk%s%d.list", REPO, g_shard_tag, c);
             FILE *cf = fopen(path, "w");
             if (!cf) continue;
             int k = 0;
@@ -519,7 +544,7 @@ static int gate_programs(int keep) {
             char cmd[MAXLINE * 2], nrun[MAXNAME], npath[MAXNAME], cap[MAXNAME], ncap[MAXNAME];
             nat(nrun, sizeof nrun, progs);
             nat(npath, sizeof npath, path);
-            snprintf(cap, sizeof cap, "%s/build/cache/chunk%d.out", REPO, c);
+            snprintf(cap, sizeof cap, "%s/build/cache/chunk%s%d.out", REPO, g_shard_tag, c);
             nat(ncap, sizeof ncap, cap);
             snprintf(cmd, sizeof cmd, "\"%s\" --batch \"%s\"", nrun, npath);
             if (start_async(cmd, ncap, &jobs[njobs])) {
@@ -534,7 +559,7 @@ static int gate_programs(int keep) {
     size_t batchlen = 0;
     for (int c = 0; c < njobs; c++) {
         char cap[MAXNAME];
-        snprintf(cap, sizeof cap, "%s/build/cache/chunk%d.out", REPO, c);
+        snprintf(cap, sizeof cap, "%s/build/cache/chunk%s%d.out", REPO, g_shard_tag, c);
         char *part = slurp_text(cap);
         if (!part) continue;
         size_t plen = strlen(part);

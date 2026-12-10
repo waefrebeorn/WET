@@ -198,6 +198,20 @@ program-check: build/runmain$(EXE) | build
 programs: build/runmain$(EXE) build/gate$(EXE) | build
 	./build/gate$(EXE) programs
 
+# The same gate, sharded: WET_GATE_SHARD=i/n runs a strided slice per process (scratch files
+# are tagged per shard; the compile and reference caches are per-program, so slices never
+# collide). The serial sweep's wall time is mostly interpreter startups and the CLR oracle;
+# 8 shards turn ~25 min into ~4 on an 8-core box. SHARDS overridable: `make gatefast SHARDS=4`.
+SHARDS ?= 8
+PYTHON ?= C:/Users/eman5/AppData/Local/Programs/Python/Python311/python.exe
+gatefast: build/runmain$(EXE) build/gate$(EXE) | build
+	@for i in $$(seq 0 $(SHARDS)); do \
+	  [ $$i -lt $(SHARDS) ] || break; \
+	  WET_GATE_SHARD=$$i/$(SHARDS) ./build/gate$(EXE) programs > build/gate-s$$i.log 2>&1 & \
+	done; wait
+	"$(PYTHON)" tools/merge_gate.py | tee build/gatefast.log; \
+	test $${PIPESTATUS[0]} -eq 0
+
 # The EXTERNAL corpus: Mono's own compiler test suite (mcs/tests), filtered down to the programs
 # the desktop CLR compiles, runs deterministically, and whose output is small and machine
 # independent. Same differential gate, different directory: the oracle is still the CLR at run
