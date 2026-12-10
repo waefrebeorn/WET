@@ -23311,6 +23311,16 @@ static int i_conv_parse_radix(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_i
             out->d = 0;
             return 1;
         }
+        /* An unboxed primitive value (bool/int arriving as ILV_I4, measured on zzgen70:
+         * the binder's convert path calls ToInt32(object) with a bool value our value
+         * model never boxed) converts by value, exactly as the boxed road reads slot 0. */
+        if (a[0].kind == ILV_I4 || a[0].kind == ILV_I8 || a[0].kind == ILV_R8) {
+            memset(out, 0, sizeof *out);
+            out->kind = (a[0].kind == ILV_I8) ? ILV_I8 : ILV_I4;
+            out->i = as_i(&a[0]);
+            out->d = 0;
+            return 1;
+        }
         fail(vm, "Convert.ToInt32 of something that is not a string");
         return 0;
     }
@@ -41196,9 +41206,6 @@ static int gbind_push_owned(wet_ilvm *vm, const uint32_t *t, const int16_t *img,
     }
     vm->gbind[vm->ngbind].n = n;
     memset(vm->gbind[vm->ngbind].t, 0, sizeof vm->gbind[vm->ngbind].t);
-    if (wet_env_flag("WET_FN9") && owner == 2 && owner_img == 0) {
-        fprintf(stderr, "\n");
-    }
     for (int i = 0; i < n && i < 4; i++) {
         vm->gbind[vm->ngbind].t[i] = res[i];
         vm->gbind[vm->ngbind].img[i] = rimg[i];
@@ -49129,13 +49136,22 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                      * LambdaSignature's first-argument check throws (measured on
                      * dtest-046/test-async-21 once the image choice lands right). */
                     int depushed = 0;
-                    if (vm->ngbind == 0 && o->ek != 1 && o->gin > 0) {
-                        uint32_t dot[4];
-                        int16_t doi[4];
+                    if (!pushed && o->ek != 1 && o->gin > 0) {
+                        uint32_t dot[8];
+                        int16_t doi[8];
                         int don = objgen_of(o, dot, doi);
-                        if (don > 1)
-                            depushed = gbind_push_owned(vm, dot + 1, doi + 1, don - 1,
-                                                        o->type_row, (int)o->img);
+                        if (don > 1) {
+                            size_t vlen = 0;
+                            const uint8_t *vbuf = synth_ibuf(vm, vimg, &vlen);
+                            wet_netmeta_gparam vgp[16];
+                            int varity = vbuf ? wet_netmeta_generic_params(vbuf, vlen, 1, vrow, vgp, 16) : 0;
+                            if (varity == don - 1 && varity > 0)
+                                depushed = gbind_push_owned(vm, dot + 1, doi + 1, don - 1,
+                                                            o->type_row, (int)o->img);
+                            else if (vm->ngbind == 0)
+                                depushed = gbind_push_owned(vm, dot + 1, doi + 1, don - 1,
+                                                            o->type_row, (int)o->img);
+                        }
                     }
                     int rr = run_in_image(vm, vimg, vrow, dargv, dn, &drv);
                     if (depushed) gen_pop(vm);
