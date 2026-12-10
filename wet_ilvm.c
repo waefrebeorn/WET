@@ -53616,7 +53616,11 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                                 break;
                             }
                             uint32_t erow = 0;
-                            int eimg = (int)vm->cur;
+                            int eimg = (int)ei2;   /* decode's image: a VAR element (`T[]` in
+                             * CallSite<T>.CreateCustomUpdateDelegate) carries the targ image,
+                             * not the executing frame's — stamping vm->cur minted the site
+                             * delegate (program row 5) as System.Core row 5 'AssemblyRef'
+                             * (measured on zzdevil-dynoutref, the 2611 family). */
                             int gotel = 0;
                             if ((el >> 24) == 0x02u) { erow = el & 0x00FFFFFFu; gotel = 1; }
                             else if ((el >> 24) == 0x01u) {
