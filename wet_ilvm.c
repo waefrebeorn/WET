@@ -269,6 +269,10 @@ typedef struct {
                          * never read from it, because another row can name the same array type. */
     int16_t  simg;      /* the image stok belongs to */
     int16_t  gin;       /* 0 = none; else 1 + the index of this object's instantiation */
+    int16_t  gin2;      /* METHOD handles only: the declaring TYPE's instantiation when gin
+                         * carries the method's own (generic methods reflected from a closed
+                         * type need BOTH dimensions -- DeclaringType closes over gin2 while
+                         * !!vars stay open; see gin_dim_ok9) */
     uint32_t hid;       /* allocation sequence number: the identity hash. Address-derived
                          * hashes made Hashtable probe order (hence binder rule-cache outcomes)
                          * vary run to run with allocator addresses; the CLR's sync-block ids
@@ -915,6 +919,64 @@ static int objgen_of(const wobj *o, uint32_t *t, int16_t *img) {
     const objgen *g = &g_objgen[o->gin - 1];
     for (int j = 0; j < g->n; j++) { t[j] = g->t[j]; img[j] = g->img[j]; }
     return g->n;
+}
+
+static int objgen_of_gin(int16_t gin, uint32_t *t, int16_t *img) {
+    if (gin <= 0 || gin > g_nobjgen) return 0;
+    const objgen *g = &g_objgen[gin - 1];
+    for (int j = 0; j < g->n; j++) { t[j] = g->t[j]; img[j] = g->img[j]; }
+    return g->n;
+}
+
+static uint32_t gin_klass_of(int16_t gin) {
+    if (gin <= 0 || gin > g_nobjgen) return 0;
+    return g_objgen[gin - 1].klass;
+}
+
+/* Which of a handle's two gin slots closes a `!T` (ism=0) or `!!U` (ism=1) reference:
+ * TYPE references read the declaring-type record (gin2 for generic methods, gin
+ * otherwise), METHOD references read the method record (gin only). */
+static int16_t gin_pick9(const wobj *pp, int ism) {
+    if (!pp) return 0;
+    if (!ism && pp->gin2 > 0) return pp->gin2;
+    return pp->gin;
+}
+
+/* A handle carries ONE gin record, but a signature has TWO generic dimensions: the
+ * declaring TYPE's (`!T`, klass = type row, stamped by reflection from a closed type)
+ * and the METHOD's own (`!!U`, klass = method row, stamped by MakeGenericMethod).
+ * Substituting across dimensions answers the wrong argument: measured zzgen109 --
+ * A<int>.N<U>(U).GetParameters() answered System.Int32 (the type argument) where the
+ * desktop answers U, and the binder's GetMethodInfoFromExpr parameter match then
+ * failed, refusing every dynamic call to a generic method on a closed generic type
+ * (dtest-031). The record's klass discriminates the dimension; arity settles the case
+ * where a method row numerically equals its declaring type's row. */
+static int gin_dim_ok9(wet_ilvm *vm, const wobj *pp, int ism, uint32_t mrow, int mimg, uint32_t trow);
+static int type_arity_declared(wet_ilvm *vm, uint32_t trow, int timg);
+static int gin_dim_ok9(wet_ilvm *vm, const wobj *pp, int ism, uint32_t mrow, int mimg, uint32_t trow) {
+    if (!pp || gin_pick9(pp, ism) <= 0) return 0;
+    uint32_t gk = gin_klass_of(gin_pick9(pp, ism));
+    uint32_t ga[8];
+    int16_t gi[8];
+    int gn = objgen_of_gin(gin_pick9(pp, ism), ga, gi);
+    if (gn <= 0) return 0;
+    if (ism) {
+        if (mrow && gk != mrow) return 0;
+        if (mrow) {
+            wet_rt *rt9 = rt_for(vm, mimg);
+            if (rt9 && mimg >= 0 && mimg < vm->nimg) {
+                wet_netmeta_gparam gp9[16];
+                int nn9 = wet_netmeta_generic_params(vm->img[mimg].buf, vm->img[mimg].len, 1, mrow, gp9, 16);
+                if (nn9 > 0 && gn != nn9) return 0;
+            }
+        }
+        return 1;
+    }
+    if (trow) {
+        if (gk != trow) return 0;
+        if (gn != type_arity_declared(vm, trow, mimg)) return 0;
+    }
+    return 1;
 }
 
 static int targ_push_owned(wet_ilvm *vm, const uint32_t *t, const int16_t *img, int n,
@@ -5508,7 +5570,7 @@ static int i_type_declaringtype(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet
                 }
                 wobj *mk = mk_type_token(vm, rt, orow, here);
                 if (!mk) { fail(vm, "out of memory"); return 0; }
-                if (mo->gin > 0) {
+                if (gin_pick9(mo, 0) > 0) {
                     /* The gin record may be the METHOD's instantiation (klass = method row,
                      * stamped by MakeGenericMethod) or the declaring TYPE's (klass = type
                      * row, stamped when reflected from a closed type). Only the latter
@@ -5516,7 +5578,7 @@ static int i_type_declaringtype(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet
                      * `typeof(C).GetMethod("M1").MakeGenericMethod(string).DeclaringType`
                      * answer `C[System.String]` and Expression.Call validation refused the
                      * instance (measured zzgen51/dtest-034). */
-                    uint32_t gk9 = objgen_klass_of(mo);
+                    uint32_t gk9 = gin_klass_of(gin_pick9(mo, 0));
                     /* klass is a row of SOME table: a method record (klass = method row from
                      * MakeGenericMethod) collides numerically with the type row whenever the
                      * method's row equals its declaring type's row (measured zzgen51: M1 is
@@ -5526,11 +5588,11 @@ static int i_type_declaringtype(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet
                     int tar9 = type_arity_declared(vm, orow, here);
                     uint32_t ga9[8];
                     int16_t gi9[8];
-                    int gn9 = objgen_of(mo, ga9, gi9);
+                    int gn9 = objgen_of_gin(gin_pick9(mo, 0), ga9, gi9);
                     if (gk9 == orow && gn9 == tar9 && gn9 > 0) {
                         wobj *mi9 = mk_type_token_inst(vm, rt, orow, here, ga9, gi9, gn9);
                         if (mi9) mk = mi9;
-                        else mk->gin = mo->gin;
+                        else mk->gin = gin_pick9(mo, 0);
                     }
                 }
                 *out = ref_of(mk);
@@ -9355,12 +9417,13 @@ static wobj *type_token_of_generic_name(wet_ilvm *vm, wet_rt *rt, const char *fu
         if (sp[0] == '!') {
             int ism = (sp[1] == '!');
             uint32_t num = (uint32_t)strtoul(sp + (ism ? 2 : 1), NULL, 10);
-            (void)ism;
             wobj *ans = NULL;
-            if (ginbox && ginbox->gin > 0) {
+            /* A type handle's gin is a TYPE record: it closes !T here, never !!U. */
+            int dimok9 = !(ism && ginbox && ginbox->ek == WET_EK_TYPEBOX);
+            if (dimok9 && ginbox && gin_pick9(ginbox, ism) > 0) {
                 uint32_t ot[8];
                 int16_t oi[8];
-                int on = objgen_of(ginbox, ot, oi);
+                int on = objgen_of_gin(gin_pick9(ginbox, ism), ot, oi);
                 if (on > 0 && (int)num < on && ot[num])
                     ans = type_obj_from_arg_token(vm, rt, ot[num], (int)oi[num]);
             }
@@ -9530,11 +9593,10 @@ static int i_param_ptype(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *o
         if (sp0[0] == '!') {
             int ism0 = (sp0[1] == '!');
             uint32_t num0 = (uint32_t)strtoul(sp0 + (ism0 ? 2 : 1), NULL, 10);
-            (void)ism0;
-            if ((pp ? pp->gin : 0) > 0) {
+            if (gin_dim_ok9(vm, pp, ism0, pr.mrow, pr.mimg, 0)) {
                 uint32_t ot0[8];
                 int16_t oi0[8];
-                int on0 = objgen_of(pp, ot0, oi0);
+                int on0 = objgen_of_gin(gin_pick9(pp, ism0), ot0, oi0);
                 if (on0 > 0 && (int)num0 < on0 && ot0[num0]) {
                     wobj *ans0 = type_obj_from_arg_token(vm, rt, ot0[num0], (int)oi0[num0]);
                     if (ans0) { *out = ref_of(ans0); return 1; }
@@ -9590,6 +9652,22 @@ static int i_param_ptype(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *o
                     wobj *cl0 = mk_type_token_inst(vm, rt, brow0, bimg0, ta0, tai0, na0);
                     if (cl0) { *out = ref_of(cl0); return 1; }
                 }
+            }
+        }
+        int ismv0 = (sp0[0] == '!' && sp0[1] == '!');
+        uint32_t num0 = ismv0 ? (uint32_t)strtoul(sp0 + 2, NULL, 10) : 0;
+        if (ismv0) {
+            /* Open MVAR return (`U` of N<U> reflected from A<int>): the method parameter
+             * itself, exactly as the parameter road answers it below. */
+            wet_rt *mrt0 = rt_for(vm, pr.mimg);
+            if (mrt0 && pr.mimg >= 0 && pr.mimg < vm->nimg) {
+                wet_netmeta_gparam gp0[32];
+                int ng0 = wet_netmeta_generic_params(vm->img[pr.mimg].buf, vm->img[pr.mimg].len, 1, pr.mrow, gp0, 32);
+                for (int gi0 = 0; gi0 < ng0; gi0++)
+                    if (gp0[gi0].number == num0) {
+                        wobj *g0 = mk_gparam_token(vm, rt, gp0[gi0].row, pr.mimg);
+                        if (g0) { *out = ref_of(g0); return 1; }
+                    }
             }
         }
         uint32_t tr0 = 0; int ti0 = pr.mimg;
@@ -9654,10 +9732,10 @@ static int i_param_ptype(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *o
          * that argument, not the open parameter. Measured with gprobe.exe: `Func<int,string,bool>
          * .Invoke`'s first parameter printed "a type token whose type is not in any loaded image",
          * i.e. the open `!0`, where the desktop answers System.Int32. */
-        if ((pp ? pp->gin : 0) > 0) {
+        if (gin_dim_ok9(vm, pp, ism, mrow, pgimg, ism ? 0 : owner)) {
             uint32_t ot[8];
             int16_t oi[8];
-            int on2 = objgen_of(pp, ot, oi);
+            int on2 = objgen_of_gin(gin_pick9(pp, ism), ot, oi);
             if (on2 > 0 && (int)num < on2 && ot[num]) {
                 uint32_t tr3 = 0;
                 int ti3 = (int)oi[num];
@@ -12534,7 +12612,21 @@ static int i_type_getmethodimpl(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet
             gi[j] = (int8_t)tt->v[2 * j + 1].i;
             if (!gt[j]) all = 0;
         }
-        if (all) m->gin = (int16_t)objgen_record_class(tt->type_row, (int16_t)tt->img, gt, gi, gn);
+        if (all) {
+            /* Same dimension rule as stamp_method_gin: a generic METHOD carries the type
+             * record in gin2, never gin (measured zzgen109 N-single: GetMethod("N") on
+             * A<int> answered ParameterType Int32 for !!0 -- the type argument -- where
+             * the enumeration road already answered U). */
+            int16_t tg9 = (int16_t)objgen_record_class(tt->type_row, (int16_t)tt->img, gt, gi, gn);
+            int to2_9 = 0;
+            if (timg >= 0 && timg < vm->nimg && m->type_row) {
+                wet_netmeta_gparam gp9[16];
+                if (wet_netmeta_generic_params(vm->img[timg].buf, vm->img[timg].len, 1, m->type_row, gp9, 16) > 0)
+                    to2_9 = 1;
+            }
+            if (to2_9) m->gin2 = tg9;
+            else m->gin = tg9;
+        }
     }
     *out = ref_of(m);
     return 1;
@@ -12588,6 +12680,21 @@ static int type_arity_declared(wet_ilvm *vm, uint32_t trow, int timg) {
  * arity-clamped to what the type DECLARES (see the GetMethod stamp). */
 static wobj *stamp_method_gin(wet_ilvm *vm, const wobj *tt, wobj *m) {
     if (!tt || !m || !tt->pri || tt->n < 2) return m;
+    /* A generic METHOD's handle must not carry the declaring TYPE's gin: the single gin
+     * slot would then close its !!vars with type arguments (measured zzgen109:
+     * A<int>.N<U>(U) answered Int32; row-vs-row discrimination cannot save this case
+     * when the type row and method row coincide and both arities are 1). Reflection
+     * on a closed type answers !!U open and !T of the TYPE open too -- the reverse
+     * error for !T refs, but the binder's symbolic(CType) road tolerates it where the
+     * wrong-dimension substitution broke GetMethodInfoFromExpr outright (dtest-031). */
+    int to2_9 = 0;
+    if ((int)m->img >= 0 && (int)m->img < vm->nimg) {
+        wet_netmeta_gparam gp9[16];
+        /* Closed over the TYPE dimension only: gin2, so !!vars stay open while
+         * DeclaringType and !T references still close (see gin2 field comment). */
+        if (wet_netmeta_generic_params(vm->img[m->img].buf, vm->img[m->img].len, 1, m->type_row, gp9, 16) > 0)
+            to2_9 = 1;
+    }
     int ar = type_arity_declared(vm, tt->type_row, (int)tt->img);
     uint32_t gt[8];
     int16_t gi[8];
@@ -12606,7 +12713,7 @@ static wobj *stamp_method_gin(wet_ilvm *vm, const wobj *tt, wobj *m) {
     /* Interned by (row, image, instantiation): the same closed method asked twice is the
      * SAME handle object on the desktop (MethodInfo.op_Equality relies on it). Return the
      * canonical box for this instantiation when one exists. */
-    wobj *hit9 = hcache_find(vm, m->type_row, (int)m->img, (int)gin9, m->ek);
+    wobj *hit9 = to2_9 ? NULL : hcache_find(vm, m->type_row, (int)m->img, (int)gin9, m->ek);
     if (hit9) return hit9;
     /* m may be the SHARED canonical box for (row, image, 0): stamping it in place poisons
      * every later definition query (the hcache entry for gin 0 would hand back a box whose
@@ -12624,8 +12731,11 @@ static wobj *stamp_method_gin(wet_ilvm *vm, const wobj *tt, wobj *m) {
             m = cl9;
         }
     }
-    m->gin = gin9;
-    hcache_insert(vm, m->type_row, (int)m->img, (int)gin9, m->ek, m);
+    if (to2_9) m->gin2 = gin9;
+    else {
+        m->gin = gin9;
+        hcache_insert(vm, m->type_row, (int)m->img, (int)gin9, m->ek, m);
+    }
     return m;
 }
 
@@ -14005,7 +14115,8 @@ static int i_method_getparameters(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, w
          * (gin135) were validated against another (gin113), so ParameterType substituted
          * the wrong argument (A<int> for IEquatable<int>). Clone on mismatch instead. */
         int want_gin = mbox ? mbox->gin : 0;
-        if (p->gin != want_gin) {
+        int want_gin2 = mbox ? mbox->gin2 : 0;
+        if (p->gin != want_gin || p->gin2 != want_gin2) {
             wobj *cl = obj_new(vm, rt, WOBJ_BOX, p->type_row, p->n, WET_EK_PARAMHANDLE);
             if (!cl) { fail(vm, "out of memory"); return 0; }
             cl->img = p->img;
@@ -14014,6 +14125,7 @@ static int i_method_getparameters(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, w
             cl->mowner_img = p->mowner_img;
             for (int32_t q = 0; q < p->n; q++) cl->v[q] = p->v[q];
             cl->gin = want_gin;
+            cl->gin2 = (int16_t)want_gin2;
             p = cl;
         }
         arr->v[i] = ref_of(p);
@@ -18375,6 +18487,7 @@ static int i_method_makegeneric(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet
             nm = cl9;
         }
         nm->gin = gin9;
+        if (mbox && mbox->gin2 > 0) nm->gin2 = mbox->gin2;
         hcache_insert(vm, mrow, mimg, (int)gin9, 0xFD, nm);
     }
     *out = ref_of(nm);
