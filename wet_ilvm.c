@@ -19922,7 +19922,29 @@ static int aq_name_of_object(wet_ilvm *vm, wet_rt *rt, wobj *tt, char *out, size
         char arg[1024];
         uint32_t at = (uint32_t)tt->v[2 * j].i;
         int ai = (int)tt->v[2 * j + 1].i;
-        if (!aq_name_of_token(vm, rt, at, ai, arg, sizeof arg)) return 0;
+        if (!aq_name_of_token(vm, rt, at, ai, arg, sizeof arg)) {
+            /* An open argument (the declaring type's !param or the declaring method's
+             * !!param, slot-encoded): AssemblyQualifiedName spells the parameter's own
+             * name with no assembly -- measured on Mono: IEquatable`1[[T]], mscorlib...
+             * The owner is this instantiation's mowner (method params) or its own
+             * type row (type params), stamped at mint time. */
+            uint32_t ahi = at >> 24;
+            uint32_t anum = at & 0x00FFFFFFu;
+            int is_mvar = (ahi == 0xFDu || ahi == 0x1Eu);
+            uint32_t own9 = is_mvar ? tt->mowner : tt->type_row;
+            int ownimg9 = is_mvar ? (int)tt->mowner_img : (int)tt->img;
+            int ok9 = 0;
+            if (own9 && ownimg9 >= 0 && ownimg9 < vm->nimg) {
+                int save9 = (int)vm->cur;
+                int sw9 = (ownimg9 != save9 && img_switch(vm, ownimg9));
+                wet_netmeta_gparam gp9[32];
+                int ng9 = wet_netmeta_generic_params(vm->buf, vm->len, is_mvar ? 1 : 0, own9, gp9, 32);
+                for (int q9 = 0; q9 < ng9; q9++)
+                    if (gp9[q9].number == anum) { snprintf(arg, sizeof arg, "%s", gp9[q9].name); ok9 = 1; break; }
+                if (sw9) img_switch(vm, save9);
+            }
+            if (!ok9) return 0;
+        }
         int w = snprintf(out + used, cap - used, "%s%s", j ? "," : "", arg);
         if (w < 0 || (size_t)w >= cap - used) return 0;
         used += (size_t)w;
@@ -19940,6 +19962,30 @@ static int i_type_fullname(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv 
     if (!tt) { wobj *hin9; uint32_t hr9; int hi9; if (type_handle_unwrap(vm, a[0], &hin9, &hr9, &hi9, 0)) tt = hin9; }
     if (!tt) { wobj *ro9 = obj_of(&a[0]); char dm9[200]; snprintf(dm9, sizeof dm9, "get_FullName on a receiver that is not a type token from GetType [kind=%d ek=0x%02X tr=%u img=%d ak=%d]", ro9 ? (int)ro9->kind : -1, ro9 ? (unsigned)ro9->ek : 0u, ro9 ? (unsigned)ro9->type_row : 0u, ro9 ? (int)ro9->img : -1, (int)a[0].kind); fail(vm, dm9); return 0; }
     if (tt->pri == 1) {
+        /* A type CONTAINING generic parameters has no FullName on the CLR (null):
+         * `IEquatable`1<!!0>.FullName`, `T.FullName` both answer null (Mono
+         * measured) -- refusing the assembly-qualified spelling instead killed
+         * binder inference, which reads FullName on constraint types. */
+        int na9 = (int)tt->n / 2;
+        for (int j9 = 0; j9 < na9; j9++) {
+            uint32_t at9 = (uint32_t)tt->v[2 * j9].i;
+            uint32_t ahi9 = at9 >> 24;
+            if (ahi9 == 0x13u || ahi9 == 0xFEu || ahi9 == 0x1Eu || ahi9 == 0xFDu) {
+                *out = (wet_ilv){ .kind = ILV_REF, .i = 0 };
+                return 1;
+            }
+            if (ahi9 == 0xF0u) {
+                uint32_t gi9 = at9 & 0x00FFFFFFu;
+                if (gi9 < (uint32_t)g_ngrec)
+                    for (int q9 = 0; q9 < g_grec[gi9].n; q9++) {
+                        uint32_t ah9 = g_grec[gi9].a[q9] >> 24;
+                        if (ah9 == 0x13u || ah9 == 0xFEu || ah9 == 0x1Eu || ah9 == 0xFDu) {
+                            *out = (wet_ilv){ .kind = ILV_REF, .i = 0 };
+                            return 1;
+                        }
+                    }
+            }
+        }
         /* The CLR spells an instantiation's full name as
          * "System.Collections.Generic.List`1[[System.Int32, ...]]": open name plus each
          * argument assembly-qualified. The pairs an instantiated token carries are exactly
@@ -19963,6 +20009,7 @@ static int i_type_fullname(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv 
         free(u2);
         return 1;
     }
+    if (is_gparam_token(tt)) { *out = (wet_ilv){ .kind = ILV_REF, .i = 0 }; return 1; }
     char full[WET_NET_NAME_MAX * 2];
     if (!type_full_in(vm, (int)tt->img, tt->type_row, full, sizeof full)) {
         /* Stale-img token (dtest-059 row 252 img 0): retry under the caller's image,
