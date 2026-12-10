@@ -5042,6 +5042,8 @@ static int i_type_makebyreftype(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet
        el9->etok = tt->etok;
        el9->eimg = tt->eimg;
        el9->gin = tt->gin;
+       el9->mowner = tt->mowner;
+       el9->mowner_img = tt->mowner_img;
        for (int32_t i2 = 0; i2 < tt->n && i2 < el9->n; i2++) el9->v[i2] = tt->v[i2];
        *out = ref_of(el9);
        return 1;
@@ -5455,12 +5457,29 @@ static int i_type_declaringtype(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet
                 wobj *mk = mk_type_token(vm, rt, orow, here);
                 if (!mk) { fail(vm, "out of memory"); return 0; }
                 if (mo->gin > 0) {
+                    /* The gin record may be the METHOD's instantiation (klass = method row,
+                     * stamped by MakeGenericMethod) or the declaring TYPE's (klass = type
+                     * row, stamped when reflected from a closed type). Only the latter
+                     * closes the DeclaringType; stamping method args onto the type made
+                     * `typeof(C).GetMethod("M1").MakeGenericMethod(string).DeclaringType`
+                     * answer `C[System.String]` and Expression.Call validation refused the
+                     * instance (measured zzgen51/dtest-034). */
+                    uint32_t gk9 = objgen_klass_of(mo);
+                    /* klass is a row of SOME table: a method record (klass = method row from
+                     * MakeGenericMethod) collides numerically with the type row whenever the
+                     * method's row equals its declaring type's row (measured zzgen51: M1 is
+                     * row 2, C is row 2 -- klass==orow held by coincidence and C[String] was
+                     * stamped). The declaring type's DECLARED arity settles it: a type record
+                     * has exactly that many arguments. */
+                    int tar9 = type_arity_declared(vm, orow, here);
                     uint32_t ga9[8];
                     int16_t gi9[8];
                     int gn9 = objgen_of(mo, ga9, gi9);
-                    wobj *mi9 = gn9 > 0 ? mk_type_token_inst(vm, rt, orow, here, ga9, gi9, gn9) : NULL;
-                    if (mi9) mk = mi9;
-                    else mk->gin = mo->gin;   /* a closed method's declaring type is closed */
+                    if (gk9 == orow && gn9 == tar9 && gn9 > 0) {
+                        wobj *mi9 = mk_type_token_inst(vm, rt, orow, here, ga9, gi9, gn9);
+                        if (mi9) mk = mi9;
+                        else mk->gin = mo->gin;
+                    }
                 }
                 *out = ref_of(mk);
                 return 1;
@@ -5534,9 +5553,9 @@ static int i_type_declaringtype(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet
                     if (!orow9) { fail(vm, "get_DeclaringType: the method row belongs to no type in its image"); return 0; }
                     wobj *mk9 = mk_type_token(vm, rt, orow9, mimg9);
                     if (!mk9) { fail(vm, "out of memory"); return 0; }
-                    if (mbox9 && mbox9->gin > 0) {
-                        uint32_t ga9[8];
-                        int16_t gi9[8];
+                    uint32_t ga9[8];
+                    int16_t gi9[8];
+                    if (mbox9 && mbox9->gin > 0 && objgen_klass_of(mbox9) == orow9 && objgen_of(mbox9, ga9, gi9) == type_arity_declared(vm, orow9, mimg9)) {
                         int gn9 = objgen_of(mbox9, ga9, gi9);
                         wobj *mi9 = gn9 > 0 ? mk_type_token_inst(vm, rt, orow9, mimg9, ga9, gi9, gn9) : NULL;
                         if (mi9) mk9 = mi9;
@@ -7434,9 +7453,12 @@ static int i_type_isgenericparam(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, we
     }
     /* A generic-parameter handle (mk_gparam_token) is an ek=0xFF box with no TypeDef row and
      * its GenericParam row in etok -- answering 0 for every handle, as this used to, made the
-     * binder treat `T` as an ordinary type (measured on dtest-050's && binding). */
+     * binder treat `T` as an ordinary type (measured on dtest-050's && binding). A byref/ptr/
+     * array WRAPPER of a parameter is not itself a parameter (desktop: `U&`.IsGenericParameter
+     * is false) -- answering true made the binder load the wrapper as the method's type
+     * parameter symbol and inference never fixed it (measured zzgen55/dtest-034). */
     out->kind = ILV_I4;
-    out->i = (!tt->type_row && tt->etok > 0);
+    out->i = (!tt->type_row && tt->etok > 0 && tt->pri != 2 && tt->pri != 3 && tt->pri != 4);
     out->d = 0;
     return 1;
 }
@@ -9359,6 +9381,24 @@ static wobj *type_token_of_generic_name(wet_ilvm *vm, wet_rt *rt, const char *fu
 }
 
 static wobj *type_obj_from_arg_token(wet_ilvm *vm, wet_rt *rt, uint32_t tok, int aimg);
+/* Wrap an element answer as byref/ptr: shape clone with pri 3/4 (the MakeByRefType
+ * precedent at i_type_makebyreftype -- slots, gin, etok/eimg ride along so an
+ * instantiated element keeps its arguments and GetElementType answers the source). */
+static wobj *wrap_byref9(wet_ilvm *vm, wet_rt *rt, wobj *el, int pri) {
+    if (!el || !pri) return el;
+    wobj *tk = obj_new(vm, rt, WOBJ_BOX, el->type_row, el->n, WET_EK_TYPEBOX);
+    if (!tk) return el;
+    tk->img = el->img;
+    tk->gin = el->gin;
+    tk->etok = el->etok;
+    tk->eimg = el->eimg;
+    tk->mowner = el->mowner;
+    tk->mowner_img = el->mowner_img;
+    tk->pri = pri;
+    for (int32_t i2 = 0; i2 < el->n && i2 < tk->n; i2++) tk->v[i2] = el->v[i2];
+    return tk;
+}
+
 static int i_param_ptype(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     if (n < 1) { fail(vm, "get_ParameterType with no receiver"); return 0; }
     param_ref pr;
@@ -9514,6 +9554,14 @@ static int i_param_ptype(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *o
     char nm[WET_SIG_NAME_MAX * 2];
     nm[0] = 0;
     if (oks) sig_type_name(vm, pgimg, sg.params[seq - 1], nm, sizeof nm);
+    /* Trailing `&`/`*` in the signature spelling = byref/pointer parameter. The plain
+     * byref road below wraps, but the generic-parameter substitution roads answered the
+     * ELEMENT: measured zzgen54 `out U` answered `U`/`System.String` (IsByRef=false)
+     * where the desktop answers `U&`/`System.String&` -- and the binder then refused
+     * every dynamic out/ref call on a generic method ("some invalid arguments",
+     * dtest-034/zzgen51). Record the wrap; substitution roads apply it. */
+    int wrap9 = 0;
+    { size_t L9 = strlen(nm); while (L9 && (nm[L9 - 1] == '&' || nm[L9 - 1] == '*')) { wrap9 = (nm[L9 - 1] == '*') ? 4 : 3; L9--; } }
     /* A generic parameter in a signature is a Type in its own right: `!0` is an argument of the
      * declaring TYPE, `!!0` an argument of the METHOD (ECMA-335 II.23.2.12). Its GenericParam row
      * is in the image the signature came from, and the desktop answers the parameter itself (a Type
@@ -9616,7 +9664,7 @@ static int i_param_ptype(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *o
                                  * the program's bytes -- the "decode failure" at row4582+51. */
                                 if (sw3) { img_switch(vm, cur3); }
                                 if (sw) {  img_switch(vm, save); }
-                                *out = ref_of(ti4);
+                                *out = ref_of(wrap_byref9(vm, rt, ti4, wrap9));
                                 return 1;
                             }
                         }
@@ -9629,7 +9677,7 @@ static int i_param_ptype(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *o
                     wobj *th3 = mk_type_token(vm, rt, tr3, ti3);
                     if (!th3) { fail(vm, "out of memory"); return 0; }
                     if (sw) {  img_switch(vm, save); }
-                    *out = ref_of(th3);
+                    *out = ref_of(wrap_byref9(vm, rt, th3, wrap9));
                     return 1;
                 }
             }
@@ -9642,7 +9690,7 @@ static int i_param_ptype(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *o
                     wobj *g1 = mk_gparam_token(vm, rt, g[gi].row, pgimg);
                     if (!g1) { fail(vm, "out of memory"); return 0; }
                     if (sw) {  img_switch(vm, save); }
-                    *out = ref_of(g1);
+                    *out = ref_of(wrap_byref9(vm, rt, g1, wrap9));
                     return 1;
                 }
         }
@@ -9660,7 +9708,7 @@ static int i_param_ptype(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *o
         int rimg = pgimg;
         {
             wobj *cl9 = type_token_of_generic_name(vm, rt, full, pp, pgimg);
-            if (cl9) { *out = ref_of(cl9); return 1; }
+            if (cl9) { *out = ref_of(wrap_byref9(vm, rt, cl9, wrap9)); return 1; }
         }
         if (type_row_by_fullname(vm, full, &row, &rimg)) {
             /* The signature names the ELEMENT for a byref/pointer parameter (`System.Int32&`
@@ -9723,7 +9771,7 @@ static int i_param_ptype(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *o
         int rimg = pgimg;
         {
             wobj *cl9 = type_token_of_generic_name(vm, rt, full, pp, pgimg);
-            if (cl9) { *out = ref_of(cl9); return 1; }
+            if (cl9) { *out = ref_of(wrap_byref9(vm, rt, cl9, wrap9)); return 1; }
         }
         if (type_row_by_fullname(vm, full, &row, &rimg)) {
             /* The signature names the ELEMENT for a byref/pointer parameter (`System.Int32&`
@@ -37534,6 +37582,7 @@ static const wet_intrin g_intrin[] = {
      * never consulted there -- the call fell through to dispatch, which walked the RECORD's row as if
      * it were a type row and refused as `ArraySortHelper`1`. */
     {"System.Reflection.MemberInfo", "get_DeclaringType", 0, 1, i_type_declaringtype, 1},
+    {"System.Reflection.RuntimeMethodInfo", "get_DeclaringType", 0, 1, i_type_declaringtype, 1},
     {"System.Reflection.MethodBase", "get_DeclaringType", 0, 1, i_type_declaringtype, 1},
     {"System.Reflection.MethodInfo", "get_DeclaringType", 0, 1, i_type_declaringtype, 1},
     {"System.Type", "get_DeclaringType", 0, 1, i_type_declaringtype, 1},
