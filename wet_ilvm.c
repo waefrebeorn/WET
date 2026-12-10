@@ -24841,6 +24841,21 @@ static int ord_units(const wobj *x, int32_t ix, const wobj *y, int32_t iy, int32
     return 1;
 }
 
+/* Slot count for a MODELD globalization object (CultureInfo, NumberFormatInfo,
+ * CompareInfo): slot 0 carries our discriminator (culture/property name) for
+ * the intrinsics, but bodied mscorlib IL also reads the real fields directly
+ * (Number.ParseNumber reads NumberFormatInfo field slot 3). Sizing these to 1
+ * made such reads refuse ("made smaller than the field table", measured on
+ * dynoutref's binder-error path); size to the real field count instead --
+ * intrinsic-covered paths never read past slot 0. */
+static int32_t model_slots9(wet_ilvm *vm, uint32_t row, int img) {
+    wet_rt *ert9 = (img >= 0 && img < vm->nimg) ? rt_for(vm, img) : NULL;
+    if (ert9 && row >= 1 && row <= (uint32_t)ert9->ntypes) {
+        int32_t s9 = base_slots(vm, ert9, img, row) + ert9->ninst[row];
+        if (s9 >= 1) return s9;
+    }
+    return 1;
+}
 static int i_ci_compareinfo(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     (void)a; (void)n;
     uint32_t row = 0;
@@ -24851,7 +24866,7 @@ static int i_ci_compareinfo(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv
     }
     wet_rt *r2 = (img != vm->cur) ? rt_for(vm, img) : rt;
     if (!r2) r2 = rt;
-    wobj *o = obj_new(vm, r2, WOBJ_OBJ, row, 1, 0);
+    wobj *o = obj_new(vm, r2, WOBJ_OBJ, row, (uint16_t)model_slots9(vm, row, img), 0);
     if (!o) { fail(vm, "out of memory"); return 0; }
     o->img = (int16_t)img;
     memset(out, 0, sizeof *out);
@@ -24898,7 +24913,7 @@ static int ci_host_obj(wet_ilvm *vm, wet_rt *rt, const char *full, wet_ilv *out)
     }
     wet_rt *r2 = (img != vm->cur) ? rt_for(vm, img) : rt;
     if (!r2) r2 = rt;
-    wobj *o = obj_new(vm, r2, WOBJ_OBJ, row, 1, 0);
+    wobj *o = obj_new(vm, r2, WOBJ_OBJ, row, (uint16_t)model_slots9(vm, row, img), 0);
     if (!o) { fail(vm, "out of memory"); return 0; }
     o->img = (int16_t)img;
     memset(out, 0, sizeof *out);
@@ -25344,11 +25359,11 @@ static int i_culture_invariant(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_
         wet_rt *rr = rt_for(vm, img);
         if (rr) r2 = rr;
     }
-    wobj *o = obj_new(vm, r2, WOBJ_OBJ, row, 1, 0);
+    wobj *o = obj_new(vm, r2, WOBJ_OBJ, row, (uint16_t)model_slots9(vm, row, img), 0);
     if (!o) { fail(vm, "out of memory"); return 0; }
     o->img = (int16_t)img;
     int64_t empty = 0;
-    o->n = 1;
+    o->n = (uint16_t)model_slots9(vm, row, img);
     o->v[0] = mk_str(vm, rt, &empty, 0);
     memset(out, 0, sizeof *out);
     out->kind = ILV_REF;
@@ -25490,10 +25505,10 @@ static int i_ci_currentculture(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_
     }
     wet_rt *r2 = rt;
     if (img != vm->cur) { wet_rt *rr = rt_for(vm, img); if (rr) r2 = rr; }
-    wobj *o = obj_new(vm, r2, WOBJ_OBJ, row, 1, 0);
+    wobj *o = obj_new(vm, r2, WOBJ_OBJ, row, (uint16_t)model_slots9(vm, row, img), 0);
     if (!o) { fail(vm, "out of memory"); return 0; }
     o->img = (int16_t)img;
-    o->n = 1;
+    o->n = (uint16_t)model_slots9(vm, row, img);
     char nm[64];
     nm[0] = 0;
     host_locale_name(nm, sizeof nm);
@@ -25528,10 +25543,10 @@ static int i_ci_numberformat(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_il
     }
     wet_rt *r2 = rt;
     if (img != vm->cur) { wet_rt *rr = rt_for(vm, img); if (rr) r2 = rr; }
-    wobj *o = obj_new(vm, r2, WOBJ_OBJ, row, 1, 0);
+    wobj *o = obj_new(vm, r2, WOBJ_OBJ, row, (uint16_t)model_slots9(vm, row, img), 0);
     if (!o) { fail(vm, "out of memory"); return 0; }
     o->img = (int16_t)img;
-    o->n = 1;
+    o->n = (uint16_t)model_slots9(vm, row, img);
     int64_t empty = 0;
     /* slot 0 is the culture's NAME: empty means invariant, which is how every provider test here
      * already discriminates, so the property getters read the same bit the formatters do. */
@@ -28156,6 +28171,77 @@ static int i_u64_parse(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out
     out->i = (int64_t)acc;
     out->d = 0;
     return 1;
+}
+/* Integral TryParse (all overloads: (string,out), (string,styles,out),
+ * (string,provider,out), (string,styles,provider,out)): the bodied mscorlib
+ * path (Number.TryParseInt32 -> ParseNumber) reads real NumberFormatInfo
+ * fields and pointer-walks the string with MatchChars -- measured on
+ * dynoutref (int.TryParse via the binder): refusal at the modelled
+ * NumberFormatInfo, then a segfault in MatchChars once sized. Same answer
+ * as the Parse intrinsics above, with TryParse's contract: false and a
+ * zeroed out cell on any failure (null, format, overflow, range); only the
+ * plain Integer style is modelled, other styles refuse rather than guess. */
+static int i_num_tryparse_range(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out,
+                                int64_t lo, int64_t hi, const char *tname) {
+    (void)rt;
+    char tmp[512];
+    int len = 0;
+    wet_ilv *cell = (n >= 2) ? cell_of(&a[n - 1]) : NULL;
+    if (!cell) { fail(vm, "TryParse: the out argument is not a managed pointer"); return 0; }
+    cell->kind = ILV_I4; cell->i = 0; cell->d = 0;
+    out->kind = ILV_I4; out->i = 0; out->d = 0;
+    if (n >= 3 && a[1].kind != ILV_REF && as_i(&a[1]) != 0x7) {
+        char why[160];
+        snprintf(why, sizeof why, "%s.TryParse with NumberStyles 0x%llX: only the plain Integer style is modelled",
+                 tname, (unsigned long long)as_i(&a[1]));
+        fail(vm, why);
+        return 0;
+    }
+    if (!parse_arg_str(vm, &a[0], tmp, sizeof tmp, &len)) return 1;   /* false */
+    int b2, e2;
+    if (!trim_span(tmp, len, &b2, &e2)) return 1;
+    int neg2 = 0, i2 = b2;
+    if (tmp[i2] == '+' || tmp[i2] == '-') { neg2 = (tmp[i2] == '-'); i2++; }
+    if (i2 >= e2) return 1;
+    uint64_t acc2 = 0;
+    for (; i2 < e2; i2++) {
+        if (tmp[i2] < '0' || tmp[i2] > '9') return 1;
+        uint64_t d2 = (uint64_t)(tmp[i2] - '0');
+        if (acc2 > (UINT64_MAX - d2) / 10) return 1;
+        acc2 = acc2 * 10 + d2;
+    }
+    uint64_t lim2 = neg2 ? (uint64_t)(-(lo + 1)) + 1 : (uint64_t)hi;
+    if (lo == 0 && hi == INT64_MAX) lim2 = neg2 ? 0 : UINT64_MAX;   /* UInt64: full range */
+    if (acc2 > lim2) return 1;
+    int64_t x2 = neg2 ? -(int64_t)acc2 : (int64_t)acc2;
+    if (neg2 && acc2 == (uint64_t)INT64_MAX + 1 && lo == INT64_MIN) x2 = INT64_MIN;
+    cell->i = x2;
+    out->i = 1;
+    return 1;
+}
+static int i_u8_tryparse(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    return i_num_tryparse_range(vm, rt, a, n, out, 0, 255, "Byte");
+}
+static int i_i8_tryparse(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    return i_num_tryparse_range(vm, rt, a, n, out, -128, 127, "SByte");
+}
+static int i_i16_tryparse(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    return i_num_tryparse_range(vm, rt, a, n, out, INT16_MIN, INT16_MAX, "Int16");
+}
+static int i_u16_tryparse(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    return i_num_tryparse_range(vm, rt, a, n, out, 0, 65535, "UInt16");
+}
+static int i_i32_tryparse(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    return i_num_tryparse_range(vm, rt, a, n, out, INT32_MIN, INT32_MAX, "Int32");
+}
+static int i_u32_tryparse(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    return i_num_tryparse_range(vm, rt, a, n, out, 0, 4294967295LL, "UInt32");
+}
+static int i_i64_tryparse(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    return i_num_tryparse_range(vm, rt, a, n, out, INT64_MIN, INT64_MAX, "Int64");
+}
+static int i_u64_tryparse(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    return i_num_tryparse_range(vm, rt, a, n, out, 0, INT64_MAX, "UInt64");
 }
 static int i_i64_parse2(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     return i_num_parse_range(vm, rt, a, n, out, INT64_MIN, INT64_MAX, "Int64");
@@ -37188,6 +37274,30 @@ static const wet_intrin g_intrin[] = {
     {"System.UInt64", "Parse", 2, 0, i_u64_parse, 1},
     {"System.Int32", "Parse", 2, 0, i_i32_parse_style, 1},
     {"System.Int32", "Parse", 3, 0, i_i32_parse_style, 1},
+    {"System.Byte", "TryParse", 2, 0, i_u8_tryparse, 1},
+    {"System.Byte", "TryParse", 3, 0, i_u8_tryparse, 1},
+    {"System.Byte", "TryParse", 4, 0, i_u8_tryparse, 1},
+    {"System.SByte", "TryParse", 2, 0, i_i8_tryparse, 1},
+    {"System.SByte", "TryParse", 3, 0, i_i8_tryparse, 1},
+    {"System.SByte", "TryParse", 4, 0, i_i8_tryparse, 1},
+    {"System.Int16", "TryParse", 2, 0, i_i16_tryparse, 1},
+    {"System.Int16", "TryParse", 3, 0, i_i16_tryparse, 1},
+    {"System.Int16", "TryParse", 4, 0, i_i16_tryparse, 1},
+    {"System.UInt16", "TryParse", 2, 0, i_u16_tryparse, 1},
+    {"System.UInt16", "TryParse", 3, 0, i_u16_tryparse, 1},
+    {"System.UInt16", "TryParse", 4, 0, i_u16_tryparse, 1},
+    {"System.Int32", "TryParse", 2, 0, i_i32_tryparse, 1},
+    {"System.Int32", "TryParse", 3, 0, i_i32_tryparse, 1},
+    {"System.Int32", "TryParse", 4, 0, i_i32_tryparse, 1},
+    {"System.UInt32", "TryParse", 2, 0, i_u32_tryparse, 1},
+    {"System.UInt32", "TryParse", 3, 0, i_u32_tryparse, 1},
+    {"System.UInt32", "TryParse", 4, 0, i_u32_tryparse, 1},
+    {"System.Int64", "TryParse", 2, 0, i_i64_tryparse, 1},
+    {"System.Int64", "TryParse", 3, 0, i_i64_tryparse, 1},
+    {"System.Int64", "TryParse", 4, 0, i_i64_tryparse, 1},
+    {"System.UInt64", "TryParse", 2, 0, i_u64_tryparse, 1},
+    {"System.UInt64", "TryParse", 3, 0, i_u64_tryparse, 1},
+    {"System.UInt64", "TryParse", 4, 0, i_u64_tryparse, 1},
     {"System.Int64", "Parse", 2, 0, i_i64_parse_style, 1},
     {"System.Int64", "Parse", 3, 0, i_i64_parse_style, 1},
     {"System.Int64", "Parse", 1, 0, i_i64_parse, 1},
