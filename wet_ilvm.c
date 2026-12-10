@@ -11709,6 +11709,27 @@ static int i_gparam_constraints(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet
         wobj *ch = cnargs ? mk_type_token_inst(vm, rt, crow2, rimg2, cargs, caimgs, cnargs)
                           : mk_type_token(vm, rt, crow2, rimg2);
         if (!ch) { fail(vm, "out of memory"); return 0; }
+        /* Stamp the declaring METHOD on an instantiated constraint (`IEquatable`1<!!0>`
+         * on M2<T,U>): its arguments are that method's !!parameters, and
+         * GetGenericArguments must answer the declared parameter itself (the CLR
+         * answers T, refeq the parameter object) instead of refusing an unnamed
+         * 0xFD slot -- measured on zzgen2/dtest-030, where the binder's constraint
+         * check died on exactly that refusal. */
+        if (cnargs) {
+            int knd9b = 0;
+            uint32_t own9b = 0;
+            uint16_t rnum9b = 0;
+            if (wet_netmeta_generic_param_row(vm->buf, vm->len, (uint32_t)m->etok, &knd9b, &own9b, &rnum9b) &&
+                knd9b == 1 && own9b) {
+                ch->mowner = own9b;
+                ch->mowner_img = (int16_t)img;
+                int gi9b = ((uint32_t)ch->etok >> 28) == 0xFu ? (int)((uint32_t)ch->etok & 0x0FFFFFFFu) : -1;
+                if (gi9b >= 0 && gi9b < g_ngrec) {
+                    g_grec[gi9b].mowner = own9b;
+                    g_grec[gi9b].mowner_img = (int16_t)img;
+                }
+            }
+        }
         arr->v[i] = ref_of(ch);
     }
     /* The constraints were resolved against the PARAMETER's image above: restoring the
