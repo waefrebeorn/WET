@@ -29225,6 +29225,20 @@ static uint32_t virt_row_for_type(wet_ilvm *vm, int dimg, uint32_t row, uint32_t
     const uint8_t *b = (dimg == vm->cur) ? vm->buf : (dimg >= 0 && dimg < vm->nimg) ? vm->img[dimg].buf : NULL;
     size_t l = (dimg == vm->cur) ? vm->len : (dimg >= 0 && dimg < vm->nimg) ? vm->img[dimg].len : 0;
     if (!b) return row;
+    /* Cache probe: virtual resolution depends only on (dimg,row,timg,trow) for this vm's
+     * fixed image set. Slot 0 of vc_key is never a valid key (dimg+1 in the top bits). */
+    uint64_t vck = (uint64_t)row | ((uint64_t)trow << 24) | ((uint64_t)(uint32_t)(dimg + 1) << 48) | ((uint64_t)(uint32_t)(timg + 1) << 52);
+    if (vm->vc_key) {
+        uint64_t h9 = (vck * 0x9E3779B97F4A7C15ull) >> 51;
+        for (int pr = 0; pr < vm->vc_cap; pr++) {
+            int si = (int)((h9 + (uint64_t)pr) & (uint64_t)(vm->vc_cap - 1));
+            if (vm->vc_key[si] == vck) { if (out_img && vm->vc_img[si] >= 0) *out_img = vm->vc_img[si]; return vm->vc_val[si]; }
+            if (!vm->vc_key[si]) break;
+        }
+    }
+    uint32_t vres = row;
+    int vimg9 = -1;   /* -1: no override found; *out_img must stay untouched (callers preset it) */
+    {
     wet_netmeta_method m;
     if (!wet_netmeta_method_at(b, l, row, &m)) return row;
     if (!(m.flags & 0x0040u)) return row;                 /* not virtual: the row IS the method */
@@ -29247,14 +29261,34 @@ static uint32_t virt_row_for_type(wet_ilvm *vm, int dimg, uint32_t row, uint32_t
             size_t sl2 = 0;
             if (!wet_netmeta_blob(tb, tl, ms[k].sig_idx, &sb2, &sl2)) continue;
             if (sl2 != sl || memcmp(sb2, sb, sl)) continue;
-            if (out_img) *out_img = timg;
-            return ms[k].row;
+            vres = ms[k].row; vimg9 = timg; goto vdone;
         }
         uint32_t ext = wet_netmeta_type_extends_token(tb, tl, trow);
         if ((ext >> 24) != 0x02u) break;                  /* base is in another image */
         trow = ext & 0x00FFFFFFu;
     }
-    return row;
+    }
+vdone:
+    if (!vm->vc_key) {
+        vm->vc_cap = 8192;
+        vm->vc_key = (uint64_t *)calloc((size_t)vm->vc_cap, sizeof(uint64_t));
+        vm->vc_val = (uint32_t *)calloc((size_t)vm->vc_cap, sizeof(uint32_t));
+        vm->vc_img = (int16_t *)calloc((size_t)vm->vc_cap, sizeof(int16_t));
+        if (!vm->vc_key || !vm->vc_val || !vm->vc_img) { free(vm->vc_key); free(vm->vc_val); free(vm->vc_img); vm->vc_key = NULL; vm->vc_val = NULL; vm->vc_img = NULL; vm->vc_cap = 0; }
+    }
+    if (vm->vc_key && vm->vc_n < vm->vc_cap * 3 / 4) {
+        uint64_t h9 = (vck * 0x9E3779B97F4A7C15ull) >> 51;
+        for (int pr = 0; pr < vm->vc_cap; pr++) {
+            int si = (int)((h9 + (uint64_t)pr) & (uint64_t)(vm->vc_cap - 1));
+            if (!vm->vc_key[si] || vm->vc_key[si] == vck) {
+                if (!vm->vc_key[si]) vm->vc_n++;
+                vm->vc_key[si] = vck; vm->vc_val[si] = vres; vm->vc_img[si] = (int16_t)vimg9;
+                break;
+            }
+        }
+    }
+    if (out_img && vimg9 >= 0) *out_img = vimg9;
+    return vres;
 }
 
 /* The same question for a receiver known only by its type row (an interface call resolved by
@@ -29916,6 +29950,25 @@ static int i_interlocked_cas(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_il
     int same = (oo && co) ? (oo == co) : (as_i(&old) == as_i(&a[2]));
     if (same) *loc = a[1];
     *out = old;
+    return 1;
+}
+
+/* Delegate.GetInvocationList: the bodied MulticastDelegate version reads the
+ * _invocationList field, which this runtime's delegate model does not have (a multicast
+ * delegate IS a DELEGATE_LIST_EK array). Answered from the model: clone the list, or wrap
+ * a single delegate in a one-element list. Null receiver answers a null array reference.
+ * Measured zzgen80: NRE row1 il_0076 through the bodied road. */
+static int i_del_invocationlist(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)n;
+    if (!a || !obj_of(&a[0])) { memset(out, 0, sizeof *out); out->kind = ILV_REF; return 1; }
+    wet_ilv *elems = NULL;
+    int ne = 0;
+    if (!dl_flatten(a[0], &elems, &ne)) { fail(vm, "Delegate.GetInvocationList receiver is not a delegate"); return 0; }
+    wobj *arr = obj_new(vm, rt, WOBJ_ARR, 0, ne, DELEGATE_LIST_EK);
+    if (!arr) { free(elems); fail(vm, "out of memory"); return 0; }
+    for (int i = 0; i < ne; i++) arr->v[i] = elems[i];
+    free(elems);
+    *out = ref_of(arr);
     return 1;
 }
 
@@ -35457,28 +35510,60 @@ static int i_rth_makeszarray2(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_i
  * defining type, same instantiation arguments, arrays recursing into their element. Two
  * tokens that name the same (row, image) with the same recorded arguments are equivalent;
  * everything else is not. */
-static int type_token_equiv9(wobj *x, wobj *y) {
-    if (!x || !y) return x == y;
-    if (x->ek != WET_EK_TYPEBOX || y->ek != WET_EK_TYPEBOX) return 0;
-    if (x->type_row != y->type_row) return 0;
-    if (x->etok != y->etok) return 0;
-    if (x->pri != y->pri) return 0;
-    if (x->type_row && (int)x->img != (int)y->img) return 0;
-    if (x->gin > 0 || y->gin > 0) {
-        if (x->gin != y->gin) {
-            if (x->gin <= 0 || y->gin <= 0) return 0;
-            objgen *gx = &g_objgen[x->gin - 1], *gy = &g_objgen[y->gin - 1];
-            if (gx->n != gy->n) return 0;
-            for (int i2 = 0; i2 < gx->n; i2++)
-                if (gx->t[i2] != gy->t[i2] || gx->img[i2] != gy->img[i2]) return 0;
+/* Canonical generic-argument list for semantic type identity: a recorded gin wins; a pri1
+ * handle contributes its slot pairs (or bare tokens when the mint road stored no images);
+ * an array/byref/pointer wrapper contributes its effective element. Cross-form handles of
+ * the same instantiation (typeof road vs ParameterType road slot layouts) MUST agree here:
+ * the binder's FindSymForType matches aggregates by IsEquivalentTo, and a miss re-adds the
+ * aggregate on every load (measured zzgen79: Func<int,int> re-loaded in a period-3 cycle
+ * LoadSymbols(70)->(252)->(252) forever; zzgen103 typeof~param answered False). */
+static int canon_args9(wet_ilvm *vm, wobj *o, uint32_t *toks, int *imgs, int max) {
+    if (!o) return 0;
+    if (o->gin > 0 && o->gin <= 0x7fffffff) {
+        objgen *g = &g_objgen[o->gin - 1];
+        int n = g->n < max ? (int)g->n : max;
+        for (int i = 0; i < n; i++) { toks[i] = g->t[i]; imgs[i] = g->img[i]; }
+        if ((int)g->n > max) return -1;
+        return n;
+    }
+    if (o->pri == 1) {
+        int a = type_arity_declared(vm, o->type_row, (int)o->img);
+        if (a > 0 && o->n >= 2 * a) {
+            if (a > max) return -1;
+            for (int i = 0; i < a; i++) { toks[i] = (uint32_t)(uint64_t)o->v[2 * i].i; imgs[i] = (int)o->v[2 * i + 1].i; }
+            return a;
         }
+        if (a > 0 && o->n >= a) {
+            if (a > max) return -1;
+            for (int i = 0; i < a; i++) { toks[i] = (uint32_t)(uint64_t)o->v[i].i; imgs[i] = (int)o->img; }
+            return a;
+        }
+    }
+    if (o->pri == 2 || o->pri == 3 || o->pri == 4) {
+        toks[0] = o->etok ? o->etok : (0x02000000u | o->type_row);
+        imgs[0] = o->etok ? (int)o->eimg : (int)o->img;
         return 1;
     }
-    if (x->pri == 1) {
-        if (x->n != y->n) return 0;
-        for (int32_t i2 = 0; i2 < x->n; i2++)
-            if (x->v[i2].i != y->v[i2].i || x->v[i2].d != y->v[i2].d) return 0;
-    }
+    return 0;
+}
+
+static int type_token_equiv9(wet_ilvm *vm, wobj *x, wobj *y) {
+    if (!x || !y) return x == y;
+    if (x->ek != WET_EK_TYPEBOX || y->ek != WET_EK_TYPEBOX) return 0;
+    if (x == y) return 1;
+    if (x->type_row != y->type_row) return 0;
+    if (x->type_row && (int)x->img != (int)y->img) return 0;
+    int wx = (x->pri == 2 || x->pri == 3 || x->pri == 4) ? (int)x->pri : 0;
+    int wy = (y->pri == 2 || y->pri == 3 || y->pri == 4) ? (int)y->pri : 0;
+    if (wx != wy) return 0;
+    if (type_args_equal9(vm, x, y)) return 1;
+    uint32_t tx[16], ty[16];
+    int ix[16], iy[16];
+    int nx = canon_args9(vm, x, tx, ix, 16);
+    int ny = canon_args9(vm, y, ty, iy, 16);
+    if (nx < 0 || ny < 0 || nx != ny) return 0;
+    for (int i = 0; i < nx; i++)
+        if (!type_arg_tok_equal(vm, tx[i], ix[i], ty[i], iy[i], 0)) return 0;
     return 1;
 }
 
@@ -35490,7 +35575,7 @@ static int i_type_isequivalentto(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, we
     if (n < 2) return 1;
     wobj *x = obj_of(&a[0]), *y = obj_of(&a[1]);
     if (x && y && x->ek == WET_EK_TYPEBOX && y->ek == WET_EK_TYPEBOX) {
-        out->i = type_token_equiv9(x, y);
+        out->i = type_token_equiv9(vm, x, y);
         return 1;
     }
     wobj *xo = NULL, *yo = NULL;
@@ -35498,7 +35583,7 @@ static int i_type_isequivalentto(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, we
     int xi = -1, yi = -1;
     if (type_handle_unwrap(vm, a[0], &xo, &xr, &xi, 0) && type_handle_unwrap(vm, a[1], &yo, &yr, &yi, 0)) {
         if (xo && yo && xo->ek == WET_EK_TYPEBOX && yo->ek == WET_EK_TYPEBOX)
-            out->i = type_token_equiv9(xo, yo);
+            out->i = type_token_equiv9(vm, xo, yo);
         else
             out->i = (xr == yr && xi == yi) ? 1 : 0;
     }
@@ -37044,6 +37129,8 @@ static const wet_intrin g_intrin[] = {
     {"System.Delegate", "CreateDelegate", 3, 0, i_delegate_createdelegate, 0},
     {"System.Delegate", "CreateDelegate", 4, 0, i_delegate_createdelegate, 0},
     {"System.Delegate", "Combine", 2, 0, i_del_combine, 1},
+    {"System.Delegate", "GetInvocationList", 0, 1, i_del_invocationlist, 1},
+    {"System.MulticastDelegate", "GetInvocationList", 0, 1, i_del_invocationlist, 1},
     {"System.Delegate", "Remove", 2, 0, i_del_remove, 1},
     {"System.Delegate", "op_Equality", 2, 0, i_del_equals, 1},
     {"System.Delegate", "op_Inequality", 2, 0, i_del_nequals, 1},
@@ -46735,7 +46822,15 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
     }
 
     frame f;
-    memset(&f, 0, sizeof f);
+    /* Only the header scalars need zeroing: st slots are written by every push before any
+     * read, arg[0..nargs) is filled below, loc[0..nloc) by the locals loop, eh[0..neh) by
+     * the parse/copy. The full 23KB memset per call dominated binder-heavy programs.
+     * eh_done must start clear for clause tracking. */
+    memset(&f, 0, offsetof(frame, st));
+    memset(f.eh_done, 0, sizeof f.eh_done);
+    f.sp = 0; f.nloc = 0; f.neh = 0; f.nargs = 0;
+    f.uw_active = 0; f.uw_kind = 0; f.uw_target = 0; f.uw_from = 0;
+    f.has_cur_exc = 0; f.nfin = 0;
     f.buf = vm->buf;
     f.len = vm->len;
     if (mce) {
@@ -49015,7 +49110,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                     if (strcmp(c.sig.ret, "void")) f.st[f.sp++] = irv;
                     break;
                 }
-                if (dl_is_list(o)) {
+                if (dl_is_list(o) && deleg_invoke) { /* only Invoke walks the list; any other method on a multicast receiver (GetInvocationList, Clone, Equals) must not run the handlers (measured zzgen80) */
                     /* An event's invocation list: every delegate in order, the LAST one's value is
                      * the result, and null-only lists are never created (Combine drops them). */
                     wet_ilv lrv;

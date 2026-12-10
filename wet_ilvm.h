@@ -264,6 +264,14 @@ typedef struct {
     int        arena_up;
     void     **big;
     int        nbig, bigcap;
+    /* Virtual-dispatch resolution cache: (dimg,row,timg,trow) -> (row,out_img). The binder's
+     * bodied paths dispatch tens of thousands of callvirts against a handful of receiver
+     * types, and the uncached walk re-fetched up to 256 methods per hierarchy level per call
+     * (measured: zzgen70 11.5s for one dynamic bind). Lazily allocated at 8192 entries. */
+    uint64_t  *vc_key;
+    uint32_t  *vc_val;
+    int16_t   *vc_img;
+    int        vc_n, vc_cap;
 } wet_ilvm;
 
 /* Register another assembly whose types and methods calls may resolve into. Image 0 is the
