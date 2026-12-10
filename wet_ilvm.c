@@ -46440,7 +46440,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                 break;
             case 0x0A: case 0x0B: case 0x0C: case 0x0D:            /* stloc.0-3    */
                 NEED(1);
-                f.loc[op - 0x0A] = copy_val(vm, rt, f.st[--f.sp]);
+                                f.loc[op - 0x0A] = copy_val(vm, rt, f.st[--f.sp]);
                 break;
             case 0x0E: f.st[f.sp++] = copy_val(vm, rt, f.arg[(int)in.imm]); break;  /* ldarg.s */
             case 0x0F: f.st[f.sp++] = addr_of(&f.arg[(int)in.imm]); break;     /* ldarga.s */
@@ -50003,7 +50003,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                             f.sp >= 2 ? (long long)f.st[f.sp - 2].i : 0LL);
                 if (slot < 0) { ok = 0; break; }
                 wet_ilv val = f.st[f.sp - 1];          /* value on top, object beneath it */
-                if (fld_trace_on())
+                                if (fld_trace_on())
                     fprintf(stderr, "[fsval] tok=0x%08X kind=%d refptr=%lld objref=%lld mrow=%u\n",
                             in.token, (int)val.kind, (long long)val.i,
                             (long long)f.st[f.sp - 2].i, (unsigned)vm->mrow);
@@ -53076,10 +53076,16 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                  * values, and boxing them on the way in would be a different model. A zero-valued
                  * I4 written here must stay an I4: turning it into a null reference made
                  * `Queue<int>.Dequeue()` answer null for the element 0 and print nothing. */
-                if (wet_env_flag("WET_PDBG") && arr->ek == ILV_REF && v.kind == ILV_I4)
-                    fprintf(stderr, "[st4] mrow=%u img=%d pc=%u v=%lld arrn=%d etok=0x%08X\n",
-                            (unsigned)vm->mrow, (int)vm->cur, pc, (long long)v.i, (int)arr->n,
-                            (unsigned)arr->etok);
+                                if (arr->ek == ILV_REF && v.kind == ILV_ADDR) {
+                    /* A managed pointer stored into an object[] element is the pointed-to
+                     * VALUE in every road that can produce it here: the synth site stub
+                     * stelems the `out` argument's address (ldarg.3) directly, and the
+                     * binder's CreateArgumentMetaObjects then reads _value as an ADDR cell
+                     * whose pointee is a stale frame local (measured on dtest-031:
+                     * DynamicMetaObject._value / Value.GetType() null-callvirt). */
+                    wet_ilv *cp9 = cell_of(&v);
+                    if (cp9) v = copy_val(vm, rt, *cp9);
+                }
                 arr->v[idx] = v;
                 break;
             }
