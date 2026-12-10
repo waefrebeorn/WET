@@ -9669,6 +9669,20 @@ static int i_param_ptype(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *o
                             }
                         }
                     }
+                } else if (((ot[num] >> 24) == 0xFEu || (ot[num] >> 24) == 0xFDu)) {
+                    /* The instantiation argument is itself a parameter of an ENCLOSING generic
+                     * (the site delegate Func<CallSite,object,!!T,object> inside Test<T,U>):
+                     * resolve through the live targ/gbind frames -- answering the open parameter
+                     * made LambdaSignature's Parameter() refuse ("Type gBSTR contains generic
+                     * parameters", dtest-029 priming in a generic method). */
+                    wobj *ans9 = type_obj_from_arg_token(vm, rt, ot[num], (int)oi[num]);
+                    if (ans9) {
+                        if (sw3) { img_switch(vm, cur3); }
+                        if (sw) {  img_switch(vm, save); }
+                        *out = ref_of(wrap_byref9(vm, rt, ans9, wrap9));
+                        return 1;
+                    }
+                    ok3 = 0;
                 } else {
                     ok3 = open_type_of_token(vm, ot[num], &tr3, &ti3);
                 }
@@ -13007,18 +13021,17 @@ static wobj *type_obj_from_arg_token(wet_ilvm *vm, wet_rt *rt, uint32_t tok, int
         }
         return NULL;
     }
-    if (tbl == 0xFE || tbl == 0xFD) {
+    if (tbl == 0xFE || tbl == 0xFD || tbl == 0x1E || tbl == 0x13) {
         /* a recorded parameter (`MakeGenericType(SiteDelegate1<>, [!!0])`): resolve through
          * the top live frame the way decode does; unbound here stays unnameable */
-        uint32_t idx9 = row;
+        uint32_t idx9 = (tbl == 0x1E || tbl == 0x13) ? (row & 0xFFu) : row;
         for (int fi = vm->ntarg - 1; fi >= 0; fi--) {
-            if (tbl == 0xFE && (int)idx9 < vm->targ[fi].n)
+            if ((tbl == 0xFE || tbl == 0x13) && (int)idx9 < vm->targ[fi].n)
                 return type_obj_from_arg_token(vm, rt, vm->targ[fi].t[idx9], (int)vm->targ[fi].img[idx9]);
-            if (tbl == 0xFD && fi < vm->ngbind && (int)idx9 < vm->gbind[fi].n)
+            if ((tbl == 0xFD || tbl == 0x1E) && fi < vm->ngbind && (int)idx9 < vm->gbind[fi].n)
                 return type_obj_from_arg_token(vm, rt, vm->gbind[fi].t[idx9], (int)vm->gbind[fi].img[idx9]);
-            break;
         }
-        if (tbl == 0xFD) {
+        if (tbl == 0xFD || tbl == 0x1E) {
             for (int fi = vm->ngbind - 1; fi >= 0; fi--) {
                 if ((int)idx9 < vm->gbind[fi].n)
                     return type_obj_from_arg_token(vm, rt, vm->gbind[fi].t[idx9], (int)vm->gbind[fi].img[idx9]);
