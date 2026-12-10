@@ -8572,6 +8572,30 @@ static int i_getfieldfromhandle(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet
     wobj *b = mk_row_token(vm, rt, frow, himg, 0xFB);
     if (!b) { fail(vm, "out of memory"); return 0; }
     if (drow) field_handle_fill(vm, rt, b, drow, dimg, fl);
+    if (n >= 2) {
+        /* The explicitly named declaring type may be CLOSED (expression trees over a
+         * generic display class: `<>c__DisplayClass0<bool>`). Stamp its instantiation
+         * so DeclaringType answers the closed type -- Expression.Field validation
+         * compares it against the expression's type by identity (etree-13 family:
+         * field of `DisplayClass0[T].i` vs type `DisplayClass0[bool]`). */
+        wobj *dt = obj_of(&a[1]);
+        if (dt && dt->ek == WET_EK_TYPEBOX && dt->pri == 1 && dt->n >= 2 && dt->type_row == drow) {
+            uint32_t gt[8];
+            int16_t gi[8];
+            int gn = (int)dt->n / 2;
+            if (gn > 8) gn = 8;
+            int all = gn > 0;
+            for (int j = 0; j < gn; j++) {
+                gt[j] = (uint32_t)dt->v[2 * j].i;
+                gi[j] = (int16_t)dt->v[2 * j + 1].i;
+                if (!gt[j]) all = 0;
+            }
+            if (all) {
+                int16_t gin9 = (int16_t)objgen_record_class(drow, (int16_t)dimg, gt, gi, gn);
+                if (gin9) b->gin = gin9;
+            }
+        }
+    }
     *out = ref_of(b);
     return 1;
 }
@@ -39833,6 +39857,16 @@ static int open_type_of_token(wet_ilvm *vm, uint32_t tok, uint32_t *row, int *im
         if (gi5 >= (uint32_t)g_ngrec) return 0;
         *img = (int)g_grec[gi5].kimg;
         return open_type_of_token(vm, g_grec[gi5].klass, row, img);
+    }
+    if (tbl == 0 && r) {
+        /* A BARE row klass (`0x00000054`): some minting roads record the generic
+         * record's klass as the untagged TypeDef row (measured: param-sig mint of
+         * Predicate<int> klass=0x54/kimg1 vs typeof mint klass=0x02000054 -- the
+         * same type, and every F0/F0 equality died here). The row belongs to the
+         * image the caller named through *img (the record's kimg). */
+        *row = r;
+        if (*img < 0 || *img >= vm->nimg) *img = vm->cur;
+        return 1;
     }
     return 0;
 }
