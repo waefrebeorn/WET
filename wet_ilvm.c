@@ -42086,6 +42086,7 @@ static int ret_kind_ok(const wet_sig_method *cand, const call_t *c) {
 static int dispatch_once(wet_ilvm *vm, wet_rt *rt, const call_t *c, uint32_t rtype,
                          uint32_t *row, int *img, int fallback) {
     uint32_t t = rtype, last = 0;
+    uint32_t fb_row9 = 0, fb_t9 = 0;   /* first loose-match candidate, for the override rule above */
     int guard = 0;
     int trace = wet_tr();
     if (trace)
@@ -42147,6 +42148,12 @@ static int dispatch_once(wet_ilvm *vm, wet_rt *rt, const call_t *c, uint32_t rty
                     fail(vm, "dispatch found the method but it has no IL body (abstract or native)");
                     return 0;
                 }
+                /* Virtual walk (receiver type is not the named owner): a derived
+                 * override that only matched loosely beats the named base row's
+                 * exact signature -- measured on dtest-041, where B.Foo<T> (ret
+                 * 'object') lost to A.Foo<U> (ret '!0', exact against the call)
+                 * and returned default(AA)=null into a char conversion. */
+                if (fb_row9 && fb_t9 != t && rtype != c->owner) { *row = fb_row9; return 1; }
                 *row = ms[k].row;
                 return 1;
             }
@@ -42174,6 +42181,8 @@ static int dispatch_once(wet_ilvm *vm, wet_rt *rt, const call_t *c, uint32_t rty
              * generic parameter (!0), so the same name and arity is accepted as a second
              * pass -- recorded here because it is a real relaxation, not a formality. */
             int same9 = sig_same(&sg, &c->sig);
+            if (!same9 && !fb_row9 && ms[k].rva && sg.nparams == c->sig.nparams &&
+                sig_generic_ok(&sg, &c->sig)) { fb_row9 = ms[k].row; fb_t9 = t; }
             if (trace) fprintf(stderr, "[dispatch]   row=%u same=%d fallback=%d def='%s' call='%s'\n",
                                ms[k].row, same9, fallback, sg.ret, c->sig.ret);
             if (!same9) {
@@ -42193,6 +42202,7 @@ static int dispatch_once(wet_ilvm *vm, wet_rt *rt, const call_t *c, uint32_t rty
                 fail(vm, "dispatch found the method but it has no IL body (abstract or native)");
                 return 0;
             }
+            if (fb_row9 && fb_t9 != t && rtype != c->owner) { *row = fb_row9; return 1; }
             *row = ms[k].row;
             return 1;
         }
