@@ -4949,6 +4949,90 @@ static int i_rth_getmethodat(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_il
     return 1;
 }
 
+static int i_rth_getelementtype(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out);
+/* Type.MakeByRefType(): the byref shaped token (pri==3) of the receiver type. RuntimeType's
+* override is an icall that refuses on an already-byref type; the shape clone keeps the
+* source row/gin so GetElementType answers the source type (measured on dtest-031, where
+* the binder builds parameter types through it). */
+static int i_type_makebyreftype(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+   (void)n;
+   wobj *tin = NULL;
+   uint32_t trow = 0;
+   int timg = -1;
+    if (!type_handle_unwrap(vm, a[0], &tin, &trow, &timg, 0)) {
+        /* A shaped token whose identity is its etok (a generic-parameter type handle:
+         * row 0, etok naming the parameter) unwraps to no row -- clone the shape as-is. */
+        wobj *ro9 = obj_of(&a[0]);
+        if (ro9 && ro9->ek == WET_EK_TYPEBOX && ro9->etok) {
+            tin = ro9;
+            trow = ro9->type_row;
+            timg = (int)ro9->img;
+        } else {
+            fail(vm, "MakeByRefType: the type handle cannot be unwrapped");
+            return 0;
+        }
+    }
+    if (tin && tin->pri == 3) {
+        fail(vm, "Can not call MakeByRefType on a ByRef type");
+        return 0;
+    }
+    wobj *tk;
+    if (tin && !trow && tin->etok) {
+        tk = obj_new(vm, rt, WOBJ_BOX, 0, tin->n, WET_EK_TYPEBOX);
+        if (!tk) { fail(vm, "out of memory"); return 0; }
+        tk->img = (int16_t)timg;
+        tk->gin = tin->gin;
+        tk->etok = tin->etok;
+        for (int32_t i2 = 0; i2 < tin->n && i2 < tk->n; i2++) tk->v[i2] = tin->v[i2];
+    } else if (tin && (tin->gin > 0 || tin->pri == 1 || tin->pri == 2)) {
+        tk = obj_new(vm, rt, WOBJ_BOX, trow, tin->n, WET_EK_TYPEBOX);
+        if (!tk) { fail(vm, "out of memory"); return 0; }
+        tk->img = (int16_t)timg;
+        tk->gin = tin->gin;
+        tk->etok = tin->pri ? tin->etok : (int32_t)(0x02000000u | trow);
+        for (int32_t i2 = 0; i2 < tin->n && i2 < tk->n; i2++) tk->v[i2] = tin->v[i2];
+    } else {
+        tk = mk_type_token_fresh(vm, rt, trow, timg);
+        if (!tk) { fail(vm, "out of memory"); return 0; }
+        tk->etok = (int32_t)(0x02000000u | trow);
+    }
+   tk->pri = 3;
+   *out = ref_of(tk);
+   return 1;
+   }
+
+   /* Type.GetElementType(): the instance form over the same shaped tokens the
+   * RuntimeTypeHandle static reads (measured on dtest-031: the binder unwraps the
+   * MakeByRefType result through the instance call). */
+   static int i_type_getelementtype(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+   (void)n;
+   wobj *tt = obj_of(&a[0]);
+   if (!tt || tt->ek != WET_EK_TYPEBOX) {
+       fail(vm, "Type.GetElementType on something that is not a type handle");
+       return 0;
+   }
+      if (tt->pri != 2 && tt->pri != 3 && tt->pri != 4) {
+       memset(out, 0, sizeof *out);
+       out->kind = ILV_REF;
+       return 1;
+   }
+   if (!tt->type_row && tt->etok && (uint32_t)tt->etok < 0x01000000u) {
+       /* A generic-parameter shaped token (row 0, etok = GenericParam row): its element
+        * is itself with the marker cleared -- the handle road below minted a row-0 token
+        * with no etok, which get_Name then could not name (measured on dtest-031). */
+       wobj *el9 = obj_new(vm, rt, WOBJ_BOX, 0, tt->n, WET_EK_TYPEBOX);
+       if (!el9) { fail(vm, "out of memory"); return 0; }
+       el9->img = tt->img;
+       el9->etok = tt->etok;
+       el9->eimg = tt->eimg;
+       el9->gin = tt->gin;
+       for (int32_t i2 = 0; i2 < tt->n && i2 < el9->n; i2++) el9->v[i2] = tt->v[i2];
+       *out = ref_of(el9);
+       return 1;
+   }
+   return i_rth_getelementtype(vm, rt, a, n, out);
+   }
+
 static int i_type_getarrayrank(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     (void)vm; (void)rt; (void)n;
     wobj *tt = obj_of(&a[0]);
@@ -36610,6 +36694,10 @@ static const wet_intrin g_intrin[] = {
     {"System.Type", "IsPrimitiveImpl", 0, 1, i_type_isprimitive_impl, 1},
     {"System.Type", "IsArrayImpl", 0, 0, i_type_isarray_impl, 1},
     {"System.Type", "GetArrayRank", 0, 1, i_type_getarrayrank, 1},
+    {"System.Type", "MakeByRefType", 0, 1, i_type_makebyreftype, 1},
+    {"System.RuntimeType", "MakeByRefType", 0, 1, i_type_makebyreftype, 1},
+    {"System.Type", "GetElementType", 0, 1, i_type_getelementtype, 1},
+    {"System.RuntimeType", "GetElementType", 0, 1, i_type_getelementtype, 1},
 {"System.Type", "GetArrayRank", 0, 1, i_type_getarrayrank, 1},
     {"System.Type", "IsEquivalentTo", 1, 0, i_type_isequivalentto, 1},
     {"System.RuntimeType", "IsEquivalentTo", 1, 0, i_type_isequivalentto, 1},
@@ -40170,6 +40258,29 @@ static int gbind_push_owned(wet_ilvm *vm, const uint32_t *t, const int16_t *img,
             uint32_t idx = res[i] & 0x00FFFFFFu;
             int nfr = (e == 0x13) ? vm->ntarg : vm->ngbind;
             int hit = 0;
+            if (e == 0x1E && vm->ntarg > 0) {
+                /* A generic method ENTERED through a TypeSpec-parent call (`CallSiteOps.
+                 * GetRuleCache<T>` from synth site IL) binds its !!T's on the TYPE stack:
+                 * do_call pushes c.ta with targ_push_owned(owner = declaring type). Its own
+                 * MVAR references must answer from THAT frame -- the top targ frame owned
+                 * by the caller's declaring type -- not from an ancestor's gbind frame
+                 * (measured: BindDelegate's T answered Foo<Z>'s Int32 marker FF000008
+                 * because every gbind frame on the stack was Foo's forwarding chain). */
+                wet_rt *crt9 = rt_for(vm, vm->cur);
+                uint32_t cown9 = (crt9 && vm->mrow && vm->mrow <= (uint32_t)crt9->nmethods)
+                                     ? crt9->mtype[vm->mrow] : 0;
+                                if (cown9 && vm->targ[vm->ntarg - 1].owner == cown9 &&
+                    (int)vm->targ[vm->ntarg - 1].owner_img == (int)vm->cur &&
+                    (int)idx < vm->targ[vm->ntarg - 1].n && vm->targ[vm->ntarg - 1].t[idx]) {
+                    uint32_t tt09 = vm->targ[vm->ntarg - 1].t[idx];
+                    uint8_t te9 = (uint8_t)(tt09 >> 24);
+                    if (te9 != 0xFE && te9 != 0xFD && te9 != 0x13 && te9 != 0x1E) {
+                        res[i] = tt09;
+                        rimg[i] = vm->targ[vm->ntarg - 1].img[idx];
+                        hit = 1;
+                    }
+                }
+            }
             for (int fr = nfr - 1; fr >= 0 && !hit; fr--) {
                 int nn = (e == 0x13) ? vm->targ[fr].n : vm->gbind[fr].n;
                 if ((int)idx >= nn) continue;
@@ -40190,7 +40301,7 @@ static int gbind_push_owned(wet_ilvm *vm, const uint32_t *t, const int16_t *img,
         vm->gbind[vm->ngbind].img[i] = rimg[i];
     }
     vm->ngbind++;
-    return 1;
+            return 1;
 }
 
 static void targ_pop(wet_ilvm *vm) {
@@ -41523,6 +41634,25 @@ static int resolve_call_raw(wet_ilvm *vm, wet_rt *rt, uint32_t token, call_t *ou
                 src = vm->targ[vm->ntarg - 1].t; nsrc = (int)vm->targ[vm->ntarg - 1].n;
             } else if (var == 2 && vm->ngbind > 0) {
                 src = vm->gbind[vm->ngbind - 1].t; nsrc = (int)vm->gbind[vm->ngbind - 1].n;
+                /* A generic method ENTERED through a TypeSpec-parent call (`CallSiteOps.
+                 * GetRuleCache<T>` from synth site IL) bound its !!T's on the TYPE stack
+                 * (do_call's targ push, owner = declaring type): its MVAR references
+                 * answer from that frame, not from the gbind top, which is an ancestor's
+                 * (measured: every binder !!T answered Foo<Z>'s Int32 marker through the
+                 * ancestor frame, dtest-031). Prefer the targ top when it is owned by
+                 * the caller's declaring type. */
+                if (vm->ntarg > 0) {
+                    wet_rt *crt2 = rt_for(vm, vm->cur);
+                    uint32_t cown2 = (crt2 && vm->mrow && vm->mrow <= (uint32_t)crt2->nmethods)
+                                         ? crt2->mtype[vm->mrow] : 0;
+                    if (cown2 && vm->targ[vm->ntarg - 1].owner == cown2 &&
+                        (int)vm->targ[vm->ntarg - 1].owner_img == (int)vm->cur &&
+                        kidx2 < (int)vm->targ[vm->ntarg - 1].n &&
+                        vm->targ[vm->ntarg - 1].t[kidx2]) {
+                        src = vm->targ[vm->ntarg - 1].t;
+                        nsrc = (int)vm->targ[vm->ntarg - 1].n;
+                    }
+                }
             }
             if (src && kidx2 < nsrc) {
                 got = src[kidx2];
@@ -53638,16 +53768,46 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                              * `default(T)` as TypeSpec `1E 00`, so reading only the type stack
                              * found nothing, left the local a reference slot, and `default(int)`
                              * answered null where the framework answers 0 (gtest-244). */
-                            int nst5 = (tb5[0] == 0x13) ? vm->ntarg : vm->ngbind;
+                            int isvar5 = (tb5[0] == 0x13);
+                            for (int hop5 = 0; hop5 < 8 && !got2 && !cellset; hop5++) {
+                            int nst5 = isvar5 ? vm->ntarg : vm->ngbind;
                             for (int fq5 = nst5 - 1; fq5 >= 0 && !got2; fq5--) {
-                                int nn5 = (tb5[0] == 0x13) ? vm->targ[fq5].n : vm->gbind[fq5].n;
+                                int nn5 = isvar5 ? vm->targ[fq5].n : vm->gbind[fq5].n;
                                 uint32_t tk5 = (vi5 < (uint32_t)nn5)
-                                                   ? ((tb5[0] == 0x13) ? (uint32_t)vm->targ[fq5].t[vi5]
-                                                                       : vm->gbind[fq5].t[vi5])
+                                                   ? (isvar5 ? (uint32_t)vm->targ[fq5].t[vi5]
+                                                             : vm->gbind[fq5].t[vi5])
                                                    : 0;
                                 if (vi5 < (uint32_t)nn5 && tk5) {
                                     if ((tk5 >> 24) == 0x01 || (tk5 >> 24) == 0x02) {
-                                        t = tk5; timg2 = (int)vm->cur; got2 = 1;
+                                        t = tk5 & 0x00FFFFFFu; timg2 = (int)vm->cur; got2 = 1;
+                                    } else if ((tk5 >> 24) == 0xF0) {
+                                        /* The binding is a recorded constructed type
+                                         * (SiteDelegate1[Z] in dtest-031's BindDelegate):
+                                         * initobj !!0 must zero THAT type -- a reference
+                                         * type's default is null. Leaving got2 false fell
+                                         * through to an I4 zero, which the following box
+                                         * then carried as the site delegate object. */
+                                        uint32_t gi9 = tk5 & 0x00FFFFFFu;
+                                        if (gi9 >= 1 && (int)gi9 <= g_ngrec) {
+                                            grec_ent *ge9 = &g_grec[gi9 - 1];
+                                            if ((ge9->klass >> 24) == 0x02) {
+                                                t = ge9->klass & 0x00FFFFFFu;
+                                                timg2 = ge9->kimg;
+                                                got2 = 1;
+                                            }
+                                        }
+                                    } else if ((tk5 >> 24) == 0xFE || (tk5 >> 24) == 0xFD ||
+                                               (tk5 >> 24) == 0x13 || (tk5 >> 24) == 0x1E) {
+                                        /* The binding is itself a parameter reference
+                                         * (MakeGenericType records unbound VAR/MVAR args as
+                                         * 0xFE/0xFD tokens, and a MethodSpec blob carries
+                                         * the raw 0x13/0x1E forms): follow it to the frame
+                                         * that actually binds that parameter --
+                                         * BindDelegate's MethodSpec argument is the
+                                         * caller's !!0. */
+                                        isvar5 = ((tk5 >> 24) == 0xFE || (tk5 >> 24) == 0x13);
+                                        vi5 = tk5 & 0x00FFFFFFu;
+                                        break;
                                     } else if ((tk5 >> 24) == 0xFF) {
                                         /* The binding is a PRIMITIVE marker (0xFF | element type).
                                          * Zero of the BOUND type, and mark the destination answered:
@@ -53665,6 +53825,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                                     }
                                 }
                             }
+                            } /* hop5: following FE/FD parameter references */
                         }
                     }
                 }
