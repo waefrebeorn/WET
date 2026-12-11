@@ -53550,6 +53550,11 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                                 ok = 0;
                                 break;
                             }
+                            /* Mirror into the field's slot too: ldflda answers an address
+                             * into the slot array, so a store visible only in xb reads back
+                             * as 0 through `&value.i` (measured zzgen180/test-740). ldfld
+                             * prefers xb, so overlapping aliases still agree through it. */
+                            if (slot >= 0 && slot < o->n) o->v[slot] = copy_val(vm, rt, val);
                             if (wet_tr())
                                 fprintf(stderr, "[xset] off=%u w=%d kind=%d\n", xoff, w, (int)val.kind);
                             break;
@@ -53761,6 +53766,22 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                     fail(vm, w2);
                     ok = 0;
                     break;
+                }
+                /* An explicit-layout field's truth is its byte image (stfld wrote xb);
+                 * refresh the slot mirror before handing out its address, or
+                 * `ldflda` + a by-ref receiver read sees the stale slot (zzgen180). */
+                if (o->xb && is_explicit_layout(vm, o->type_row)) {
+                    uint32_t fr9 = in.token & 0x00FFFFFFu;
+                    uint32_t xoff9 = 0;
+                    int xfound9 = 0;
+                    if (fr9 && fr9 <= (uint32_t)rt->nfields &&
+                        wet_netmeta_field_layout_offset(vm->buf, vm->len, fr9, &xoff9, &xfound9) &&
+                        xfound9) {
+                        int w9 = field_width_of(vm, rt->fsig[fr9]);
+                        wet_ilv xv9;
+                        if (w9 > 0 && xb_load(o, xoff9, w9, (uint8_t)rt->fkind[fr9], &xv9))
+                            o->v[slot] = xv9;
+                    }
                 }
                 f.st[f.sp - 1] = addr_of(&o->v[slot]);
                 break;

@@ -119,7 +119,10 @@ static int type_def_layout(const uint8_t *buf, size_t len, uint32_t row, wet_lay
         if (pack && pack < (uint32_t)fa) fa = (int)pack;
         if (have_off) {
             off = (int)explicit_off;
-        } else if (kind == 2 || have_class_layout) {
+        } else if (kind == 2) {
+            /* Only an EXPLICIT layout needs every offset from FieldLayout. A sequential
+             * struct with a ClassLayout row (Pack=4) lays out in declaration order --
+             * refusing it there measured on test-740's TValue. */
             refuse(out, "explicit layout with no FieldLayout row for a field");
             return 0;
         } else {
@@ -172,7 +175,7 @@ static int skip_type(const uint8_t **pp, const uint8_t *end, int depth) {
     wet_sig s = {p, (size_t)(end - p), 0, 0};
     uint32_t v = 0;
     switch (e) {
-    case ET_STRING: case ET_OBJECT: case ET_I: case ET_U: case ET_TYPEDBYREF:
+    case ET_STRING: case ET_OBJECT: case ET_I: case ET_U: case ET_TYPEDBYREF: case ET_VOID:
         *pp = p;
         return 1;
     case ET_VALUETYPE: case ET_CLASS: case ET_VAR: case ET_MVAR:
