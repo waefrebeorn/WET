@@ -1293,6 +1293,7 @@ static int64_t wet_arr_index(wet_ilvm *vm, const wobj *a, const wet_ilv *idx, in
 #define WET_EK_EVTHANDLE  0xF0u  /* EventInfo handle box */
 #define WET_EK_DOMAIN     0xE2u  /* AppDomain marker box */
 #define WET_EK_ILGEN      0xE5u  /* ILGenerator marker box over a dynmeth record */
+#define WET_EK_EMITBLD    0xE9u  /* Reflection.Emit builder marker (Assembly/Module/Type/Method builder) */
 #define WET_EK_DICTENUM   0xEAu  /* modelled Dictionary enumerator/KVP sentinel (NOT 0xFE: that is PROPHANDLE) */
 #define WET_EK_DICTCOLL   0xEBu  /* modelled Dictionary Key/ValueCollection */
 
@@ -5168,7 +5169,7 @@ static int i_type_makebyreftype(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet
         tk->eimg = (int16_t)timg;
     }
    tk->pri = 3;
-   *out = ref_of(tk);
+      *out = ref_of(tk);
    return 1;
    }
 
@@ -9749,7 +9750,7 @@ static int i_param_ptype(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *o
      * dtest-034/zzgen51). Record the wrap; substitution roads apply it. */
     int wrap9 = 0;
     { size_t L9 = strlen(nm); while (L9 && (nm[L9 - 1] == '&' || nm[L9 - 1] == '*')) { wrap9 = (nm[L9 - 1] == '*') ? 4 : 3; L9--; } }
-    /* A generic parameter in a signature is a Type in its own right: `!0` is an argument of the
+        /* A generic parameter in a signature is a Type in its own right: `!0` is an argument of the
      * declaring TYPE, `!!0` an argument of the METHOD (ECMA-335 II.23.2.12). Its GenericParam row
      * is in the image the signature came from, and the desktop answers the parameter itself (a Type
      * whose IsGenericParameter is true) -- not an error. Refusing here turned a correct owner fix
@@ -10940,8 +10941,12 @@ static int synth_elem_wobj(synthb *b, sbuf *out, wobj *tok) {
          * record), NOT in doubled token slots -- reading slots here synthesized a garbage
          * instantiation of `out A` (measured on dtest-032: pri=3, n=5, zero args).
          * pri 3 = byref, 4.. = pointer depth (4 = one `*`). */
-        for (int s9 = 0; s9 < tok->pri - 3; s9++)
-            if (!sb_b(out, tok->pri == 3 ? 0x10 : 0x0F)) return 0;
+        if (tok->pri == 3) {
+            if (!sb_b(out, 0x10)) return 0;
+        } else {
+            for (int s9 = 0; s9 < tok->pri - 3; s9++)
+                if (!sb_b(out, 0x0F)) return 0;
+        }
         if (tok->gin > 0) {
             uint32_t atoks[8];
             int16_t aimgs[8];
@@ -11655,6 +11660,265 @@ static int synth_build_image(synthb *b, dynmeth *d, int *imgout) {
         FILE *fp9 = fopen(path9, "wb");
         if (fp9) { fwrite(f.b, 1, f.n, fp9); fclose(fp9); }
     }
+    return 1;
+}
+
+/* Reflection.Emit delegate types (DelegateHelpers.MakeNewCustomDelegate): FX mints a real
+ * delegate TypeDef through AssemblyGen -- AppDomain.DefineDynamicAssembly ->
+ * AssemblyBuilder.DefineDynamicModule -> ModuleBuilder.DefineType -> TypeBuilder
+ * DefineConstructor/DefineMethod("Invoke") -> CreateType. The consumers (CallSite`1<T>
+ * instantiation, DynamicExpression.Make, LambdaCompiler signature reads) need a real
+ * TypeDef with an Invoke MethodDef, so CreateType mints a synthetic image carrying
+ * exactly that -- synth_build_image's layout minus the body. Measured need: dtest-046's
+ * ref-parameter leg, where the deferred site delegate type mentions int& and
+ * MakeGenericType cannot name it. The builder boxes are one ek with a subkind in v[0]:
+ * 1 AssemblyBuilder, 2 ModuleBuilder, 3 TypeBuilder (v[3]=Invoke return, v[4]=params),
+ * 4 MethodBuilder/ConstructorBuilder. */
+static int emit_find_type(wet_ilvm *vm, const char *ns, const char *nm, int *imgout, uint32_t *rowout) {
+    for (int img = 0; img < vm->nimg; img++) {
+        wet_rt *rt = rt_for(vm, img);
+        if (!rt || !rt->types) continue;
+        for (uint32_t i = 0; i < rt->ntypes; i++) {
+            if (!strcmp(rt->types[i].ns, ns) && !strcmp(rt->types[i].name, nm)) {
+                *imgout = img; *rowout = rt->types[i].row; return 1;
+            }
+        }
+    }
+    return 0;
+}
+
+static int emit_delegate_type_image(wet_ilvm *vm, wobj *rettok, wobj *params, int *imgout) {
+    synthb b;
+    if (!synth_init(&b, vm)) { fail(vm, "out of memory (synthetic image)"); return 0; }
+    int mdimg = -1, oimg = -1;
+    uint32_t mdrow = 0, orow = 0;
+    if (!emit_find_type(vm, "System", "MulticastDelegate", &mdimg, &mdrow) ||
+        !emit_find_type(vm, "System", "Object", &oimg, &orow)) {
+        fail(vm, "TypeBuilder.CreateType: MulticastDelegate/Object not loaded");
+        return 0;
+    }
+    wobj mdh, oh;
+    memset(&mdh, 0, sizeof mdh); memset(&oh, 0, sizeof oh);
+    mdh.ek = WET_EK_TYPEBOX; mdh.type_row = mdrow; mdh.img = (int16_t)mdimg;
+    oh.ek = WET_EK_TYPEBOX; oh.type_row = orow; oh.img = (int16_t)oimg;
+    dynpatch tmp;
+    memset(&tmp, 0, sizeof tmp);
+    tmp.kind = 1; tmp.obj = &mdh;
+    uint32_t mdtok = synth_token_operand(&b, &tmp);
+    if (!mdtok) { fail(vm, "TypeBuilder.CreateType: MulticastDelegate ref failed"); return 0; }
+    uint32_t extendscoded = ((mdtok & 0xFFFFFFu) << 2) | 1u;
+    int nparams = params ? (int)params->n : 0;
+    /* .ctor signature: hasthis, 2 params (object, native int), void */
+    sbuf csig = {0};
+    int ok = sb_b(&csig, 0x20) && sb_b(&csig, 2) && sb_b(&csig, 0x01) && synth_elem_wobj(&b, &csig, &oh) && sb_b(&csig, 0x18);
+    uint32_t csigidx = ok ? synth_blob(&b, csig.b, csig.n) : 0;
+    free(csig.b);
+    /* Invoke signature: hasthis, params..., declared return (System.Void -> 0x01) */
+    sbuf isig = {0};
+    ok = sb_b(&isig, 0x20) && sb_b(&isig, (uint8_t)nparams);
+    if (ok) {
+        int isvoid = 0;
+        if (rettok && rettok->ek == WET_EK_TYPEBOX && !rettok->gin && !rettok->pri && rettok->type_row) {
+            wet_rt *rrt = rt_for(vm, rettok->img);
+            if (rrt && rettok->type_row <= rrt->ntypes) {
+                wet_netmeta_type *tt9 = &rrt->types[rettok->type_row - 1];
+                isvoid = !strcmp(tt9->ns, "System") && !strcmp(tt9->name, "Void");
+            }
+        }
+        if (!rettok) ok = sb_b(&isig, 0x01);
+        else if (isvoid) ok = sb_b(&isig, 0x01);
+        else ok = synth_elem_wobj(&b, &isig, rettok);
+    }
+    for (int i = 0; ok && i < nparams; i++) {
+        wobj *ptok = obj_of(&params->v[i]);
+        ok = ptok && synth_elem_wobj(&b, &isig, ptok);
+    }
+    uint32_t isigidx = ok ? synth_blob(&b, isig.b, isig.n) : 0;
+    free(isig.b);
+    if (!csigidx || !isigidx) { char eb9[256]; snprintf(eb9, sizeof eb9, "TypeBuilder.CreateType: signature mint failed: %s", b.err ? b.err : "?"); fail(vm, eb9); return 0; }
+    uint32_t modname = synth_str(&b, "<Module>");
+    uint32_t delname = synth_str(&b, "DynDelegate");
+    uint32_t ctorname = synth_str(&b, ".ctor");
+    uint32_t invname = synth_str(&b, "Invoke");
+    if (!modname || !delname || !ctorname || !invname) { fail(vm, "TypeBuilder.CreateType: name mint failed"); return 0; }
+    for (int i = 0; i < b.nasm; i++) synth_str(&b, b.asmrefs[i]);
+    uint32_t *tsblob = (uint32_t *)calloc((size_t)(b.ntspec > 0 ? b.ntspec : 1), sizeof(uint32_t));
+    if (!tsblob) { fail(vm, "TypeBuilder.CreateType: out of memory"); return 0; }
+    for (int i = 0; i < b.ntspec; i++) tsblob[i] = synth_blob(&b, b.tspecs[i].b, b.tspecs[i].n);
+    int nvalid = 10;
+    size_t tblsz = 24 + (size_t)4 * nvalid + 10 + (size_t)6 * b.ntref + 28 + (size_t)14 * 2 +
+                   (size_t)6 * (nparams + 1) + (size_t)2 * b.ntspec + (size_t)20 * b.nasm;
+    size_t rootsz = 16 + 12 + 4 + 12 + 20 + 12 + 16 + 16;
+    size_t off_tbl = rootsz;
+    size_t off_str = off_tbl + tblsz;
+    size_t off_us = (off_str + b.strh.n + 3) & ~(size_t)3;
+    size_t off_blob = (off_us + b.ush.n + 3) & ~(size_t)3;
+    size_t off_guid = (off_blob + b.blobh.n + 3) & ~(size_t)3;
+    size_t meta_total = off_guid + 32;
+    size_t body_rel = (meta_total + 3) & ~(size_t)3;
+    size_t cli_rel = 72;
+    size_t sec_total = cli_rel + body_rel;
+    size_t rawsize = (sec_total + 511) & ~(size_t)511;
+    sbuf f = {0};
+    ok = sb_n(&f, "MZ", 2);
+    while (ok && f.n < 0x3C) ok = sb_b(&f, 0);
+    if (ok) ok = sb_u32(&f, 0x80);
+    while (ok && f.n < 0x80) ok = sb_b(&f, 0);
+    if (ok) ok = sb_n(&f, "PE\0\0", 4) && sb_u16(&f, 0x14C) && sb_u16(&f, 1) &&
+             sb_u32(&f, 0) && sb_u32(&f, 0) && sb_u32(&f, 0) && sb_u16(&f, 224) && sb_u16(&f, 0x0102);
+    size_t opt_at = f.n;
+    if (ok) ok = sb_u16(&f, 0x10B);
+    while (ok && f.n < opt_at + 92) ok = sb_b(&f, 0);
+    if (ok) ok = sb_u32(&f, 16);
+    while (ok && f.n < opt_at + 96) ok = sb_b(&f, 0);
+    for (int i = 0; ok && i < 14; i++) ok = sb_u32(&f, 0) && sb_u32(&f, 0);
+    if (ok) ok = sb_u32(&f, 0x2000u) && sb_u32(&f, 72);
+    while (ok && f.n < opt_at + 224) ok = sb_b(&f, 0);
+    size_t sec_at = f.n;
+    if (ok) ok = sb_n(&f, ".text\0\0\0", 8) && sb_u32(&f, 0) && sb_u32(&f, 0x2000) &&
+             sb_u32(&f, 0) && sb_u32(&f, 0x200) && sb_u32(&f, 0) && sb_u16(&f, 0) &&
+             sb_u16(&f, 0) && sb_u16(&f, 0) && sb_u16(&f, 0) && sb_u32(&f, 0);
+    while (ok && f.n < 0x200) ok = sb_b(&f, 0);
+    if (ok) ok = sb_u32(&f, 72) && sb_u32(&f, 0) && sb_u32(&f, 0x2000u + (uint32_t)cli_rel) &&
+             sb_u32(&f, (uint32_t)meta_total);
+    while (ok && f.n < 0x200 + 72) ok = sb_b(&f, 0);
+    if (ok) ok = sb_u32(&f, 0x424A5342u) && sb_u16(&f, 1) && sb_u16(&f, 1) && sb_u32(&f, 0) &&
+             sb_u32(&f, 11) && sb_n(&f, "v4.0.30319", 11) && sb_b(&f, 0) &&
+             sb_u16(&f, 0) && sb_u16(&f, 5);
+    static const struct { const char *nm; } sdefs2[5] = {{"#~"}, {"#Strings"}, {"#US"}, {"#Blob"}, {"#GUID"}};
+    size_t soffs[5] = {off_tbl, off_str, off_us, off_blob, off_guid};
+    size_t szs[5] = {tblsz, b.strh.n, b.ush.n, b.blobh.n, 32};
+    for (int i = 0; ok && i < 5; i++) {
+        size_t nl = strlen(sdefs2[i].nm);
+        size_t field = (nl + 1 + 3) & ~(size_t)3;
+        ok = sb_u32(&f, (uint32_t)soffs[i]) && sb_u32(&f, (uint32_t)szs[i]) &&
+             sb_n(&f, sdefs2[i].nm, nl) && sb_b(&f, 0);
+        for (size_t k = nl + 1; ok && k < field; k++) ok = sb_b(&f, 0);
+    }
+    uint64_t validm = (1ull << 0) | (1ull << 1) | (1ull << 2) | (1ull << 6) | (1ull << 8) |
+                      (1ull << 10) | (1ull << 17) | (1ull << 27) | (1ull << 35) | (1ull << 43);
+    if (ok) {
+        ok = sb_u32(&f, 0) && sb_b(&f, 2) && sb_b(&f, 0) && sb_b(&f, 0) && sb_b(&f, 1) &&
+             sb_u32(&f, (uint32_t)(validm & 0xFFFFFFFFu)) && sb_u32(&f, (uint32_t)(validm >> 32)) &&
+             sb_u32(&f, 0) && sb_u32(&f, 0);
+    }
+    uint32_t rowcounts[10] = {1, (uint32_t)b.ntref, 2, 2, (uint32_t)(nparams + 1),
+                              0, 0, (uint32_t)b.ntspec, (uint32_t)b.nasm, 0};
+    for (int i = 0; ok && i < nvalid; i++) ok = sb_u32(&f, rowcounts[i]);
+    /* Module */
+    if (ok) ok = sb_u16(&f, 0) && sb_u16(&f, (uint16_t)modname) && sb_u16(&f, 1) && sb_u16(&f, 0) && sb_u16(&f, 0);
+    /* TypeRef */
+    for (int i = 0; ok && i < b.ntref; i++)
+        ok = sb_u16(&f, b.trefs[i].scope) && sb_u16(&f, b.trefs[i].nameidx) && sb_u16(&f, b.trefs[i].nsidx);
+    /* TypeDef x2: row1 placeholder, row2 the delegate (Public|Sealed, extends MulticastDelegate) */
+    if (ok) ok = sb_u32(&f, 0) && sb_u16(&f, 0) && sb_u16(&f, 0) && sb_u16(&f, 0) && sb_u16(&f, 1) && sb_u16(&f, 1);
+    if (ok) ok = sb_u32(&f, 0x11) && sb_u16(&f, (uint16_t)delname) && sb_u16(&f, 0) &&
+             sb_u16(&f, (uint16_t)extendscoded) && sb_u16(&f, 1) && sb_u16(&f, 1);
+    /* MethodDef: .ctor then Invoke (abstract runtime) */
+    if (ok) ok = sb_u32(&f, 0) && sb_u16(&f, 0) && sb_u16(&f, 0x18C6) &&
+             sb_u16(&f, (uint16_t)ctorname) && sb_u16(&f, (uint16_t)csigidx) && sb_u16(&f, 1);
+    if (ok) ok = sb_u32(&f, 0) && sb_u16(&f, 0x0003) && sb_u16(&f, 0x596) &&
+             sb_u16(&f, (uint16_t)invname) && sb_u16(&f, (uint16_t)isigidx) && sb_u16(&f, 2);
+    /* Param: return + one per parameter */
+    for (int i = 0; ok && i <= nparams; i++)
+        ok = sb_u16(&f, 0) && sb_u16(&f, (uint16_t)i) && sb_u16(&f, 0);
+    /* TypeSpec */
+    for (int i = 0; ok && i < b.ntspec; i++)
+        ok = tsblob[i] && sb_u16(&f, (uint16_t)tsblob[i]);
+    /* AssemblyRef */
+    for (int i = 0; ok && i < b.nasm; i++) {
+        uint32_t ni = synth_str(&b, b.asmrefs[i]);
+        ok = sb_u16(&f, 0) && sb_u16(&f, 0) && sb_u16(&f, 0) && sb_u16(&f, 0) && sb_u32(&f, 0) &&
+             sb_u16(&f, 0) && sb_u16(&f, (uint16_t)ni) && sb_u16(&f, 0) && sb_u16(&f, 0);
+    }
+    if (ok) ok = sb_n(&f, b.strh.b, b.strh.n);
+    while (ok && f.n < 0x200 + cli_rel + off_us) ok = sb_b(&f, 0);
+    if (ok) ok = sb_n(&f, b.ush.b, b.ush.n);
+    while (ok && f.n < 0x200 + cli_rel + off_blob) ok = sb_b(&f, 0);
+    if (ok) ok = sb_n(&f, b.blobh.b, b.blobh.n);
+    while (ok && f.n < 0x200 + cli_rel + off_guid) ok = sb_b(&f, 0);
+    for (int i = 0; ok && i < 32; i++) ok = sb_b(&f, 0);
+    if (!ok) { free(tsblob); free(f.b); fail(vm, "TypeBuilder.CreateType: out of memory (synthetic image)"); return 0; }
+    free(tsblob);
+    sb_patch32(&f, sec_at + 8, (uint32_t)sec_total);
+    sb_patch32(&f, sec_at + 16, (uint32_t)rawsize);
+    if (!img_reserve(vm)) { free(f.b); fail(vm, "TypeBuilder.CreateType: out of memory growing the image table"); return 0; }
+    int idx = vm->nimg++;
+    vm->img[idx].buf = f.b;
+    vm->img[idx].len = f.n;
+    vm->img[idx].rt = NULL;
+    vm->img[idx].binder = 2;
+    *imgout = idx;
+        return 1;
+}
+
+static wobj *emit_box(wet_ilvm *vm, wet_rt *rt, int sub) {
+    wobj *b = obj_new(vm, rt, WOBJ_BOX, 0, 5, WET_EK_EMITBLD);
+    if (b) { b->v[0].kind = 1; b->v[0].i = sub; }
+    return b;
+}
+static int i_appdomain_definedynasm(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)a; (void)n;
+    wobj *b = emit_box(vm, rt, 1);
+    if (!b) return 0;
+    *out = ref_of(b);
+    return 1;
+}
+static int i_asm_define_dynmodule(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)n;
+    wobj *asm9 = obj_of(&a[0]);
+    wobj *m = emit_box(vm, rt, 2);
+    if (!m) return 0;
+    if (asm9 && asm9->n >= 2) asm9->v[1] = ref_of(m);
+    *out = ref_of(m);
+    return 1;
+}
+static int i_asm_define_versioninfo(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)vm; (void)rt; (void)a; (void)n; (void)out;
+    return 1;
+}
+static int i_mod_define_type(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)n;
+    wobj *tb = emit_box(vm, rt, 3);
+    if (!tb) return 0;
+    tb->v[1] = a[2];   /* parent Type */
+    tb->v[2] = a[0];   /* name */
+    *out = ref_of(tb);
+    return 1;
+}
+static int i_typeb_define_ctor(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)a; (void)n;
+    wobj *mb = emit_box(vm, rt, 4);
+    if (!mb) return 0;
+    *out = ref_of(mb);
+    return 1;
+}
+static int i_methb_setimplflags(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)vm; (void)rt; (void)a; (void)n; (void)out;
+    return 1;
+}
+static int i_typeb_define_method(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)n;
+    wobj *tb = obj_of(&a[0]);
+    wobj *mb = emit_box(vm, rt, 4);
+    if (!mb) return 0;
+    mb->v[1] = a[3];   /* return Type (a[2] is the MethodAttributes) */
+    mb->v[2] = a[4];   /* parameter Types[] */
+    if (tb && tb->n >= 5) { tb->v[3] = a[3]; tb->v[4] = a[4]; }
+    *out = ref_of(mb);
+    return 1;
+}
+static int i_typeb_create_type(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)n;
+    wobj *tb = a[0].kind == 4 ? obj_of(&a[0]) : NULL;
+        if (!tb || tb->ek != WET_EK_EMITBLD) { fail(vm, "TypeBuilder.CreateType on a builder this runtime did not create"); return 0; }
+    int sidx = -1;
+    if (!emit_delegate_type_image(vm, obj_of(&tb->v[3]), obj_of(&tb->v[4]), &sidx)) return 0;
+    wobj *tk = mk_type_token_fresh(vm, rt, 2, sidx);
+    if (!tk) return 0;
+    tk->stok = 0x02000002u;
+    tk->simg = (int16_t)sidx;
+    *out = ref_of(tk);
     return 1;
 }
 
@@ -12446,7 +12710,7 @@ static int i_type_getmethodimpl(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet
     uint32_t trow = tt->type_row;
     int timg = (int)tt->img;
     wet_rt *trt = rt_for(vm, timg);
-    if (wet_tr())
+        if (wet_tr())
         fprintf(stderr, "[getm-in] want='%s' n=%d trow=%u timg=%d trt=%p ntypes=%d\n", want, n,
                 (unsigned)trow, timg, (void *)trt, trt ? trt->ntypes : -1);
     if (!trt || !trow || trow > (uint32_t)trt->ntypes) {
@@ -12750,7 +13014,7 @@ static wobj *stamp_method_gin(wet_ilvm *vm, const wobj *tt, wobj *m) {
     }
     if (!all) return m;
     int16_t gin9 = (int16_t)objgen_record_class(tt->type_row, (int16_t)tt->img, gt, gi, gn);
-    if (!gin9) return m;
+        if (!gin9) return m;
     /* Interned by (row, image, instantiation): the same closed method asked twice is the
      * SAME handle object on the desktop (MethodInfo.op_Equality relies on it). Return the
      * canonical box for this instantiation when one exists. */
@@ -13036,6 +13300,7 @@ static int i_method_createdelegate(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, 
      * eimg = the METHOD row's image (delegate_method_image tries eimg first). */
     d->eimg = m->img;
     d->img = m->img;
+    d->gin2 = m->gin2 > 0 ? m->gin2 : m->gin;   /* the method's closed-over-type record: see dl_run_now */
     if (n > 1) {
         wobj *dt9 = obj_of(&a[1]);
         if (dt9 && dt9->ek == WET_EK_TYPEBOX && dt9->type_row) {
@@ -19011,7 +19276,7 @@ static int i_type_makegeneric(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_i
         return 0;
     }
     wobj *args = obj_of(&a[1]);
-    if (!args || args->kind != WOBJ_ARR) {
+        if (!args || args->kind != WOBJ_ARR) {
         fail(vm, "Type.MakeGenericType without an array of types");
         return 0;
     }
@@ -19062,7 +19327,7 @@ static int i_type_makegeneric(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_i
                 gi9[j9] = (int16_t)at->v[2 * j9 + 1].i;
             }
             int gi_rec = grec_find(0x02000000u | at->type_row, (int16_t)at->img, ga9, gi9, gn9);
-            if (gi_rec < 0) {
+                        if (gi_rec < 0) {
                 if (!grec_reserve()) { fail(vm, "out of memory"); return 0; }
                 gi_rec = g_ngrec++;
                 g_grec[gi_rec].klass = 0x02000000u | at->type_row;
@@ -20552,7 +20817,7 @@ static int i_type_name(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out
     if (tt->pri >= 3) {
         char arr9[WET_NET_NAME_MAX * 2];
         /* pri 3 = byref (&), 4.. = pointer depth 1.. (`*`, `**`): measured on gtest-119. */
-        int stars9 = tt->pri - 3;
+        int stars9 = (tt->pri == 3) ? 1 : tt->pri - 3;
         char marks9[16];
         int mi9 = 0;
         for (int s9 = 0; s9 < stars9 && mi9 < 15; s9++) marks9[mi9++] = (tt->pri == 3 ? '&' : '*');
@@ -20746,6 +21011,13 @@ static int i_type_fullname(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv 
     if (tt->pri == 2) {
         size_t fl9 = strlen(full);
         if (fl9 + 2 < sizeof full) { full[fl9] = '['; full[fl9 + 1] = ']'; full[fl9 + 2] = 0; }
+    }
+    if (tt->pri >= 3) {
+        size_t fl9 = strlen(full);
+        int nmark9 = tt->pri == 3 ? 1 : (int)tt->pri - 3;
+        char mark9 = tt->pri == 3 ? '&' : '*';
+        for (int k9 = 0; k9 < nmark9 && fl9 + 1 < sizeof full; k9++) full[fl9++] = mark9;
+        full[fl9] = 0;
     }
     int len = (int)strlen(full);
     int64_t u[WET_NET_NAME_MAX * 2];
@@ -30101,6 +30373,18 @@ static int i_sb_replace(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *ou
     if (n < 3) { fail(vm, "StringBuilder.Replace without an old and a new value"); return 0; }
     wobj *sb = obj_of(&a[0]);
     wobj *old = obj_of(&a[1]), *nw = obj_of(&a[2]);
+    if ((!old || old->kind != WOBJ_STR) && a[1].kind != ILV_REF) {
+        /* Replace(char, char): AssemblyGen.DefineType sanitizes the generated delegate
+         * name with eight of these -- the values arrive as char-code scalars, not strings. */
+        wobj *arr = NULL;
+        int32_t len = 0;
+        if (!sb || !sb_state(vm, rt, sb, &arr, &len)) { fail(vm, "StringBuilder.Replace(char, char) on something that is not a builder"); return 0; }
+        int64_t oc = a[1].i & 0xFFFF, nc = (a[2].kind == ILV_REF ? 0 : a[2].i & 0xFFFF);
+        for (int32_t i = 0; i < len; i++)
+            if ((arr->v[i].i & 0xFFFF) == oc) arr->v[i].i = nc;
+        *out = a[0];
+        return 1;
+    }
     if (!old || old->kind != WOBJ_STR || !nw || nw->kind != WOBJ_STR) {
         fail(vm, "StringBuilder.Replace of something that is not a string");
         return 0;
@@ -31424,6 +31708,13 @@ static int type_token_tostring(wet_ilvm *vm, wet_rt *rt, wobj *tt, wet_ilv *out)
          * printed "System.String" here while the reference prints "System.String[]". */
         size_t fl9 = strlen(full);
         if (fl9 + 2 < sizeof full) { full[fl9] = '['; full[fl9 + 1] = ']'; full[fl9 + 2] = 0; }
+    }
+    if (tt->pri >= 3) {
+        size_t fl9 = strlen(full);
+        int nmark9 = tt->pri == 3 ? 1 : (int)tt->pri - 3;
+        char mark9 = tt->pri == 3 ? '&' : '*';
+        for (int k9 = 0; k9 < nmark9 && fl9 + 1 < sizeof full; k9++) full[fl9++] = mark9;
+        full[fl9] = 0;
     }
     int len = (int)strlen(full);
     int64_t u[WET_NET_NAME_MAX * 8];
@@ -33091,6 +33382,7 @@ static int delegate_wants_target_slot(wet_ilvm *vm, wobj *d, int vimg, uint32_t 
            (strstr(sg9.params[0], "Closure") != NULL || strstr(sg9.params[0], "ref#") != NULL);
 }
 
+static void targ_pop(wet_ilvm *vm);
 static int dl_run_now(wet_ilvm *vm, wet_rt *rt, wobj *d, wet_ilv *args, int nargs, wet_ilv *out) {
     memset(out, 0, sizeof *out);
     if (d->kind != WOBJ_DELEGATE) return 0;
@@ -33152,7 +33444,18 @@ static int dl_run_now(wet_ilvm *vm, wet_rt *rt, wobj *d, wet_ilv *args, int narg
         fprintf(stderr, "[dl] n=%u img=%d eimg=%d vimg=%d vrow=%u nargs=%d dn=%d cur=%d\n",
                 (unsigned)d->n, (int)d->img, (int)d->eimg, vimg, vrow, nargs, dn, (int)vm->cur);
     int depushed2 = 0;
-    if (vm->ngbind == 0 && d->ek != 1 && d->gin > 0) {
+    int tpushedD = 0;
+    /* A delegate over a method of a CLOSED generic type runs under that type's bindings:
+     * `newobj CallSite`1<!0>` inside `CallSite`1<T>::Create` must substitute the T the
+     * MethodInfo was minted from (carried on gin2 since the CreateDelegate fix), not the
+     * ambient frame -- owner-blind substitution answered dtest-046's inner site with the
+     * outer Expression`1<Func`4<...>> argument. */
+    if ((d->ek == 2 || d->ek == 3) && d->gin2 > 0 && d->gin2 <= g_nobjgen) {
+        const objgen *ogD = &g_objgen[d->gin2 - 1];
+        if (ogD->n > 0)
+            tpushedD = targ_push_owned(vm, ogD->t, ogD->img, ogD->n, ogD->klass, ogD->kimg);
+    }
+        if (vm->ngbind == 0 && d->ek != 1 && d->gin > 0) {
         uint32_t dot[4];
         int16_t doi[4];
         int don = objgen_of(d, dot, doi);
@@ -33160,6 +33463,7 @@ static int dl_run_now(wet_ilvm *vm, wet_rt *rt, wobj *d, wet_ilv *args, int narg
             depushed2 = gbind_push_owned(vm, dot + 1, doi + 1, don - 1, d->type_row, (int)d->img);
     }
     int rc2 = run_in_image(vm, vimg, vrow, da, dn, out);
+    if (tpushedD) targ_pop(vm);
     
     
     if (depushed2) gen_pop(vm);
@@ -35316,6 +35620,15 @@ static int i_delegate_createdelegate(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n
     }
     d->stok = (int32_t)dt->type_row;
     d->simg = (int16_t)dt->img;
+    /* The METHOD's own instantiation travels with the delegate: a MethodInfo closed over a
+     * generic TYPE (`CallSite`1<Func`3<...>>::Create` via GetMethod on the made type) carries
+     * the type record on its gin, and the delegate used to DROP it -- the invoke then ran the
+     * body under whatever targ frame the caller happened to hold, and `newobj CallSite`1<!0>`
+     * inside Create stamped the site with the OUTER expression's delegate type (measured on
+     * dtest-046: the inner deferred site was minted as CallSite<Func`4<...Int32...>> and its
+     * LambdaSignature.Parameters answered the outer arity, so every deferred bind threw
+     * ArgumentException from Requires). dl_run_now pushes this record as the targ frame. */
+    d->gin2 = mh->gin2 > 0 ? mh->gin2 : mh->gin;
     *out = ref_of(d);
     return 1;
 }
@@ -37241,6 +37554,20 @@ static const wet_intrin g_intrin[] = {
      * answer is the environment's, not a placeholder. */
     {"System.AppDomain", "get_IsHomogenous", 0, 0, i_appdomain_true, 1},
     {"System.AppDomain", "get_IsFullyTrusted", 0, 0, i_appdomain_true, 1},
+    /* Reflection.Emit assembly generation (AssemblyGen -> MakeNewCustomDelegate): the
+     * bodied AssemblyGen drives these; CreateType mints a synthetic delegate TypeDef. */
+    {"System.AppDomain", "DefineDynamicAssembly", 3, 0, i_appdomain_definedynasm, 1},
+    {"System.AppDomain", "DefineDynamicAssembly", 2, 0, i_appdomain_definedynasm, 1},
+    {"System.Reflection.Emit.AssemblyBuilder", "DefineDynamicModule", 2, 1, i_asm_define_dynmodule, 1},
+    {"System.Reflection.Emit.AssemblyBuilder", "DefineDynamicModule", 1, 1, i_asm_define_dynmodule, 1},
+    {"System.Reflection.Emit.AssemblyBuilder", "DefineVersionInfoResource", 0, 1, i_asm_define_versioninfo, 1},
+    {"System.Reflection.Emit.ModuleBuilder", "DefineType", 3, 1, i_mod_define_type, 1},
+    {"System.Reflection.Emit.ModuleBuilder", "DefineType", 2, 1, i_mod_define_type, 1},
+    {"System.Reflection.Emit.TypeBuilder", "DefineConstructor", 3, 1, i_typeb_define_ctor, 1},
+    {"System.Reflection.Emit.TypeBuilder", "DefineMethod", 4, 1, i_typeb_define_method, 1},
+    {"System.Reflection.Emit.TypeBuilder", "CreateType", 0, 1, i_typeb_create_type, 1},
+    {"System.Reflection.Emit.MethodBuilder", "SetImplementationFlags", 1, 1, i_methb_setimplflags, 1},
+    {"System.Reflection.Emit.ConstructorBuilder", "SetImplementationFlags", 1, 1, i_methb_setimplflags, 1},
     {"System.AppDomain", "nGetAppXFlags", 0, 0, i_appx_flags, 1},
     {"System.Environment", "nGetAppXFlags", 0, 0, i_appx_flags, 1},
     {"System.Environment", "WinRTSupported", 0, 0, i_winrt_supported, 1},
@@ -41365,9 +41692,9 @@ static int run_in_image(wet_ilvm *vm, int idx, uint32_t row, const wet_ilv *argv
     
     vm->mrow = row;
     vm->mimg = (int16_t)idx;
-    if (idx == vm->cur) {
+            if (idx == vm->cur) {
         int rr0 = run(vm, row, argv, np, rv);
-        /* A body that returns 0 without naming an obstacle leaves the CALLER to invent a reason,
+                /* A body that returns 0 without naming an obstacle leaves the CALLER to invent a reason,
          * and "run failed" is not a reason. Name the callee here, where its row is still known. */
         if (!rr0 && !vm->error) {
             char why[160];
@@ -44375,7 +44702,7 @@ static wet_ilv *static_slot_k(wet_ilvm *vm, wet_rt *rt, uint32_t frow, uint64_t 
      * No separate keyed flag, so the flag and the cells cannot disagree -- which is what every
      * earlier attempt got wrong. `key == 0` keeps the per-type flag. */
     uint64_t use = key;
-    if (use) {
+            if (use) {
         if (!sblk_for(rt, rt->fdecl[frow], use) && !cctor_run_once(vm, rt, rt->fdecl[frow]))
             return NULL;
     } else if (!ensure_type_init(vm, rt, rt->fdecl[frow])) {
@@ -47357,7 +47684,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
      * the fixture harness, cstack-shaped programs). Escaping has to be a loop exit. */
     while (pc < body.code_size && ok == 1) {
         wet_g_nins++;
-        
+                
         
         if (--vm->budget <= 0) { fail(vm, "instruction budget exhausted"); ok = 0; break; }
         if (f.sp < 0 || f.sp >= STACKMAX) { fail(vm, "operand stack overflow"); ok = 0; break; }
@@ -47589,11 +47916,11 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                         (long long)f.loc[17].i, (long long)f.loc[18].i, (long long)f.loc[19].i,
                         (long long)f.loc[20].i, (long long)f.loc[21].i, (long long)f.loc[14].i);
         }
-        if (wet_env_flag("WET_PDBG") && vm->cur == 2 && row == 2627 && pc == 0 && nargs >= 2) {
+                if (wet_env_flag("WET_PDBG") && vm->cur == 2 && row == 2627 && pc == 0 && nargs >= 2) {
             wobj *bn9 = obj_of(&args[0]);
             wobj *st9 = obj_of(&args[1]);
         }
-        if (wet_env_flag("WET_PDBG") && vm->cur == 3 && row == 244 && pc == 0 && nargs >= 2) {
+                if (wet_env_flag("WET_PDBG") && vm->cur == 3 && row == 244 && pc == 0 && nargs >= 2) {
             wobj *ty9 = obj_of(&args[1]);
         }
         if (wet_env_flag("WET_PDBG") && vm->cur == 2 && row == 6834 && pc == 0x24) {
@@ -47894,8 +48221,8 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                 break;
             case 0x0E: f.st[f.sp++] = copy_val(vm, rt, f.arg[(int)in.imm]); break;  /* ldarg.s */
             case 0x0F: f.st[f.sp++] = addr_of(&f.arg[(int)in.imm]); break;     /* ldarga.s */
-            case 0x11: f.st[f.sp++] = copy_val(vm, rt, f.loc[(int)in.imm]); break;  /* ldloc.s */
-            case 0x12: f.st[f.sp++] = addr_of(&f.loc[(int)in.imm]); break;     /* ldloca.s */
+            case 0x11: f.st[f.sp++] = copy_val(vm, rt, f.loc[(int)in.imm]);  break;  /* ldloc.s */
+            case 0x12: f.st[f.sp++] = addr_of(&f.loc[(int)in.imm]);  break;     /* ldloca.s */
             case 0x13: NEED(1); f.loc[(int)in.imm] = copy_val(vm, rt, f.st[--f.sp]); break; /* stloc.s */
             case 0x10: NEED(1); f.arg[(int)in.imm] = copy_val(vm, rt, f.st[--f.sp]); break; /* starg.s */
             case 0x14:
@@ -48610,7 +48937,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
             case 0x6F: {                                                       /* callvirt */
                 call_t c;
                 if (!resolve_call(vm, rt, in.token, &c)) { ok = 0; break; }
-                                /* MEASURED NON-FIX, reverted: running a delegate's `Invoke` through `dl_run_now` at
+                                                /* MEASURED NON-FIX, reverted: running a delegate's `Invoke` through `dl_run_now` at
                  * the top of callvirt costs 9 fixtures (corpus 505 -> 503, suite 92 -> 84; the
                  * regressions are test-anon-124, test-async-21 and dtest-050, which all work today).
                  * The existing dispatch already handles those delegates correctly, so this hook must
@@ -49611,7 +49938,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                                 recv_o ? (unsigned)recv_o->type_row : 0u,
                                 recv_o ? (int)recv_o->img : -1);
                     }
-                    if (recv) {
+                                        if (recv) {
                         for (int i = 0; i < np; i++) dargv[i] = f.st[f.sp - np + i];
                         dn = np;
                     } else {
@@ -49624,7 +49951,19 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                     memset(&drv, 0, sizeof drv);
                     int pushed = gbind_push_owned(vm, c.mv, c.mimg, c.nmv, c.owner, c.img);
                     int tpushed3 = push_receiver_bindings(vm, rt, vimg, vrow, recv_o);
-                    /* The target method's OWN generic parameters (!!0..) when the callsite
+                    /* The delegate's closed-over declaring TYPE bindings (gin2, carried since
+                     * the CreateDelegate fix): `CallSite`1<T>::Create` reached through a
+                     * CreateDelegate'd Func`2 must run under T's frame -- receiver bindings
+                     * answer nothing for a static method with no target, and the ambient
+                     * frame (Expression`1<T>'s, during a deferred compile) substituted the
+                     * wrong T into the newobj (measured on dtest-046). */
+                    int tpushedD2 = 0;
+                    if ((o->ek == 2 || o->ek == 3) && o->gin2 > 0 && o->gin2 <= g_nobjgen) {
+                        const objgen *ogD2 = &g_objgen[o->gin2 - 1];
+                        if (ogD2->n > 0)
+                            tpushedD2 = targ_push_owned(vm, ogD2->t, ogD2->img, ogD2->n, ogD2->klass, ogD2->kimg);
+                    }
+                                        /* The target method's OWN generic parameters (!!0..) when the callsite
                      * resolution recorded none (a bodyless Invoke resolved by name carries
                      * no mv): they are the delegate type's arguments after the CallSite
                      * slot -- UpdateAndExecute2<T1,T2,T3> over Func<CallSite,T1,T2,T3> --
@@ -49650,6 +49989,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                         }
                     }
                     int rr = run_in_image(vm, vimg, vrow, dargv, dn, &drv);
+                    if (tpushedD2) targ_pop(vm);
                     
                     if (depushed) gen_pop(vm);
                     if (tpushed3) targ_pop(vm);
@@ -51541,7 +51881,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                     uint64_t skey = 0;
                     int simg = (int)vm->cur;
                     uint32_t srow = field_row_any(vm, rt, in.token, &stok, &skey, &simg);
-                    if (!stok) { ok = 0; break; }
+                                        if (!stok) { ok = 0; break; }
                     int ssave = (int)vm->cur;
                     wet_rt *srt = rt;
                     if (simg != ssave) {
@@ -51566,7 +51906,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                     }
                     wet_ilv swv;
                     memset(&swv, 0, sizeof swv);
-                    if (wellknown_static(vm, srt, srow, &swv)) {
+                                        if (wellknown_static(vm, srt, srow, &swv)) {
                         if (simg != ssave) {  img_switch(vm, ssave); }
                         f.st[f.sp++] = swv;
                         break;
