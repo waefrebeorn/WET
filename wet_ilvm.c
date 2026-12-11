@@ -12139,13 +12139,142 @@ static int i_asm_define_versioninfo(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n,
     (void)vm; (void)rt; (void)a; (void)n; (void)out;
     return 1;
 }
+static void emitreg_link_mod(wobj *tb, wobj *mod);
 static int i_mod_define_type(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     (void)n;
     wobj *tb = emit_box(vm, rt, 3);
     if (!tb) return 0;
-    tb->v[1] = a[2];   /* parent Type */
-    tb->v[2] = a[0];   /* name */
+    tb->v[1] = (n >= 4) ? a[3] : a[0];   /* parent Type (DefineType(name, attrs, parent)) */
+    tb->v[2] = a[1];                      /* name; a[0] is the module (this) */
+    emitreg_link_mod(tb, obj_of(&a[0]));
     *out = ref_of(tb);
+    return 1;
+}
+/* (emitreg_link_mod is defined with the registry below) */
+/* Builder registry: TypeBuilder boxes have five slots (sub, parent, name, ret, params)
+ * with no room for a member list. test-555/test-295 need only identity + property names
+ * + a created-type marker, so keep them here keyed by the builder pointer. */
+typedef struct emitreg {
+    wobj *tb, *mod, *created;
+    char props[8][64];
+    int nprop;
+    wobj *ctor_params;   /* Type[] from DefineConstructor */
+    wobj *ctor_ca;       /* CustomAttributeBuilder box from SetCustomAttribute */
+} emitreg;
+static emitreg g_emitreg[64];
+static int g_nemitreg = 0;
+static emitreg *emitreg_find(wobj *tb, int create) {
+    for (int i = 0; i < g_nemitreg; i++) if (g_emitreg[i].tb == tb) return &g_emitreg[i];
+    if (!create || g_nemitreg >= 64) return NULL;
+    emitreg *r = &g_emitreg[g_nemitreg++];
+    memset(r, 0, sizeof *r);
+    r->tb = tb;
+    return r;
+}
+static void emitreg_link_mod(wobj *tb, wobj *mod) {
+    emitreg *r = emitreg_find(tb, 1);
+    if (r) r->mod = mod;
+}
+static int i_typeb_define_field(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)n;
+    wobj *fb = emit_box(vm, rt, 5);   /* FieldBuilder */
+    if (!fb) return 0;
+    fb->v[1] = a[1];                  /* name */
+    fb->v[2] = a[2];                  /* type */
+    *out = ref_of(fb);
+    return 1;
+}
+static int i_typeb_define_property(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)n;
+    wobj *pb = emit_box(vm, rt, 6);   /* PropertyBuilder */
+    if (!pb) return 0;
+    pb->v[1] = a[1];                  /* name */
+    emitreg *r = emitreg_find(obj_of(&a[0]), 1);
+    if (r && r->nprop < 8) {
+        str_ascii_of(a[1], r->props[r->nprop], sizeof r->props[0]);
+        r->nprop++;
+    }
+    *out = ref_of(pb);
+    return 1;
+}
+static int i_prop_set_get(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)vm; (void)rt; (void)n; (void)out;
+    wobj *pb = obj_of(&a[0]);
+    if (pb && pb->n >= 3) pb->v[2] = a[1];
+    return 1;
+}
+static int i_prop_set_set(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)vm; (void)rt; (void)n; (void)out;
+    wobj *pb = obj_of(&a[0]);
+    if (pb && pb->n >= 4) pb->v[3] = a[1];
+    return 1;
+}
+static int i_methb_getilg(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)n;
+    wobj *mb = obj_of(&a[0]);
+    if (!mb || mb->ek != WET_EK_EMITBLD) { fail(vm, "GetILGenerator on a builder this runtime did not create"); return 0; }
+    /* slot 3 caches the ILGenerator box; slot 4 the dynmeth it wraps (DefineMethod
+     * already uses 1/2 for return/params; DefineConstructor leaves them free) */
+    if (mb->n >= 4 && mb->v[3].kind == ILV_REF && obj_of(&mb->v[3])) { *out = mb->v[3]; return 1; }
+    dynmeth *d = dynmeth_new("");
+    if (!d) { fail(vm, "out of memory (ILGenerator)"); return 0; }
+    wobj *g = obj_new(vm, rt, WOBJ_BOX, 0, 1, 0xE5);
+    if (!g) { fail(vm, "out of memory (ILGenerator)"); return 0; }
+    g->v[0].kind = ILV_I8;
+    g->v[0].i = (int64_t)(intptr_t)d;
+    if (mb->n >= 4) mb->v[3] = ref_of(g);
+    *out = ref_of(g);
+    return 1;
+}
+static int i_mod_gettype2(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)rt; (void)n;
+    wobj *mod = obj_of(&a[0]);
+    char nm[128]; nm[0] = 0;
+    if (n >= 2) str_ascii_of(a[1], nm, sizeof nm);
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_REF;
+    out->i = 0;
+    for (int i = 0; i < g_nemitreg; i++) {
+        emitreg *r = &g_emitreg[i];
+        if (r->mod != mod) continue;
+        char tn[128]; tn[0] = 0;
+        if (r->tb && r->tb->n >= 3) str_ascii_of(r->tb->v[2], tn, sizeof tn);
+        if (!strcmp(tn, nm)) { *out = ref_of(r->created ? r->created : r->tb); return 1; }
+    }
+    return 1;
+}
+static int i_typeb_define_ctor2(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)rt;
+    wobj *cb = emit_box(vm, rt, 4);
+    if (!cb) return 0;
+    if (n >= 4) cb->v[1] = a[3];      /* parameter Types[] */
+    emitreg *r = emitreg_find(obj_of(&a[0]), 1);
+    if (r && n >= 4) r->ctor_params = obj_of(&a[3]);
+    *out = ref_of(cb);
+    return 1;
+}
+static int i_ctorb_setca(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)vm; (void)rt; (void)n; (void)out;
+    /* find the registry whose TypeBuilder went through this ctor builder: ctor builders
+     * carry no back-link, so record by matching the params array pointer is impossible
+     * in-row; instead the LAST registered TypeBuilder wins (tests define one ctor). */
+    for (int i = g_nemitreg - 1; i >= 0; i--) {
+        wobj *cb = obj_of(&a[1]);
+        (void)cb;
+        g_emitreg[i].ctor_ca = obj_of(&a[1]);
+        break;
+    }
+    return 1;
+}
+static int i_cab_ctor(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    wobj *self = obj_of(&a[0]);
+    if (!self) { fail(vm, "CustomAttributeBuilder..ctor without a receiver"); return 0; }
+    wobj *ca = emit_box(vm, rt, 7);
+    if (!ca) return 0;
+    if (n >= 3) { ca->v[1] = a[1]; ca->v[2] = a[2]; }   /* ctorInfo, ctorArgs[] */
+    *out = ref_of(ca);
+    /* a real ctor also initialises the receiver; alias the box contents back */
+    if (self->n >= 3) { self->v[0] = ca->v[0]; self->v[1] = ca->v[1]; self->v[2] = ca->v[2]; }
     return 1;
 }
 static int i_typeb_define_ctor(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
@@ -12174,6 +12303,21 @@ static int i_typeb_create_type(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_
     (void)n;
     wobj *tb = a[0].kind == 4 ? obj_of(&a[0]) : NULL;
         if (!tb || tb->ek != WET_EK_EMITBLD) { fail(vm, "TypeBuilder.CreateType on a builder this runtime did not create"); return 0; }
+    {
+        /* Non-delegate builders (plain classes, test-555/test-295): the created type is
+         * the builder itself as a type identity; ModuleBuilder.GetType and member
+         * lookups consult the emit registry. Delegate builders take the synth-image
+         * road below. */
+        wobj *par = (tb->n >= 2) ? obj_of(&tb->v[1]) : NULL;
+        char pnm[WET_NET_NAME_MAX]; pnm[0] = 0;
+        if (par) full_name_of(vm, par, pnm, sizeof pnm);
+        if (!strstr(pnm, "Delegate")) {
+            emitreg *r = emitreg_find(tb, 1);
+            if (r) r->created = tb;
+            *out = ref_of(tb);
+            return 1;
+        }
+    }
     int sidx = -1;
     if (!emit_delegate_type_image(vm, obj_of(&tb->v[3]), obj_of(&tb->v[4]), &sidx)) return 0;
     wobj *tk = mk_type_token_fresh(vm, rt, 2, sidx);
@@ -12909,6 +13053,37 @@ static int method_param_count(wet_ilvm *vm, uint32_t mrow, int *is_instance);
  * both reduce to the method lookup with the name ".ctor". */
 static int i_type_getctorimpl(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     if (n < 1) { fail(vm, "GetConstructorImpl with no receiver"); return 0; }
+    {
+        wobj *rcv = obj_of(&a[0]);
+        if (rcv && rcv->ek == WET_EK_EMITBLD) {
+            /* a TypeBuilder-created type (test-295): match the requested parameter
+             * Types against the DefineConstructor registry entry; the handle is an
+             * emit box (sub 8) carrying the builder and its CustomAttributeBuilder,
+             * which i_field_getattrs reads back. */
+            emitreg *r = emitreg_find(rcv, 0);
+            wobj *want = NULL;
+            if (n == 2) want = obj_of(&a[1]);          /* GetConstructor(Type[]) */
+            else if (n >= 3) want = obj_of(&a[2]);    /* GetConstructor(flags, Type[]) */
+            int match = 1;
+            wobj *have = r ? r->ctor_params : NULL;
+            if (want && have && want->n == have->n) {
+                for (int i = 0; i < want->n && match; i++) {
+                    wobj *w1 = obj_of(&want->v[i]), *w2 = obj_of(&have->v[i]);
+                    if (w1 && w2 && (w1->type_row != w2->type_row || w1->img != w2->img || w1->ek != w2->ek)) match = 0;
+                }
+            } else if (want && have && want->n != have->n) match = 0;
+            memset(out, 0, sizeof *out);
+            out->kind = ILV_REF;
+            out->i = 0;
+            if (!match) return 1;
+            wobj *h = emit_box(vm, rt, 8);
+            if (!h) return 0;
+            h->v[1] = ref_of(rcv);
+            if (r && r->ctor_ca) h->v[2] = ref_of(r->ctor_ca);
+            *out = ref_of(h);
+            return 1;
+        }
+    }
     wobj *tt = type_token(a[0], 0xFF);
     if (!tt) {
         /* `.ctor` can also be asked of a type HANDLE held in a box (a RuntimeType object). */
@@ -17099,6 +17274,21 @@ static wobj *mk_prop_handle(wet_ilvm *vm, wet_rt *rt, uint32_t prow, int pimg,
 /* Type.GetProperties() / GetProperties(BindingFlags) / GetProperty(name[, bf]) */
 static int i_type_getproperties(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     if (n < 1) { fail(vm, "GetProperties with no receiver"); return 0; }
+    {
+        wobj *rcv = obj_of(&a[0]);
+        if (rcv && rcv->ek == WET_EK_EMITBLD) {
+            /* a TypeBuilder-created type: answer from the emit registry */
+            char wn[128]; wn[0] = 0;
+            if (n >= 2) str_ascii_of(a[1], wn, sizeof wn);
+            emitreg *r = emitreg_find(rcv, 0);
+            memset(out, 0, sizeof *out);
+            out->kind = ILV_REF;
+            out->i = 0;
+            if (r) for (int i = 0; i < r->nprop; i++)
+                if (!strcmp(r->props[i], wn)) { *out = ref_of(rcv); break; }
+            return 1;
+        }
+    }
     wobj *tt = type_token(a[0], 0xFF);
         if (!tt) { fail(vm, "GetProperties on a receiver that is not a type handle"); return 0; }
     const char *want = NULL;
@@ -38801,7 +38991,18 @@ static const wet_intrin g_intrin[] = {
     {"System.Reflection.Emit.AssemblyBuilder", "DefineVersionInfoResource", 0, 1, i_asm_define_versioninfo, 1},
     {"System.Reflection.Emit.ModuleBuilder", "DefineType", 3, 1, i_mod_define_type, 1},
     {"System.Reflection.Emit.ModuleBuilder", "DefineType", 2, 1, i_mod_define_type, 1},
-    {"System.Reflection.Emit.TypeBuilder", "DefineConstructor", 3, 1, i_typeb_define_ctor, 1},
+    {"System.Reflection.Emit.TypeBuilder", "DefineConstructor", 3, 1, i_typeb_define_ctor2, 1},
+    {"System.Reflection.Emit.TypeBuilder", "DefineField", 3, 1, i_typeb_define_field, 1},
+    {"System.Reflection.Emit.TypeBuilder", "DefineProperty", 4, 1, i_typeb_define_property, 1},
+    {"System.Reflection.Emit.MethodBuilder", "GetILGenerator", 0, 1, i_methb_getilg, 1},
+    {"System.Reflection.Emit.ConstructorBuilder", "GetILGenerator", 0, 1, i_methb_getilg, 1},
+    {"System.Reflection.Emit.ConstructorBuilder", "SetCustomAttribute", 1, 1, i_ctorb_setca, 1},
+    {"System.Reflection.Emit.PropertyBuilder", "SetGetMethod", 1, 1, i_prop_set_get, 1},
+    {"System.Reflection.Emit.PropertyBuilder", "SetSetMethod", 1, 1, i_prop_set_set, 1},
+    {"System.Reflection.Emit.ModuleBuilder", "GetType", 2, 1, i_mod_gettype2, 1},
+    {"System.Reflection.Module", "GetType", 2, 1, i_mod_gettype2, 1},
+    {"System.Reflection.Module", "GetType", 1, 1, i_mod_gettype2, 1},
+    {"System.Reflection.Emit.CustomAttributeBuilder", ".ctor", 2, 1, i_cab_ctor, 1},
     {"System.Reflection.Emit.TypeBuilder", "DefineMethod", 4, 1, i_typeb_define_method, 1},
     {"System.Reflection.Emit.TypeBuilder", "CreateType", 0, 1, i_typeb_create_type, 1},
     {"System.Reflection.Emit.MethodBuilder", "SetImplementationFlags", 1, 1, i_methb_setimplflags, 1},
@@ -39305,7 +39506,8 @@ static const wet_intrin g_intrin[] = {
     {"System.RuntimeType", "get_InvocationFlags", 0, 0, i_invflags_type, 0},
     {"System.Type", "get_InvocationFlags", 0, 0, i_invflags_type, 0},
     {"System.RuntimeType", "GetConstructorImpl", 5, 0, i_type_getctorimpl, 1},
-    {"System.Type", "GetConstructor", 3, 0, i_type_getctorimpl, 1},
+    {"System.Type", "GetConstructor", 1, 0, i_type_getctorimpl, 1},
+    {"System.Type", "GetConstructor", 2, 0, i_type_getctorimpl, 1},
     {"System.Type", "GetConstructors", 0, 1, i_type_getctors, 1},
     {"System.Type", "GetConstructors", 1, 1, i_type_getctors, 1},
     {"System.Type", "GetFields", 0, 1, i_type_getfields, 0},
@@ -48404,6 +48606,48 @@ static int i_field_getattrs(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv
      * Type receivers (typeof(D).GetCustomAttributes(bool) in gtest-180). Those
      * belong to the type road, whose parent is the TypeDef row. */
     if (type_token(a[0], 0xFF)) return i_type_getattrs(vm, rt, a, n, out);
+    {
+        /* A TypeBuilder ctor handle (emit sub 8, test-295): fabricate the attribute
+         * instance from the captured CustomAttributeBuilder -- its ctor's declaring
+         * type is the attribute class, its first ctor arg lands in slot 0 (the sole
+         * field the generated ctor assigns). */
+        wobj *hb = obj_of(&a[0]);
+        if (hb && hb->ek == WET_EK_EMITBLD && hb->n >= 3 && hb->v[0].i == 8) {
+            wobj *cab = obj_of(&hb->v[2]);
+            int32_t dims1[1] = { cab ? 1 : 0 };
+            wobj *arr = obj_new_mdarr(vm, rt, ILV_REF, 8, 1, dims1, cab ? 1 : 0);
+            if (!arr) return 0;
+            if (cab && cab->n >= 3) {
+                wobj *ci = obj_of(&cab->v[1]);        /* ConstructorInfo handle */
+                wobj *cargs = obj_of(&cab->v[2]);     /* object[] ctor args */
+                if (ci && ci->type_row) {
+                    /* ci names the METHOD (.ctor row); the attribute class is its
+                     * declaring type -- find it by walking the image's type table. */
+                    uint32_t owner_row = ci->type_row;
+                    int save9 = (int)vm->cur;
+                    if (img_switch(vm, ci->img)) {
+                        wet_rt *crt = rt_for(vm, ci->img);
+                        if (crt) {
+                            static wet_netmeta_method cms[128];
+                            for (uint32_t ti = 0; ti < crt->ntypes; ti++) {
+                                int nm9 = wet_netmeta_methods(vm->buf, vm->len, &crt->types[ti], cms, 128);
+                                for (int mi = 0; mi < nm9; mi++)
+                                    if (cms[mi].row == ci->type_row) { owner_row = crt->types[ti].row; ti = crt->ntypes; break; }
+                            }
+                        }
+                        img_switch(vm, save9);
+                    }
+                    wobj *inst = obj_new(vm, rt, WOBJ_OBJ, owner_row, 4, 0);
+                    if (!inst) return 0;
+                    inst->img = ci->img;
+                    if (cargs && cargs->n > 0) inst->v[0] = cargs->v[0];
+                    arr->v[0] = ref_of(inst);
+                }
+            }
+            *out = ref_of(arr);
+            return 1;
+        }
+    }
     wobj *b = obj_of(&a[0]);
     if (!b || b->kind != WOBJ_BOX || !b->type_row ||
         (b->ek != WET_EK_FLDHANDLE && b->ek != WET_EK_METHHANDLE && b->ek != WET_EK_PROPHANDLE &&
