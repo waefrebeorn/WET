@@ -2521,6 +2521,38 @@ int wet_netmeta_customattrs_of(const uint8_t *buf, size_t len, uint32_t parent_t
     return k;
 }
 
+/* Every DeclarativeSecurity row naming one parent (II.22.11): Action u16, Parent coded
+ * (HasDeclSecurity, 2 bits), PermissionSet blob index. The blob gathers all attributes of
+ * that action; FX decodes it back into instances for GetCustomAttributes. */
+int wet_netmeta_declsec_of(const uint8_t *buf, size_t len, uint32_t ds_tag,
+                           uint32_t parent_row, wet_netmeta_declsec *out, int max) {
+    const netimg *img = net_load(buf, len, NULL);
+    if (!img || !parent_row || max < 0 || ds_tag > 2u) return 0;
+    const deftables *d = &img->d;
+    if (!d->nrows[T_DECLSECURITY] || !d->rowsize[T_DECLSECURITY]) return 0;
+    size_t rs = d->rowsize[T_DECLSECURITY];
+    size_t pw = codedsz(d, &CODED_HASDECLSECURITY);
+    int bw = d->wide_blob ? 4 : 2;
+    int k = 0;
+    for (uint32_t row = 1; row <= d->nrows[T_DECLSECURITY]; row++) {
+        size_t o = d->off[T_DECLSECURITY] + (size_t)(row - 1) * rs;
+        int ok = 1;
+        uint32_t action = rd_idx(img->tbl, img->tblsz, o, 0, &ok) & 0xFFFFu;
+        uint32_t parent = rd_idx(img->tbl, img->tblsz, o + 2, pw == 4, &ok);
+        uint32_t bidx   = rd_idx(img->tbl, img->tblsz, o + 2 + pw, bw == 4, &ok);
+        if (!ok) return k;
+        if ((parent & 0x3u) != ds_tag || (parent >> 2) != parent_row) continue;
+        if (k >= max) break;
+        if (out) {
+            out[k].row = row;
+            out[k].action = (uint16_t)action;
+            out[k].blob_idx = bidx;
+        }
+        k++;
+    }
+    return k;
+}
+
 /* ONE CustomAttribute row by ROW NUMBER: the ctor token and the value blob index. The public
  * `MetadataImport.GetCustomAttributeProps(token, out ctorToken, out ConstArray)` asks about a row it
  * already holds a token for, so this is the by-row inverse of customattrs_of. */

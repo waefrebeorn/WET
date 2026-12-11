@@ -368,6 +368,20 @@ int wet_netmeta_customattrs(const uint8_t *buf, size_t len, uint32_t typedef_row
 int wet_netmeta_customattrs_of(const uint8_t *buf, size_t len, uint32_t parent_tag,
                                uint32_t parent_row, wet_netmeta_ca *out, int max);
 
+/* One DeclarativeSecurity row (II.22.11): a SecurityAction plus the PermissionSet blob that
+ * gathers every attribute of that action on the parent. FX decodes these back into attribute
+ * instances for GetCustomAttributes; the CustomAttribute table alone does not hold them. */
+typedef struct {
+    uint32_t row;
+    uint16_t action;
+    uint32_t blob_idx;
+} wet_netmeta_declsec;
+
+/* All DeclSecurity rows for one parent. ds_tag is the HasDeclSecurity coding (2 bits):
+ * 0 TypeDef, 1 MethodDef, 2 Assembly. */
+int wet_netmeta_declsec_of(const uint8_t *buf, size_t len, uint32_t ds_tag,
+                           uint32_t parent_row, wet_netmeta_declsec *out, int max);
+
 /* FieldLayout.Offset for a FieldDef row; *found is 0 when the table has no row for it. */
 int wet_netmeta_field_layout_offset(const uint8_t *buf, size_t len, uint32_t field_row,
                                    uint32_t *off, int *found);

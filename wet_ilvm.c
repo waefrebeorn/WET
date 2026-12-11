@@ -46784,7 +46784,7 @@ static int attrs_build_f(wet_ilvm *vm, wet_rt *rt, uint32_t ptag, uint32_t prow,
     int sw = (timg != save_cur);
     if (sw && !img_switch(vm, timg)) { fail(vm, "GetCustomAttributes: cannot switch image"); return 0; }
     int nca = wet_netmeta_customattrs_of(vm->buf, vm->len, ptag, prow, cas, 64);
-    wobj *arr = obj_new(vm, rt, WOBJ_ARR, 0, nca, 0x1C);
+        wobj *arr = obj_new(vm, rt, WOBJ_ARR, 0, nca + 64, 0x1C);
     /* GetCustomAttributes' answer IS an Attribute[]: stamp the element type, or a later
      * `is ICollection<Attribute>` cast on a non-empty result cannot prove the element
      * identity (ek records only OBJECT here; measured on test-925's second Count()). */
@@ -47072,6 +47072,200 @@ static int attrs_build_f(wet_ilvm *vm, wet_rt *rt, uint32_t ptag, uint32_t prow,
             return 0;
         }
         arr->v[made++] = ref_of(inst);
+    }
+    /* Declarative security attributes do not live in the CustomAttribute table: II.22.11
+     * gathers them per (parent, action) into a PermissionSet blob in DeclSecurity (0x0E),
+     * and FX decodes that blob back into attribute instances for GetCustomAttributes
+     * (measured test-311: CLR counts Program's Demand attribute and returns 1; the CA-table
+     * walk alone answered 0 and printed OK). Blob format (ECMA II.22.11 as augmented):
+     * '.' byte, compressed attribute count, then per attribute a SerString type name,
+     * a compressed argument-byte-length, a compressed named-argument count and the
+     * II.23.3 NamedArg sequence. The ctor's fixed argument is the row's SecurityAction. */
+    {
+        uint32_t dstag = (ptag == 3u) ? 0u : (ptag == 4u) ? 1u : (ptag == 14u) ? 2u : 0xFFFFFFFFu;
+        if (dstag != 0xFFFFFFFFu) {
+            wet_netmeta_declsec dss[16];
+            int nds = wet_netmeta_declsec_of(vm->buf, vm->len, dstag, prow, dss, 16);
+            for (int di = 0; di < nds; di++) {
+                const uint8_t *vb = NULL;
+                size_t vbn = 0;
+                if (!wet_netmeta_blob(vm->buf, vm->len, dss[di].blob_idx, &vb, &vbn) || !vb || vbn < 2) {
+                    if (sw) img_switch(vm, save_cur);
+                    fail(vm, "GetCustomAttributes: a DeclarativeSecurity PermissionSet blob does not read");
+                    return 0;
+                }
+                if (vb[0] != '.') {
+                    if (sw) img_switch(vm, save_cur);
+                    fail(vm, "GetCustomAttributes: an XML PermissionSet blob is not decoded by this runtime");
+                    return 0;
+                }
+                size_t vo = 1;
+                uint32_t nattr = 0;
+                if (!rd_cu(vb, vbn, &vo, &nattr)) {
+                    if (sw) img_switch(vm, save_cur);
+                    fail(vm, "GetCustomAttributes: a PermissionSet blob's attribute count does not read");
+                    return 0;
+                }
+                for (uint32_t ai = 0; ai < nattr; ai++) {
+                    uint32_t tlen = 0;
+                    if (!rd_cu(vb, vbn, &vo, &tlen) || vo + tlen > vbn) {
+                        if (sw) img_switch(vm, save_cur);
+                        fail(vm, "GetCustomAttributes: a PermissionSet type name does not read");
+                        return 0;
+                    }
+                    char tn[320];
+                    size_t tc = tlen < sizeof tn - 1 ? tlen : sizeof tn - 1;
+                    memcpy(tn, vb + vo, tc);
+                    tn[tc] = 0;
+                    vo += tlen;
+                    char *comma = strchr(tn, ',');
+                    if (comma) *comma = 0;
+                    uint32_t arglen = 0, nnamed = 0;
+                    if (!rd_cu(vb, vbn, &vo, &arglen) || !rd_cu(vb, vbn, &vo, &nnamed) ||
+                        vo + arglen > vbn + 8) {
+                        if (sw) img_switch(vm, save_cur);
+                        fail(vm, "GetCustomAttributes: a PermissionSet argument block does not read");
+                        return 0;
+                    }
+                    size_t abound = vo + arglen <= vbn ? vo + arglen : vbn;
+                    char *dot = strrchr(tn, '.');
+                    const char *ans = "";
+                    const char *anm = tn;
+                    if (dot) { *dot = 0; ans = tn; anm = dot + 1; }
+                    uint32_t arow = 0;
+                    int aimg = -1;
+                    char why9[160];
+                    why9[0] = 0;
+                    if (!type_row_of_name(vm, ans, anm, &arow, &aimg, why9, sizeof why9)) {
+                        if (sw) img_switch(vm, save_cur);
+                        snprintf(g_msg, sizeof g_msg,
+                                 "GetCustomAttributes: PermissionSet names unknown attribute type '%s'", tn);
+                        fail(vm, g_msg);
+                        return 0;
+                    }
+                    uint32_t crow = 0;
+                    if (filter && filter->type_row) {
+                        /* the (Type,bool) overload's contract, as in the CA loop above: only
+                         * attributes assignable to the filter type join the result. Without
+                         * this, a filtered query (DateTimeConstantAttribute) collected every
+                         * declsec instance and the caller's castclass threw (ERA zzgen136). */
+                        char fn9[2 * WET_NET_NAME_MAX + 2], dn9[2 * WET_NET_NAME_MAX + 2];
+                        fn9[0] = 0; dn9[0] = 0;
+                        int fits9 = 0;
+                        if (type_full_in(vm, (int)filter->img, filter->type_row, fn9, sizeof fn9) &&
+                            type_full_in(vm, aimg, arow, dn9, sizeof dn9)) {
+                            if (!strcmp(fn9, dn9)) fits9 = 1;
+                            else if (!strcmp(fn9, "System.Attribute") ||
+                                     !strcmp(fn9, "System.Object")) fits9 = 1;
+                            else {
+                                uint32_t crow9 = arow;
+                                int cimg9 = aimg;
+                                for (int hop9 = 0; hop9 < 16 && crow9; hop9++) {
+                                    if (cimg9 < 0 || cimg9 >= vm->nimg) break;
+                                    uint32_t et9 = wet_netmeta_type_extends_token(
+                                        vm->img[cimg9].buf, vm->img[cimg9].len, crow9);
+                                    if (!et9) break;
+                                    uint32_t erow9 = et9 & 0x00FFFFFFu;
+                                    int eimg9 = cimg9;
+                                    if ((et9 >> 24) == 0x01u) {
+                                        uint32_t rr9 = 0;
+                                        int ri9 = cimg9;
+                                        char why8[96];
+                                        why8[0] = 0;
+                                        int sv8 = (int)vm->cur;
+                                        if (cimg9 != sv8) { if (!img_switch(vm, cimg9)) break; }
+                                        int okr = type_row_of_typeref(vm, erow9, &rr9, &ri9, why8, sizeof why8) && rr9;
+                                        if (cimg9 != (int)vm->cur) img_switch(vm, sv8);
+                                        if (!okr) break;
+                                        erow9 = rr9; eimg9 = ri9;
+                                    } else if ((et9 >> 24) != 0x02u) break;
+                                    if (!erow9) break;
+                                    char en9[2 * WET_NET_NAME_MAX + 2];
+                                    en9[0] = 0;
+                                    if (type_full_in(vm, eimg9, erow9, en9, sizeof en9) &&
+                                        !strcmp(en9, fn9)) { fits9 = 1; break; }
+                                    crow9 = erow9;
+                                    cimg9 = eimg9;
+                                }
+                            }
+                        }
+                        if (!fits9) { vo = abound; continue; }
+                    }
+                    if (!own_method_in_image(vm, aimg, arow, ".ctor", 1, &crow)) {
+                        if (sw) img_switch(vm, save_cur);
+                        fail(vm, "GetCustomAttributes: a PermissionSet attribute has no (SecurityAction) ctor here");
+                        return 0;
+                    }
+                    wet_rt *art = rt_for(vm, aimg);
+                    int need9 = art ? base_slots(vm, art, aimg, arow) : 0;
+                    if (art && arow && arow <= (uint32_t)art->ntypes) {
+                        /* size by the whole field walk, as the CustomAttribute road does: a
+                         * base-class setter writes through base_slots+fslot, past a
+                         * base_slots-only object (measured: ldfld slot 2 on a 2-slot inst). */
+                        wet_netmeta_field fs9[128];
+                        int nf9 = wet_netmeta_fields(vm->img[aimg].buf, vm->img[aimg].len,
+                                                     &art->types[arow - 1], fs9, 128);
+                        for (int k3 = 0; k3 < nf9; k3++) {
+                            uint32_t fr3 = fs9[k3].row;
+                            if (!fr3 || fr3 > (uint32_t)art->nfields || art->fstatic[fr3]) continue;
+                            int top3 = need9 + art->fslot[fr3] + 1;
+                            if (top3 > need9) need9 = top3;
+                        }
+                    }
+                    if (need9 < 1) need9 = 1;
+                    wobj *inst = obj_new(vm, rt, WOBJ_OBJ, arow, need9, 0);
+                    if (!inst) {
+                        if (sw) img_switch(vm, save_cur);
+                        fail(vm, "out of memory");
+                        return 0;
+                    }
+                    inst->img = (uint8_t)aimg;
+                    wet_ilv cargs[4];
+                    memset(cargs, 0, sizeof cargs);
+                    cargs[0] = ref_of(inst);
+                    cargs[1].kind = ILV_I4;
+                    cargs[1].i = (int64_t)dss[di].action;
+                    wet_ilv cres;
+                    memset(&cres, 0, sizeof cres);
+                    /* ctor runs in ITS image; the blob walk below reads named args in timg */
+                    if (!run_in_image(vm, aimg, crow, cargs, 2, &cres)) {
+                        if (sw) img_switch(vm, save_cur);
+                        return 0;
+                    }
+                    if ((int)vm->cur != timg && timg >= 0 && timg < vm->nimg) img_switch(vm, timg);
+                    /* ca_prop_set/ca_field_set read the declaring type's metadata in the CURRENT
+                     * image, so the named walk runs switched into the attribute's own image. */
+                    if ((int)vm->cur != aimg) img_switch(vm, aimg);
+                    int nbad = 0;
+                    for (uint32_t ni = 0; ni < nnamed; ni++) {
+                        if (vo >= abound) { nbad = 1; break; }
+                        uint8_t skind = vb[vo++];
+                        uint8_t sek = 0, selem = 0;
+                        if (!ca_fieldorprop_type(vm, vb, vbn, &vo, &sek, &selem)) { nbad = 2; break; }
+                        char pn[WET_NET_NAME_MAX];
+                        if (!rd_ser_str(vb, vbn, &vo, pn, sizeof pn)) { nbad = 3; break; }
+                        wet_ilv nv;
+                        if (!ca_arg(vm, rt, vb, vbn, &vo, sek, selem, &nv)) { nbad = 4; break; }
+                        if (skind == 0x53 && pn[0] && ca_field_set(vm, rt, inst, arow, aimg, pn, &nv))
+                            continue;
+                        if (skind == 0x54 && pn[0] && ca_prop_set(vm, rt, inst, arow, aimg, pn, &nv))
+                            continue;
+                                                nbad = 5;
+                        break;
+                    }
+                    if (nbad) {
+                        if (sw) img_switch(vm, save_cur);
+                        snprintf(g_msg, sizeof g_msg,
+                                 "GetCustomAttributes: PermissionSet attribute '%s' has named argument(s) this runtime cannot apply (stopped at %d)", tn, nbad);
+                        fail(vm, g_msg);
+                        return 0;
+                    }
+                    vo = abound;
+                    if ((int)vm->cur != timg && timg >= 0 && timg < vm->nimg) img_switch(vm, timg);
+                    if (made < nca + 64) arr->v[made++] = ref_of(inst);
+                                    }
+            }
+        }
     }
     if (sw) img_switch(vm, save_cur);
     arr->n = made;
@@ -54374,6 +54568,39 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                                 if (rzc < 0) { ok = 0; break; }
                                 if (rzc == 0) { ok = 3; break; }
                                 continue;
+                            }
+                            /* The name walk also answers NO definitely when the object's own
+                             * type name resolves in its image (HostProtectionAttribute is not a
+                             * DateTimeConstantAttribute -- measured zzgen136/zzgen159, whose
+                             * assembly attribute filter castclass'd every mscorlib declsec
+                             * instance). Only a type that cannot even be named is answerless. */
+                            {
+                                int named9 = 0;
+                                if (bo->type_row && bo->img >= 0 && bo->img < vm->nimg &&
+                                    bo->img != (int16_t)vm->cur) {
+                                    int sv9 = (int)vm->cur;
+                                    char nm9[128];
+                                    if (img_switch(vm, bo->img) &&
+                                        wet_netmeta_token_name(vm->buf, vm->len,
+                                                               0x02000000u | bo->type_row,
+                                                               nm9, sizeof nm9) && nm9[0])
+                                        named9 = 1;
+                                    if (sv9 != (int)vm->cur) img_switch(vm, sv9);
+                                } else if (bo->type_row) {
+                                    char nm9[128];
+                                    nm9[0] = 0;
+                                    if (wet_netmeta_token_name(vm->buf, vm->len,
+                                                               0x02000000u | bo->type_row,
+                                                               nm9, sizeof nm9) && nm9[0])
+                                        named9 = 1;
+                                }
+                                if (named9 && op == 0x74) {
+                                    int rzc = raise_bcl(vm, rt, &f, "System.InvalidCastException", "",
+                                                        &pc, &esc);
+                                    if (rzc < 0) { ok = 0; break; }
+                                    if (rzc == 0) { ok = 3; break; }
+                                    continue;
+                                }
                             }
                             /* An ARRAY target (`is int[]`, TypeSpec `1D 08`): open_type_of_token
                              * has no row to hand back for it, so fq2 stayed empty and every array
