@@ -49304,7 +49304,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                                 break; }
             case 0x0A: case 0x0B: case 0x0C: case 0x0D:            /* stloc.0-3    */
                 NEED(1);
-                                f.loc[op - 0x0A] = copy_val(vm, rt, f.st[--f.sp]);
+                                                                f.loc[op - 0x0A] = copy_val(vm, rt, f.st[--f.sp]);
                 break;
             case 0x0E: f.st[f.sp++] = copy_val(vm, rt, f.arg[(int)in.imm]); break;  /* ldarg.s */
             case 0x0F: f.st[f.sp++] = addr_of(&f.arg[(int)in.imm]); break;     /* ldarga.s */
@@ -49673,8 +49673,19 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                      * the cell address plus the byte delta, so a mixed difference is bytes. */
                     int64_t pa = a.i + (int64_t)a.d, pb2 = b.i + (int64_t)b.d;
                     int64_t diff = pa - pb2;
-                    if (a.kind == ILV_ADDR && a.d == 0 && b.d == 0)
-                        diff /= (int64_t)sizeof(wet_ilv);
+                    if (a.kind == ILV_ADDR && a.d == 0 && b.d == 0) {
+                        /* The IL form of `pb - pa` for typed pointers is `(pb - pa) / sizeof(T)`:
+                         * sub yields BYTES and the compiler divides. Our addresses are cell
+                         * addresses (one element == one cell), so convert cells back to the
+                         * element byte count the IL division expects. Measured test-400:
+                         * sub already divided by sizeof(cell), then div by 2 gave 0. */
+                        int64_t idx9 = 0;
+                        wobj *arr9 = array_holding(vm, rt, &a, &idx9);
+                        if (arr9 && arr9->esz > 0)
+                            diff = (diff / (int64_t)sizeof(wet_ilv)) * (int64_t)arr9->esz;
+                        else
+                            diff /= (int64_t)sizeof(wet_ilv);
+                    }
                     push_i8(&f, diff);
                 } else if ((op == 0x58 || op == 0x59) &&
                            (a.kind == ILV_RAW || b.kind == ILV_RAW)) {
