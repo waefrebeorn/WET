@@ -34470,7 +34470,7 @@ static wobj *async_new(wet_ilvm *vm, wet_rt *rt) {
     int aimg = (int)vm->cur;
     int have = type_row_by_fullname(vm, "System.Runtime.Remoting.Messaging.AsyncResult",
                                     &arow, &aimg) && arow;
-    int nslots = 5;
+    int nslots = 6;
     if (have) {
         int save = (int)vm->cur;
         if (aimg == save || img_switch(vm, aimg)) {
@@ -34487,6 +34487,77 @@ static wobj *async_new(wet_ilvm *vm, wet_rt *rt) {
     return ar;
 }
 
+/* ---- queued BeginInvoke work ---------------------------------------------
+ * The synchronous bargain (run the work inside BeginInvoke, call the callback
+ * before returning) made test-105 print F/CB strictly interleaved where the
+ * reference runs the work on pool threads and only blocks at EndInvoke.
+ * BeginInvoke now enqueues; EndInvoke and AsyncWaitHandle drain the queue
+ * (works FIFO, then owed callbacks FIFO, looping because a callback may
+ * BeginInvoke again -- test-107's chain). AsyncResult slots used here:
+ * v[0] delegate, v[1] state, v[2] result, v[3] captured exception,
+ * v[4] work-threw flag, v[5] state: 0 pending, 1 done, 2 EndInvoke consumed.
+ * Owed callbacks ride their own queue as (result, callback cell) pairs.
+ * NOTE: by-ref work arguments are ADDR cells into the caller's frame; the
+ * drain runs on the same thread while that frame is alive, except for a
+ * callback that enqueues more work with out/ref args into ITS frame -- those
+ * point at a dead frame after the callback returns. Accepted, documented. */
+typedef struct {
+    wobj *ar;
+    wet_ilv dcell;
+    wet_ilv args[10];
+    int nargs;
+    wet_ilv cbcell;
+    int has_cb;
+} async_pend;
+static async_pend g_apend[64];
+static int g_napend;
+typedef struct { wobj *ar; wet_ilv cbcell; } async_cbd;
+static async_cbd g_acbq[64];
+static int g_nacbq;
+
+static int async_drain(wet_ilvm *vm, wet_rt *rt, int fire_callbacks) {
+    int guard = 0;
+    for (;;) {
+        while (g_napend > 0) {
+            async_pend it = g_apend[0];
+            memmove(&g_apend[0], &g_apend[1], sizeof g_apend[0] * (size_t)(g_napend - 1));
+            g_napend--;
+            wet_ilv rv;
+            memset(&rv, 0, sizeof rv);
+            int rc = dl_run_now(vm, rt, obj_of(&it.dcell), it.nargs ? it.args : NULL, it.nargs, &rv);
+            if (rc == 2 || (rc == 0 && vm->exc_value.kind)) {
+                exc_take(vm, &it.ar->v[3]);
+                it.ar->v[4].i = 1;
+            } else if (!rc) {
+                return 0;
+            } else {
+                it.ar->v[2] = rv;
+            }
+            it.ar->v[5].i = 1;
+            if (it.has_cb && g_nacbq < 64) {
+                g_acbq[g_nacbq].ar = it.ar;
+                g_acbq[g_nacbq].cbcell = it.cbcell;
+                g_nacbq++;
+            }
+            if (++guard > 4096) { fail(vm, "BeginInvoke queue did not settle"); return 0; }
+        }
+        if (!fire_callbacks || g_nacbq == 0) break;
+        async_cbd fe = g_acbq[0];
+        memmove(&g_acbq[0], &g_acbq[1], sizeof g_acbq[0] * (size_t)(g_nacbq - 1));
+        g_nacbq--;
+        wet_ilv cav = ref_of(fe.ar), crv;
+        memset(&crv, 0, sizeof crv);
+        int cbrc = dl_run_now(vm, rt, obj_of(&fe.cbcell), &cav, 1, &crv);
+        if (!cbrc) return 0;
+        /* a SUCCEEDED callback can still leave exc_value set from an inner
+         * caught exception (measured test-105: CB1's drain aborted on the
+         * stale cell and CB2 never ran). The return code is the verdict. */
+        if (vm->exc_value.kind) { wet_ilv stale9; exc_take(vm, &stale9); }
+        if (++guard > 4096) { fail(vm, "BeginInvoke queue did not settle"); return 0; }
+    }
+    return 1;
+}
+
 static int async_prop(wet_ilvm *vm, wet_ilv *a, int which, wet_ilv *out) {
     wobj *ar = obj_of(&a[0]);
     if (!ar || ar->kind != WOBJ_BOX || ar->ek != WET_ASYNC_EK) {
@@ -34497,8 +34568,14 @@ static int async_prop(wet_ilvm *vm, wet_ilv *a, int which, wet_ilv *out) {
     if (which == 1) { *out = ar->v[1]; return 1; }     /* AsyncState */
     memset(out, 0, sizeof *out);
     out->kind = ILV_I4;
-    /* BEGIN INVOKE ALREADY RAN THE WORK: every result is complete and completed synchronously. */
-    out->i = (which == 2) ? (ar->v[4].i ? 1 : 1) : (ar->v[4].i ? 1 : 1);
+    if (which == 3) { out->i = 0; return 1; }          /* CompletedSynchronously: never, work is queued */
+    /* IsCompleted: a poller must make progress on one thread, so asking drains
+     * the queued WORKS (callbacks stay owed until EndInvoke/WaitHandle). */
+    if (ar->v[5].i == 0) {
+        wet_rt *drt = rt_get(vm);
+        if (drt && !async_drain(vm, drt, 0)) return 0;
+    }
+    out->i = ar->v[5].i >= 1 ? 1 : 0;
     return 1;
 }
 static int i_async_delegate(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
@@ -34521,6 +34598,9 @@ static int i_async_waithandle(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_i
         fail(vm, "AsyncWaitHandle on something that is not an AsyncResult");
         return 0;
     }
+    /* Fetching the handle precedes the wait: this is the block point where pool
+     * work (and its callbacks, and any chain they enqueue) completes. */
+    if (!async_drain(vm, rt, 1)) return 0;
     int slot = -1;
     for (int i = 0; i < WET_EV_MAX; i++) if (!g_ev[i].used) { slot = i; break; }
     if (slot < 0) { fail(vm, "AsyncWaitHandle: the event table is full"); return 0; }
@@ -34580,51 +34660,50 @@ static int i_async_waithandle(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_i
     return 1;
 }
 static int i_deleg_begininvoke(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)rt;
     if (n < 3) { fail(vm, "BeginInvoke with fewer than a delegate and a callback slot"); return 0; }
     wobj *d = obj_of(&a[0]);
     if (!d || d->kind != WOBJ_DELEGATE) {
         fail(vm, "BeginInvoke on a receiver that is not a delegate");
         return 0;
     }
-    wet_ilv rv;
-    memset(&rv, 0, sizeof rv);
-    int rc = dl_run_now(vm, rt, d, n > 3 ? &a[1] : NULL, n - 3, &rv);
+    int na = n - 3;                       /* work arguments between delegate and callback */
+    if (na > 10 || g_napend >= 64) { fail(vm, "BeginInvoke queue is full"); return 0; }
     wobj *ar = async_new(vm, rt);
     if (!ar) { fail(vm, "out of memory"); return 0; }
     ar->v[0] = a[0];                     /* AsyncDelegate: the delegate itself */
     ar->v[1] = a[n - 1];                 /* AsyncState: whatever the caller passed */
-    /* MEASURED: run_in_image answers 0 with exc_value SET when the callee threw, so "false" alone
-     * does not distinguish a throw from a genuine failure -- the pending exception does. Without
-     * this the throw escaped BeginInvoke and surfaced at the CALL SITE in Main, which is exactly
-     * what the reference says must not happen (it belongs to the AsyncResult until EndInvoke). */
-    if (rc == 2 || (rc == 0 && vm->exc_value.kind)) {
-        exc_take(vm, &ar->v[3]);
-        ar->v[4].i = 1;
-    } else if (!rc) {
-        return 0;
-    } else {
-        ar->v[2] = rv;
-    }
+    async_pend *it = &g_apend[g_napend++];
+    memset(it, 0, sizeof *it);
+    it->ar = ar;
+    it->dcell = a[0];
+    it->nargs = na;
+    for (int i = 0; i < na; i++) it->args[i] = a[1 + i];
     wobj *cb = obj_of(&a[n - 2]);
     if (cb && cb->kind == WOBJ_DELEGATE) {
-        wet_ilv cav = ref_of(ar), crv;
-        memset(&crv, 0, sizeof crv);
-        int cbrc = dl_run_now(vm, rt, cb, &cav, 1, &crv);
-        if (!cbrc) return 0;
-        if (vm->exc_value.kind) return 0;        /* the callback's own exception propagates */
+        it->cbcell = a[n - 2];
+        it->has_cb = 1;
     }
     *out = ref_of(ar);
     return 1;
 }
 
 static int i_deleg_endinvoke(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
-    (void)rt;
     if (n < 1) { fail(vm, "EndInvoke without an AsyncResult"); return 0; }
     wobj *ar = obj_of(&a[n - 1]);
     if (!ar || ar->kind != WOBJ_BOX || ar->ek != WET_ASYNC_EK) {
         fail(vm, "EndInvoke without the AsyncResult BeginInvoke returned");
         return 0;
     }
+    if (ar->v[5].i == 2) {                    /* consumed already: the reference throws */
+        wobj *ex = exc_mint(vm, rt, "System.InvalidOperationException");
+        vm->exc_value = ex ? ref_of(ex) : ar->v[3];
+        return 2;
+    }
+    /* Blocking here is where pool work would have finished: drain every queued
+     * work item (callbacks fire at AsyncWaitHandle or the next drain). */
+    if (!async_drain(vm, rt, 0)) return 0;
+    ar->v[5].i = 2;
     if (ar->v[4].i) {                    /* the work threw: EndInvoke rethrows, as documented */
         vm->exc_value = ar->v[3];
         return 2;
