@@ -9415,7 +9415,7 @@ static int param_ref_resolve(wet_ilvm *vm, wet_ilv v, param_ref *pr) {
     }
     if (!o) return 0;
     pr->obj = o;
-    if (o->ek == WET_EK_PARAMHANDLE && o->type_row) {
+        if (o->ek == WET_EK_PARAMHANDLE && o->type_row) {
         pr->prow = o->type_row;
         pr->pimg = (int)o->img;
         pr->gin_box = o;
@@ -9423,13 +9423,23 @@ static int param_ref_resolve(wet_ilvm *vm, wet_ilv v, param_ref *pr) {
         if (sw && !img_switch(vm, pr->pimg)) return 0;
         int okp = wet_netmeta_param_owner(vm->buf, vm->len, pr->prow, &pr->mrow, &pr->seq);
         if (sw) {  img_switch(vm, save); }
+        if (pr->prow == 0xFFFFFFFFu) {
+            /* The return-value ParameterInfo of a method with NO sequence-0 Param row
+             * (minted as the -1 sentinel by i_method_getreturnparameter). It is a legal
+             * handle: its custom attributes are empty BY CONSTRUCTION (return attrs can
+             * only live on that missing row), so resolve succeeds with seq 0 and the
+             * attrs road answers an empty array instead of refusing (test-254 #38). */
+            pr->seq = 0;
+            pr->mimg = pr->pimg;
+            return 1;
+        }
         if (!okp) return 0;
         pr->mimg = pr->pimg;
         return 1;
     }
     if (!o->type_row) return 0;
     int32_t stk = type_field_slot_named(vm, o->type_row, (int)o->img, "m_tkParamDef");
-    if (stk < 0) return 0;
+        if (stk < 0) return 0;
     pr->is_real = 1;
     pr->prow = (uint32_t)o->v[stk].i & 0x00FFFFFFu;
     pr->pimg = (int)o->img;
@@ -48270,11 +48280,14 @@ static int i_param_getattrs(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv
         fail(vm, "ParameterInfo.GetCustomAttributes on something that is not a parameter handle");
         return 0;
     }
-    /* n counts `this`: (bool) arrives as 2, (Type, bool) as 3. */
+    /* n counts `this`: (bool) arrives as 2, (Type, bool) as 3. A -1 prow (return value
+     * with no Param row) flows through attrs_build as an empty result; MarshalAs
+     * pseudo-attributes need a real Param row, so they are skipped for it. */
     if (n >= 3) {
         wobj *ft = type_token(a[1], WET_EK_TYPEBOX);
         int rc9 = attrs_build_f(vm, rt, 4u, pr.prow, pr.pimg, ft, out);
         if (rc9 != 1) return rc9;
+        if (pr.prow == 0xFFFFFFFFu) return 1;
         /* The pseudo MarshalAsAttribute joins only when the filter admits it. */
         if (ft && ft->type_row) {
             static const char *const admit[] = {
@@ -48294,6 +48307,7 @@ static int i_param_getattrs(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv
     {
         int rc9 = attrs_build(vm, rt, 4u, pr.prow, pr.pimg, out);
         if (rc9 != 1) return rc9;
+        if (pr.prow == 0xFFFFFFFFu) return 1;
         return pseudo_marshalas_append(vm, rt, pr.prow, pr.pimg, out);
     }
 }
