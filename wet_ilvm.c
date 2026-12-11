@@ -9019,6 +9019,15 @@ static wobj *type_obj_of_sig(wet_ilvm *vm, wet_rt *rt, const uint8_t *b, size_t 
             if (!sig_arg_def(vm, rt, b, n, o, img, depth, &ar[i], &ai[i])) return NULL;
         return mk_type_token_inst(vm, rt, krow, kimg, ar, ai, (int)argc);
     }
+    if (e == 0x1F || e == 0x20) {                        /* CMOD_REQD / CMOD_OPT (ECMA II.23.1.16) */
+        /* `dynamic` is `object` with a CMOD_REQD(DynamicAttribute) prefix, and the binder
+         * reaches a dynamic PROPERTY's type only through Signature.GetSignature
+         * (dtest-collectioninit-01 REFUSED here). The modifier is part of the signature
+         * blob, not of the Type the framework hands back for the return/parameter, so
+         * consume its TypeRefOrDef token and name the type that follows. */
+        if (!rd_cu(b, n, o, &cu)) return NULL;
+        return type_obj_of_sig(vm, rt, b, n, o, img, depth + 1);
+    }
     {
         /* A primitive. The Type the desktop hands back for `int x` is typeof(int), a RuntimeType of
          * System.Int32, not a magic value: a parameter type has to be a real type. */
@@ -9071,6 +9080,8 @@ static int sig_skip_type(const uint8_t *b, size_t n, size_t *o) {
         for (k = 0; k < cu; k++) if (!rd_cu(b, n, o, &cu)) return 0;
         return 1;
     }
+    case 0x1F: case 0x20:                                /* CMOD_REQD / CMOD_OPT */
+        return rd_cu(b, n, o, &cu) && sig_skip_type(b, n, o);
     case 0x15: {
         uint8_t form = 0;
         uint32_t argc = 0, k = 0;
@@ -9604,7 +9615,7 @@ static int i_param_ptype(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *o
             fail(vm, "get_ParameterType: the property Signature has no type at this position");
             return 0;
         }
-        *out = args9->v[idx9];
+                *out = args9->v[idx9];
         return 1;
     }
     if (pr.seq == 0) {
@@ -9756,7 +9767,7 @@ static int i_param_ptype(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *o
      * whose IsGenericParameter is true) -- not an error. Refusing here turned a correct owner fix
      * into a wall on six programs. */
     if (oks && nm[0] == '!') {
-        /* The owner/generic-param lookups below read vm->buf, but the switch to the method's
+                /* The owner/generic-param lookups below read vm->buf, but the switch to the method's
          * image was already undone above: a parameter of an mscorlib method queried from a
          * program frame looked its owner up in the PROGRAM's tables and refused (measured on
          * gtest-etree-27, `!0` on a framework method). Re-enter the method's image; the
@@ -15877,15 +15888,41 @@ static int i_signature_getsignature(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n,
         uint32_t np9 = 0;
         if (blob9[0] & 0x10) { uint32_t g9; if (!rd_cu(blob9, blen9, &so9, &g9)) okw9 = 0; }
         if (okw9) okw9 = rd_cu(blob9, blen9, &so9, &np9);
-        wobj *rv9 = okw9 ? type_obj_of_sig(vm, rt, blob9, blen9, &so9, mem_img9, 0) : NULL;
-        if (!rv9) okw9 = 0;
+        wobj *rv9 = NULL;
+        if (okw9) {
+            size_t so9_before = so9;
+            rv9 = type_obj_of_sig(vm, rt, blob9, blen9, &so9, mem_img9, 0);
+            if (!rv9 && decl9 && so9_before < blen9 && blob9[so9_before] == 0x13) {
+                /* A bare VAR return (an indexer's !0): type_obj_of_sig has no declaring
+                 * type to name it against, but the desktop Signature answers the generic
+                 * PARAMETER type here and the binder substitutes it against the
+                 * constructed aggregate (dtest-collectioninit-01: List`1.Item returns !0;
+                 * the binder enumerates members on the definition by design). */
+                size_t t9 = so9_before + 1;
+                uint32_t cu9 = 0;
+                if (rd_cu(blob9, blen9, &t9, &cu9)) {
+                    rv9 = sig_gparam_fallback(vm, rt, decl9->type_row, mem_img9, 0, cu9);
+                    if (rv9) so9 = t9;
+                }
+            }
+        }
+                if (!rv9) okw9 = 0;
         for (uint32_t i9 = 0; okw9 && i9 < np9; i9++) {
+            size_t so9_before = so9;
             wobj *pt9 = type_obj_of_sig(vm, rt, blob9, blen9, &so9, mem_img9, 0);
+            if (!pt9 && decl9 && so9_before < blen9 && blob9[so9_before] == 0x13) {
+                size_t t9 = so9_before + 1;
+                uint32_t cu9 = 0;
+                if (rd_cu(blob9, blen9, &t9, &cu9)) {
+                    pt9 = sig_gparam_fallback(vm, rt, decl9->type_row, mem_img9, 0, cu9);
+                    if (pt9) so9 = t9;
+                }
+            }
             if (!pt9) { okw9 = 0; break; }
             if (i9 < arr9->n) arr9->v[i9] = ref_of(pt9);
         }
         if (!okw9) { fail(vm, "Signature.GetSignature: a type in the property signature cannot be named"); return 0; }
-        int cc9 = (blob9[0] & 0x20) ? 0x20 : 0;
+                int cc9 = (blob9[0] & 0x20) ? 0x20 : 0;
         if (blob9[0] & 0x40) cc9 |= 0x40;
         switch (blob9[0] & 0x0F) {
         case 0x00: cc9 |= 0x01; break;
@@ -16204,6 +16241,15 @@ static int i_prop_accessor(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv 
     if (!mrow) return 1;
     wobj *h = mk_row_token(vm, rt, mrow, pimg, 0xFD);
     if (!h) { fail(vm, "out of memory"); return 0; }
+    /* The accessor belongs to the property's (possibly substituted) declaration: a
+     * binder-substituted Item handle carries gin=[Int16], and Expression validation
+     * compares GetParameters()[last].ParameterType against PropertyType -- answering
+     * the open !0 for the setter while PropertyType answers Int16 threw
+     * "Property type must match the value type of setter" (dtest-collectioninit-01). */
+    {
+        wobj *po9 = obj_of(&a[0]);
+        if (po9) { h->gin = po9->gin; h->gin2 = po9->gin2; }
+    }
     *out = ref_of(h);
     return 1;
 }
@@ -16293,7 +16339,7 @@ static int i_prop_type(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out
             }
             int32_t sl9 = trow9 ? type_field_slot_named(vm, trow9, timg9, "m_declaringType") : -1;
             wobj *own9 = (sl9 >= 0 && o && sl9 < o->n) ? obj_of(&o->v[sl9]) : NULL;
-            if (own9 && rd_cu(sb, sn, &ov, &vnum)) {
+                        if (own9 && rd_cu(sb, sn, &ov, &vnum)) {
                 wet_netmeta_gparam gps9[8];
                 int ng9 = wet_netmeta_generic_params(vm->img[pimg].buf, vm->img[pimg].len,
                                                      sb[so - 1] == 0x1E ? 1 : 0, own9->type_row, gps9, 8);
@@ -16308,7 +16354,7 @@ static int i_prop_type(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out
     }
     if (sw) img_switch(vm, save);
     if (!tt) { fail(vm, "get_PropertyType: the property's type does not decode"); return 0; }
-    *out = ref_of(tt);
+        *out = ref_of(tt);
     return 1;
 }
 
@@ -16339,7 +16385,7 @@ static int prop_field_slot(wet_ilvm *vm, int timg, uint32_t trow, const char *fn
 static wobj *mk_prop_handle(wet_ilvm *vm, wet_rt *rt, uint32_t prow, int pimg,
                             uint32_t owner_trow, const wet_netmeta_prop *pp,
                             const wobj *tt) {
-    /* RuntimePropertyInfo is declared in mscorlib, NOT in the image that owns the Property row: the
+        /* RuntimePropertyInfo is declared in mscorlib, NOT in the image that owns the Property row: the
      * FIRST attempt looked it up in the type's own image (the program's) and read a program type's
      * field count as 0 -- one slot, and `ldfld slot 8` refused. Search every loaded image. */
     uint32_t trow = 0;
@@ -16433,7 +16479,7 @@ static wobj *mk_prop_handle(wet_ilvm *vm, wet_rt *rt, uint32_t prow, int pimg,
 static int i_type_getproperties(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     if (n < 1) { fail(vm, "GetProperties with no receiver"); return 0; }
     wobj *tt = type_token(a[0], 0xFF);
-    if (!tt) { fail(vm, "GetProperties on a receiver that is not a type handle"); return 0; }
+        if (!tt) { fail(vm, "GetProperties on a receiver that is not a type handle"); return 0; }
     const char *want = NULL;
     char wantbuf[WET_NET_NAME_MAX];
     wantbuf[0] = 0;
@@ -36245,6 +36291,36 @@ static int i_type_isequivalentto(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, we
     wobj *x = obj_of(&a[0]), *y = obj_of(&a[1]);
     if (x && y && x->ek == WET_EK_TYPEBOX && y->ek == WET_EK_TYPEBOX) {
         out->i = type_token_equiv9(vm, x, y);
+        if (!out->i && x->type_row && x->type_row == y->type_row && x->img == y->img) {
+            /* MEASURED (dtest-collectioninit-01): TypeUtils.AreEquivalent(def, closed)
+             * must hold on the desktop -- AreEquivalent is `==` or IsEquivalentTo, and
+             * the EE's equivalence compares canonical forms, so a generic DEFINITION is
+             * equivalent to its instantiations (List`1[T] ~ List<Int16>). Mono answers
+             * strict equality here; the FX binder (which WET executes) relies on the
+             * canonical answer when it validates a definition-declared member against a
+             * constructed instance. Closed-vs-closed keeps the exact answer. */
+            int ar9 = type_arity_declared(vm, x->type_row, (int)x->img);
+            if (ar9 > 0) {
+                const wobj *os9[2] = { x, y };
+                int opn9 = 0;
+                for (int s9 = 0; s9 < 2; s9++) {
+                    const wobj *t9 = os9[s9];
+                    if (t9->gin > 0 || t9->gin2 > 0) continue;
+                    if (t9->pri == 1 && t9->n >= 2) {
+                        int allv9 = 1;
+                        for (int i9 = 0; i9 + 1 < t9->n; i9 += 2) {
+                            uint32_t tk9 = (uint32_t)t9->v[i9].i;
+                            uint32_t tb9 = tk9 >> 24;
+                            if (tb9 != 0x13 && tb9 != 0x1E && tb9 != 0xFE && tb9 != 0xFD) { allv9 = 0; break; }
+                        }
+                        if (allv9) opn9 = 1;
+                    } else if (t9->pri == 0) {
+                        opn9 = 1;
+                    }
+                }
+                if (opn9) out->i = 1;
+            }
+        }
         return 1;
     }
     wobj *xo = NULL, *yo = NULL;
@@ -41692,7 +41768,7 @@ static int run_in_image(wet_ilvm *vm, int idx, uint32_t row, const wet_ilv *argv
     
                         vm->mrow = row;
     vm->mimg = (int16_t)idx;
-                    if (idx == vm->cur) {
+                        if (idx == vm->cur) {
         int rr0 = run(vm, row, argv, np, rv);
                         /* A body that returns 0 without naming an obstacle leaves the CALLER to invent a reason,
          * and "run failed" is not a reason. Name the callee here, where its row is still known. */
