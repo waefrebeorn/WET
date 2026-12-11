@@ -30726,6 +30726,40 @@ static int i_sb_tostring(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *o
     return 1;
 }
 
+/* The indexer: bodied IL walks m_ChunkPrevious/Length/Offset fields this model does not
+ * maintain (slot 1 here is the length, slot 2 there is m_ChunkLength), so `sb[i]` in
+ * framework IL -- AppDomainSetup.NormalizePath copies a path char by char -- read garbage
+ * chunk fields and threw IndexOutOfRangeException on a healthy builder (zzgen139). */
+static int i_sb_getchars(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)n;
+    wobj *sb = obj_of(&a[0]);
+    wobj *arr = NULL;
+    int32_t len = 0;
+    if (!sb || !sb_state(vm, rt, sb, &arr, &len)) { fail(vm, "StringBuilder indexer on something that is not a builder"); return 0; }
+    int64_t idx = as_i(&a[1]);
+    if (idx < 0 || idx >= len) return intrin_raise(vm, rt, "System.IndexOutOfRangeException");
+    out->kind = ILV_I4;
+    out->i = arr->v[idx].i & 0xFFFF;
+    out->d = 0;
+    return 1;
+}
+
+static int i_sb_setchars(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)n;
+    wobj *sb = obj_of(&a[0]);
+    wobj *arr = NULL;
+    int32_t len = 0;
+    if (!sb || !sb_state(vm, rt, sb, &arr, &len)) { fail(vm, "StringBuilder indexer on something that is not a builder"); return 0; }
+    int64_t idx = as_i(&a[1]);
+    if (idx < 0 || idx >= len) return intrin_raise(vm, rt, "System.ArgumentOutOfRangeException");
+    arr->v[idx].kind = ILV_I4;
+    arr->v[idx].i = as_i(&a[2]) & 0xFFFF;
+    arr->v[idx].d = 0;
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_VOID;
+    return 1;
+}
+
 static int i_sb_length(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     wobj *sb = obj_of(&a[0]);
     wobj *arr = NULL;
@@ -38419,6 +38453,8 @@ static const wet_intrin g_intrin[] = {
     {"System.Text.StringBuilder", "Remove", 2, 1, i_sb_remove, 1},
     {"System.Text.StringBuilder", "Replace", 2, 1, i_sb_replace, 1},
     {"System.Text.StringBuilder", "Clear", 0, 1, i_sb_clear, 1},
+    {"System.Text.StringBuilder", "get_Chars", 1, 1, i_sb_getchars, 1},
+    {"System.Text.StringBuilder", "set_Chars", 2, 1, i_sb_setchars, 1},
     {"System.Collections.Generic.ArraySortHelper`1", "CreateArraySortHelper", 0, 0,
      i_create_sort_helper, 1},
     {"System.RuntimeTypeHandle", "CreateInstanceForAnotherGenericParameter", 2, 0,
