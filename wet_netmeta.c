@@ -2553,6 +2553,46 @@ int wet_netmeta_declsec_of(const uint8_t *buf, size_t len, uint32_t ds_tag,
     return k;
 }
 
+/* ONE ImplMap row by forwarded METHOD (II.22.19). See wet_netmeta.h. */
+int wet_netmeta_pinvoke_of(const uint8_t *buf, size_t len, uint32_t meth_row,
+                           wet_netmeta_pinvoke *out) {
+    const netimg *img = net_load(buf, len, NULL);
+    if (!img || !meth_row || !out) return 0;
+    const deftables *d = &img->d;
+    if (!d->nrows[T_IMPLMAP] || !d->rowsize[T_IMPLMAP]) return 0;
+    size_t rs = d->rowsize[T_IMPLMAP];
+    size_t mw = codedsz(d, &CODED_MEMBERFORWARDED);
+    int sw = d->wide_str ? 4 : 2;
+    size_t tw = d->nrows[T_MODULEREF] >= 65536 ? 4 : 2;
+    for (uint32_t row = 1; row <= d->nrows[T_IMPLMAP]; row++) {
+        size_t o = d->off[T_IMPLMAP] + (size_t)(row - 1) * rs;
+        int ok = 1;
+        uint32_t flags = rd_idx(img->tbl, img->tblsz, o, 0, &ok) & 0xFFFFu;
+        uint32_t fwd = rd_idx(img->tbl, img->tblsz, o + 2, mw == 4, &ok);
+        uint32_t iname = rd_idx(img->tbl, img->tblsz, o + 2 + mw, sw == 4, &ok);
+        uint32_t scope = rd_idx(img->tbl, img->tblsz, o + 2 + mw + (size_t)sw, tw == 4, &ok);
+        if (!ok) return 0;
+        if ((fwd & 1u) != 1u || (fwd >> 1) != meth_row) continue;   /* tag 1 = MethodDef */
+        out->flags = (uint16_t)flags;
+        {
+            const char *es9 = wet_netmeta_heap_string(buf, len, iname);
+            snprintf(out->entry, sizeof out->entry, "%s", es9 ? es9 : "");
+        }
+        out->dll[0] = 0;
+        if (scope >= 1 && scope <= d->nrows[T_MODULEREF] && d->rowsize[T_MODULEREF]) {
+            size_t mo = d->off[T_MODULEREF] + (size_t)(scope - 1) * d->rowsize[T_MODULEREF];
+            int ok2 = 1;
+            uint32_t nm = rd_idx(img->tbl, img->tblsz, mo, sw == 4, &ok2);
+            if (ok2) {
+                const char *ds9 = wet_netmeta_heap_string(buf, len, nm);
+                snprintf(out->dll, sizeof out->dll, "%s", ds9 ? ds9 : "");
+            }
+        }
+        return 1;
+    }
+    return 0;
+}
+
 /* ONE CustomAttribute row by ROW NUMBER: the ctor token and the value blob index. The public
  * `MetadataImport.GetCustomAttributeProps(token, out ctorToken, out ConstArray)` asks about a row it
  * already holds a token for, so this is the by-row inverse of customattrs_of. */

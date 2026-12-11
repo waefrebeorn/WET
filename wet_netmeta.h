@@ -382,6 +382,21 @@ typedef struct {
 int wet_netmeta_declsec_of(const uint8_t *buf, size_t len, uint32_t ds_tag,
                            uint32_t parent_row, wet_netmeta_declsec *out, int max);
 
+/* ONE ImplMap row by forwarded METHOD (II.22.19: MappingFlags u16, MemberForwarded
+ * coded {FieldDef 0, MethodDef 1} 1 bit, ImportName string, ImportScope -> ModuleRef).
+ * FX writes no CustomAttribute row for a P/Invoke: DllImportAttribute (and
+ * PreserveSig) are SYNTHESIZED from this table by PseudoCustomAttribute, which is
+ * why a metadata walk for the attribute alone finds nothing (measured
+ * zzgen176/gtest-180). dll/entry point into the image's #Strings heap. */
+typedef struct {
+    uint16_t flags;              /* MappingFlags: CharSet mask 0x6, ExactSpelling 0x1, SetLastError 0x40 */
+    char dll[WET_NET_NAME_MAX];  /* ImportScope's ModuleRef name ("bah") -- OWNED: heap_string's
+                                  * static scratch would alias dll and entry onto one buffer */
+    char entry[WET_NET_NAME_MAX];/* ImportName */
+} wet_netmeta_pinvoke;
+int wet_netmeta_pinvoke_of(const uint8_t *buf, size_t len, uint32_t meth_row,
+                           wet_netmeta_pinvoke *out);
+
 /* FieldLayout.Offset for a FieldDef row; *found is 0 when the table has no row for it. */
 int wet_netmeta_field_layout_offset(const uint8_t *buf, size_t len, uint32_t field_row,
                                    uint32_t *off, int *found);

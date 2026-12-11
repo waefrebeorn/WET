@@ -38503,6 +38503,30 @@ static const wet_intrin g_intrin[] = {
     {"System.Reflection.RuntimeParameterInfo", "GetCustomAttributes", 2, 1, i_param_getattrs, 1},
     {"System.Reflection.ParameterInfo", "GetCustomAttributes", 1, 1, i_param_getattrs, 1},
     {"System.Reflection.ParameterInfo", "GetCustomAttributes", 2, 1, i_param_getattrs, 1},
+    /* Member GetCustomAttributes: FX funnels every road (the statics, the
+     * per-kind InternalGetCustomAttributes, the Runtime*Info overrides) into
+     * the virtual MemberInfo.GetCustomAttributes(Type,bool), whose bodied
+     * override chain here answered an empty array (measured zzgen176:
+     * m.GetCustomAttributes(false) gave 0 where CLR gives DllImport +
+     * PreserveSig). i_field_getattrs reads the handle's own metadata row. */
+    {"System.Reflection.MemberInfo", "GetCustomAttributes", 1, 1, i_field_getattrs, 1},
+    {"System.Reflection.MemberInfo", "GetCustomAttributes", 2, 1, i_field_getattrs, 1},
+    {"System.Reflection.MethodInfo", "GetCustomAttributes", 1, 1, i_field_getattrs, 1},
+    {"System.Reflection.MethodInfo", "GetCustomAttributes", 2, 1, i_field_getattrs, 1},
+    {"System.Reflection.RuntimeMethodInfo", "GetCustomAttributes", 1, 1, i_field_getattrs, 1},
+    {"System.Reflection.RuntimeMethodInfo", "GetCustomAttributes", 2, 1, i_field_getattrs, 1},
+    {"System.Reflection.FieldInfo", "GetCustomAttributes", 1, 1, i_field_getattrs, 1},
+    {"System.Reflection.FieldInfo", "GetCustomAttributes", 2, 1, i_field_getattrs, 1},
+    {"System.Reflection.RuntimeFieldInfo", "GetCustomAttributes", 1, 1, i_field_getattrs, 1},
+    {"System.Reflection.RuntimeFieldInfo", "GetCustomAttributes", 2, 1, i_field_getattrs, 1},
+    {"System.Reflection.PropertyInfo", "GetCustomAttributes", 1, 1, i_field_getattrs, 1},
+    {"System.Reflection.PropertyInfo", "GetCustomAttributes", 2, 1, i_field_getattrs, 1},
+    {"System.Reflection.RuntimePropertyInfo", "GetCustomAttributes", 1, 1, i_field_getattrs, 1},
+    {"System.Reflection.RuntimePropertyInfo", "GetCustomAttributes", 2, 1, i_field_getattrs, 1},
+    {"System.Reflection.EventInfo", "GetCustomAttributes", 1, 1, i_field_getattrs, 1},
+    {"System.Reflection.EventInfo", "GetCustomAttributes", 2, 1, i_field_getattrs, 1},
+    {"System.Reflection.RuntimeEventInfo", "GetCustomAttributes", 1, 1, i_field_getattrs, 1},
+    {"System.Reflection.RuntimeEventInfo", "GetCustomAttributes", 2, 1, i_field_getattrs, 1},
     {"System.Reflection.RuntimeParameterInfo", "get_DefaultValue", 0, 1, i_param_defaultvalue, 0},
     {"System.Reflection.RuntimeParameterInfo", "get_IsOptional", 0, 1, i_param_isoptional, 1},
     {"System.RuntimeMethodHandle", "GetImplAttributes", 0, 1, i_method_implattrs, 1},
@@ -46528,6 +46552,7 @@ static int ca_fieldorprop_type(wet_ilvm *vm, const uint8_t *b, size_t bn, size_t
             (*at)++;
             char tn[WET_NET_NAME_MAX];
             if (!rd_ser_str(b, bn, at, tn, sizeof tn)) return 0;
+            { char *comma9 = strchr(tn, ','); if (comma9) *comma9 = 0; }
             uint32_t row = 0;
             int tim = 0;
             if (!type_row_by_fullname(vm, tn, &row, &tim)) return 0;
@@ -46559,23 +46584,32 @@ static int ca_fieldorprop_type(wet_ilvm *vm, const uint8_t *b, size_t bn, size_t
     if (t == 0x55) {                                 /* ENUM: SerString type name, then its value */
         char tn[WET_NET_NAME_MAX];
         if (!rd_ser_str(b, bn, at, tn, sizeof tn)) return 0;
+        { char *comma9 = strchr(tn, ','); if (comma9) *comma9 = 0; }
         uint32_t row = 0, f0 = 0;
         int tim = 0;
         if (!type_row_by_fullname(vm, tn, &row, &tim)) return 0;
-        /* The underlying type is the enum's instance field `value__`. */
+                /* The underlying type is the enum's instance field `value__`. The enum usually
+         * lives in ANOTHER image (mscorlib's CharSet from an exe's attribute blob):
+         * reading its fields from the caller's image answered garbage and refused the
+         * named argument (measured zzgen177: [UnmanagedFunctionPointer(CharSet=...)]). */
         wet_netmeta_field fsx[64];
-        wet_rt *trn = rt_for(vm, (int)vm->cur);
+        int savee = (int)vm->cur;
+        if (tim != savee && !img_switch(vm, tim)) return 0;
+        wet_rt *trn = rt_for(vm, tim);
         int nfx = trn ? wet_netmeta_fields(vm->buf, vm->len, &trn->types[row - 1], fsx, 64) : 0;
+        int got9 = 0;
         for (int i = 0; i < nfx; i++)
             if (!strcmp(fsx[i].name, "value__")) {
                 const uint8_t *bb = NULL;
                 size_t ln = 0;
                 if (wet_netmeta_blob(vm->buf, vm->len, fsx[i].sig_idx, &bb, &ln) && ln >= 2) {
                     *ek = bb[1];
-                    return 1;
+                    got9 = 1;
                 }
+                break;
             }
-        return 0;
+        if (tim != savee) img_switch(vm, savee);
+        return got9;
     }
     *ek = t;
     return 1;
@@ -46587,20 +46621,31 @@ static int ca_fieldorprop_type(wet_ilvm *vm, const uint8_t *b, size_t bn, size_t
  * instance was sized for the whole chain before its constructor ran, so the slot is inside it. */
 static int ca_field_set(wet_ilvm *vm, wet_rt *rt, wobj *inst, uint32_t decl, int cimg,
                         const char *nm, wet_ilv *val) {
+    /* The declaring type's image owns the field rows: read them THERE (the caller's
+     * current image is the annotated member's, which for an mscorlib attribute is the
+     * exe -- measured zzgen177, where every cross-image stamp silently missed). */
+    wet_rt *drt = rt_for(vm, cimg);
+    if (!drt) drt = rt;
+    int save9 = (int)vm->cur;
+    int sw9 = (cimg != save9);
+    if (sw9 && !img_switch(vm, cimg)) return 0;
     wet_netmeta_type ty;
-    if (!wet_netmeta_type_row(vm->buf, vm->len, decl, &ty)) return 0;
+    if (!wet_netmeta_type_row(vm->buf, vm->len, decl, &ty)) { if (sw9) img_switch(vm, save9); return 0; }
     wet_netmeta_field fs[128];
     int nf = wet_netmeta_fields(vm->buf, vm->len, &ty, fs, 128);
+    int done9 = 0;
     for (int i = 0; i < nf; i++) {
         if (strcmp(fs[i].name, nm)) continue;
         uint32_t fr = fs[i].row;
-        if (!fr || fr > (uint32_t)rt->nfields) return 0;
-        int slot = base_slots(vm, rt, cimg, decl) + rt->fslot[fr];
-        if (slot < 0 || slot >= inst->n) return 0;
+        if (!fr || fr > (uint32_t)drt->nfields) break;
+        int slot = base_slots(vm, drt, cimg, decl) + drt->fslot[fr];
+        if (slot < 0 || slot >= inst->n) break;
         inst->v[slot] = *val;
-        return 1;
+        done9 = 1;
+        break;
     }
-    return 0;
+    if (sw9) img_switch(vm, save9);
+    return done9;
 }
 
 /* Apply a named argument to a constructed attribute instance by running the property's setter.
@@ -46852,6 +46897,20 @@ static int ca_arg(wet_ilvm *vm, wet_rt *rt, const uint8_t *b, size_t bn, size_t 
           return mk_str_u8(vm, rt, tmp, out); }
     default: return 0;
     }
+}
+
+/* Does an attribute of type (arow,aimg) pass a (Type,bool) filter? The CA loop answers
+ * this with token identity plus an extends walk; the pseudo-attribute synthesis below
+ * needs only the name-level version: exact name, or the filter is Attribute/Object
+ * (every synthesized attribute derives from Attribute directly). */
+static int pseudo_fits(wet_ilvm *vm, const wobj *filter, int aimg, uint32_t arow) {
+    if (!filter || !filter->type_row) return 1;
+    char fn9[2 * WET_NET_NAME_MAX + 2], dn9[2 * WET_NET_NAME_MAX + 2];
+    fn9[0] = 0; dn9[0] = 0;
+    if (!type_full_in(vm, (int)filter->img, filter->type_row, fn9, sizeof fn9)) return 1;
+    if (!strcmp(fn9, "System.Attribute") || !strcmp(fn9, "System.Object")) return 1;
+    if (!type_full_in(vm, aimg, arow, dn9, sizeof dn9)) return 0;
+    return !strcmp(fn9, dn9);
 }
 
 static int attrs_build_f(wet_ilvm *vm, wet_rt *rt, uint32_t ptag, uint32_t prow, int timg,
@@ -47152,6 +47211,155 @@ static int attrs_build_f(wet_ilvm *vm, wet_rt *rt, uint32_t ptag, uint32_t prow,
         }
         arr->v[made++] = ref_of(inst);
     }
+    /* PSEUDO attributes (FX PseudoCustomAttribute): a P/Invoke method carries no
+     * CustomAttribute row for its DllImport -- the facts live in ImplMap (a
+     * MethodDefOrRef-forwarded row) plus the method's ImplAttributes, and FX
+     * synthesizes DllImportAttribute from them, and PreserveSigAttribute when
+     * MethodImplAttributes.PreserveSig (0x80) is set (measured zzgen176:
+     * test() enumerates [DllImport, PreserveSig] with zero CA rows naming either).
+     * CharSet comes from MappingFlags&6 (0 none, 2 Ansi, 4 Unicode, 6 Auto in
+     * CharSet-enum values None=1/Ansi=2/Unicode=3/Auto=4); the 0 case takes the
+     * module's DefaultCharSet attribute when the module declares one. */
+    if (ptag == 0u) {
+        wet_netmeta_pinvoke pin;
+        memset(&pin, 0, sizeof pin);
+        if (wet_netmeta_pinvoke_of(vm->buf, vm->len, prow, &pin)) {
+                        uint32_t arow = 0;
+            int aimg = (int)vm->cur;
+            if (type_row_of_name(vm, "System.Runtime.InteropServices", "DllImportAttribute",
+                                 &arow, &aimg, NULL, 0) && arow &&
+                pseudo_fits(vm, filter, aimg, arow)) {
+                uint32_t crow = 0;
+                if (own_method_in_image(vm, aimg, arow, ".ctor", 1, &crow)) {
+                    /* Size for the whole field table of the DECLARING image's runtime
+                     * (base_slots' rt must belong to aimg -- the caller's exe rt read
+                     * mscorlib rows out of its own tables and minted a 1-slot object). */
+                    wet_rt *drt9 = rt_for(vm, aimg);
+                    int need9 = drt9 ? (int)base_slots(vm, drt9, aimg, arow) : 0;
+                    {
+                        wet_netmeta_type ty;
+                        if (drt9 && wet_netmeta_type_row(vm->img[aimg].buf, vm->img[aimg].len, arow, &ty)) {
+                            wet_netmeta_field fs9[64];
+                            int nf9 = wet_netmeta_fields(vm->img[aimg].buf, vm->img[aimg].len, &ty, fs9, 64);
+                            for (int fi9 = 0; fi9 < nf9; fi9++) {
+                                uint32_t fr9 = fs9[fi9].row;
+                                if (!fr9 || fr9 > (uint32_t)drt9->nfields) continue;
+                                if (fs9[fi9].flags & (0x0010u | 0x0040u)) continue;
+                                int top9 = (int)base_slots(vm, drt9, aimg, arow) + drt9->fslot[fr9] + 1;
+                                if (top9 > need9) need9 = top9;
+                            }
+                        }
+                    }
+                    wobj *inst = obj_new(vm, rt, WOBJ_OBJ, arow, need9 > 0 ? need9 : 1, 0);
+                    if (!inst) { if (sw) img_switch(vm, save_cur); fail(vm, "out of memory"); return 0; }
+                    inst->img = (int16_t)aimg;
+                    wet_ilv dllv;
+                    if (!mk_str_u8(vm, rt, pin.dll ? pin.dll : "", &dllv)) { if (sw) img_switch(vm, save_cur); fail(vm, "out of memory"); return 0; }
+                    wet_ilv av9[2], rv9;
+                    memset(&rv9, 0, sizeof rv9);
+                    av9[0] = ref_of(inst);
+                    av9[1] = dllv;
+                    int crc = run_in_image(vm, aimg, crow, av9, 2, &rv9);
+                    if (!crc && !vm->exc_value.kind) { if (sw) img_switch(vm, save_cur); fail(vm, "DllImportAttribute (.ctor) did not run"); return 0; }
+                    if (vm->exc_value.kind) { wet_ilv stale9; exc_take(vm, &stale9); }
+                    int sv9 = (int)vm->cur;
+                    if (sv9 != aimg) img_switch(vm, aimg);
+                    int cs9;
+                    switch (pin.flags & 6u) {
+                    case 2: cs9 = 2; break;
+                    case 4: cs9 = 3; break;
+                    case 6: cs9 = 4; break;
+                    default: {
+                        cs9 = 1;
+                        /* module DefaultCharSet(CharSet): a module-level CA (tag 7, row 1)
+                         * whose fixed argument is the CharSet enum value verbatim. */
+                        wet_netmeta_ca mcas[8];
+                        int nm9 = wet_netmeta_customattrs_of(vm->buf, vm->len, 7u, 1, mcas, 8);
+                        for (int mi9 = 0; mi9 < nm9; mi9++) {
+                            const uint8_t *vb9 = NULL;
+                            size_t vbn9 = 0;
+                            if (!wet_netmeta_blob(vm->buf, vm->len, mcas[mi9].value_idx, &vb9, &vbn9)) continue;
+                            if (vbn9 < 8 || vb9[0] != 1) continue;
+                            uint32_t ct9 = mcas[mi9].ctor_tok;
+                            uint32_t crow9 = ct9 & 0x00FFFFFFu;
+                            int cim9 = aimg;
+                            char tn9[WET_NET_NAME_MAX];
+                            tn9[0] = 0;
+                            if ((ct9 >> 24) == 0x01u) {
+                                char why8[96];
+                                why8[0] = 0;
+                                int sv8 = (int)vm->cur;
+                                if (cim9 != sv8) { if (!img_switch(vm, cim9)) continue; }
+                                uint32_t rr9 = 0;
+                                int ri9 = cim9;
+                                int okr = type_row_of_typeref(vm, crow9, &rr9, &ri9, why8, sizeof why8) && rr9;
+                                if (cim9 != (int)vm->cur) img_switch(vm, sv8);
+                                if (!okr) continue;
+                                crow9 = rr9; cim9 = ri9;
+                            }
+                            if (!wet_netmeta_token_name(vm->img[cim9].buf, vm->img[cim9].len,
+                                                        0x02000000u | crow9, tn9, sizeof tn9)) continue;
+                            if (strcmp(tn9, "DefaultCharSetAttribute")) continue;
+                            cs9 = (int)(int32_t)(vb9[2] | (vb9[3] << 8) | (vb9[4] << 16) | ((uint32_t)vb9[5] << 24));
+                            break;
+                        }
+                        break;
+                    }
+                    }
+                    wet_ilv cv9, ev9, bv9;
+                    memset(&cv9, 0, sizeof cv9);
+                    cv9.kind = ILV_I4; cv9.i = cs9;
+                    (void)ca_field_set(vm, drt9, inst, arow, aimg, "CharSet", &cv9);
+                    if (pin.entry && pin.entry[0]) {
+                        memset(&ev9, 0, sizeof ev9);
+                        if (mk_str_u8(vm, rt, pin.entry, &ev9))
+                            (void)ca_field_set(vm, drt9, inst, arow, aimg, "EntryPoint", &ev9);
+                    }
+                    memset(&bv9, 0, sizeof bv9);
+                    bv9.kind = ILV_I4; bv9.i = (pin.flags & 1u) ? 1 : 0;
+                    (void)ca_field_set(vm, drt9, inst, arow, aimg, "ExactSpelling", &bv9);
+                    bv9.i = (pin.flags & 0x40u) ? 1 : 0;
+                    (void)ca_field_set(vm, drt9, inst, arow, aimg, "SetLastError", &bv9);
+                    {
+                        int ccv9 = (int)((pin.flags & 0x700u) >> 8);
+                        int cc9 = ccv9 == 0 ? 1 : ccv9 == 1 ? 2 : ccv9 == 2 ? 2 : ccv9 == 3 ? 3 : ccv9 == 4 ? 4 : 5;
+                        bv9.i = cc9;
+                        (void)ca_field_set(vm, drt9, inst, arow, aimg, "CallingConvention", &bv9);
+                    }
+                    if (made < nca + 64) arr->v[made++] = ref_of(inst);
+                    if ((int)vm->cur != sv9) img_switch(vm, sv9);
+                }
+            }
+            /* PreserveSigAttribute: synthesized iff MethodImplAttributes.PreserveSig (0x80). */
+            {
+                uint32_t prow2 = 0;
+                int pimg2 = (int)vm->cur;
+                if (type_row_of_name(vm, "System.Runtime.InteropServices", "PreserveSigAttribute",
+                                     &prow2, &pimg2, NULL, 0) && prow2 &&
+                    pseudo_fits(vm, filter, pimg2, prow2)) {
+                    wet_netmeta_method mm9;
+                    if (wet_netmeta_method_at(vm->buf, vm->len, prow, &mm9) &&
+                        (mm9.impl_flags & 0x80u)) {
+                        uint32_t crow = 0;
+                        if (own_method_in_image(vm, pimg2, prow2, ".ctor", 0, &crow)) {
+                            wet_rt *drt9 = rt_for(vm, pimg2);
+                            int need9 = drt9 ? (int)base_slots(vm, drt9, pimg2, prow2) : 0;
+                            wobj *inst = obj_new(vm, rt, WOBJ_OBJ, prow2, need9 > 0 ? need9 : 1, 0);
+                            if (!inst) { if (sw) img_switch(vm, save_cur); fail(vm, "out of memory"); return 0; }
+                            inst->img = (int16_t)pimg2;
+                            wet_ilv av9[1], rv9;
+                            memset(&rv9, 0, sizeof rv9);
+                            av9[0] = ref_of(inst);
+                            int crc = run_in_image(vm, pimg2, crow, av9, 1, &rv9);
+                            if (!crc && !vm->exc_value.kind) { if (sw) img_switch(vm, save_cur); fail(vm, "PreserveSigAttribute (.ctor) did not run"); return 0; }
+                            if (vm->exc_value.kind) { wet_ilv stale9; exc_take(vm, &stale9); }
+                            if (made < nca + 64) arr->v[made++] = ref_of(inst);
+                        }
+                    }
+                }
+            }
+        }
+    }
     /* Declarative security attributes do not live in the CustomAttribute table: II.22.11
      * gathers them per (parent, action) into a PermissionSet blob in DeclSecurity (0x0E),
      * and FX decodes that blob back into attribute instances for GetCustomAttributes
@@ -47325,7 +47533,7 @@ static int attrs_build_f(wet_ilvm *vm, wet_rt *rt, uint32_t ptag, uint32_t prow,
                         if (!rd_ser_str(vb, vbn, &vo, pn, sizeof pn)) { nbad = 3; break; }
                         wet_ilv nv;
                         if (!ca_arg(vm, rt, vb, vbn, &vo, sek, selem, &nv)) { nbad = 4; break; }
-                        if (skind == 0x53 && pn[0] && ca_field_set(vm, rt, inst, arow, aimg, pn, &nv))
+                        if (skind == 0x53 && pn[0] && ca_field_set(vm, rt_for(vm, aimg), inst, arow, aimg, pn, &nv))
                             continue;
                         if (skind == 0x54 && pn[0] && ca_prop_set(vm, rt, inst, arow, aimg, pn, &nv))
                             continue;
@@ -47567,6 +47775,10 @@ static int i_ca_createobject(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_il
 
 static int i_field_getattrs(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     if (n < 1) { fail(vm, "GetCustomAttributes with no receiver"); return 0; }
+    /* A Type IS a MemberInfo, so the MemberInfo intrin rows above also intercept
+     * Type receivers (typeof(D).GetCustomAttributes(bool) in gtest-180). Those
+     * belong to the type road, whose parent is the TypeDef row. */
+    if (type_token(a[0], 0xFF)) return i_type_getattrs(vm, rt, a, n, out);
     wobj *b = obj_of(&a[0]);
     if (!b || b->kind != WOBJ_BOX || !b->type_row ||
         (b->ek != WET_EK_FLDHANDLE && b->ek != WET_EK_METHHANDLE && b->ek != WET_EK_PROPHANDLE &&
@@ -47580,7 +47792,7 @@ static int i_field_getattrs(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv
      * Same walk, different parent. The (Type, bool) overload's filter applies here too. */
     const uint32_t ptag0 = (b->ek == WET_EK_FLDHANDLE) ? 1u : (b->ek == WET_EK_PROPHANDLE) ? 9u
                        : (b->ek == WET_EK_EVTHANDLE) ? 10u : (b->ek == WET_EK_PARAMHANDLE) ? 4u : 0u;
-    {
+        {
         wobj *flt9 = (n >= 2) ? type_token(a[1], WET_EK_TYPEBOX) : NULL;
         if (!attrs_build_f(vm, rt, ptag0, b->type_row, (int)b->img, flt9, out)) return 0;
     }
