@@ -41692,7 +41692,7 @@ static int run_in_image(wet_ilvm *vm, int idx, uint32_t row, const wet_ilv *argv
     
                         vm->mrow = row;
     vm->mimg = (int16_t)idx;
-                if (idx == vm->cur) {
+                    if (idx == vm->cur) {
         int rr0 = run(vm, row, argv, np, rv);
                         /* A body that returns 0 without naming an obstacle leaves the CALLER to invent a reason,
          * and "run failed" is not a reason. Name the callee here, where its row is still known. */
@@ -41962,7 +41962,7 @@ static int gbind_push_owned(wet_ilvm *vm, const uint32_t *t, const int16_t *img,
                             uint32_t owner, int owner_img) {
     (void)owner;
     (void)owner_img;
-    if (!vm || n <= 0 || vm->ngbind >= WET_ILVM_GENSTACK) return 0;
+        if (!vm || n <= 0 || vm->ngbind >= WET_ILVM_GENSTACK) return 0;
     uint32_t res[8];
     int16_t rimg[8];
     for (int i = 0; i < n && i < 8; i++) {
@@ -55692,9 +55692,31 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                                                                                 if (gi9 >= 1 && (int)gi9 <= g_ngrec) {
                                             grec_ent *ge9 = &g_grec[gi9 - 1];
                                             if ((ge9->klass >> 24) == 0x02) {
-                                                t = ge9->klass & 0x00FFFFFFu;
-                                                timg2 = ge9->kimg;
-                                                got2 = 1;
+                                                /* MEASURED (dtest-018/026/030/036/038/045,
+                                                 * error-02, optional-01, async-21 -- all REFUSED
+                                                 * after the isvm9 fix): BindDelegate<T>'s T is
+                                                 * the SITE DELEGATE type, always a reference
+                                                 * type, but the top gbind frame at attempt 4 of
+                                                 * the binder's retries is the depush frame of
+                                                 * UpdateAndExecute1 -- [arg0type, ...] -- whose
+                                                 * slot 0 is a STRUCT grec (List`1.Enumerator)
+                                                 * when the dynamic receiver is a struct. The
+                                                 * walk took it as T, zeroed an Enumerator, and
+                                                 * BindCore returned it as the delegate. Skip
+                                                 * value-type frames HERE (mrow 2626 only) and
+                                                 * let the walk reach the [object,...] frame
+                                                 * below, whose default is null. */
+                                                int skip9 = 0;
+                                                if (vm->mrow == 2626 && vm->cur == 2) {
+                                                    wet_rt *rk9 = rt_for(vm, ge9->kimg);
+                                                    uint32_t krow9 = ge9->klass & 0x00FFFFFFu;
+                                                    if (rk9 && krow9 >= 1 && krow9 <= (uint32_t)rk9->ntypes && rk9->isval[krow9]) skip9 = 1;
+                                                }
+                                                if (!skip9) {
+                                                    t = ge9->klass & 0x00FFFFFFu;
+                                                    timg2 = ge9->kimg;
+                                                    got2 = 1;
+                                                }
                                             }
                                         }
                                     } else if ((tk5 >> 24) == 0xFE || (tk5 >> 24) == 0xFD ||
@@ -55730,7 +55752,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                         }
                     }
                 }
-                if (wet_tr())
+                                if (wet_tr())
                     fprintf(stderr, "[initobj] token=0x%08X got=%d trow=%u cellkind=%d "
                             "ntarg=%d\n", (unsigned)in.token, got2, t, (int)cell->kind, vm->ntarg);
                 if (!got2 && ((in.token >> 24) == 0x13 || (in.token >> 24) == 0x1E)) {
