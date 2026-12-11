@@ -67,6 +67,10 @@ typedef struct {
     int has_cur_exc;
     uint32_t row;               /* the MethodDef row this frame runs: a FILTER body needs it, because
                                  * it is entered by a second run_body of the SAME method */
+    int16_t img;                /* the image this frame decodes from; a callee road that switches
+                                 * vm->cur and forgets the restore (measured: binder delegate
+                                 * invoke leaving cur in System.Core, so Main's next call resolved
+                                 * its token in the wrong image) is healed at the decode loop top */
     struct { uint32_t resume, region_off, region_len, hoff, hlen; } fin[FINMAX];
     int nfin;
 } frame;
@@ -13690,7 +13694,7 @@ static uint32_t bound_var_token(wet_ilvm *vm, wet_rt *rt, uint32_t token, int *i
              * the delegate it had accepted (measured on test-async-20, which was SAME before). */
             if (tb3 == 0x01 || tb3 == 0x02 || tb3 == 0xFF) {
                 *img_out = (tb3 == 0xFF) ? (int)vm->cur : (int)ti[vi];
-                return tk3;
+                                return tk3;
             }
         }
     return 0;
@@ -30803,6 +30807,45 @@ static int i_sb_setchars(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *o
     return 1;
 }
 
+/* IConvertible on an ENUM receiver: the binder promotes an enum to its underlying type via
+ * Convert.ToUInt64 &c, whose bodied body callvirts the IConvertible method; the explicit
+ * implementations on Enum are named "System.IConvertible.ToUInt64", which name+arity dispatch
+ * never finds, so the call refused (zzgen159's nullable-ulong-enum addassign). The value is
+ * the box's stored scalar; conversion is the C cast the CLR's Convert performs. */
+static int enum_iconvert(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out, int code) {
+    (void)vm; (void)rt; (void)n;
+    wet_ilv v = a[0];
+    wobj *b = obj_of(&v);
+    if (b && b->kind == WOBJ_BOX && b->n > 0) v = b->v[0];
+    memset(out, 0, sizeof *out);
+    switch (code) {
+    case 0: out->kind = ILV_I4; out->i = v.i != 0; return 1;                    /* ToBoolean */
+    case 1: out->kind = ILV_I4; out->i = (uint8_t)v.i; return 1;                /* ToByte */
+    case 3: out->kind = ILV_I4; out->i = (uint16_t)v.i; return 1;               /* ToChar */
+    case 5: out->kind = ILV_R8; out->d = (double)(uint64_t)v.i; return 1;       /* ToDouble approx unsigned */
+    case 6: out->kind = ILV_I4; out->i = (int16_t)v.i; return 1;                /* ToInt16 */
+    case 7: out->kind = ILV_I4; out->i = (int32_t)v.i; return 1;                /* ToInt32 */
+    case 8: out->kind = ILV_I8; out->i = v.i; return 1;                         /* ToInt64 */
+    case 9: out->kind = ILV_I4; out->i = (int8_t)v.i; return 1;                 /* ToSByte */
+    case 10: out->kind = ILV_R8; out->d = (double)(uint64_t)v.i; return 1;      /* ToSingle (R8 slot) */
+    case 12: out->kind = ILV_I4; out->i = (uint16_t)v.i; return 1;              /* ToUInt16 */
+    case 13: out->kind = ILV_I4; out->i = (uint32_t)v.i; return 1;              /* ToUInt32 */
+    case 14: out->kind = ILV_I8; out->i = (int64_t)(uint64_t)v.i; return 1;     /* ToUInt64 */
+    default: fail(vm, "IConvertible conversion of an enum value"); return 0;
+    }
+}
+static int i_eic_bool(wet_ilvm *v, wet_rt *r, wet_ilv *a, int n, wet_ilv *o) { return enum_iconvert(v, r, a, n, o, 0); }
+static int i_eic_byte(wet_ilvm *v, wet_rt *r, wet_ilv *a, int n, wet_ilv *o) { return enum_iconvert(v, r, a, n, o, 1); }
+static int i_eic_char(wet_ilvm *v, wet_rt *r, wet_ilv *a, int n, wet_ilv *o) { return enum_iconvert(v, r, a, n, o, 3); }
+static int i_eic_dbl(wet_ilvm *v, wet_rt *r, wet_ilv *a, int n, wet_ilv *o) { return enum_iconvert(v, r, a, n, o, 5); }
+static int i_eic_i16(wet_ilvm *v, wet_rt *r, wet_ilv *a, int n, wet_ilv *o) { return enum_iconvert(v, r, a, n, o, 6); }
+static int i_eic_i32(wet_ilvm *v, wet_rt *r, wet_ilv *a, int n, wet_ilv *o) { return enum_iconvert(v, r, a, n, o, 7); }
+static int i_eic_i64(wet_ilvm *v, wet_rt *r, wet_ilv *a, int n, wet_ilv *o) { return enum_iconvert(v, r, a, n, o, 8); }
+static int i_eic_s8(wet_ilvm *v, wet_rt *r, wet_ilv *a, int n, wet_ilv *o) { return enum_iconvert(v, r, a, n, o, 9); }
+static int i_eic_u16(wet_ilvm *v, wet_rt *r, wet_ilv *a, int n, wet_ilv *o) { return enum_iconvert(v, r, a, n, o, 12); }
+static int i_eic_u32(wet_ilvm *v, wet_rt *r, wet_ilv *a, int n, wet_ilv *o) { return enum_iconvert(v, r, a, n, o, 13); }
+static int i_eic_u64(wet_ilvm *v, wet_rt *r, wet_ilv *a, int n, wet_ilv *o) { return enum_iconvert(v, r, a, n, o, 14); }
+
 static int i_sb_length(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     wobj *sb = obj_of(&a[0]);
     wobj *arr = NULL;
@@ -38498,6 +38541,17 @@ static const wet_intrin g_intrin[] = {
     {"System.Text.StringBuilder", "Clear", 0, 1, i_sb_clear, 1},
     {"System.Text.StringBuilder", "get_Chars", 1, 1, i_sb_getchars, 1},
     {"System.Text.StringBuilder", "set_Chars", 2, 1, i_sb_setchars, 1},
+    {"System.IConvertible", "ToBoolean", 1, 1, i_eic_bool, 1},
+    {"System.IConvertible", "ToByte", 1, 1, i_eic_byte, 1},
+    {"System.IConvertible", "ToChar", 1, 1, i_eic_char, 1},
+    {"System.IConvertible", "ToDouble", 1, 1, i_eic_dbl, 1},
+    {"System.IConvertible", "ToInt16", 1, 1, i_eic_i16, 1},
+    {"System.IConvertible", "ToInt32", 1, 1, i_eic_i32, 1},
+    {"System.IConvertible", "ToInt64", 1, 1, i_eic_i64, 1},
+    {"System.IConvertible", "ToSByte", 1, 1, i_eic_s8, 1},
+    {"System.IConvertible", "ToUInt16", 1, 1, i_eic_u16, 1},
+    {"System.IConvertible", "ToUInt32", 1, 1, i_eic_u32, 1},
+    {"System.IConvertible", "ToUInt64", 1, 1, i_eic_u64, 1},
     {"System.Collections.Generic.ArraySortHelper`1", "CreateArraySortHelper", 0, 0,
      i_create_sort_helper, 1},
     {"System.RuntimeTypeHandle", "CreateInstanceForAnotherGenericParameter", 2, 0,
@@ -46019,7 +46073,7 @@ static int bcl_catch_matches(wet_ilvm *vm, uint32_t class_token, const wobj *exo
 /* 1 = caught (pc updated), 0 = escapes this frame (caller propagates), -1 = refused. */
 static int raise_bcl(wet_ilvm *vm, wet_rt *rt, frame *f, const char *name, const char *msg,
                      uint32_t *pc, wet_ilv *esc) {
-    wobj *e = exc_mint(vm, rt, name);
+        wobj *e = exc_mint(vm, rt, name);
     if (!e) { fail(vm, "out of memory while raising an exception"); return -1; }
     set_exc_name(vm, name);
 
@@ -47766,8 +47820,8 @@ static int do_call(wet_ilvm *vm, frame *f, uint32_t token, wet_ilv *out) {
         return 0;
     }
     call_t c;
-    if (!resolve_call(vm, rt, token, &c)) return 0;
-        /* `call` is non-virtual: a MethodDef row is the target itself; a MemberRef names a type
+        if (!resolve_call(vm, rt, token, &c)) {  return 0; }
+                /* `call` is non-virtual: a MethodDef row is the target itself; a MemberRef names a type
      * and a method, so the row is looked up on that exact type. */
     if (c.intrin == 1) { out->kind = ILV_VOID; out->i = 0; out->d = 0; return 1; }  /* Object::.ctor */
     /* A call that resolved to NO row and NO owner still has a receiver on the stack. Print what it is
@@ -48438,7 +48492,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
     }
     if (trace_on()) fprintf(stderr, "[enter] img=%d row=%u %s depth=%d ntarg=%d ngbind=%d\n",
                             vm->cur, row, m.name, vm->depth, vm->ntarg, vm->ngbind);
-    if (wet_pdbg() && vm->cur == 3 &&
+            if (wet_pdbg() && vm->cur == 3 &&
         (row == 933 || row == 935 || row == 937 || row == 938 || !strcmp(m.name, "AreTypeParametersEquivalent") || !strcmp(m.name, "FindMatchingMethod") || !strcmp(m.name, "IsEquivalentTo") || !strcmp(m.name, "ProcessMethodTypeParameter") || !strcmp(m.name, "LoadMethodTypeParameter") || !strcmp(m.name, "LookupSym") || !strcmp(m.name, "LookupAggMember") || !strcmp(m.name, "LookupNextSym") ||
          !strcmp(m.name, "AddMethodToSymbolTable") || !strcmp(m.name, "AddPredefinedMethodToSymbolTable"))) {
         fprintf(stderr, "[pm2] row=%u %s nargs=%d", row, m.name, nargs);
@@ -48527,7 +48581,8 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
     f.has_cur_exc = 0; f.nfin = 0;
     f.buf = vm->buf;
     f.len = vm->len;
-    if (mce) {
+    f.img = (int16_t)vm->cur;
+        if (mce) {
         if (!mce->have_eh) {
             mce->eh = (wet_cil_eh *)malloc(sizeof(wet_cil_eh) * EHMAX);
             mce->neh = mce->eh ? wet_cil_eh_parse(vm->buf, vm->len, &body, mce->eh, EHMAX) : -1;
@@ -48719,9 +48774,10 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
             f.uw_active = 0;
         }
         if (ok != 1) break;
+        if ((int)f.img != vm->cur) {  img_switch(vm, f.img); }
         wet_cil_ins in;
         int sz = wet_cil_decode(vm->buf, vm->len, &body, pc, &in);
-        if (sz <= 0) { fail(vm, "decode failure"); ok = 0; break; }
+                        if (sz <= 0) { fail(vm, "decode failure"); ok = 0; break; }
         uint32_t next = pc + (uint32_t)sz;
         uint8_t op = in.op;
         /* Per-instruction stack trace for ONE method body: `WET_OP_TRACE=<MethodDef row>`.
@@ -49216,16 +49272,17 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
             case 0x02: case 0x03: case 0x04: case 0x05:            /* ldarg.0-3    */
                 f.st[f.sp++] = copy_val(vm, rt, f.arg[op - 0x02]);
                 break;
-            case 0x06: case 0x07: case 0x08: case 0x09:            /* ldloc.0-3    */
+            case 0x06: case 0x07: case 0x08: case 0x09: {           /* ldloc.0-3    */
                 f.st[f.sp++] = copy_val(vm, rt, f.loc[op - 0x06]);
-                break;
+                                break; }
             case 0x0A: case 0x0B: case 0x0C: case 0x0D:            /* stloc.0-3    */
                 NEED(1);
                                 f.loc[op - 0x0A] = copy_val(vm, rt, f.st[--f.sp]);
                 break;
             case 0x0E: f.st[f.sp++] = copy_val(vm, rt, f.arg[(int)in.imm]); break;  /* ldarg.s */
             case 0x0F: f.st[f.sp++] = addr_of(&f.arg[(int)in.imm]); break;     /* ldarga.s */
-            case 0x11: f.st[f.sp++] = copy_val(vm, rt, f.loc[(int)in.imm]);  break;  /* ldloc.s */
+            case 0x11: { f.st[f.sp++] = copy_val(vm, rt, f.loc[(int)in.imm]);
+                                break; }  /* ldloc.s */
             case 0x12: f.st[f.sp++] = addr_of(&f.loc[(int)in.imm]);  break;     /* ldloca.s */
             case 0x13: NEED(1); f.loc[(int)in.imm] = copy_val(vm, rt, f.st[--f.sp]); break; /* stloc.s */
             case 0x10: NEED(1); f.arg[(int)in.imm] = copy_val(vm, rt, f.st[--f.sp]); break; /* starg.s */
@@ -49270,7 +49327,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                 constrained_tok = 0;
                 wet_ilv rv;
                 int sp_before = f.sp;
-                int rr = do_call(vm, &f, in.token, &rv);
+                                int rr = do_call(vm, &f, in.token, &rv);
                 if (trace_on()) fprintf(stderr, "[call] row=%u il_%04X tok=%u rr=%d sp=%d->%d\n", row, pc,
                                         in.token, rr, sp_before, f.sp);
                 if (rr == 2) {                                  /* the callee threw out */
@@ -49939,7 +49996,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
 
             /* ---- the object model ------------------------------------------------ */
             case 0x6F: {                                                       /* callvirt */
-                call_t c;
+                                call_t c;
                 if (!resolve_call(vm, rt, in.token, &c)) { ok = 0; break; }
                                                                 /* MEASURED NON-FIX, reverted: running a delegate's `Invoke` through `dl_run_now` at
                  * the top of callvirt costs 9 fixtures (corpus 505 -> 503, suite 92 -> 84; the
@@ -52121,7 +52178,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                      * object the newobj path made. The contract is "leave out alone unless you
                      * have a better object". */
                     f.st[f.sp++] = (irv.kind != ILV_VOID) ? irv
-                                   : (iisval ? copy_val(vm, rt, ref_of(ino)) : ref_of(ino));
+                                   : (iisval ? copy_val(vm, rt, iself) : ref_of(ino));
                     break;
                 }
                 /* `Func<int,int> f = Twice;` is ldnull/ldftn + newobj Func`2::.ctor(object,
@@ -52565,8 +52622,8 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                 if (fld_trace_on())
                     fprintf(stderr, "[newobj] made=%lld pushed=%d isval=%d\n", (long long)o,
                             isval, isval);
-                f.st[f.sp++] = isval ? copy_val(vm, rt, ref_of(o)) : ref_of(o);
-                if (fld_trace_on())
+                f.st[f.sp++] = isval ? copy_val(vm, rt, self) : ref_of(o);
+                                if (fld_trace_on())
                     fprintf(stderr, "[newobj] pushedptr=%lld\n", (long long)f.st[f.sp - 1].i);
                 break;
             }
@@ -52966,7 +53023,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                             tk9?(unsigned)tk9->type_row:0);
                 }
                 o->v[slot] = copy_val(vm, rt, val);
-                                                } while (0);
+                                                                } while (0);
                 if (ldsw) { img_switch(vm, ldsave); rt = ldrtsave; }
                 break;
             }
@@ -56894,7 +56951,8 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
             case 0x09: f.st[f.sp++] = copy_val(vm, rt, f.arg[(int)in.imm]); break;   /* ldarg  */
             case 0x0A: f.st[f.sp++] = addr_of(&f.arg[(int)in.imm]); break;     /* ldarga */
             case 0x0B: NEED(1); f.arg[(int)in.imm] = copy_val(vm, rt, f.st[--f.sp]); break; /* starg */
-            case 0x0C: f.st[f.sp++] = copy_val(vm, rt, f.loc[(int)in.imm]); break;   /* ldloc  */
+            case 0x0C: { f.st[f.sp++] = copy_val(vm, rt, f.loc[(int)in.imm]);
+                                break; }   /* ldloc  */
             case 0x0D: f.st[f.sp++] = addr_of(&f.loc[(int)in.imm]); break;     /* ldloca */
             case 0x0E: NEED(1); f.loc[(int)in.imm] = copy_val(vm, rt, f.st[--f.sp]); break; /* stloc */
             case 0x15: {                                                      /* initobj */
@@ -57101,7 +57159,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                                 z->gin = (int16_t)objgen_record(g2t, g2i, g2n);
                         }
                         *cell = ref_of(z);
-                        break;
+                                                break;
                     }
                 }
                 /* A NULL REFERENCE, not an I4 0: the comment already said so, and an I4 zero in a
