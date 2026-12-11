@@ -21440,6 +21440,33 @@ static int i_type_isassignable(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_
             if (pair9[0][0] != pair9[1][0] || pair9[0][1] != pair9[1][1]) all9 = 0;
         }
         rc = all9;
+    } else if (from->pri == 2 && to->pri == 2) {
+        /* Array from array: identity (same element, same rank), plus reference
+         * covariance for SZARRAYs (object[] from string[]). Measured zzgen200:
+         * int[].IsAssignableFrom(int[]) was false because no branch matched. */
+        int frank = from->rank ? from->rank : 1;
+        int trank = to->rank ? to->rank : 1;
+        if (frank != trank) rc = 0;
+        else if (from->type_row == to->type_row && from->img == to->img) rc = 1;
+        else if (frank == 1) rc = assignable_walk(vm, to, from->type_row, (int)from->img, 0, NULL, NULL, 0);
+        else rc = 0;
+    } else if (from->pri == 2 && !to->pri && to->type_row) {
+        /* Every array implements the non-generic collection interfaces (IList and
+         * ICollection only as SZARRAYs); array_assign_to_iface covers only the
+         * generic instantiations. dtest-008 dies here: the foreach ConvertBinder's
+         * Int32[] result is validated against the call site's IEnumerable. */
+        char nm9[WET_NET_NAME_MAX];
+        nm9[0] = 0;
+        rc = 0;
+        if (token_full_name(vm, to, nm9, sizeof nm9)) {
+            int frank = from->rank ? from->rank : 1;
+            if (!strcmp(nm9, "System.Collections.IEnumerable") ||
+                !strcmp(nm9, "System.ICloneable") ||
+                !strcmp(nm9, "System.Runtime.Serialization.ISerializable")) rc = 1;
+            else if (frank == 1 &&
+                     (!strcmp(nm9, "System.Collections.IList") ||
+                      !strcmp(nm9, "System.Collections.ICollection"))) rc = 1;
+        }
     } else {
         uint32_t fargs[4];
         int16_t faimgs[4];
@@ -47215,7 +47242,7 @@ static int bcl_catch_matches(wet_ilvm *vm, uint32_t class_token, const wobj *exo
 /* 1 = caught (pc updated), 0 = escapes this frame (caller propagates), -1 = refused. */
 static int raise_bcl(wet_ilvm *vm, wet_rt *rt, frame *f, const char *name, const char *msg,
                      uint32_t *pc, wet_ilv *esc) {
-        wobj *e = exc_mint(vm, rt, name);
+                wobj *e = exc_mint(vm, rt, name);
     if (!e) { fail(vm, "out of memory while raising an exception"); return -1; }
     set_exc_name(vm, name);
         if (wet_tr() || wet_env_flag("WET_PDBG"))
