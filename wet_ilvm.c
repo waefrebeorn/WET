@@ -52353,6 +52353,44 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                     break;
                 }
                 wet_ilv v = *cell;
+                /* A multi-byte load through a pointer into a SMALL-element array spans
+                 * element cells: `*(int*)p` over a byte[] (test-anon-104: DE AD BE EF must
+                 * read 0xEFBEADDE, not the first cell's truncated 0xDE). The bytes are the
+                 * elements' payloads laid end to end -- gather them when the load's width
+                 * exceeds the element size and the whole width fits inside the array. */
+                {
+                    int wid9 = (op == 0x46 || op == 0x47) ? 1 : (op == 0x48 || op == 0x49) ? 2
+                             : (op == 0x4E) ? 4 : (op == 0x4A || op == 0x4B) ? 4
+                             : (op == 0x4C || op == 0x4D || op == 0x4F) ? 8 : 0;
+                    if (wid9 > 1 && !boff && cell->kind != ILV_R8) {
+                        int64_t eidx9 = 0;
+                        wobj *arr9 = array_holding(vm, rt, &f.st[f.sp - 1], &eidx9);
+                        int esz9 = arr9 ? (arr9->kind == WOBJ_STR ? 2 : arr9->esz) : 0;
+                        if (arr9 && esz9 >= 1 && esz9 < wid9 &&
+                            eidx9 >= 0 && eidx9 * esz9 + wid9 <= (int64_t)arr9->n * esz9) {
+                            uint64_t acc9 = 0;
+                            for (int bi9 = 0; bi9 < wid9; bi9++) {
+                                int64_t absb9 = eidx9 * esz9 + bi9;
+                                uint64_t bv9 = (uint64_t)arr9->v[absb9 / esz9].i >> ((absb9 % esz9) * 8);
+                                acc9 |= (bv9 & 0xFFu) << (bi9 * 8);
+                            }
+                            switch (op) {
+                            case 0x48: f.st[f.sp - 1] = (wet_ilv){ILV_I4, (int64_t)(int16_t)acc9, 0}; break;
+                            case 0x49: f.st[f.sp - 1] = (wet_ilv){ILV_I4, (int64_t)(uint16_t)acc9, 0}; break;
+                            case 0x4A: f.st[f.sp - 1] = (wet_ilv){ILV_I4, i4((int64_t)acc9), 0}; break;
+                            case 0x4B: f.st[f.sp - 1] = (wet_ilv){ILV_I4, (int64_t)(uint32_t)acc9, 0}; break;
+                            case 0x4C: case 0x4D: f.st[f.sp - 1] = (wet_ilv){ILV_I8, (int64_t)acc9, 0}; break;
+                            case 0x4E: { float fl; uint32_t u4 = (uint32_t)acc9; memcpy(&fl, &u4, 4);
+                                         f.st[f.sp - 1] = (wet_ilv){ILV_R8, 0, (double)fl}; break; }
+                            case 0x4F: { double dl; memcpy(&dl, &acc9, 8);
+                                         f.st[f.sp - 1] = (wet_ilv){ILV_R8, 0, dl}; break; }
+                            default: break;
+                            }
+                            if (op == 0x48 || op == 0x49 || op == 0x4A || op == 0x4B ||
+                                op == 0x4C || op == 0x4D || op == 0x4E || op == 0x4F) break;
+                        }
+                    }
+                }
                 if (boff) {
                     /* a byte view: read from the payload at that offset, in the opcode's width */
                     const unsigned char *q = (const unsigned char *)&cell->i + boff;
@@ -52427,6 +52465,39 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                     default: { int64_t w = x; memcpy(q, &w, 8); break; }
                     }
                     break;
+                }
+                /* Scatter counterpart of the ldind gather: `*(int*)p = x` over a byte[]
+                 * must land one byte in each of the next elements, not truncate into the
+                 * first cell. */
+                {
+                    int wid9 = (op == 0x52) ? 1 : (op == 0x53) ? 2
+                             : (op == 0x54 || op == 0xDF || op == 0x56) ? 4
+                             : (op == 0x55 || op == 0x57) ? 8 : 0;
+                    if (wid9 > 1 && !soff) {
+                        wet_ilv addr9;
+                        addr9.kind = ILV_ADDR;
+                        addr9.i = (int64_t)(intptr_t)cell;
+                        addr9.d = 0;
+                        int64_t eidx9 = 0;
+                        wobj *arr9 = array_holding(vm, rt, &addr9, &eidx9);
+                        int esz9 = arr9 ? (arr9->kind == WOBJ_STR ? 2 : arr9->esz) : 0;
+                        if (arr9 && esz9 >= 1 && esz9 < wid9 &&
+                            eidx9 >= 0 && eidx9 * esz9 + wid9 <= (int64_t)arr9->n * esz9) {
+                            uint64_t acc9 = (op == 0x56 || op == 0x57) ? 0 : (uint64_t)as_i(&v);
+                            if (op == 0x56) { float f4 = (float)as_d(&v); memcpy(&acc9, &f4, 4); }
+                            else if (op == 0x57) { double f8 = as_d(&v); memcpy(&acc9, &f8, 8); }
+                            for (int bi9 = 0; bi9 < wid9; bi9++) {
+                                int64_t absb9 = eidx9 * esz9 + bi9;
+                                wet_ilv *el9 = &arr9->v[absb9 / esz9];
+                                int sh9 = (int)(absb9 % esz9) * 8;
+                                uint64_t mask9 = 0xFFull << sh9;
+                                el9->i = (int64_t)(((uint64_t)el9->i & ~mask9) |
+                                                   (((acc9 >> (bi9 * 8)) & 0xFFull) << sh9));
+                                el9->kind = (esz9 == 8) ? ILV_I8 : ILV_I4;
+                            }
+                            break;
+                        }
+                    }
                 }
                 int64_t x = as_i(&v);
                 switch (op) {
