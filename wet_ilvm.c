@@ -413,6 +413,12 @@ static int field_kind_of(wet_ilvm *vm, uint32_t sig_idx) {
     char nm[WET_SIG_NAME_MAX];
     if (!wet_sig_type(&r, nm, sizeof nm, 0)) return ILV_VOID;
     if (!strcmp(nm, "int64") || !strcmp(nm, "uint64")) return ILV_I8;
+    /* IntPtr/UIntPtr fields carry a VALUETYPE sig (or the native-int element), so they fell
+     * through to ILV_REF: `IntPtr.Zero` loaded as a null reference, `box` pushed null, and
+     * `(object)IntPtr.Zero is IntPtr` answered False (gtest-415). Storage is native int. */
+    if (!strcmp(nm, "System.IntPtr") || !strcmp(nm, "System.UIntPtr") ||
+        !strcmp(nm, "native int") || !strcmp(nm, "native uint") ||
+        !strcmp(nm, "intptr") || !strcmp(nm, "uintptr")) return ILV_I8;
     if (!strcmp(nm, "float32") || !strcmp(nm, "float64")) return ILV_R8;
     if (!strcmp(nm, "bool") || !strcmp(nm, "char") || !strcmp(nm, "int8") ||
         !strcmp(nm, "uint8") || !strcmp(nm, "int16") || !strcmp(nm, "uint16") ||
@@ -1548,13 +1554,23 @@ static int mname_in_image(wet_ilvm *vm, uint32_t row, int img, char *out, size_t
  * answers true for the same reason.
  */
 static int i_mon_void(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
-    (void)vm; (void)rt; (void)a; (void)n;
+    (void)n;
     memset(out, 0, sizeof *out);
+    /* Monitor.Enter(null) is ArgumentNullException on the desktop; `lock (null)` in a
+     * program depends on the throw (test-524 catches it and continues). Null means a
+     * REF/VOID zero cell -- a by-value cell (kind I4 carrying a struct) is a real lock
+     * object even though obj_of cannot name it (gtest-349's DynamicInvoke internals). */
+    { wet_ilv *c9 = cell_of(&a[0]); wet_ilv v9 = c9 ? *c9 : a[0];
+      if ((v9.kind == ILV_REF && v9.i == 0) || v9.kind == ILV_VOID)
+          return intrin_raise(vm, rt, "System.ArgumentNullException"); }
     return 1;
 }
 
 static int i_mon_enter2(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
-    (void)vm; (void)rt; (void)n;
+    (void)n;
+    { wet_ilv *c9 = cell_of(&a[0]); wet_ilv v9 = c9 ? *c9 : a[0];
+      if ((v9.kind == ILV_REF && v9.i == 0) || v9.kind == ILV_VOID)
+          return intrin_raise(vm, rt, "System.ArgumentNullException"); }
     wet_ilv *c = cell_of(&a[1]);
     if (c) { c->kind = ILV_I4; c->i = 1; c->d = 0; }
     memset(out, 0, sizeof *out);
@@ -2983,13 +2999,13 @@ static int i_valuetype_fastequals(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, w
     out->kind = ILV_I4;
     wobj *x = obj_of(&a[0]);
     wobj *y = obj_of(&a[1]);
-    if (!x || !y) return 1;
+        if (!x || !y) return 1;
     x = unbox_val(x) ? unbox_val(x) : x;
     y = unbox_val(y) ? unbox_val(y) : y;
     if (x->type_row != y->type_row || x->img != y->img) return 1;
     unsigned char bx[256], by[256];
     int sx = 0, sy = 0;
-    if (vtype_packed_bytes(vm, x, bx, (int)sizeof bx, &sx, 0) &&
+        if (vtype_packed_bytes(vm, x, bx, (int)sizeof bx, &sx, 0) &&
         vtype_packed_bytes(vm, y, by, (int)sizeof by, &sy, 0) &&
         sx == sy && !memcmp(bx, by, (size_t)sx))
         out->i = 1;
@@ -4284,7 +4300,9 @@ static wobj *mk_type_token(wet_ilvm *vm, wet_rt *rt, uint32_t row, int img) {
     for (int probe = 0; probe < TOKCACHE_N; probe++) {
         tokcache_ent *e = &g_tokcache[(at + probe) & (TOKCACHE_N - 1)];
         if (!e->tok) break;
-        if (e->vm == vm && e->gen == wet_cache_gen && e->row == row && e->img == img) return e->tok;
+        if (e->vm == vm && e->gen == wet_cache_gen && e->row == row && e->img == img) {
+                        return e->tok;
+        }
     }
     wobj *tt = mk_type_token_fresh(vm, rt, row, img);
     if (!tt) return NULL;
@@ -10304,7 +10322,7 @@ static int i_valuetype_equals(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_i
     const wobj *self = obj_of(&a[0]);
     if (!self && a[0].kind == ILV_ADDR) { wet_ilv *c = cell_of(&a[0]); self = c ? obj_of(c) : NULL; }
     const wobj *other = obj_of(&a[1]);
-    memset(out, 0, sizeof *out);
+        memset(out, 0, sizeof *out);
     out->kind = ILV_I4;
     out->i = (self && other && val_equals9(vm, rt, self, other, 0)) ? 1 : 0;
     return 1;
@@ -17780,25 +17798,19 @@ static int i_enum_internalvalues(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, we
     }
     enum_member *ms = NULL;
     int nm = enum_collect(vm, erow, &ms);
-    uint32_t etok9 = 0x02000000u | erow;
-    uint8_t ek9 = elem_kind(vm, etok9);
-    uint8_t esz9 = elem_size(vm, etok9);
     if (sw) {  img_switch(vm, save); }
     wet_rt *ert = (eimg >= 0) ? rt_for(vm, eimg) : rt;
-    wobj *arr = obj_new_mdarr(vm, ert ? ert : rt, ek9, esz9, 1, (const int32_t[]){ nm }, nm);
+    /* InternalGetValues returns ulong[] on the desktop (mscorlib row3579 signature;
+     * the bodied consumer RuntimeType.GetEnumValues row4468 does ldelem.i8 into
+     * Enum.ToObject). This intrinsic used to build a BOXED object[] of enum boxes:
+     * the ldelem.i8 then read each box's pointer bits as the enum value, so every
+     * GetValues element became a box of a heap address (test-127 IsDefined false). */
+    wobj *arr = obj_new_mdarr(vm, ert ? ert : rt, ILV_I8, 8, 1, (const int32_t[]){ nm }, nm);
     if (!arr) { free(ms); fail(vm, "out of memory"); return 0; }
-    arr->etok = (int32_t)etok9;
-    arr->eimg = (int16_t)eimg;
     for (int i = 0; i < nm; i++) {
-        uint8_t bek = ms[i].etype ? ms[i].etype : ek9;
-        wobj *pb = obj_new(vm, rt, WOBJ_BOX, erow, 1, bek);
-        if (!pb) { free(ms); fail(vm, "out of memory"); return 0; }
-        pb->img = (int16_t)eimg;
-        pb->pri = (uint8_t)pri_of_elem(bek);
-        pb->v[0].kind = (bek >= 10) ? ILV_I8 : ILV_I4;
-        pb->v[0].i = ms[i].val;
-        pb->v[0].d = 0;
-        arr->v[i] = ref_of(pb);
+        arr->v[i].kind = ILV_I8;
+        arr->v[i].i = (int64_t)(uint64_t)ms[i].val;
+        arr->v[i].d = 0;
     }
     free(ms);
     *out = ref_of(arr);
@@ -21845,17 +21857,21 @@ static int type_row_any(wet_ilvm *vm, uint32_t token, uint32_t *row, int *img) {
     uint32_t tbl = (token >> 24) & 0xFF;
     if (tbl == 0x02) { *row = token & 0x00FFFFFFu; *img = vm->cur; return 1; }
     char full[2 * WET_NET_NAME_MAX + 2];
-    if (!type_name_of_token(vm, token, full, sizeof full)) return 0;
+    if (!type_name_of_token(vm, token, full, sizeof full)) {
+                return 0;
+    }
     uint32_t r = 0;
     int im = (int)vm->cur;
-    if (!type_row_by_fullname(vm, full, &r, &im)) return 0;
+    if (!type_row_by_fullname(vm, full, &r, &im)) {
+                return 0;
+    }
     /* ONLY an enum is stamped onto a box here. A boxed Int32 that suddenly carries a row stops
      * being "a boxed primitive" and starts being "an object whose ToString must be dispatched":
      * `a.Equals(5)` on a Nullable<int> then reached Int32::Equals' IL, compared the box's row
      * against the nullable's, and answered False where a value comparison answers True. An enum
      * needs the row because its NAME lives in that type's metadata and nowhere else. */
     int prim = prim_of_name(full);
-    if (prim || !strcmp(full, "System.String") || !strcmp(full, "System.Object")) return 0;
+        if (prim || !strcmp(full, "System.String") || !strcmp(full, "System.Object")) return 0;
     int ise = 0, save = vm->cur;
     if (im == save) {
         ise = enum_is_row(vm, r);
@@ -31972,7 +31988,7 @@ static int enum_tostring_in(wet_ilvm *vm, wet_rt *rt, uint32_t trow, int img, in
 static int i_enum_tostring(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     (void)n;
     /* Unboxed (constrained. callvirt passes the managed pointer): read the struct. */
-    if (enum_tostring_from(vm, rt, &a[0], out)) return 1;
+        if (enum_tostring_from(vm, rt, &a[0], out)) return 1;
     wobj *o = obj_of(&a[0]);
     uint32_t trow = 0;
     if (o && o->kind == WOBJ_BOX && o->type_row && enum_is_row(vm, o->type_row)) {
@@ -32296,6 +32312,16 @@ static int i_obj_tostring(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *
         }
     }
 
+    /* An enum box carries a primitive marker (`pri`) when minted by InternalBoxEnum
+     * (Enum.ToObject), and the fmt_prim branch below then printed the bare number --
+     * GetValues elements read "0" instead of "A" (measured zzgen146; the box-opcode
+     * path stamps no pri and worked). The runtime type is the enum, whose override
+     * wins: answer the enum name first whenever the box IS an enum. */
+    {
+        uint32_t erow = 0;
+        if (box_enum_row(vm, o, &erow))
+            return enum_tostring_in(vm, rt, erow, (int)o->img, enum_box_value(o), 'G', out);
+    }
     if (o->kind == WOBJ_BOX && o->pri) return fmt_prim(vm, rt, o->pri, o->v[0], out);
     /* A boxed PRIMITIVE that did not record a `pri`: `box int8` fills one slot of kind I4 and sets
      * the element code, but a box built on a path that never went through the boxing intrinsic
@@ -32312,11 +32338,6 @@ static int i_obj_tostring(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *
         o->ek != 0x16 && o->ek != 0x17) {
         int pr = pri_of_elem((uint8_t)o->ek);
         if (pr && fmt_prim(vm, rt, pr, o->v[0], out)) return 1;
-    }
-    {
-        uint32_t erow = 0;
-        if (box_enum_row(vm, o, &erow))
-            return enum_tostring_in(vm, rt, erow, (int)o->img, enum_box_value(o), 'G', out);
     }
     if (o->ek == WET_EK_METHHANDLE) {
         /* MethodBase.ToString() is the method's name; a method handle's type_row is a
@@ -33695,6 +33716,7 @@ static int i_task_isfaulted(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv
 }
 
 static int exc_inner_slot(wet_ilvm *vm, uint32_t row, int img, const char **name);
+static void set_exc_name_from_obj(wet_ilvm *vm, const wobj *o);
 
 static int i_task_result(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     (void)n;
@@ -33736,7 +33758,22 @@ static int i_task_result(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *o
         }
         append_stack(vm, ex);
         vm->exc_value = ex;
+        /* EH dispatch keys on exc_name: stamp it from the exception itself, or the catch
+         * filter compares against whatever name a previous throw left behind and misses. */
+        { wobj *eo9 = obj_of(&ex); if (eo9) set_exc_name_from_obj(vm, eo9); }
         return 2;
+    }
+    if (st == 3) {
+        /* Canceled: await rethrows the exception the task was canceled WITH (the same instance,
+         * test-async-54), or a fresh TaskCanceledException when none was recorded. */
+        wet_ilv ex = t->v[2];
+        if (obj_of(&ex)) {
+            append_stack(vm, ex);
+            vm->exc_value = ex;
+            set_exc_name_from_obj(vm, obj_of(&ex));
+            return 2;
+        }
+        return intrin_raise(vm, rt, "System.Threading.Tasks.TaskCanceledException");
     }
     if (st != 1) { fail(vm, "Result of a task that has not completed"); return 0; }
     if (t->kind == WOBJ_BOX && t->ek == WET_TASK_EK) {
@@ -33747,6 +33784,17 @@ static int i_task_result(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *o
     {
         int fr = t->type_row ? type_field_slot_named(vm, t->type_row, (int)t->img, "m_result") : -1;
         if (fr < 0 || fr >= (int)t->n) {
+            /* A NON-generic Task awaited through TaskAwaiter.GetResult has no result at all:
+             * answering the void success is the semantics, not a guess (test-async-62). A
+             * generic Task<T> without its field is a genuine cannot-answer. */
+            int generic9 = 0;
+            if (t->type_row) {
+                char tn9[WET_NET_NAME_MAX * 2];
+                tn9[0] = 0;
+                type_full_in(vm, (int)t->img, t->type_row, tn9, sizeof tn9);
+                generic9 = strstr(tn9, "`1") != NULL;
+            }
+            if (!generic9) { memset(out, 0, sizeof *out); out->kind = ILV_VOID; return 1; }
             fail(vm, "Result of a task whose m_result field this runtime cannot find");
             return 0;
         }
@@ -34549,6 +34597,11 @@ static int i_bld_setexception(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_i
             if (vm->exc_name[0] && !strcmp(vm->exc_name, "System.OperationCanceledException")) {
                 t->v[0].kind = ILV_I4;
                 t->v[0].i = 3;                       /* canceled */
+                /* Canceled, but the INSTANCE is kept for the awaiter: FX's await of a canceled
+                 * task rethrows the very exception it was canceled with (`e == ex` in a catch),
+                 * while `.Exception` still answers null for the canceled state (test-async-54,
+                 * test-async-32). Dropping it here made the await succeed silently. */
+                t->v[2] = a[1];
                 memset(out, 0, sizeof *out);
                 out->kind = ILV_VOID;
                 return 1;
@@ -38068,7 +38121,7 @@ static const wet_intrin g_intrin[] = {
     {"YieldAwaiter", "get_IsCompleted", 0, 1, i_false_, 1},
     {"YieldAwaiter", "GetResult", 0, 1, i_void_, 1},
     {"System.Runtime.CompilerServices.TaskAwaiter", "get_IsCompleted", 0, 1, i_task_iscompleted, 1},
-    {"System.Runtime.CompilerServices.TaskAwaiter", "GetResult", 0, 1, i_void_, 1},
+    {"System.Runtime.CompilerServices.TaskAwaiter", "GetResult", 0, 1, i_task_result, 1},
     {"System.Runtime.CompilerServices.TaskAwaiter`1", "get_IsCompleted", 0, 1, i_task_iscompleted, 1},
     {"System.Runtime.CompilerServices.TaskAwaiter`1", "GetResult", 0, 1, i_task_result, 1},
     {"System.Runtime.CompilerServices.AsyncTaskMethodBuilder", "Create", 0, 0, i_bld_create, 1},
@@ -38546,7 +38599,7 @@ static const wet_intrin g_intrin[] = {
     /* No finalizer runs in this interpreter, so suppressing one is a no-op by definition. */
     {"System.GC", "_SuppressFinalize", 1, 0, i_mon_void, 1},
     {"System.GC", "SuppressFinalize", 1, 1, i_mon_void, 1},
-    {"System.GC", "KeepAlive", 1, 0, i_mon_void, 1},
+    {"System.GC", "KeepAlive", 1, 0, i_void_, 1},
     {"Microsoft.Win32.Win32Native", "GetStdHandle", 1, 0, i_win32_getstdhandle, 1},
     {"Microsoft.Win32.Win32Native", "CreateEvent", 4, 0, i_win32_createevent, 1},
     {"Microsoft.Win32.Win32Native", "WriteFile", 5, 0, i_win32_writefile, 1},
@@ -40192,11 +40245,11 @@ static uint32_t decode_type_arg(wet_ilvm *vm, const uint8_t *tb, size_t tn, size
          * of the two recorded. */
         if (e == 0x13 && vm->ntarg > 0 && (int)idx2 < vm->targ[vm->ntarg - 1].n) {
             *img = vm->targ[vm->ntarg - 1].img[idx2];
-            return vm->targ[vm->ntarg - 1].t[idx2];
+                        return vm->targ[vm->ntarg - 1].t[idx2];
         }
         if (e == 0x1E && vm->ngbind > 0 && (int)idx2 < vm->gbind[vm->ngbind - 1].n) {
             *img = vm->gbind[vm->ngbind - 1].img[idx2];
-            return vm->gbind[vm->ngbind - 1].t[idx2];
+                        return vm->gbind[vm->ngbind - 1].t[idx2];
         }
         /* The OTHER stack, when the preferred one is empty for this frame. A frame can be entered
          * with only one of the two recorded (the comment above says so), and measured on
@@ -40628,7 +40681,7 @@ static int tparam_name(wet_ilvm *vm, uint32_t idx, char *out, size_t cap) {
         return 0;
     }
     if (!tk) return 0;
-    if ((tk >> 24) == 0xFFu) {
+        if ((tk >> 24) == 0xFFu) {
         const char *nm = elem_full_name(tk & 0xFFu);
         if (!nm) return 0;
         snprintf(out, cap, "%s", nm);
@@ -40640,7 +40693,7 @@ static int tparam_name(wet_ilvm *vm, uint32_t idx, char *out, size_t cap) {
         if (!img_switch(vm, im)) return 0;
     }
     int ok = type_name_of_token(vm, tk, out, cap);
-    if (im != save && save >= 0 && save < vm->nimg) img_switch(vm, save);
+        if (im != save && save >= 0 && save < vm->nimg) img_switch(vm, save);
     return ok;
 }
 
@@ -41237,6 +41290,87 @@ static int variance_fits(wet_ilvm *vm, wobj *bo, uint32_t token) {
             if (vrow && vimg >= 0 && vimg < vm->nimg && img_switch(vm, vimg))
                 flags = wet_netmeta_type_param_flags(vm->buf, vm->len, vrow, k);
             if (sv2 != vm->cur) img_switch(vm, sv2);
+            /* Substitute the DECLARING type's parameters inside the HAVE spelling from the
+             * box's own instantiation: `G<long,short>` implements IA<G<short,!1>> and the
+             * !1 must become short before comparing -- arg_full_name only resolved the
+             * top-level argument, leaving `G`2<int16,!1>` to mismatch every want. */
+            {
+                uint32_t ot9[8];
+                int16_t oi9[8];
+                int on9 = objgen_of(bo, ot9, oi9);
+                if (on9 > 0 && strchr(hn, '!')) {
+                    char sub9[8][WET_SIG_NAME_MAX];
+                    int nsub9 = 0;
+                    for (int si9 = 0; si9 < on9 && si9 < 8; si9++) {
+                        char fn9[2 * WET_NET_NAME_MAX + 2];
+                        fn9[0] = 0;
+                        uint32_t tk9 = ot9[si9];
+                        const char *sn9 = NULL;
+                        if ((tk9 >> 24) == 0xFFu) {
+                            static const struct { const char *full, *sig; } pmap[] = {
+                                {"System.Boolean", "bool"}, {"System.Char", "char"},
+                                {"System.SByte", "int8"}, {"System.Byte", "uint8"},
+                                {"System.Int16", "int16"}, {"System.UInt16", "uint16"},
+                                {"System.Int32", "int32"}, {"System.UInt32", "uint32"},
+                                {"System.Int64", "int64"}, {"System.UInt64", "uint64"},
+                                {"System.Single", "single"}, {"System.Double", "double"},
+                                {"System.String", "string"}, {"System.Object", "object"},
+                            };
+                            const char *ef9 = prim_full_name_e((uint8_t)(tk9 & 0xFF));
+                            if (ef9) for (size_t pi9 = 0; pi9 < sizeof pmap / sizeof pmap[0]; pi9++)
+                                if (!strcmp(ef9, pmap[pi9].full)) { sn9 = pmap[pi9].sig; break; }
+                            if (!sn9 && ef9) sn9 = ef9;
+                        } else {
+                            int got9 = 0;
+                            if ((tk9 >> 24) == 0x02u)
+                                got9 = type_full_in(vm, (int)oi9[si9], tk9 & 0xFFFFFFu, fn9, sizeof fn9);
+                            else if ((tk9 >> 24) == 0x01u || (tk9 >> 24) == 0x1Bu ||
+                                     (tk9 >> 24) == 0xF0u)
+                                got9 = name_in_image9(vm, tk9, (int)oi9[si9], fn9, sizeof fn9);
+                            if (got9) {
+                                static const struct { const char *full, *sig; } pmap[] = {
+                                    {"System.Boolean", "bool"}, {"System.Char", "char"},
+                                    {"System.SByte", "int8"}, {"System.Byte", "uint8"},
+                                    {"System.Int16", "int16"}, {"System.UInt16", "uint16"},
+                                    {"System.Int32", "int32"}, {"System.UInt32", "uint32"},
+                                    {"System.Int64", "int64"}, {"System.UInt64", "uint64"},
+                                    {"System.Single", "single"}, {"System.Double", "double"},
+                                    {"System.String", "string"}, {"System.Object", "object"},
+                                };
+                                for (size_t pi9 = 0; pi9 < sizeof pmap / sizeof pmap[0]; pi9++)
+                                    if (!strcmp(fn9, pmap[pi9].full)) { sn9 = pmap[pi9].sig; break; }
+                                if (!sn9 && fn9[0]) sn9 = fn9;
+                            }
+                        }
+                        if (sn9) { snprintf(sub9[nsub9], sizeof sub9[nsub9], "%s", sn9); nsub9++; }
+                        else sub9[nsub9][0] = 0, nsub9++;
+                    }
+                    if (nsub9) {
+                        char nb9[2 * WET_NET_NAME_MAX + 2];
+                        size_t bi9 = 0;
+                        for (size_t si9 = 0; hn[si9] && bi9 + 1 < sizeof nb9; ) {
+                            if (hn[si9] == '!') {
+                                size_t sj9 = si9;
+                                while (hn[sj9] == '!') sj9++;
+                                int idx9 = 0;
+                                int nd9 = 0;
+                                while (hn[sj9] >= '0' && hn[sj9] <= '9') { idx9 = idx9 * 10 + (hn[sj9] - '0'); sj9++; nd9++; }
+                                if (nd9 && idx9 < nsub9 && sub9[idx9][0]) {
+                                    size_t wl9 = strlen(sub9[idx9]);
+                                    if (bi9 + wl9 >= sizeof nb9) wl9 = sizeof nb9 - bi9 - 1;
+                                    memcpy(nb9 + bi9, sub9[idx9], wl9);
+                                    bi9 += wl9;
+                                    si9 = sj9;
+                                    continue;
+                                }
+                            }
+                            nb9[bi9++] = hn[si9++];
+                        }
+                        nb9[bi9] = 0;
+                        snprintf(hn, sizeof hn, "%s", nb9);
+                    }
+                }
+            }
             int var = (flags >= 0) ? (flags & 3) : 0;
             /* "x is assignable to y" is answered for equality and for Object -- this runtime has
              * no general hierarchy query here, and a guess would be the wrong value. */
@@ -45456,7 +45590,7 @@ static int eh_in_try(const wet_cil_eh *c, uint32_t off) {
     return off >= c->try_off && off < c->try_off + c->try_len;
 }
 
-static int bcl_catch_matches(wet_ilvm *vm, uint32_t class_token);
+static int bcl_catch_matches(wet_ilvm *vm, uint32_t class_token, const wobj *ex);
 
 static int full_name_of(wet_ilvm *vm, const wobj *o, char *out, size_t cap);
 
@@ -45549,7 +45683,7 @@ static int eh_advance(wet_ilvm *vm, wet_rt *rt, frame *f, uint32_t *pc) {
                  * TypeRef: match it by full name. A local exception carries its own name, and a
                  * runtime-raised one carries the name it was raised with. */
                 if (ex->type_row) set_exc_name_from_obj(vm, ex);
-                if (!bcl_catch_matches(vm, c->class_token)) continue;
+                if (!bcl_catch_matches(vm, c->class_token, ex)) continue;
             } else if (tbl == 0x1B) {
                 /* `catch (T e)` inside a generic method: the clause names a TYPESPEC whose blob is
                  * the type parameter (`13 00` = `!0`), so there is no TypeDef to walk and no name to
@@ -45588,7 +45722,7 @@ static int eh_advance(wet_ilvm *vm, wet_rt *rt, frame *f, uint32_t *pc) {
                     matched9 = (ex->img == (int16_t)vm->cur && is_a(rt, ex->type_row, rrow9));
                 } else if (rtbl9 == 0x01) {
                     if (ex->type_row) set_exc_name_from_obj(vm, ex);
-                    matched9 = bcl_catch_matches(vm, rtok9);
+                    matched9 = bcl_catch_matches(vm, rtok9, ex);
                 } else if (rtbl9 == 0xFF) {
                     matched9 = ((uint8_t)(rtok9 & 0xFF) == 0x1C);   /* object: catches everything */
                 }
@@ -45765,11 +45899,42 @@ static void set_exc_name_from_obj(wet_ilvm *vm, const wobj *o) {
     set_exc_name(vm, "");
 }
 
-static int bcl_catch_matches(wet_ilvm *vm, uint32_t class_token) {
+static int bcl_catch_matches(wet_ilvm *vm, uint32_t class_token, const wobj *exo) {
     char full[WET_NET_NAME_MAX * 2];
     if (!wet_netmeta_token_name(vm->buf, vm->len, class_token, full, sizeof full)) return 0;
     if (!strcmp(full, "System.Exception") || !strcmp(full, "System.Object")) return 1;
-    return vm->exc_name[0] && !strcmp(full, vm->exc_name);
+    if (vm->exc_name[0] && !strcmp(full, vm->exc_name)) return 1;
+    /* A catch matches every SUBCLASS of its type: walk the thrown object's own base chain
+     * by name (TaskCanceledException -> OperationCanceledException escaped a `catch
+     * (OperationCanceledException)` on an exact-name compare alone). */
+    {
+        const wobj *eo = exo ? exo : obj_of(&vm->exc_value);
+        if (eo && eo->type_row) {
+            int save = vm->cur;
+            uint32_t row = eo->type_row;
+            int img = (int)eo->img;
+            for (int depth = 0; depth < 40 && row; depth++) {
+                if (img != vm->cur && (img < 0 || img >= vm->nimg || !img_switch(vm, img))) break;
+                uint32_t ext = wet_netmeta_type_extends_token(vm->buf, vm->len, row);
+                if (!ext) break;
+                uint32_t nrow = 0;
+                int nimg = img;
+                if (!type_identity9(vm, ext, img, &nrow, &nimg) || !nrow) break;
+                char anm[WET_NET_NAME_MAX * 2];
+                anm[0] = 0;
+                type_full_in(vm, nimg, nrow, anm, sizeof anm);
+                if (anm[0] && !strcmp(anm, full)) {
+                    if (save != vm->cur) img_switch(vm, save);
+                    return 1;
+                }
+                if (!anm[0] || !strcmp(anm, "System.Exception") || !strcmp(anm, "System.Object")) break;
+                row = nrow;
+                img = nimg;
+            }
+            if (save != vm->cur) img_switch(vm, save);
+        }
+    }
+    return 0;
 }
 
 /* 1 = caught (pc updated), 0 = escapes this frame (caller propagates), -1 = refused. */
@@ -53466,7 +53631,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                      * `isinst Type` on IComparable<bool>). A boxed primitive's ek is its
                      * ELEMENT byte, never in the handle-marker range. */
                     if (bo && bo->kind == WOBJ_BOX && bo->pri && bo->ek < 0xFAu) {
-                        /* The token may be a TypeSpec or a Var (`o is T`): wet_netmeta_token_name
+                                                /* The token may be a TypeSpec or a Var (`o is T`): wet_netmeta_token_name
                          * reads tables, and a chain of tables is not a name. type_name_of_token
                          * follows the generic binding to the type in flight, which is what the
                          * question is actually about. */
@@ -53515,13 +53680,47 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                                     if (type_name_of_token(vm, it9, inn2, sizeof inn2)) {
                                         char *lt3 = strchr(inn2, '<');
                                         if (lt3) *lt3 = 0;
-                                        bfit = (prim_of_name(inn2) == (int)bo->pri);
+                                        /* A NON-primitive inner (Program?) answers by the box's
+                                         * recorded type, not its pri: a struct box can carry a
+                                         * storage pri (measured pri=7 on a Program box), and
+                                         * `prim_of_name(inner)==pri` then answered False for
+                                         * `o is Program?` (gtest-555) -- and would answer True
+                                         * for `o is int?` on the same box. */
+                                        int ip9 = prim_of_name(inn2);
+                                                                                if (ip9) {
+                                            bfit = (ip9 == (int)bo->pri);
+                                            if (bfit && bo->type_row) {
+                                                char bon2[2 * WET_NET_NAME_MAX + 2];
+                                                if (type_full_in(vm, (int)bo->img, bo->type_row, bon2, sizeof bon2) && strcmp(bon2, inn2))
+                                                    bfit = 0;
+                                            }
+                                        } else if (bo->type_row) {
+                                            char bon2[2 * WET_NET_NAME_MAX + 2];
+                                            if (type_full_in(vm, (int)bo->img, bo->type_row, bon2, sizeof bon2) && !strcmp(bon2, inn2))
+                                                bfit = 1;
+                                        } else if (bo->gin) {
+                                            /* A `box !!0` over Nullable<Program> mints through the
+                                             * generic road with no row: the box carries the VAL's
+                                             * instantiation, whose first argument IS the inner type. */
+                                            uint32_t ot9[8];
+                                            int16_t oi9[8];
+                                            if (objgen_of(bo, ot9, oi9) > 0 && ot9[0] == it9 && oi9[0] == ii9)
+                                                bfit = 1;
+                                        }
                                     }
                                     if (sw9) {  img_switch(vm, sv9); }
                                 }
-                            } else bfit = (prim_of_name(bn) == (int)bo->pri);
+                            } else if (prim_of_name(bn)) bfit = (prim_of_name(bn) == (int)bo->pri);
+                            else if (!strcmp(bn, "System.ValueType")) bfit = 1;
+                            else if (bo->type_row) {
+                                /* A pri-marked box whose recorded type IS the target (enums minted
+                                 * by InternalBoxEnum carry both pri and row): name identity. */
+                                char bon[2 * WET_NET_NAME_MAX + 2];
+                                if (type_full_in(vm, (int)bo->img, bo->type_row, bon, sizeof bon) && !strcmp(bon, bn))
+                                    bfit = 1;
+                            }
                         }
-                    } else if (!bo && as_i(&bv) == 0) {
+                                            } else if (!bo && as_i(&bv) == 0) {
                         /* A null reference (ldnull pushes a zero, not an ILV_REF). ECMA-335 III.4.3:
                          * `castclass` on null succeeds and yields null -- it is not an
                          * InvalidCastException. Leaving bfit = 0 fell into the "definite no" path and
@@ -53955,6 +54154,28 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                             vf = variance_fits(vm, bo, in.token);
                             if (vf >= 0) bfit = vf;
                             else if (obj_fits_name(vm, bo, fq2)) bfit = 1;
+                            /* A boxed inner value `is Nullable<Inner>` (the pri==0 shapes never
+                             * reach the primitive road's nullable branch): the box's recorded
+                             * type is the INNER type, so identity with the spec's inner is a fit. */
+                            if (!bfit && !strcmp(fq2, "System.Nullable`1")) {
+                                uint32_t it9 = 0;
+                                int16_t ii9 = 0;
+                                if (nullable_spec(vm, in.token, &it9, &ii9) && bo->type_row &&
+                                    (int)bo->img == (int)ii9) {
+                                    if ((it9 >> 24) == 0x02u) {
+                                        if ((it9 & 0xFFFFFFu) == bo->type_row) bfit = 1;
+                                    } else {
+                                        char inn9[2 * WET_NET_NAME_MAX + 2], bon9[2 * WET_NET_NAME_MAX + 2];
+                                        int sv9 = vm->cur;
+                                        if ((int)ii9 != sv9) { if (!img_switch(vm, ii9)) ii9 = -1; }
+                                        if (ii9 >= 0 && type_name_of_token(vm, it9, inn9, sizeof inn9) &&
+                                            type_full_in(vm, (int)bo->img, bo->type_row, bon9, sizeof bon9) &&
+                                            !strcmp(inn9, bon9))
+                                            bfit = 1;
+                                        if ((int)ii9 != sv9 && ii9 >= 0) img_switch(vm, sv9);
+                                    }
+                                }
+                            }
                         }
                         /* The target NAME resolved and the object's own base chain and
                          * InterfaceImpl rows answered NO. That is not an approximation, it is the
@@ -54389,7 +54610,17 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                                     }
                                 }
                                 if (!handled4) {
-                                    if ((int)bo->ek == want4) aok = 1;
+                                    if ((int)bo->ek == want4) {
+                                        /* Storage kind is LOSSY: int[] and byte[] both widen into
+                                         * I4 cells, so kind equality answered `int[] is byte[]`
+                                         * True. When the array recorded its element token and the
+                                         * target names a primitive element, identity must agree. */
+                                        if (bo->etok > 0 && et4 && (et4 >> 24) == 0xFFu &&
+                                            pri_of_elem((uint8_t)(et4 & 0xFF)) &&
+                                            !elem_same(vm, et4, ei4, (uint32_t)bo->etok, (int)bo->eimg))
+                                            ano4 = 1;
+                                        else aok = 1;
+                                    }
                                     else if (bo->etok == 0 && et4 &&
                                              arr_covariant_to(vm, bo, et4, ei4)) aok = 1;
                                     else ano4 = 1;  /* a comparison was made, and it fails */
@@ -54478,6 +54709,17 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                         }
                         if (aok) {
                             bfit = 1;
+                            break;
+                        }
+                        /* An isinst to a GENERICINST instantiation (`string[] is IA<string>`):
+                         * every road that could answer yes already ran (identity, the five
+                         * bizarre interfaces, kind, covariance) and none did -- for an ARRAY the
+                         * answer is null, not a refusal (CLR answers False). */
+                        if (!ano4 && op == 0x75 && sb4 && sl4 >= 1 && sb4[0] == 0x15) {
+                            wet_ilv nv;
+                            memset(&nv, 0, sizeof nv);
+                            nv.kind = ILV_REF;
+                            f.st[f.sp - 1] = nv;
                             break;
                         }
                         {
@@ -54701,7 +54943,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
             case 0x8C: {                                                       /* box */
                 NEED(1);
                 wet_ilv v = f.st[--f.sp];
-                uint32_t tbl = (in.token >> 24) & 0xFF, r = in.token & 0x00FFFFFFu;
+                                uint32_t tbl = (in.token >> 24) & 0xFF, r = in.token & 0x00FFFFFFu;
                 /* MEASURED, NOT SHIPPED: `box` of a null reference IS a null reference -- a null
                  * is null for every reference type -- and mscorlib's `box !0 / brtrue` idiom in
                  * System.Core `GetUpdateDelegate` (row 2613) needs it. With the rule in place the
@@ -54730,7 +54972,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                     int bi2 = -1;
                     if (open_type_of_token(vm, in.token, &br2, &bi2) && br2) {
                         wet_rt *brt = rt_for(vm, bi2);
-                        if (brt && br2 <= (uint32_t)brt->ntypes && !brt->isval[br2]) {
+                                                if (brt && br2 <= (uint32_t)brt->ntypes && !brt->isval[br2]) {
                             f.st[f.sp++] = v;
                             break;
                         }
@@ -54949,7 +55191,8 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                 {
                     uint32_t inner_tok = 0;
                     int16_t inner_img = 0;
-                    if (nullable_spec(vm, boxtok, &inner_tok, &inner_img)) {
+                    int nspb = nullable_spec(vm, boxtok, &inner_tok, &inner_img);
+                                        if (nspb) {
                         wet_ilv nv = v;
                         if (nv.kind == ILV_ADDR) {
                             wet_ilv *cp = cell_of(&nv);
@@ -54983,10 +55226,15 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                             break;
                         }
                         wet_ilv inner = copy_val(vm, rt, st->v[1]);
-                        if (inner.kind == ILV_REF) {      /* Nullable<string>: the string itself */
+                        /* Nullable<string> boxes as the string itself -- but a STRUCT inner can
+                         * also sit in the slot as a REF to its VAL layout, and pushing that raw
+                         * left `o is Program?` answering False on a Program box with no row
+                         * (gtest-555). Only a genuine reference inner takes the shortcut. */
+                        { wobj *io9 = obj_of(&inner);
+                          if (inner.kind == ILV_REF && !(io9 && io9->kind == WOBJ_VAL)) {
                             f.st[f.sp++] = inner;
                             break;
-                        }
+                          } }
                         wobj *ib = obj_new(vm, rt, WOBJ_BOX, 0, 1, elem_of_kind((uint8_t)inner.kind));
                         if (!ib) { fail(vm, "out of memory"); ok = 0; break; }
                         /* The boxed value's PRIMITIVE is what `o is int` and `o is int?` read.
@@ -55020,7 +55268,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                             if (irow9) { ib->type_row = irow9; ib->img = (int16_t)iimg9; }
                         }
                         ib->v[0] = inner;
-                        f.st[f.sp++] = ref_of(ib);
+                                                f.st[f.sp++] = ref_of(ib);
                         break;
                     }
                 }
@@ -55055,7 +55303,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                 if (wet_tr())
                     fprintf(stderr, "[box] tok=0x%08X brow=%u kind=%d\n", (unsigned)in.token,
                             brow, (int)v.kind);
-                if (brow) b->img = (int16_t)bimg;
+                                if (brow) b->img = (int16_t)bimg;
                 /* The box carries the VALUE's instantiation: frames entered through this box
                  * (constrained. Equals on a boxed struct) take their generic arguments from the
                  * receiver, and a box that drops them makes `box !0` inside lose its binding
@@ -55167,7 +55415,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                     }
                     b->v[0] = z4;
                 }
-                f.st[f.sp++] = ref_of(b);
+                                f.st[f.sp++] = ref_of(b);
                 break;
             }
             case 0x79: {                                                       /* unbox */
