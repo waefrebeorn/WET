@@ -4123,7 +4123,15 @@ static int obj_full_name(wet_ilvm *vm, const wobj *o, char *out, size_t cap) {
         const char *en = NULL;
         if (((uint32_t)o->etok >> 24) == 0xFFu) en = prim_full_name_e((uint8_t)(o->etok & 0xFF));
         if (!en) return 0;
-        snprintf(out, cap, "%s[]", en);
+        if (o->rank > 1) {
+            char *wp9 = out + snprintf(out, cap, "%s[", en);
+            size_t room9 = cap - (size_t)(wp9 - out);
+            for (int c9 = 1; c9 < (int)o->rank && room9 > 2; c9++) { *wp9++ = ','; room9--; }
+            if (room9 > 1) { *wp9++ = ']'; }
+            *wp9 = 0;
+        } else {
+            snprintf(out, cap, "%s[]", en);
+        }
         return 1;
     }
     /* type_full_in, not full_name_of: a NESTED type's full name carries its declaring type
@@ -4709,6 +4717,7 @@ static int i_obj_gettype(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *o
             wobj *tk9 = mk_type_token_fresh(vm, rt, erow, eimg);
             if (!tk9) { fail(vm, "out of memory"); return 0; }
             tk9->pri = 2;                    /* the array marker: IsArray/GetElementType read it */
+            tk9->rank = (uint8_t)(o->rank > 1 ? o->rank : 1);
             /* A generic element keeps its instantiation on the array token: newarr recorded
              * only the element TypeDef row in etok, but the TypeSpec the array was made from
              * still names the closed element. Decode it back into a gin record so
@@ -5084,11 +5093,23 @@ static int i_rth_getruntimetype(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet
 
 static int i_rth_firstintroduced(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     (void)n;
-    uint32_t trow = 0;
+        uint32_t trow = 0;
     int timg = -1;
     if (!rth_type_of(vm, &a[0], &trow, &timg)) {
         fail(vm, "GetFirstIntroducedMethod: the type handle cannot be unwrapped");
         return 0;
+    }
+    /* An ARRAY typebox carries its element's row, but the array type's introduced methods
+     * are System.Array's (the EE gives every array type Array's method table). Walking the
+     * element type here made RuntimeTypeCache.PopulateMethods list Int32's methods for
+     * int[,] -- no GetValue -- which is what left the binder's Array.GetValue load null
+     * (zzgen185/dtest-007). Same redirect as GetInterfaces/GetMethods. */
+    {
+        wobj *src9 = obj_of(&a[0]);
+                if (src9 && src9->ek == WET_EK_TYPEBOX && src9->pri == 2) {
+            uint32_t arow9 = 0; int aimg9 = -1;
+            if (type_row_by_fullname(vm, "System.Array", &arow9, &aimg9) && arow9) { trow = arow9; timg = aimg9; }
+        }
     }
     int save = (int)vm->cur;
     uint32_t mrow = 0;
@@ -5106,7 +5127,7 @@ static int i_rth_firstintroduced(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, we
 
 static int i_rth_nextintroduced(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     (void)rt; (void)n;
-    memset(out, 0, sizeof *out);
+        memset(out, 0, sizeof *out);
     wet_ilv *cell = cell_of(&a[0]);
     if (!cell) { fail(vm, "GetNextIntroducedMethod: the handle is not a managed pointer"); return 0; }
     wobj *h = obj_of(cell);
@@ -5134,7 +5155,7 @@ static int flattened_methods(wet_ilvm *vm, uint32_t trow, int timg, uint32_t *ro
 
 static int i_rth_getmethodat(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     (void)n;
-    uint32_t trow = 0;
+        uint32_t trow = 0;
     int timg = -1;
     if (!rth_type_of(vm, &a[0], &trow, &timg)) {
         fail(vm, "RuntimeTypeHandle.GetMethodAt: the type handle cannot be unwrapped");
@@ -5259,7 +5280,10 @@ static int i_type_getarrayrank(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_
     (void)vm; (void)rt; (void)n;
     wobj *tt = obj_of(&a[0]);
     out->kind = ILV_I4;
-    out->i = (tt && tt->ek == WET_EK_TYPEBOX && tt->pri == 2) ? 1 : 0;
+    /* The rank rides the array typebox (`rank`, stamped where the typebox is minted);
+     * answering 1 for int[,] made the binder refuse dynamic indexing with "expression
+     * of type 'System.Array'" (dtest-007 GetIndexTest #2). */
+    out->i = (tt && tt->ek == WET_EK_TYPEBOX && tt->pri == 2) ? (tt->rank > 1 ? tt->rank : 1) : 0;
     out->d = 0;
     return 1;
 }
@@ -8027,6 +8051,17 @@ static int i_type_basetype(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv 
          * needs the parameter itself followed by that base; answering null here (the zero cell
          * a row-0 handle produced) truncated the chain at the parameter. */
         wobj *tt = obj_of(&a[0]);
+        if (tt && tt->ek == WET_EK_TYPEBOX && tt->pri == 2) {
+            /* An array type's BaseType is System.Array (measured zzgen183: every array
+             * form answers Array; the element's base -- Object/ValueType -- was wrong). */
+            uint32_t arow9 = 0; int aimg9 = -1;
+            if (type_row_by_fullname(vm, "System.Array", &arow9, &aimg9) && arow9) {
+                wobj *bt9 = mk_type_token(vm, rt, arow9, aimg9);
+                if (!bt9) { fail(vm, "out of memory"); return 0; }
+                *out = ref_of(bt9);
+                return 1;
+            }
+        }
         if (tt && tt->ek == WET_EK_TYPEBOX && !tt->type_row && tt->etok > 0) {
             int gi = (int)tt->eimg;
             if (gi < 0 || gi >= vm->nimg) { fail(vm, "generic parameter handle in an unloaded image"); return 0; }
@@ -8073,7 +8108,11 @@ static int i_type_basetype(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv 
                 ? wet_netmeta_type_extends_token(vm->img[himg2].buf, vm->img[himg2].len, hrow2) : 0;
             uint32_t grow = 0;
             int gimg = himg2;
-            if (et2) {
+            if (hin && hin->ek == WET_EK_TYPEBOX && hin->pri == 2) {
+                /* Array handle: base is System.Array (same measurement as the typebox road). */
+                uint32_t arow9 = 0; int aimg9 = -1;
+                if (type_row_by_fullname(vm, "System.Array", &arow9, &aimg9) && arow9) { grow = arow9; gimg = aimg9; }
+            } else if (et2) {
                 grow = et2 & 0x00FFFFFFu;
                 if ((et2 >> 24) == 0x01u) {
                     int sv2 = (int)vm->cur;
@@ -9062,8 +9101,9 @@ static wobj *type_obj_of_sig(wet_ilvm *vm, wet_rt *rt, const uint8_t *b, size_t 
     if (e == 0x1D || e == 0x14) {                       /* SZARRAY / ARRAY */
         wobj *el = type_obj_of_sig(vm, rt, b, n, o, img, depth + 1);
         if (!el) return NULL;
+        uint32_t rank2 = 1;
         if (e == 0x14) {
-            uint32_t rank2 = 0, nb2 = 0, nl2 = 0, z2 = 0;
+            uint32_t nb2 = 0, nl2 = 0, z2 = 0;
             if (!rd_cu(b, n, o, &rank2) || !rd_cu(b, n, o, &nb2)) return NULL;
             for (uint32_t q2 = 0; q2 < nb2; q2++) if (!rd_cu(b, n, o, &z2)) return NULL;
             if (!rd_cu(b, n, o, &nl2)) return NULL;
@@ -9073,6 +9113,7 @@ static wobj *type_obj_of_sig(wet_ilvm *vm, wet_rt *rt, const uint8_t *b, size_t 
         wobj *at9 = mk_type_token_fresh(vm, rt, el->type_row, (int)el->img);
         if (!at9) return NULL;
         at9->pri = 2;
+        at9->rank = (uint8_t)(rank2 ? rank2 : 1);   /* GetArrayRank reads this; hardcoding 1 refused dynamic int[,] indexing (dtest-007) */
         at9->etok = el->type_row ? (int32_t)(0x02000000u | el->type_row) : el->etok;
         at9->eimg = el->img;
         return at9;
@@ -10607,7 +10648,9 @@ static int i_ilg_emit(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out)
         for (int i = 0; i < 8; i++) if (!dm_put(d, 0)) { fail(vm, "out of memory (IL stream)"); return 0; }
         return 1;
     }
-    if (!oo) { fail(vm, "ILGenerator.Emit: operand is not an object this runtime made"); return 0; }
+    if (!oo) {
+                fail(vm, "ILGenerator.Emit: operand is not an object this runtime made"); return 0;
+    }
     if (oo->kind == WOBJ_STR) {
         if (!dm_patch_add(d, 3, d->iln, 0, oo)) { fail(vm, "out of memory (IL patches)"); return 0; }
         for (int i = 0; i < 4; i++) if (!dm_put(d, 0)) { fail(vm, "out of memory (IL stream)"); return 0; }
@@ -12906,8 +12949,167 @@ static int i_type_getctors(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv 
     return 1;
 }
 
+/* RuntimeType.GetMethodCandidates(name, flags, callConv, types, allowPrefix): the bodied
+ * mscorlib helper every GetMethodImpl funnels through. Its cache enumeration asks the
+ * MetadataImport for the methods of the handle's token -- for an ARRAY typebox that token
+ * is the ELEMENT type, so int[,] answered no GetValue at all: the C# binder's
+ * PredefinedMembers load of Array.GetValue(object, int[]) came back null, LambdaCompiler
+ * emitted `call` with a null MethodInfo, and dynamic indexing of int[,] refused in
+ * ILGenerator.Emit (dtest-007 GetIndexTest #2, zzgen185). Answered here from the same
+ * array-aware enumeration i_type_getmethods uses, as a ListBuilder<MethodInfo> struct
+ * (_items, _item, _count, _capacity -- field order measured from mscorlib IL). */
+static int i_rth_getmethodcandidates(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    if (n < 5) { fail(vm, "GetMethodCandidates with too few arguments"); return 0; }
+    char want[WET_NET_NAME_MAX * 2];
+    if (!str_ascii_of(a[1], want, sizeof want)) { fail(vm, "GetMethodCandidates without a name"); return 0; }
+    uint32_t bf = (a[2].kind == ILV_I4 || a[2].kind == ILV_I8) ? (uint32_t)as_i(&a[2]) : 0;
+    /* Enumerate through the public GetMethods intrinsic (array-aware since zzgen188). */
+    wet_ilv synth[2];
+    synth[0] = a[0];
+    memset(&synth[1], 0, sizeof synth[1]);
+    synth[1].kind = ILV_I4; synth[1].i = (int64_t)bf;
+    wet_ilv all;
+    memset(&all, 0, sizeof all);
+    if (!i_type_getmethods(vm, rt, synth, 2, &all)) return 0;
+    wobj *allarr = obj_of(&all);
+    /* Parameter-type filter spellings, when a types array was supplied. */
+    char pnames[8][WET_NET_NAME_MAX * 2];
+    int npnames = 0, exact_empty = 0;
+    {
+        wobj *ta = obj_of(&a[4]);
+        if (ta && ta->kind == WOBJ_ARR) {
+            if (ta->n == 0) exact_empty = 1;
+            for (int k = 0; k < ta->n && npnames < 8; k++) {
+                wobj *th = obj_of(&ta->v[k]);
+                char fn[WET_NET_NAME_MAX * 2];
+                fn[0] = 0;
+                if (!th || !full_name_of(vm, th, fn, sizeof fn) || !fn[0]) { npnames = 0; break; }
+                snprintf(pnames[npnames], sizeof pnames[0], "%s", fn);
+                npnames++;
+            }
+        }
+    }
+    int cnt = 0;
+    if (allarr) {
+        for (int k = 0; k < allarr->n; k++) {
+            wobj *mh = obj_of(&allarr->v[k]);
+            if (!mh || mh->ek != 0xFD || !mh->type_row) continue;
+            int mimg = (int)mh->img;
+            int save = vm->cur;
+            if (mimg != save && !img_switch(vm, mimg)) continue;
+            wet_netmeta_method mm;
+            int okm = wet_netmeta_method_at(vm->buf, vm->len, mh->type_row, &mm);
+            const char *mn = okm ? mm.name : NULL;
+            int name_ok = 0;
+            if (mn) {
+                size_t wl = strlen(want), ml = strlen(mn);
+                if (!strcmp(mn, want)) name_ok = 1;
+                else if (ml > wl && mn[ml - wl - 1] == '.' && !strcmp(mn + ml - wl, want)) name_ok = 1;
+            }
+            if (name_ok && (npnames > 0 || exact_empty)) {
+                const uint8_t *sb = NULL;
+                size_t sl = 0;
+                wet_sig_method sg;
+                if (!okm || !wet_netmeta_blob(vm->buf, vm->len, mm.sig_idx, &sb, &sl) ||
+                    !wet_sig_parse_method(sb, sl, &sg)) name_ok = 0;
+                else if (exact_empty) name_ok = (sg.nparams == 0);
+                else if ((int)sg.nparams != npnames) name_ok = 0;
+                else {
+                    sig_expand_sig(vm, mimg, &sg);
+                    for (int q = 0; q < npnames && name_ok; q++) {
+                        const char *sp = sg.params[q];
+                        if (!strncmp(sp, "valuetype ", 10)) sp += 10;
+                        else if (!strncmp(sp, "class ", 6)) sp += 6;
+                        if (sp[0] == '!' && sp[1] >= '0' && sp[1] <= '9') continue;
+                        if (strcmp(sp, pnames[q])) name_ok = 0;
+                    }
+                }
+            }
+            if (mimg != save) img_switch(vm, save);
+            if (!name_ok) continue;
+                        cnt++;
+        }
+    }
+    /* Refill with only the matches. */
+    wobj *arr = obj_new(vm, rt, WOBJ_ARR, 0, cnt, ILV_REF);
+    if (!arr) { fail(vm, "out of memory"); return 0; }
+    int w9 = 0;
+    if (allarr) {
+        for (int k = 0; k < allarr->n; k++) {
+            wobj *mh = obj_of(&allarr->v[k]);
+            if (!mh || mh->ek != 0xFD || !mh->type_row) continue;
+            int mimg = (int)mh->img;
+            int save = vm->cur;
+            if (mimg != save && !img_switch(vm, mimg)) continue;
+            wet_netmeta_method mm;
+            int okm = wet_netmeta_method_at(vm->buf, vm->len, mh->type_row, &mm);
+            const char *mn = okm ? mm.name : NULL;
+            int keep = 0;
+            if (mn) {
+                size_t wl = strlen(want), ml = strlen(mn);
+                if (!strcmp(mn, want)) keep = 1;
+                else if (ml > wl && mn[ml - wl - 1] == '.' && !strcmp(mn + ml - wl, want)) keep = 1;
+            }
+            if (keep && (npnames > 0 || exact_empty)) {
+                const uint8_t *sb = NULL;
+                size_t sl = 0;
+                wet_sig_method sg;
+                if (!okm || !wet_netmeta_blob(vm->buf, vm->len, mm.sig_idx, &sb, &sl) ||
+                    !wet_sig_parse_method(sb, sl, &sg)) keep = 0;
+                else if (exact_empty) keep = (sg.nparams == 0);
+                else if ((int)sg.nparams != npnames) keep = 0;
+                else {
+                    sig_expand_sig(vm, mimg, &sg);
+                    for (int q = 0; q < npnames && keep; q++) {
+                        const char *sp = sg.params[q];
+                        if (!strncmp(sp, "valuetype ", 10)) sp += 10;
+                        else if (!strncmp(sp, "class ", 6)) sp += 6;
+                        if (sp[0] == '!' && sp[1] >= '0' && sp[1] <= '9') continue;
+                        if (strcmp(sp, pnames[q])) keep = 0;
+                    }
+                }
+            }
+            if (mimg != save) img_switch(vm, save);
+            if (keep && w9 < cnt) arr->v[w9++] = allarr->v[k];
+        }
+    }
+    arr->n = w9;
+    /* The ListBuilder<MethodInfo> struct: (_items, _item, _count, _capacity). */
+    uint32_t lbrow = 0;
+    int lbimg = -1;
+    if (!type_row_by_fullname(vm, "System.RuntimeType/ListBuilder`1", &lbrow, &lbimg) || !lbrow) {
+        wet_rt *mrt9 = NULL;
+        for (int im9 = 0; im9 < vm->nimg && !lbrow; im9++) {
+            wet_rt *r9 = rt_for(vm, im9);
+            if (!r9) continue;
+            for (int t9 = 1; t9 <= r9->ntypes; t9++) {
+                if (r9->types[t9 - 1].name && !strcmp(r9->types[t9 - 1].name, "ListBuilder`1")) {
+                    lbrow = (uint32_t)t9; lbimg = im9; mrt9 = r9; break;
+                }
+            }
+        }
+        if (!lbrow) { fail(vm, "GetMethodCandidates: ListBuilder`1 not found in any loaded image"); return 0; }
+    }
+    wet_rt *lrt = rt_for(vm, lbimg);
+    if (!lrt) { fail(vm, "GetMethodCandidates: no runtime for ListBuilder`1"); return 0; }
+    wobj *lb = obj_new(vm, lrt, WOBJ_VAL, lbrow, 4, 0);
+    if (!lb) { fail(vm, "out of memory"); return 0; }
+    lb->img = (int16_t)lbimg;
+    lb->n = 4;
+    lb->v[0] = ref_of(arr);
+    memset(&lb->v[1], 0, sizeof lb->v[1]);
+    lb->v[1].kind = ILV_REF;
+    if (w9 > 0) lb->v[1] = arr->v[0];
+    memset(&lb->v[2], 0, sizeof lb->v[2]);
+    lb->v[2].kind = ILV_I4; lb->v[2].i = w9;
+    memset(&lb->v[3], 0, sizeof lb->v[3]);
+    lb->v[3].kind = ILV_I4; lb->v[3].i = w9;
+        *out = copy_val(vm, lrt, ref_of(lb));
+    return 1;
+}
+
 static int i_type_getmethodimpl(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
-    if (n < 2) { fail(vm, "GetMethodImpl with fewer than two arguments"); return 0; }
+        if (n < 2) { fail(vm, "GetMethodImpl with fewer than two arguments"); return 0; }
     wobj *tt = type_token(a[0], 0xFF);
         if (!tt) { fail(vm, "GetMethodImpl on a receiver that is not a type handle"); return 0; }
     char want[WET_NET_NAME_MAX * 2];
@@ -12917,7 +13119,7 @@ static int i_type_getmethodimpl(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet
         return 0;
     }
     uint32_t bf = 0;
-    /* BindingFlags only when a[2] actually IS an integer. `GetMethod(name, Type[])` passes the
+        /* BindingFlags only when a[2] actually IS an integer. `GetMethod(name, Type[])` passes the
      * parameter-type ARRAY at that position, and reading a handle as an integer invented flags --
      * `GetMethod("M", new[]{typeof(int)})` then matched a PRIVATE method where the desktop's
      * public-only lookup answers null. */
@@ -12928,6 +13130,14 @@ static int i_type_getmethodimpl(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet
     int only_inst = (bf & 0x04u) != 0 && !(bf & 0x08u);
     uint32_t trow = tt->type_row;
     int timg = (int)tt->img;
+    /* An ARRAY typebox carries its ELEMENT's row; the methods of int[,] are System.Array's
+     * (GetValue and friends -- the C# binder enumerates them to build a dynamic index).
+     * Searching the element type answered none of them (zzgen188: CLR lists 8 GetValue
+     * overloads, this runtime listed 0). */
+    if (tt->ek == WET_EK_TYPEBOX && tt->pri == 2) {
+        uint32_t arow9 = 0; int aimg9 = -1;
+        if (type_row_by_fullname(vm, "System.Array", &arow9, &aimg9) && arow9) { trow = arow9; timg = aimg9; }
+    }
     wet_rt *trt = rt_for(vm, timg);
         if (wet_tr())
         fprintf(stderr, "[getm-in] want='%s' n=%d trow=%u timg=%d trt=%p ntypes=%d\n", want, n,
@@ -13096,7 +13306,7 @@ static int i_type_getmethodimpl(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet
         }
     }
     if (sw) img_switch(vm, save);
-    if (found < 0) {                                  /* not found: a null reference, as the CLR */
+        if (found < 0) {                                  /* not found: a null reference, as the CLR */
         memset(out, 0, sizeof *out);
         out->kind = ILV_REF;
         return 1;
@@ -14290,6 +14500,12 @@ static int i_type_getmethods(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_il
     int only_inst = (bf & 0x04u) != 0 && !(bf & 0x08u);
     uint32_t trow = tt->type_row;
     int timg = (int)tt->img;
+    /* Array typeboxes carry the ELEMENT's row; their methods are System.Array's -- see
+     * i_type_getmethodimpl (zzgen188). */
+    if (tt->ek == WET_EK_TYPEBOX && tt->pri == 2) {
+        uint32_t arow9 = 0; int aimg9 = -1;
+        if (type_row_by_fullname(vm, "System.Array", &arow9, &aimg9) && arow9) { trow = arow9; timg = aimg9; }
+    }
     wet_rt *trt = rt_for(vm, timg);
     if (!trt || !trow || trow > (uint32_t)trt->ntypes) {
         fail(vm, "GetMethods on a type this runtime does not have in a loaded image");
@@ -21525,8 +21741,17 @@ static int i_type_fullname(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv 
         }
     }
     if (tt->pri == 2) {
+        /* The CLR spells a rank-N array `Int32[,]` (commas), not `Int32[]` -- measured on
+         * zzgen191 (`ctype=System.Int32[,]`), where answering [] made Expression.Constant
+         * report the wrong Type. */
         size_t fl9 = strlen(full);
-        if (fl9 + 2 < sizeof full) { full[fl9] = '['; full[fl9 + 1] = ']'; full[fl9 + 2] = 0; }
+        int rk9 = tt->rank > 1 ? (int)tt->rank : 1;
+        if (fl9 + 2 + (size_t)rk9 < sizeof full) {
+            full[fl9++] = '[';
+            for (int c9 = 1; c9 < rk9; c9++) full[fl9++] = ',';
+            full[fl9++] = ']';
+            full[fl9] = 0;
+        }
     }
     if (tt->pri >= 3) {
         size_t fl9 = strlen(full);
@@ -37029,6 +37254,49 @@ static int i_rth_makeszarray(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_il
     return 1;
 }
 
+/* RuntimeTypeHandle.MakeArray(rank): an InternalCall returning the ARRAY type handle of
+ * this element type at `rank` (the FCALL RuntimeType.MakeArrayType(rank) wraps). Minted
+ * like MakeSZArray but with the rank stamped on the pri==2 token -- the dynamic binder
+ * asks MakeArrayType(2) for int[,] exactly here (dtest-007 GetIndexTest #2). */
+static int i_rth_makearray(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    if (n < 2) { fail(vm, "MakeArray needs (this, rank)"); return 0; }
+    wobj *tin = NULL;
+    uint32_t trow = 0;
+    int timg = -1;
+    if (!type_handle_unwrap(vm, a[0], &tin, &trow, &timg, 0) || !trow) {
+        fail(vm, "MakeArray: the receiver handle cannot be unwrapped");
+        return 0;
+    }
+    int rank = (int)as_i(&a[1]);
+    if (rank < 1) rank = 1;
+    wobj *tk;
+    if (tin && (tin->gin > 0 || tin->pri == 1)) {
+        tk = obj_new(vm, rt, WOBJ_BOX, trow, tin->n, WET_EK_TYPEBOX);
+        if (!tk) { fail(vm, "out of memory"); return 0; }
+        tk->img = (int16_t)timg;
+        tk->gin = tin->gin;
+        if (!tk->gin && tin->n >= 2) {
+            uint32_t ga9[8]; int16_t gi9[8]; int gn9 = (int)tin->n / 2;
+            if (gn9 > 8) gn9 = 8;
+            for (int j9 = 0; j9 < gn9; j9++) { ga9[j9] = (uint32_t)tin->v[2 * j9].i; gi9[j9] = (int16_t)tin->v[2 * j9 + 1].i; }
+            tk->gin = (int16_t)objgen_record_class(trow, (int16_t)timg, ga9, gi9, gn9);
+        }
+        tk->pri = 2;
+        tk->rank = (uint8_t)rank;
+        for (int32_t i2 = 0; i2 < tin->n && i2 < tk->n; i2++) tk->v[i2] = tin->v[i2];
+    } else {
+        tk = mk_type_token_fresh(vm, rt, trow, timg);
+        if (!tk) { fail(vm, "out of memory"); return 0; }
+        tk->pri = 2;
+        tk->rank = (uint8_t)rank;
+        tk->etok = (int32_t)(0x02000000u | trow);
+        tk->eimg = (int16_t)timg;
+    }
+    memset(out, 0, sizeof *out);
+    *out = ref_of(tk);
+    return 1;
+}
+
 /* RuntimeTypeHandle.MakeSZArray() (the bodied wrapper, row 4632): RuntimeType[]-of-this.
  * The FCALL under it writes through an out slot this runtime's MethodSpec arg assembly
  * hands us as a by-value copy, so the wrapper is answered whole instead. */
@@ -38748,6 +39016,7 @@ static const wet_intrin g_intrin[] = {
     {"System.RuntimeMethodHandle", "GetDeclaringType", 0, 0, i_rmh_getdeclaringtype, 0},
 {"System.RuntimeMethodHandle", "GetSlot", 0, 0, i_rmh_getslot, 0},
 {"System.RuntimeTypeHandle", "MakeSZArray", 2, 0, i_rth_makeszarray, 0},
+{"System.RuntimeTypeHandle", "MakeArray", 1, 1, i_rth_makearray, 1},
 {"System.RuntimeTypeHandle", "MakeSZArray", 0, 1, i_rth_makeszarray2, 1},
 {"System.RuntimeMethodHandle", "_GetUtf8Name", 0, 0, i_rmh_getutf8name, 0},
 {"System.RuntimeMethodHandle", "MatchesNameHash", 0, 0, i_rmh_matchesnamehash, 0},
@@ -39014,8 +39283,8 @@ static const wet_intrin g_intrin[] = {
     {"System.Runtime.CompilerServices.RuntimeHelpers", "Equals", 2, 1, i_rt_equals, 0},
     {"System.Runtime.CompilerServices.JitHelpers", "UnsafeCastToStackPointer", 1, 1, i_jit_unsafe_cast_ptr, 1},
     {"System.Runtime.CompilerServices.JitHelpers", "UnsafeSetArrayElement", 3, 0, i_jit_unsafe_set_elem, 0},
-    {"System.Type", "GetMethod", 1, 1, i_type_getmethodimpl, 0},
-    {"System.Type", "GetMethod", 2, 1, i_type_getmethodimpl, 0},
+    {"System.Type", "GetMethod", 1, 1, i_type_getmethodimpl, 1},
+    {"System.Type", "GetMethod", 2, 1, i_type_getmethodimpl, 1},
     {"System.Type", "GetMethod", 3, 1, i_type_getmethodimpl, 0},
     {"System.Type", "GetMethod", 4, 1, i_type_getmethodimpl, 0},
     /* GetMethod(name, bindingAttr, binder, types, modifiers): the overload the C# binder itself
@@ -39025,6 +39294,7 @@ static const wet_intrin g_intrin[] = {
      * silently: a name with several overloads would take the first. */
     {"System.Type", "GetMethod", 5, 1, i_type_getmethodimpl, 0},
     {"System.RuntimeType", "GetMethodImpl", 6, 0, i_type_getmethodimpl, 1},
+    {"System.RuntimeType", "GetMethodCandidates", 5, 1, i_rth_getmethodcandidates, 1},
     {"System.Reflection.MethodBase", "GetParameters", 0, 0, i_method_getparameters, 1},
     {"System.Reflection.MethodInfo", "GetParameters", 0, 0, i_method_getparameters, 1},
      /* System.Signature::GetSignature fills the managed Signature object from the member's
@@ -39845,7 +40115,7 @@ static int intrin_find_loose(const char *type, const char *method) {
 }
 
 static int intrin_find(const char *type, const char *method, int nparams) {
-    intrin_idx_build();
+        intrin_idx_build();
     uint32_t h = intrin_hash_of(type, method, nparams) & (INTRIN_HASH_N - 1);
     while (g_intrin_exact[h].idx) {
         if (g_intrin_exact[h].nargs == nparams &&
@@ -41374,7 +41644,7 @@ static int array_fits_iface(wet_ilvm *vm, const char *iname, uint32_t arg, int h
     /* Three answers, and they are different things: -1 no answer (a type this table does not
      * know), 0 a DEFINITE no (known interface, wrong element), 1 fits. Collapsing "unknown" and
      * "no" into 0 is what made `arr as Iterator`1<int>` refuse instead of answering null. */
-    if (!known) return -1;
+        if (!known) return -1;
     if (!have_arg) {
         /* The argument is a generic parameter with no binding in flight. Inside a generic type,
          * `T[]` is cast to `ICollection<T>` where T is the array's OWN element type, so a
@@ -41535,6 +41805,10 @@ static int array_fits_iface(wet_ilvm *vm, const char *iname, uint32_t arg, int h
                 else if (!strcmp(an9, "System.String")) ag = 11;
             }
         }
+        /* string elements covary to object (string[] is IList<object>): this must precede
+         * the ag==eg return below, which otherwise answers 0 for eg=11/ag=10 (measured
+         * zzgen196: pseudo-token arg 0xFF00001C names Object by NAME here, not by identity). */
+        if (eg == 11 && ag == 10) return 1;
         if (ag > 0 && eg > 0) return ag == eg ? 1 : 0;
         /* object[] fits ONLY IList<object> (zzgen181: object[]->IList<string> is False);
          * the kind fallback below would call any two ILV_REF kinds equal. */
