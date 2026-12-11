@@ -1444,6 +1444,19 @@ static int resolve_obj(wet_ilvm *vm, wet_rt *rt, wet_ilv *v, uint32_t owner, wob
         *o = z;
         return 1;
     }
+    /* A managed pointer to a CLASS reference (`this` arriving as an address, as the
+     * explicit-interface body in gtest-483 receives it): the cell holds the reference,
+     * so the object is one deref away and field access must go through its slots.
+     * Answering the cell itself as `direct` made ldfld copy `this` (the receiver
+     * variable) instead of the field, and stfld overwrite the variable. Only a cell
+     * that references no object is inline storage. */
+    {
+        wobj *z = obj_of(cell);
+        if (z) {
+            *o = z;
+            return 1;
+        }
+    }
     *direct = cell;
     return 1;
 }
@@ -45053,7 +45066,7 @@ static int dispatch_in_image(wet_ilvm *vm, const call_t *c, uint32_t rtype, int 
      * and both programs print what the reference prints. */
 
     *target_img = img;
-    if (img < 0 || img >= vm->nimg || img == vm->cur) {
+        if (img < 0 || img >= vm->nimg || img == vm->cur) {
         wet_rt *rt = rt_get(vm);
         return rt ? dispatch_method(vm, rt, c, rtype, row, target_img) : 0;
     }
@@ -45210,19 +45223,33 @@ static int dispatch_method(wet_ilvm *vm, wet_rt *rt, const call_t *c, uint32_t r
      * flags say so without a second resolution. */
     int iface_call = c->iface;
     if (!iface_call && c->owner) {
+        /* The owner's row is in the OWNER's image, not the current one: a constrained
+         * call through `IEnumerable` from user code reads row 1244 of the WRONG table
+         * and the interface flag never set, so the explicit implementation (the only
+         * GetEnumerator Int32Collection declares) was never tried (gtest-483). */
         wet_netmeta_type tw;
-        if (wet_netmeta_type_row(vm->buf, vm->len, c->owner, &tw) && (tw.flags & 0x0020u))
-            iface_call = 1;
+        int save9 = vm->cur;
+        int isif9 = 0;
+        int sw9 = ((int)c->img == save9) ? 2 : (img_switch(vm, (int)c->img) ? 1 : 0);
+                if (sw9) {
+            int tr9 = wet_netmeta_type_row(vm->buf, vm->len, c->owner, &tw);
+                        if (tr9 && (tw.flags & 0x0020u))
+                isif9 = 1;
+            if ((int)c->img != save9) img_switch(vm, save9);
+        }
+        iface_call = isif9;
     }
-    /* The CLR's IMPLICIT mapping, which the explicit routes must not pre-empt: a class that lists
+        /* The CLR's IMPLICIT mapping, which the explicit routes must not pre-empt: a class that lists
      * an interface is implemented by its own public method of that name and shape. `class AA : A, I`
      * re-lists the interface its base already implements and declares `public int Foo()`, so
      * `((I)new AA()).Foo()` is AA's body, while a plain `class B : A` keeps the base's EXPLICIT
      * `I.Foo` -- test-826 asserts both from one interface. Nearest type first. */
     if (iface_call && c->owner && c->name[0]) {
         char iname[2 * WET_NET_NAME_MAX + 2];
-        if (wet_netmeta_token_name(vm->buf, vm->len, (0x02u << 24) | c->owner, iname,
-                                   sizeof iname)) {
+        /* The interface's name comes from the OWNER's image (type_full_in), not the
+         * current table: row 1244 of user code is some other type entirely. */
+        int have_iname = type_full_in(vm, (int)c->img, c->owner, iname, sizeof iname);
+        if (have_iname) {
             uint32_t t = rtype;
             for (int depth = 0; depth < 16 && t && t <= rt->ntypes; depth++) {
                 uint32_t toks[64];
@@ -48517,7 +48544,11 @@ static int do_call(wet_ilvm *vm, frame *f, uint32_t token, wet_ilv *out) {
      * `call instance bool List`1/Enumerator<int32>::MoveNext()` with `ldloca` as the receiver,
      * so the address points at a struct whose own type row IS the answer. */
     if (!row && c.intrin < 2 && c.owner &&
-        !dispatch_method(vm, rt, &c, c.owner, &row, &dimg)) {
+        !dispatch_in_image(vm, &c, c.owner, (int)c.img, &row, &dimg)) {
+        /* The owner row lives in the OWNER's image: dispatch_method indexes the CURRENT
+         * image's type table, so a cross-image owner (List`1 row 1244 of mscorlib, read
+         * against a 3-type program table) searched an unrelated type and refused the
+         * inner GetEnumerator of gtest-483's explicit IEnumerable implementation. */
         vm->error = NULL;   /* the receiver may still name the type; try that below */
     }
     if (!row) {
@@ -50535,7 +50566,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
             case 0x6F: {                                                       /* callvirt */
                                 call_t c;
                 if (!resolve_call(vm, rt, in.token, &c)) { ok = 0; break; }
-                                                                /* MEASURED NON-FIX, reverted: running a delegate's `Invoke` through `dl_run_now` at
+                                                                                /* MEASURED NON-FIX, reverted: running a delegate's `Invoke` through `dl_run_now` at
                  * the top of callvirt costs 9 fixtures (corpus 505 -> 503, suite 92 -> 84; the
                  * regressions are test-anon-124, test-async-21 and dtest-050, which all work today).
                  * The existing dispatch already handles those delegates correctly, so this hook must
@@ -50942,7 +50973,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                     int crowimg = crow_img_early >= 0 ? crow_img_early : (int)vm->cur;
                     uint32_t cexp = crow ? explicit_iface_impl(vm, crowimg, crow, &c) : 0;
                     if (!cexp && crow) cexp = explicit_any_impl(vm, crowimg, crow, c.name, (int)c.sig.nparams);
-                    int cfound = 0;
+                                        int cfound = 0;
                     if (cexp) {
                         cfound = 1;
                         ctarget = cexp;
@@ -53473,7 +53504,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                     if (wet_env_flag("WET_FLDDBG"))
                         fprintf(stderr, "[ldfldf] frow=%u slot=%d final_kind=%d i=%lld\n", frow, (int)slot,
                                 (int)dv.kind, (long long)dv.i);
-                    f.st[f.sp - 1] = dv;
+                                        f.st[f.sp - 1] = dv;
                     if (wet_env_flag("WET_LDV")) {
                         wobj *vo2 = obj_of(&dv);
                         fprintf(stderr, "[ldv] row=%u obj=%u kind=%d i=%lld arrlen=%d\n",
