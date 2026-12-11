@@ -22,6 +22,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <unistd.h>
@@ -664,12 +665,24 @@ static int gate_programs(int keep) {
         char *ref = NULL;
         int ref_rc = -1;
         int cacheable = !getenv("WET_GATE_NO_REF_CACHE");
-        if (cacheable && mtime_of(refpath) >= mtime_of(nexe2) && (ref = slurp_text(refpath)) != NULL) {
+        /* The cache key is only the exe's mtime, but some programs print DateTime.Now
+         * (gtest-205/056): a ref cached yesterday differs from any fresh WET run today
+         * through no fault of the interpreter. Expire refs older than the TTL
+         * (WET_GATE_REF_TTL_S, default 1h) so time-varying answers are re-asked. */
+        long ref_ttl = 3600;
+        {
+            const char *te = getenv("WET_GATE_REF_TTL_S");
+            if (te && *te) ref_ttl = atol(te);
+        }
+        long ref_age = (long)time(NULL) - mtime_of(refpath);
+        int ref_fresh = 0;
+        if (cacheable && ref_age >= 0 && ref_age <= ref_ttl && mtime_of(refpath) >= mtime_of(nexe2) && (ref = slurp_text(refpath)) != NULL) {
             /* hit (exit code unknown from a text cache -- the comparison below skips it) */
         } else {
             free(ref);
             ref = NULL;
             ref_rc = run_capture(cmd, &ref);
+            ref_fresh = 1;
         }
         if (!ref) {
             note_add(clrfail, &nclrfail, name, "could not run the CLR side");
@@ -677,7 +690,9 @@ static int gate_programs(int keep) {
             continue;
         }
         strip_cr(ref);
-        if (cacheable) {
+        /* Write only a freshly-run ref: rewriting on a hit refreshed the mtime every
+         * sweep, which would have defeated the TTL above forever. */
+        if (cacheable && ref_fresh) {
             FILE *rf = fopen(refpath, "w");
             if (rf) { fputs(ref, rf); fclose(rf); }
         }
