@@ -2870,12 +2870,12 @@ int wet_netmeta_entry_point(const uint8_t *buf, size_t len, char *type_full, siz
             free(types);
             return -1;
         }
-        wet_netmeta_method meth[64];
-        int nm = wet_netmeta_methods(buf, len, &types[i], meth, 64);
-        for (int k = 0; k < nm; k++) {
-            /* methods[] is filled in row order starting at methods_first. */
-            if (meth[k].row != mrow) continue;
-            snprintf(method, mcap, "%s", meth[k].name);
+        /* The method name by ROW, not by scanning a capped method list: a Tester class with
+         * more than 64 test methods put its Main past the cap and the entry was missed
+         * (dtest-006). */
+        const char *nm9 = wet_netmeta_method_name_ptr(buf, len, mrow);
+        if (nm9) {
+            snprintf(method, mcap, "%s", nm9);
             if (method_row) *method_row = mrow;
             free(types);
             return method[0] ? 1 : 0;

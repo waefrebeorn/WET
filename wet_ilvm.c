@@ -14367,15 +14367,21 @@ static int run_in_image(wet_ilvm *vm, int img, uint32_t row, const wet_ilv *args
  * writes it. So the constructor RUNS: TargetInvocationException::.ctor(Exception) is found by its
  * arity in the type's own MethodDef rows and executed with the original exception, which sets both
  * _innerException and the framework's message text from the resources the ctor reads. */
+static wobj *exc_mint(wet_ilvm *vm, wet_rt *rt, const char *name);
+static int exc_inner_slot(wet_ilvm *vm, uint32_t row, int img, const char **name);
 static int wrap_target_invocation(wet_ilvm *vm, wet_rt *rt, wet_ilv inner, wet_ilv *out) {
     uint32_t trow = 0;
     int timg = 255;
     if (!type_row_by_fullname(vm, "System.Reflection.TargetInvocationException", &trow, &timg) || !trow)
         return 0;
+        /* The row lives in timg; read it there, not in whatever image is current (the exe's
+     * TypeDef table at that row is somebody else, and the ctor search came up empty). */
+    int save9 = vm->cur;
+    if (timg != vm->cur) { if (!img_switch(vm, timg)) return 0; }
     wet_netmeta_type t;
     memset(&t, 0, sizeof t);
-    if (!wet_netmeta_type_at(vm->buf, vm->len, trow, &t)) return 0;
-    if (!t.methods_last) return 0;
+    if (!wet_netmeta_type_at(vm->buf, vm->len, trow, &t)) { if (save9 != timg) img_switch(vm, save9); return 0; }
+    if (!t.methods_last) { if (save9 != timg) img_switch(vm, save9); return 0; }
     uint32_t ctor = 0;
     for (uint32_t r = t.methods_first; r <= t.methods_last; r++) {
         wet_netmeta_method m;
@@ -14383,22 +14389,59 @@ static int wrap_target_invocation(wet_ilvm *vm, wet_rt *rt, wet_ilv inner, wet_i
         if (!wet_netmeta_method_at(vm->buf, vm->len, r, &m)) continue;
         if (strcmp(m.name, ".ctor")) continue;
         uint32_t np = (m.param_last >= m.param_first) ? (m.param_last - m.param_first + 1) : 0;
-        if (np != 1) continue;                 /* the other ctor is (string, Exception) */
+        if (np != 1) continue;                 /* the other ctors are (), (string), (string, Exception) */
+        {   /* (string) also has np==1: the (Exception) overload is the one whose parameter
+             * spells System.Exception -- running the string one stored the inner exception
+             * as the message and left InnerException null (zzgen158). */
+            const uint8_t *bl9 = NULL;
+            size_t bn9 = 0;
+            wet_sig_method sm9;
+            memset(&sm9, 0, sizeof sm9);
+            if (!wet_netmeta_blob(vm->buf, vm->len, m.sig_idx, &bl9, &bn9)) continue;
+            if (!wet_sig_parse_method(bl9, bn9, &sm9) || sm9.nparams != 1) continue;
+                        {   /* "class type#124" is the sig spelling of a TypeDef param: resolve the row. */
+                const char *p0 = sm9.params[0];
+                int match9 = !strcmp(p0, "System.Exception") || !strcmp(p0, "class System.Exception");
+                if (!match9 && !strncmp(p0, "class type#", 11)) {
+                    char fn9[WET_NET_NAME_MAX * 2];
+                    fn9[0] = 0;
+                    if (wet_netmeta_token_name(vm->buf, vm->len, 0x02000000u | (uint32_t)atoi(p0 + 11), fn9, sizeof fn9) &&
+                        !strcmp(fn9, "System.Exception")) match9 = 1;
+                }
+                if (!match9) continue;
+            }
+        }
         ctor = r;
         break;
     }
-    if (!ctor) return 0;
+    if (!ctor) {  if (save9 != timg) img_switch(vm, save9); return 0; }
+    /* The ctor is an INSTANCE method: argv[0] is `this`, which must be a freshly minted
+     * exception object, and the inner exception is argv[1]. Passing the inner exception
+     * as the only argument ran the ctor ON it and returned void. */
+    wobj *tie = exc_mint(vm, rt, "System.Reflection.TargetInvocationException");
+    if (!tie) { if (save9 != timg) img_switch(vm, save9); return 0; }
+    wet_ilv cargv[2];
     wet_ilv rv;
     memset(&rv, 0, sizeof rv);
-    wet_ilv arg = inner;
+    cargv[0] = ref_of(tie);
+    cargv[1] = inner;
     uint32_t save_row = vm->mrow;
     (void)save_row;
-    int rc = run_in_image(vm, timg, ctor, &arg, 1, &rv);
+    int rc = run_in_image(vm, timg, ctor, cargv, 2, &rv);
+    if (save9 != vm->cur) img_switch(vm, save9);
     if (wet_tr())
         fprintf(stderr, "[tie] ctor=%u rc=%d kind=%d mrow=%u\n", ctor, rc, (int)rv.kind,
                 (unsigned)vm->mrow);
-    if (rc != 1 || rv.kind != ILV_REF || !obj_of(&rv)) return 0;
-    *out = rv;
+    if (rc != 1) {  return 0; }
+    /* Belt and braces, measured: the bodied ctor chain does not always deposit
+     * _innerException where the getter reads it. Write the slot the type declares. */
+    {
+        int islot = exc_inner_slot(vm, trow, timg, NULL);
+        if (wet_tr())
+            fprintf(stderr, "[tie] islot=%d tie_n=%d tie_tr=%u\n", islot, (int)tie->n, (unsigned)tie->type_row);
+        if (islot >= 0 && islot < (int)tie->n) tie->v[islot] = inner;
+    }
+    *out = cargv[0];
     return 1;
 }
 
