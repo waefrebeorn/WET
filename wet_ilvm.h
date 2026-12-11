@@ -152,6 +152,7 @@ typedef struct {
     char exc_name[96];      /* full type name of a runtime-raised exception ("System.OverflowException") */
     char exc_msg[512];     /* what the runtime said when it raised it (FX FileNotFound messages run ~180 chars; 128 truncated test-795 parity) */
     wet_ilv exc_value;
+    wet_ilv *tr_gen_cell;   /* cell from the last generic-token refanyval (FX BadImageFormat road) */
     wet_ilvm_image *img;          /* growable: one slot per loaded/synthetic image */
     int nimg, imgcap;
     wet_asm_fetch asm_fetch;

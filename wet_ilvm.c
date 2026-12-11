@@ -7220,8 +7220,56 @@ static int i_asm_getmodule(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv 
         wobj *m = module_obj_for_image(vm, rt, aimg);
         if (!m) { fail(vm, "out of memory"); return 0; }
         *out = ref_of(m);
+        return 1;
     }
-    return 1;
+    /* FX RuntimeAssembly.GetModule throws (message incl. the inner-exception suffix is
+     * what the CLR prints for Assembly.GetFile on a non-module name -- test-513). */
+    {
+        char msg9[560];
+        snprintf(msg9, sizeof msg9, "Could not load file or assembly '%s' or one of its dependencies. The system cannot find the file specified. ---> System.IO.FileNotFoundException: The system cannot find the file specified. (Exception from HRESULT: 0x80070002)", want);
+        return wetdec_raise(vm, rt, "System.IO.FileNotFoundException", msg9);
+    }
+}
+
+/* RuntimeAssembly.GetModule(assembly, name, ref module) -- the static internalcall the
+ * public GetModule(string) wrapper forwards to. Success writes the module through the
+ * byref handle and returns true; a miss throws FileNotFoundException natively (the CLR
+ * stack names this frame for Assembly.GetFile on a non-module name -- test-513). */
+static int i_asm_getmodule3(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_I4;
+    if (n < 3) { fail(vm, "Assembly.GetModule(ref) without assembly/name"); return 0; }
+    wobj *asm = obj_of(&a[0]);
+    wobj *sarg = obj_of(&a[1]);
+    int aimg = asm_image_of(vm, asm);
+    if (!asm || aimg < 0 || aimg >= vm->nimg || !sarg || sarg->kind != WOBJ_STR) {
+        fail(vm, "Assembly.GetModule(ref): no assembly or no name string");
+        return 0;
+    }
+    char want[300];
+    int k = 0;
+    for (int i = 0; i < sarg->n && k < (int)sizeof want - 1; i++)
+        want[k++] = (char)(unsigned char)sarg->v[i].i;
+    want[k] = 0;
+    const char *base = want;
+    for (const char *p = want; *p; p++)
+        if (*p == '/' || *p == '\\') base = p + 1;
+    char modname[300];
+    modname[0] = 0;
+    wet_netmeta_module_name(vm->img[aimg].buf, vm->img[aimg].len, modname, sizeof modname);
+    if (modname[0] && !strcasecmp(base, modname)) {
+        wobj *m = module_obj_for_image(vm, rt, aimg);
+        if (!m) { fail(vm, "out of memory"); return 0; }
+        wet_ilv *cell = cell_of(&a[2]);
+        if (cell) *cell = ref_of(m);
+        out->i = 1;
+        return 1;
+    }
+    {
+        char msg9[560];
+        snprintf(msg9, sizeof msg9, "Could not load file or assembly '%s' or one of its dependencies. The system cannot find the file specified. ---> System.IO.FileNotFoundException: The system cannot find the file specified. (Exception from HRESULT: 0x80070002)", want);
+        return wetdec_raise(vm, rt, "System.IO.FileNotFoundException", msg9);
+    }
 }
 
 /* Assembly.GetManifestResourceNames(): every ManifestResource row's name, in table order --
@@ -39004,6 +39052,7 @@ static const wet_intrin g_intrin[] = {
     {"System.Reflection.Assembly", "GetManifestResourceNames", 1, 1, i_asm_getresnames, 0},
     {"System.Reflection.RuntimeAssembly", "GetManifestResourceNames", 1, 1, i_asm_getresnames, 0},
     {"System.Reflection.RuntimeAssembly", "GetModule", 2, 1, i_asm_getmodule, 0},
+    {"System.Reflection.RuntimeAssembly", "GetModule", 3, 0, i_asm_getmodule3, 0},
     {"System.Reflection.Assembly", "GetModule", 2, 1, i_asm_getmodule, 0},
     {"System.Reflection.RuntimeAssembly", "GetLocation", 2, 1, i_asm_getlocation, 0},
     {"System.RuntimeTypeHandle", "IsSecurityCritical", 0, 1, i_rth_securitycritical, 0},
@@ -47521,6 +47570,18 @@ static int do_call(wet_ilvm *vm, frame *f, uint32_t token, wet_ilv *out) {
     if (vnpop > 24) { fail(vm, "call with more than 24 arguments"); return 0; }
     for (int i = 0; i < vnpop; i++) argv[i] = f->st[f->sp - vnpop + i];
     f->sp -= vnpop;
+    /* FX JIT rejects a refanyval-with-generic-token address passed byref into a call
+     * (Interlocked.CompareExchange(ref __refvalue(tr, T), ...) on Impl<T>: Bad class
+     * token -- measured gtest-628/zzgen143; the same address through ldind is fine).
+     * refanyval records such cells in vm->tr_gen_cell; consuming it here raises. */
+    if (vm->tr_gen_cell) {
+        wet_ilv *tc9 = vm->tr_gen_cell;
+        vm->tr_gen_cell = NULL;
+        for (int i = 0; i < vnpop; i++) {
+            if (argv[i].kind == ILV_ADDR && cell_of(&argv[i]) == tc9)
+                return wetdec_raise(vm, rt, "System.BadImageFormatException", "Bad class token.");
+        }
+    }
     if (sg.vararg_n > 0 && np < 24) {
         wobj *al = obj_new(vm, rt, WOBJ_BOX, 0, (int32_t)sg.vararg_n + 1, 0xEB);
         if (!al) { fail(vm, "out of memory building __arglist"); return 0; }
@@ -52931,6 +52992,13 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                     if (!cell9) { f.st[f.sp - 1] = tro->v[vs9]; break; }
                     /* refanyval yields the ADDRESS of the value; the following ldind.* does the read. */
                     f.st[f.sp - 1] = addr_of(cell9);
+                    /* EVERY refanyval address is marked: csc emits token 0 (measured bytes
+                     * c2 00000000 in Impl<T>.CE), so there is no token to key on -- the JIT
+                     * has no class token for this pointer and rejects it as a byref call
+                     * argument with BadImageFormatException "Bad class token." (measured:
+                     * generic AND non-generic CompareExchange(ref __refvalue(...))).
+                     * ldind/stind consumption clears the mark; do_call raises on sight. */
+                    vm->tr_gen_cell = cell9;
                     
                     if ((int)vm->cur != save9 && img_switch(vm, save9)) rt = rt_for(vm, save9);
                     break;
@@ -52943,6 +53011,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
             case 0x46: case 0x47: case 0x48: case 0x49: case 0x4A: case 0x4B: case 0x4C:
             case 0x4D: case 0x4E: case 0x4F: case 0x50: {
                 NEED(1);
+                vm->tr_gen_cell = NULL;   /* ldind consumes a refanyval address legitimately */
                 /* A raw pointer (`stackalloc`) addresses BYTES, so the load reads exactly the
                  * width the opcode names -- ldind.i1 of a byte written by stind.i1 has to see
                  * that byte and not the eight-byte slot a managed pointer would index. */
@@ -53099,6 +53168,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
             case 0x51: case 0x52: case 0x53: case 0x54: case 0x55: case 0x56: case 0x57:
             case 0xDF: {
                 NEED(2);
+                vm->tr_gen_cell = NULL;   /* stind through a refanyval address is legitimate */
                 wet_ilv v = f.st[--f.sp];
                 /* ECMA-335 III.4.9's counterpart for stores: `stind.*` writes through a managed
                  * pointer OR a native int, which is what `*(int*)p = value` emits. Without the
