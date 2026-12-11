@@ -21805,7 +21805,7 @@ static int intrin_raise(wet_ilvm *vm, wet_rt *rt, const char *name) {
      * refused outright -- an exception this runtime raised was the one object it could not
      * name. The row lives in mscorlib's image, so the image is stamped with it. */
     set_exc_name(vm, name);
-    if (wet_env_flag("WET_PDBG"))
+        if (wet_env_flag("WET_PDBG"))
         fprintf(stderr, "[raise] %s (intrin_raise mrow=%u img=%d depth=%d)\n", name, (unsigned)vm->mrow, (int)vm->cur, vm->depth);
     vm->exc_value = ref_of(e);
     return 2;
@@ -35115,7 +35115,46 @@ static int run_movenext_at(wet_ilvm *vm, wet_rt *rt, wobj *sm, uint32_t row, int
     arg.i = (int64_t)(intptr_t)&cellv;
     wet_ilv rv;
     memset(&rv, 0, sizeof rv);
-    return run_in_image(vm, img, row, &arg, 1, &rv);
+    /* The state machine's declaring type is generic (`<NewInitTestGen>d__2`1<S>`): its MoveNext
+     * reads `!0` (initobj default(T), constrained. calls) through the targ stack, but this
+     * entry pushed nothing -- do_call pushes receiver bindings for ordinary bodied calls, and
+     * the builder.Start intrinsic bypasses do_call entirely. Measured test-async-15: initobj
+     * !0 saw ntarg=0, left the `s` field REF-null, and the constrained set_Value call then
+     * dispatched on a null receiver. Push the receiver's own instantiation, like do_call. */
+    uint32_t ot9[8];
+    int16_t oi9[8];
+    int on9 = objgen_of(sm, ot9, oi9);
+        if (on9 <= 0 && sm->type_row) {
+        /* The state machine local was materialised without a gin (the stub frame carries
+         * the METHOD's gbind, not a targ for the machine type). A compiler-generated
+         * machine captures the method's type parameters as its own, in order, so the
+         * in-flight gbind frame whose arity matches the machine type's declared arity
+         * carries the machine's arguments (measured test-async-15: frame [S], machine
+         * d__2`1). The result is stamped on the machine so a RESUMED MoveNext (drain,
+         * ngbind empty then) finds it via objgen_of. */
+        int arity9 = 0;
+        {
+            wet_netmeta_gparam gp9[16];
+            const uint8_t *ib9 = vm->img[sm->img].buf;
+            size_t il9 = vm->img[sm->img].len;
+            if (ib9) arity9 = wet_netmeta_generic_params(ib9, il9, 0, sm->type_row, gp9, 16);
+        }
+        if (arity9 > 0) {
+            for (int fq9 = vm->ngbind - 1; fq9 >= 0 && on9 <= 0; fq9--) {
+                if (vm->gbind[fq9].n != arity9) continue;
+                on9 = arity9;
+                for (int k9 = 0; k9 < on9; k9++) { ot9[k9] = vm->gbind[fq9].t[k9]; oi9[k9] = vm->gbind[fq9].img[k9]; }
+            }
+        }
+        if (on9 > 0)
+            sm->gin = (int16_t)objgen_record_class(sm->type_row, (int16_t)sm->img, ot9, oi9, on9);
+            }
+    int tpushed9 = 0;
+    if (on9 > 0 && sm->type_row)
+        tpushed9 = targ_push_owned(vm, ot9, oi9, on9, sm->type_row, (int16_t)sm->img);
+    int rr9 = run_in_image(vm, img, row, &arg, 1, &rv);
+    if (tpushed9) targ_pop(vm);
+    return rr9;
 }
 
 /* Run one MoveNext of a state machine, resolving its row from the struct's own type. */
@@ -40765,10 +40804,12 @@ static uint32_t decode_type_arg(wet_ilvm *vm, const uint8_t *tb, size_t tn, size
         if (!et) return 0;
         uint32_t rank2 = 0, nd2 = 0, cu2 = 0;
         if (!rd_cu(tb, tn, o, &rank2)) return 0;
-        uint32_t k2 = 0;
-        for (k2 = 0; k2 < rank2; k2++) if (!rd_cu(tb, tn, o, &cu2)) return 0;
+        /* ECMA ARRAY is <elem> <rank> <numranges> (<lo> <hi>)* -- there are NO per-rank
+         * bounds. The rank loop that stood here consumed rank-1 extra values and
+         * desynced every following argument (measured test-async-11: cursor landed
+         * mid-blob and decode died on a 0x00). */
         if (!rd_cu(tb, tn, o, &nd2)) return 0;
-        for (k2 = 0; k2 < nd2; k2++) { if (!rd_cu(tb, tn, o, &cu2)) return 0; if (!rd_cu(tb, tn, o, &cu2)) return 0; }
+        for (uint32_t k2 = 0; k2 < nd2; k2++) { if (!rd_cu(tb, tn, o, &cu2)) return 0; if (!rd_cu(tb, tn, o, &cu2)) return 0; }
         uint32_t ra1[1] = { et };
         int16_t ri1[1] = { eim };
         int gi = grec_find(0x14000000u, eim, ra1, ri1, 1);
@@ -44535,7 +44576,7 @@ static int resolve_call_raw(wet_ilvm *vm, wet_rt *rt, uint32_t token, call_t *ou
                                             continue;
                                         }
                                     }
-                                    fail(vm, "a generic instantiation argument does not decode");
+                                                                        fail(vm, "a generic instantiation argument does not decode");
                                     return 0;
                                 }
                                 out->taimg[ai] = aimg;
@@ -46790,8 +46831,7 @@ static int raise_bcl(wet_ilvm *vm, wet_rt *rt, frame *f, const char *name, const
         wobj *e = exc_mint(vm, rt, name);
     if (!e) { fail(vm, "out of memory while raising an exception"); return -1; }
     set_exc_name(vm, name);
-
-    if (wet_tr() || wet_env_flag("WET_PDBG"))
+        if (wet_tr() || wet_env_flag("WET_PDBG"))
     {
         /* A raise outside a dispatched method (a runtime check, or a throw whose frame the VM never
          * entered) used to print `method=0 img=0`, which names nothing -- the same defect the call
@@ -49194,7 +49234,7 @@ have_row:
             if (cp9) robj = obj_of(cp9);
         }
         int on = objgen_of(robj, ot, oi);
-        uint32_t own = c.owner;
+                uint32_t own = c.owner;
         int ownimg = c.img;
         if (brow && brow != c.owner && objgen_klass_of(robj) == brow) {
             own = brow;
@@ -54821,6 +54861,22 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                                     }
                                 }
                             }
+                        }
+                        /* A null ADDRESS (an int zero where ldobj wants a managed pointer):
+                         * csc's async stack-spilling emits exactly this shape and the CLR
+                         * faults on it inside MoveNext (measured test-async-11: CLR prints
+                         * AggregateException(NRE in MoveNext) then dies rc127). A catchable
+                         * NullReferenceException is the guest-visible shape of that fault;
+                         * refusing made the program unreportable instead of failed. */
+                        if ((f.st[f.sp - 1].kind == ILV_I4 || f.st[f.sp - 1].kind == ILV_I8) &&
+                            f.st[f.sp - 1].i == 0) {
+                            (void)intrin_raise(vm, rt, "System.NullReferenceException");
+                            uint32_t npc9 = pc;
+                            int h9 = eh_throw(vm, rt, &f, pc, vm->exc_value, &npc9);
+                            if (h9 < 0) { ok = 0; break; }
+                            if (h9 == 0) { esc = vm->exc_value; ok = 3; break; }
+                            pc = npc9;
+                            continue;
                         }
                         {
                             char wz[160];
