@@ -32804,6 +32804,73 @@ static int own_method_in_image(wet_ilvm *vm, int img, uint32_t type_row, const c
  * (GetType().ToString()) must not be sent back into the override search. */
 static int g_tostr_depth = 0;
 
+/* Exception.ToString(bool, bool) per mscorlib IL (measured on FX4): class name, ": " +
+ * _message when non-empty, " ---> " + inner + newline + "   --- End of inner exception
+ * stack trace ---" when an inner exists, then newline + the captured trace. The trace
+ * this runtime captures joins lines with \n; FX's own string carries \r\n, so expand. */
+static int exc_is_exception(wet_ilvm *vm, wobj *o) {
+    if (!o || o->kind != WOBJ_OBJ || !o->type_row) return 0;
+    int fm = type_field_slot_named(vm, o->type_row, (int)o->img, "_message");
+    if (fm < 0 || fm >= (int)o->n) return 0;
+    int fi = type_field_slot_named(vm, o->type_row, (int)o->img, "_innerException");
+    if (fi < 0 || fi >= (int)o->n) return 0;
+    return 1;
+}
+typedef struct { int64_t *u; size_t n, cap; } ustr9;
+static int ustr9_put(ustr9 *s, int64_t c) {
+    if (s->n >= s->cap) {
+        size_t nc = s->cap ? s->cap * 2 : 256;
+        int64_t *nu = (int64_t *)realloc(s->u, nc * sizeof(int64_t));
+        if (!nu) return 0;
+        s->u = nu; s->cap = nc;
+    }
+    s->u[s->n++] = c;
+    return 1;
+}
+static int ustr9_puts(ustr9 *s, const char *t) {
+    while (*t) if (!ustr9_put(s, (unsigned char)*t++)) return 0;
+    return 1;
+}
+static int ustr9_putobj(ustr9 *s, wobj *so, int expand_crlf) {
+    if (!so || so->kind != WOBJ_STR) return 1;
+    for (int32_t i = 0; i < so->n; i++) {
+        int64_t c = so->v[i].i;
+        if (expand_crlf && c == '\n') { if (!ustr9_put(s, '\r')) return 0; }
+        if (!ustr9_put(s, c)) return 0;
+    }
+    return 1;
+}
+static int exc_tostring_rec(wet_ilvm *vm, wet_rt *rt, wobj *o, int depth, ustr9 *out) {
+    if (depth > 16) return 1;
+    char cn[WET_NET_NAME_MAX]; cn[0] = 0;
+    full_name_of(vm, o, cn, sizeof cn);
+    if (!ustr9_puts(out, cn)) return 0;
+    int fm = type_field_slot_named(vm, o->type_row, (int)o->img, "_message");
+    wobj *msg = (fm >= 0 && fm < (int)o->n) ? obj_of(&o->v[fm]) : NULL;
+    if (msg && msg->kind == WOBJ_STR && msg->n > 0) {
+        if (!ustr9_puts(out, ": ")) return 0;
+        if (!ustr9_putobj(out, msg, 0)) return 0;
+    }
+    int fi = type_field_slot_named(vm, o->type_row, (int)o->img, "_innerException");
+    wobj *inner = (fi >= 0 && fi < (int)o->n) ? obj_of(&o->v[fi]) : NULL;
+    if (inner && exc_is_exception(vm, inner)) {
+        if (!ustr9_puts(out, " ---> ")) return 0;
+        if (!exc_tostring_rec(vm, rt, inner, depth + 1, out)) return 0;
+        if (!ustr9_puts(out, "\r\n   --- End of inner exception stack trace ---")) return 0;
+    }
+    int ft = type_field_slot_named(vm, o->type_row, (int)o->img, "_stackTraceString");
+    wobj *tr = (ft >= 0 && ft < (int)o->n) ? obj_of(&o->v[ft]) : NULL;
+    if (tr && tr->kind == WOBJ_STR && tr->n > 0) {
+        if (!ustr9_puts(out, "\r\n")) return 0;
+        /* the captured trace ends each frame with \n; FX lines end \r\n and the
+         * final frame carries no trailing newline in its string */
+        if (!ustr9_putobj(out, tr, 1)) return 0;
+        if (out->n > 0 && out->u[out->n - 1] == '\n') out->n--;
+        if (out->n > 0 && out->u[out->n - 1] == '\r') out->n--;
+    }
+    (void)rt;
+    return 1;
+}
 static int i_obj_tostring(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     (void)n;
     wobj *o = obj_of(&a[0]);
@@ -32822,6 +32889,13 @@ static int i_obj_tostring(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *
         return 0;
     }
     if (o->kind == WOBJ_STR) { *out = a[0]; return 1; }   /* String overrides it: identity */
+    if (exc_is_exception(vm, o)) {
+        ustr9 sb9; memset(&sb9, 0, sizeof sb9);
+        if (!exc_tostring_rec(vm, rt, o, 0, &sb9)) { free(sb9.u); fail(vm, "out of memory (Exception.ToString)"); return 0; }
+        *out = mk_str(vm, rt, sb9.u, (int)sb9.n);
+        free(sb9.u);
+        return obj_of(out) != NULL;
+    }
     /* A TYPE TOKEN (`GetType()`, `typeof(X)`) is a WOBJ_BOX with ek 0xFF. Its ToString is the
      * type's full name -- the CLR prints "System.Int32" where this runtime printed a row number,
      * because the token fell through to "an object with no type row". */
