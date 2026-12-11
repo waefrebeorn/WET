@@ -21961,12 +21961,39 @@ static int wetdec_read(wet_ilvm *vm, wet_ilv v, wetdec *d, wobj **pobj) {
     if (v.kind == ILV_ADDR) {
         wet_ilv *c = cell_of(&v);
         if (c) o = obj_of(c);
+        if (!o && c && c->i == 0 && (c->kind == ILV_I4 || c->kind == ILV_I8 ||
+                                     c->kind == ILV_REF || c->kind == ILV_R8)) {
+            /* a flat zero cell behind the managed pointer: default(decimal) */
+            d->mag = 0; d->neg = 0; d->scale = 0;
+            if (pobj) *pobj = NULL;
+            return 1;
+        }
     } else {
         o = obj_of(&v);
     }
-    if (!o) return 0;
+    if (!o) {
+        if (v.i == 0 && (v.kind == ILV_I4 || v.kind == ILV_I8 ||
+                         v.kind == ILV_REF || v.kind == ILV_R8)) {
+            d->mag = 0; d->neg = 0; d->scale = 0;
+            if (pobj) *pobj = NULL;
+            return 1;
+        }
+        return 0;
+    }
     while (o->kind == WOBJ_BOX && o->n > 0 && o->v[0].kind == ILV_REF) o = obj_of(&o->v[0]);
-    if (!o || (o->kind != WOBJ_OBJ && o->kind != WOBJ_VAL) || o->n < 4) return 0;
+    if (!o || (o->kind != WOBJ_OBJ && o->kind != WOBJ_VAL)) return 0;
+    if (o->n < 4) {
+        /* A decimal never stored to is one flat zero cell here, not four slots (the arith
+         * roads already special-case it at their read sites; ToString did not, so an array
+         * element `0M` printed "" and `(0M).ToString()` refused -- measured zzgen174 arr0).
+         * An all-zero short struct read as a decimal is the default value. */
+        for (int i = 0; i < o->n; i++)
+            if (o->v[i].i != 0 || (o->v[i].kind != ILV_I4 && o->v[i].kind != ILV_I8 &&
+                                  o->v[i].kind != ILV_REF && o->v[i].kind != ILV_R8)) return 0;
+        d->mag = 0; d->neg = 0; d->scale = 0;
+        if (pobj) *pobj = o;
+        return 1;
+    }
     /* Decimal's four fields BY NAME (flags/hi/lo/mid in its own metadata); declaration
      * order is the fallback only when the type does not resolve them. */
     int32_t sf = type_field_slot_named(vm, o->type_row, (int)o->img, "flags");
@@ -22575,7 +22602,7 @@ static int i_dec_ctor(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out)
  */
 static int i_dec_tostring(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     wetdec x;
-    if (n < 1 || !wetdec_read(vm, a[0], &x, NULL)) {
+        if (n < 1 || !wetdec_read(vm, a[0], &x, NULL)) {
         fail(vm, "Decimal.ToString on something that is not a decimal");
         return 0;
     }
@@ -53565,7 +53592,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                 if (op == 0x71) {                                              /* ldobj */
                     NEED(1);
                     wet_ilv *cell = cell_of(&f.st[f.sp - 1]);
-                    if (!cell) {
+                                        if (!cell) {
                         /* `ldobj T` pops an ADDRESS. This interpreter passes a struct as a
                          * reference to the WOBJ_VAL that holds it (`ldarg.0` inside a struct method
                          * is such a reference, not a cell), and a value that arrived that way IS
@@ -55079,7 +55106,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
             case 0x8C: {                                                       /* box */
                 NEED(1);
                 wet_ilv v = f.st[--f.sp];
-                                uint32_t tbl = (in.token >> 24) & 0xFF, r = in.token & 0x00FFFFFFu;
+                                                uint32_t tbl = (in.token >> 24) & 0xFF, r = in.token & 0x00FFFFFFu;
                 /* MEASURED, NOT SHIPPED: `box` of a null reference IS a null reference -- a null
                  * is null for every reference type -- and mscorlib's `box !0 / brtrue` idiom in
                  * System.Core `GetUpdateDelegate` (row 2613) needs it. With the rule in place the
@@ -56101,6 +56128,66 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                     arr->v[i].kind = (ek == ILV_REF) ? ILV_REF : (wet_ilv_kind)ek;
                     arr->v[i].i = 0;
                     arr->v[i].d = 0;
+                }
+                /* A value-type element array's slots hold VALUES, not references: an unwritten
+                 * element is default(T), and csc omits zero stores in initializers, so a REF-null
+                 * slot read back as `(object)a[0] == null` for a default decimal -- measured
+                 * zzgen174/test-232 (`ERROR 0 != ` for the 0M element). Materialise each slot as
+                 * a zeroed VAL of the element type. */
+                {
+                    uint32_t erow = 0;
+                    int eim2 = (int)vm->cur;
+                    int eisval = 0;
+                    if ((etok_eff >> 24) == 0x02u) {
+                        erow = etok_eff & 0x00FFFFFFu;
+                        eim2 = (int)arr->eimg;
+                    } else if ((etok_eff >> 24) == 0x01u) {
+                        char ew8[160];
+                        ew8[0] = 0;
+                        (void)type_row_of_typeref(vm, etok_eff & 0x00FFFFFFu, &erow, &eim2, ew8, sizeof ew8);
+                    }
+                    wet_rt *ert = erow ? rt_for(vm, eim2) : NULL;
+                    if (ert && erow && erow <= (uint32_t)ert->ntypes) eisval = ert->isval[erow];
+                    /* scalar-kind arrays (enums over int32, ek==ILV_I4) store flat cells and
+                     * ldelem.i4 reads them back as scalars: VAL premint there made ldelem.i4
+                     * read a pointer as the value (measured test-232 enum element). Only
+                     * ILV_REF struct arrays take VAL slots. */
+                    if (ek != ILV_REF) eisval = 0;
+                    if (eisval) {
+                        int sv9 = (int)vm->cur;
+                        int nf9 = 1;
+                                                if (eim2 != sv9) img_switch(vm, eim2);
+                        {
+                            wet_netmeta_field fs9[128];
+                            wet_netmeta_type *ty9 = &ert->types[erow - 1];
+                            int c9 = wet_netmeta_fields(vm->buf, vm->len, ty9, fs9, 128);
+                            int cnt9 = 0;
+                            for (int q9 = 0; q9 < c9; q9++) if (!(fs9[q9].flags & 0x10)) cnt9++;
+                            if (cnt9 > 0) nf9 = cnt9;
+                        }
+                        if (sv9 != (int)vm->cur) img_switch(vm, sv9);
+                        int isenum9 = 0;
+                        {
+                            int sv8 = (int)vm->cur;
+                            if (eim2 != sv8) img_switch(vm, eim2);
+                            uint32_t ext9 = wet_netmeta_type_extends_token(vm->buf, vm->len, erow);
+                            char enm9[WET_NET_NAME_MAX * 2];
+                            enm9[0] = 0;
+                            if (ext9 && wet_netmeta_token_name(vm->buf, vm->len, ext9, enm9, sizeof enm9) &&
+                                !strcmp(enm9, "System.Enum")) isenum9 = 1;
+                            if (sv8 != (int)vm->cur) img_switch(vm, sv8);
+                        }
+                        for (int64_t i = 0; i < len; i++) {
+                            wobj *eo9 = obj_new(vm, ert, WOBJ_VAL, erow, nf9, 0);
+                            if (eo9) {
+                                eo9->img = (int16_t)eim2;
+                                /* an enum's lone slot is its underlying scalar: a VOID cell
+                                 * there boxes as garbage (measured test-232 `E.A != -1315781536`) */
+                                if (isenum9 && eo9->n > 0) { eo9->v[0].kind = ILV_I4; eo9->v[0].i = 0; eo9->v[0].d = 0; }
+                                arr->v[i] = ref_of(eo9);
+                            }
+                        }
+                    }
                 }
                 f.st[f.sp++] = ref_of(arr);
                 break;
