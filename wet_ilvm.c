@@ -10056,6 +10056,34 @@ static int i_asm_fullname(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *
  * manifest's CustomAttribute rows (parent = Assembly, HasCustomAttribute tag 14, row 1), which
  * `attrs_build` already knows how to turn into instances -- so the honest answer is to build them
  * and look. A null here is a FACT about the metadata, not a default. */
+/* Assembly.GetCustomAttributes(bool): assembly-level attributes (HasCustomAttribute tag 14,
+ * row 1) built by attrs_build like every sibling road (Type/Module/ParameterInfo are all
+ * intrinsic already). The bodied FX parser (RuntimeAssembly row17808) compares its end
+ * pointer against m_constArray+m_length and throws CustomAttributeFormatException when its
+ * own consumption disagrees -- measured on gtest-214 (RuntimeCompatibilityAttribute blob
+ * hands back correctly from GetCustomAttributeProps, parser still threw). inherit=true on
+ * an assembly adds nothing here: a single manifest has no base assembly to merge. */
+static int i_asm_getattrs(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)n;
+    wet_ilv v0 = a[0];
+    wet_ilv *c0 = cell_of(&v0);
+    wobj *as = obj_of(c0 ? c0 : &v0);
+    int aimg = as ? (int)as->img : (int)vm->cur;
+    if (aimg < 0 || aimg >= vm->nimg) aimg = (int)vm->cur;
+    wet_ilv arrv;
+    memset(&arrv, 0, sizeof arrv);
+    int save = (int)vm->cur, sw = 0;
+    if (aimg != save) {
+        if (!img_switch(vm, aimg)) { fail(vm, "Assembly.GetCustomAttributes: cannot switch image"); return 0; }
+        sw = 1;
+    }
+    int ok = attrs_build(vm, rt, 14u, 1u, aimg, &arrv);
+    if (sw) img_switch(vm, save);
+    if (!ok) return 0;
+    *out = arrv;
+    return 1;
+}
+
 static int i_asm_nrlang(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     if (n < 1) { fail(vm, "GetNeutralResourcesLanguageAttribute with no receiver"); return 0; }
     wet_ilv v0 = a[0];
@@ -15654,7 +15682,7 @@ static int i_mdimport_cattrprops(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, we
         fail(vm, "GetCustomAttributeProps: the value blob does not exist");
         return 0;
     }
-    uint32_t trow = 0;
+        uint32_t trow = 0;
     int timg = 0;
     if (!type_row_by_fullname(vm, "System.Reflection.ConstArray", &trow, &timg)) {
         fail(vm, "GetCustomAttributeProps: ConstArray is not in mscorlib");
@@ -38257,6 +38285,8 @@ static const wet_intrin g_intrin[] = {
     {"System.Reflection.Module", "GetCustomAttributes", 2, 0, i_module_getattrs, 1},
     {"System.Reflection.RuntimeModule", "GetCustomAttributes", 1, 0, i_module_getattrs, 1},
     {"System.Reflection.RuntimeModule", "GetCustomAttributes", 2, 0, i_module_getattrs, 1},
+    {"System.Reflection.Assembly", "GetCustomAttributes", 1, 1, i_asm_getattrs, 1},
+    {"System.Reflection.RuntimeAssembly", "GetCustomAttributes", 1, 1, i_asm_getattrs, 1},
     {"System.ArgIterator", ".ctor", 1, 1, i_argiter_ctor, 1},
     {"System.ArgIterator", "GetRemainingCount", 0, 1, i_argiter_count, 1},
     {"System.ArgIterator", "GetNextArg", 0, 1, i_argiter_next, 1},
