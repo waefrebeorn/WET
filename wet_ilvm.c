@@ -57911,6 +57911,15 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                             while (sb2[0] == 0x0F && eo < sn2 && sb2[eo] == 0x0F) { eo++; pdepth9++; }
                             int16_t ei2 = 0;
                             uint32_t el = decode_type_arg(vm, sb2, sn2, &eo, &ei2);
+                            /* MDARRAY (0x14) writes <rank> (compressed) right after the
+                             * element: stamp it on the handle so GetArrayRank/FullName
+                             * answer 2 for `typeof(string[,])` (measured zzgen195). */
+                            uint32_t arrank2 = 1;
+                            if (sb2[0] == 0x14) {
+                                uint32_t rv2 = 0;
+                                size_t ro2 = eo;
+                                if (rd_cu(sb2, sn2, &ro2, &rv2) && rv2 > 0 && rv2 < 250) arrank2 = rv2;
+                            }
                             if (!el) {
                                 fail(vm, "ldtoken of an array whose element type cannot be named");
                                 ok = 0;
@@ -57968,6 +57977,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                                                                        g_grec[gi5].aimg, g_grec[gi5].n);
                                         if (tt5) {
                                             tt5->pri = (sb2[0] == 0x1D || sb2[0] == 0x14 ? 2 : (sb2[0] == 0x10 ? 3 : 4 + pdepth9));
+                                            if (tt5->pri == 2) tt5->rank = (uint8_t)arrank2;
                                             /* the instantiation must survive the pri stamp: record
                                              * it as a gin so GetElementType rebuilds the closed
                                              * element instead of the bare definition (dtest-031) */
@@ -57987,6 +57997,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                             wobj *tt5 = mk_type_token_fresh(vm, rt, erow, eimg);
                             if (!tt5) { fail(vm, "out of memory"); ok = 0; break; }
                             tt5->pri = (sb2[0] == 0x1D || sb2[0] == 0x14 ? 2 : (sb2[0] == 0x10 ? 3 : 4 + pdepth9));
+                            if (tt5->pri == 2) tt5->rank = (uint8_t)arrank2;
                             f.st[f.sp++] = ref_of(tt5);
                             break;
                         }
