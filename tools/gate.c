@@ -668,8 +668,10 @@ static int gate_programs(int keep) {
         /* The cache key is only the exe's mtime, but some programs print DateTime.Now
          * (gtest-205/056): a ref cached yesterday differs from any fresh WET run today
          * through no fault of the interpreter. Expire refs older than the TTL
-         * (WET_GATE_REF_TTL_S, default 1h) so time-varying answers are re-asked. */
-        long ref_ttl = 3600;
+         * (WET_GATE_REF_TTL_S, default 60s -- short enough that a sweep re-asks
+         * in-slot, long enough to skip programs touched twice in one sweep) so
+         * time-varying answers are re-asked. */
+        long ref_ttl = 60;
         {
             const char *te = getenv("WET_GATE_REF_TTL_S");
             if (te && *te) ref_ttl = atol(te);
