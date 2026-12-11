@@ -336,6 +336,10 @@ typedef struct {
     wet_cil_eh *eh; int neh; uint8_t have_eh;
     wet_sig_method *sig; uint8_t have_sig, sig_ok;   /* pointer: inline sig made rt_mc ~800B x 24k methods */
     int nlocals; uint8_t have_loc;
+    uint8_t lockind[LOCALMAX];   /* typed local-init kinds from the LocalVarSig (dtest-032: an
+                                    untouched REF local must read back as REF null, not I4 0 --
+                                    ldind.ref copied the I4 cell and stelem.ref boxed it, so the
+                                    binder saw a non-null Int32 where FX sees null) */
 } rt_mc;
 
 typedef struct {
@@ -5188,7 +5192,7 @@ static int i_type_makebyreftype(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet
    static int i_type_getelementtype(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
    (void)n;
    wobj *tt = obj_of(&a[0]);
-   if (!tt || tt->ek != WET_EK_TYPEBOX) {
+      if (!tt || tt->ek != WET_EK_TYPEBOX) {
        fail(vm, "Type.GetElementType on something that is not a type handle");
        return 0;
    }
@@ -9926,7 +9930,7 @@ static int i_param_ptype(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *o
         if (!strncmp(full, "class ", 6)) full += 6;
         else if (!strncmp(full, "valuetype ", 10)) full += 10;
         full = sig_name_norm(full);
-        uint32_t row = 0;
+                uint32_t row = 0;
         int rimg = pgimg;
         {
             wobj *cl9 = type_token_of_generic_name(vm, rt, full, pp, pgimg);
@@ -9989,7 +9993,7 @@ static int i_param_ptype(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *o
         if (!strncmp(full, "class ", 6)) full += 6;
         else if (!strncmp(full, "valuetype ", 10)) full += 10;
         full = sig_name_norm(full);
-        uint32_t row = 0;
+                uint32_t row = 0;
         int rimg = pgimg;
         {
             wobj *cl9 = type_token_of_generic_name(vm, rt, full, pp, pgimg);
@@ -11319,7 +11323,7 @@ static uint32_t synth_token_operand(synthb *b, dynpatch *pt) {
         size_t pos = 0;
         if (!synth_tr_sighead(b, &tsig, mimg, sb, sbl, &pos)) { free(tsig.b); return 0; }
         uint32_t mref = synth_memberref(b, parent, md.name, tsig.b, tsig.n);
-        free(tsig.b);
+                free(tsig.b);
         if (!mref) return 0;
         if (pt->auxobj) {
             sbuf tb = {0};
@@ -16172,7 +16176,7 @@ static int i_signature_getsignature(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n,
                 }
             }
             if (!pt9) { okw9 = 0; break; }
-            if (i9 < arr9->n) arr9->v[i9] = ref_of(pt9);
+                        if (i9 < arr9->n) arr9->v[i9] = ref_of(pt9);
         }
         if (!okw9) { fail(vm, "Signature.GetSignature: a type in the property signature cannot be named"); return 0; }
                 int cc9 = (blob9[0] & 0x20) ? 0x20 : 0;
@@ -16312,7 +16316,7 @@ static int i_signature_getsignature(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n,
             pt = type_obj_of_sig(vm, rt, blob, blen, &so, mem_img, 0);
         }
         if (!pt) { okw = 0; break; }
-        if (i < arr->n) arr->v[i] = ref_of(pt);
+                if (i < arr->n) arr->v[i] = ref_of(pt);
     }
     int cc = (blob[0] & 0x20) ? 0x20 : 0;
     if (blob[0] & 0x40) cc |= 0x40;
@@ -17128,7 +17132,9 @@ static wobj *struct_obj_of(wet_ilvm *vm, const wet_ilv *v, uint32_t owner, int o
     if (v->kind == ILV_ADDR) {
         wet_ilv *c = cell_of(v);
         if (!c) return NULL;
-        if (c->kind == ILV_REF) return wobj_at(vm, (intptr_t)c->i);
+        if (c->kind == ILV_REF && c->i) return wobj_at(vm, (intptr_t)c->i);
+        /* REF-null here is zeroed struct storage (a REF-init local): fall through to the
+         * materialise-below path instead of returning wobj_at(0) (test-704/811) */
         /* The address names a FIELD cell of the struct object itself (ldloca on a
          * struct local whose storage is the slot array): find the owning VAL. */
         for (int ii = 0; ii < vm->nimg; ii++) {
@@ -17974,7 +17980,7 @@ static int i_argiter_ctor(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *
     uint32_t orow = 0; int oimg = -1; argiter_owner(vm, &orow, &oimg);
     wobj *o = struct_obj_of(vm, &a[0], orow, oimg);
     wobj *al = n > 1 ? arglist_of(vm, &a[1]) : NULL;
-    if (o && al) {
+        if (o && al) {
         int32_t sl = type_field_slot_named(vm, o->type_row, (int)o->img, "ArgPtr");
         if (sl >= 0 && sl < o->n) o->v[sl] = a[1];
         int32_t nv = (int32_t)al->v[0].i;
@@ -17991,7 +17997,7 @@ static int i_argiter_count(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv 
     uint32_t orow = 0; int oimg = -1; argiter_owner(vm, &orow, &oimg);
     wobj *o = struct_obj_of(vm, &a[0], orow, oimg);
     int32_t remv = 0;
-    if (o) {
+        if (o) {
         int32_t rem = type_field_slot_named(vm, o->type_row, (int)o->img, "RemainingArgs");
         if (rem >= 0 && rem < o->n) remv = (int32_t)o->v[rem].i;
     }
@@ -19601,7 +19607,7 @@ static int i_type_gettypecode(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_i
         }
     }
     if (code < 0) code = 1;                 /* TypeCode.Object: everything else really is Object */
-    out->kind = ILV_I4;
+        out->kind = ILV_I4;
     out->i = code;
     out->d = 0;
     return 1;
@@ -42196,7 +42202,7 @@ static int run_in_image(wet_ilvm *vm, int idx, uint32_t row, const wet_ilv *argv
     
     
                             vm->mrow = row;
-                                                                if (idx == vm->cur) {
+                                                                                            if (idx == vm->cur) {
         int rr0 = run(vm, row, argv, np, rv);
                                                 /* A body that returns 0 without naming an obstacle leaves the CALLER to invent a reason,
          * and "run failed" is not a reason. Name the callee here, where its row is still known. */
@@ -43102,7 +43108,7 @@ static int resolve_call_raw(wet_ilvm *vm, wet_rt *rt, uint32_t token, call_t *ou
             return 0;
         }
         memcpy(out->name, nm, sizeof out->name);
-        if (wet_env_flag("WET_MDDBG") && !strcmp(nm, "Invoke"))
+                if (wet_env_flag("WET_MDDBG") && !strcmp(nm, "Invoke"))
             fprintf(stderr, "[mr2] row=%u parent=0x%08X sixtag=%u\n", row, (unsigned)class_tok,
                     (unsigned)((class_tok >> 24) & 0xFF));
         char why[160];                    /* why the name was found but not usable */
@@ -43164,7 +43170,7 @@ static int resolve_call_raw(wet_ilvm *vm, wet_rt *rt, uint32_t token, call_t *ou
          * full before any comparison: `Int32.Parse(string, NumberStyles)` was unresolvable for
          * exactly this reason, with the overload sitting in mscorlib. */
         sig_expand_sig(vm, (int)vm->cur, &out->sig);
-        /* A constructor's first instruction is `call instance void <base>::.ctor()`, and the
+                /* A constructor's first instruction is `call instance void <base>::.ctor()`, and the
          * base is System.Object for every root type. ECMA-335 defines that constructor as
          * doing nothing, and it has no IL body anywhere -- so it is the ONE external method
          * treated as a no-op here. Everything else outside this image still fails. */
@@ -47382,7 +47388,7 @@ static int do_call(wet_ilvm *vm, frame *f, uint32_t token, wet_ilv *out) {
     }
     call_t c;
     if (!resolve_call(vm, rt, token, &c)) return 0;
-    /* `call` is non-virtual: a MethodDef row is the target itself; a MemberRef names a type
+        /* `call` is non-virtual: a MethodDef row is the target itself; a MemberRef names a type
      * and a method, so the row is looked up on that exact type. */
     if (c.intrin == 1) { out->kind = ILV_VOID; out->i = 0; out->d = 0; return 1; }  /* Object::.ctor */
     /* A call that resolved to NO row and NO owner still has a receiver on the stack. Print what it is
@@ -48229,13 +48235,32 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
             if (mce && mce->have_loc) n = mce->nlocals;
             else {
                 n = wet_sig_parse_locals(blob, blen, &lv);
-                if (mce) { mce->nlocals = n; mce->have_loc = 1; }
+                                if (mce) {
+                    mce->nlocals = n; mce->have_loc = 1;
+                    for (int i = 0; i < n && i < LOCALMAX; i++) {
+                        uint8_t lk = ILV_I4;
+                        if (i < (int)lv.count) {
+                            const char *ln = lv.names[i];
+                            size_t ll = strlen(ln);
+                            while (ll && ln[ll - 1] == '&') ll--;
+                            char lbuf[WET_SIG_NAME_MAX];
+                            if (ll >= sizeof lbuf) ll = sizeof lbuf - 1;
+                            memcpy(lbuf, ln, ll); lbuf[ll] = 0;
+                            int lpri = prim_of_name(lbuf);
+                            if (lpri == PRI_I8 || lpri == PRI_U8) lk = ILV_I8;
+                            else if (lpri == PRI_R4 || lpri == PRI_R8) lk = ILV_R8;
+                            else if (!lpri) lk = ILV_REF;
+                        }
+                        mce->lockind[i] = lk;
+                    }
+                }
             }
             if (n > LOCALMAX) { fail(vm, "too many locals"); vm->depth--; return 0; }
-            if (n > f.nloc) {
-                for (int i = f.nloc; i < n; i++) {
-                    f.loc[i].kind = ILV_I4;
+            if (n > 0) {
+                for (int i = 0; i < n; i++) {
+                    f.loc[i].kind = (mce && mce->have_loc) ? mce->lockind[i] : ILV_I4;
                     f.loc[i].i = 0;
+                    f.loc[i].d = 0;
                 }
                 f.nloc = n;
             }
@@ -48272,7 +48297,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
      * the fixture harness, cstack-shaped programs). Escaping has to be a loop exit. */
     while (pc < body.code_size && ok == 1) {
         wet_g_nins++;
-                                                
+                                                        
         
         if (--vm->budget <= 0) { fail(vm, "instruction budget exhausted"); ok = 0; break; }
         if (f.sp < 0 || f.sp >= STACKMAX) { fail(vm, "operand stack overflow"); ok = 0; break; }
@@ -52974,7 +52999,13 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                 case 0x4C: case 0x4D: f.st[f.sp - 1] = (v.kind == ILV_ADDR) ? v : (wet_ilv){ILV_I8, x, 0}; break;   /* ldind.i of a pointer cell stays a pointer: the next deref follows the cell, not its bytes (test-403 **c) */
                 case 0x4E: f.st[f.sp - 1] = (wet_ilv){ILV_R8, 0, (double)(float)as_d(&v)}; break;
                 case 0x4F: f.st[f.sp - 1] = (wet_ilv){ILV_R8, 0, as_d(&v)}; break;
-                default: f.st[f.sp - 1] = v; break;               /* ldind.ref */
+                default: /* ldind.ref: the result IS a ref by definition; a zeroed numeric cell
+                          * (untouched local) must read back as REF null, not I4 0 -- the I4
+                          * rode through stelem.ref as a boxed Int32 and poisoned binder
+                          * metaobjects (dtest-032) */
+                    f.st[f.sp - 1] = (v.kind == ILV_REF || v.kind == ILV_ADDR) ? v
+                                       : (wet_ilv){ILV_REF, (v.kind == ILV_R8) ? as_i(&v) : v.i, 0};
+                    break;
                 }
                 break;
             }
@@ -53005,7 +53036,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                 }
                 int soff = (int)f.st[f.sp - 1].d;
                 wet_ilv *cell = cell_of(&f.st[--f.sp]);
-                if (!cell) { fail(vm, "stind on a value that is not a managed pointer"); ok = 0; break; }
+                                if (!cell) { fail(vm, "stind on a value that is not a managed pointer"); ok = 0; break; }
                 if (soff) {
                     unsigned char *q = (unsigned char *)&cell->i + soff;
                     int64_t x = as_i(&v);
@@ -53257,7 +53288,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
             }
             case 0x74: case 0x75: {                                            /* castclass, isinst */
                 uint32_t tbl = (in.token >> 24) & 0xFF, r = in.token & 0x00FFFFFFu;
-                if (wet_tr())
+                                if (wet_tr())
                     fprintf(stderr, "[cast] op=0x%02X token=0x%08X tbl=0x%02X r=%u\n", op,
                             (unsigned)in.token, (unsigned)tbl, (unsigned)r);
                 if (tbl != 0x02) {
