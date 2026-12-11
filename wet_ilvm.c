@@ -33505,8 +33505,14 @@ static int dl_run_now(wet_ilvm *vm, wet_rt *rt, wobj *d, wet_ilv *args, int narg
         uint32_t dot[4];
         int16_t doi[4];
         int don = objgen_of(d, dot, doi);
-        if (don > 1)
-            depushed2 = gbind_push_owned(vm, dot + 1, doi + 1, don - 1, d->type_row, (int)d->img);
+        if (don > 1) {
+            wet_netmeta_gparam vgp9[16];
+            int tari9 = wet_netmeta_generic_params(vm->img[vimg].buf, vm->img[vimg].len, 1, vrow, vgp9, 16);
+            if (tari9 > 0 && tari9 < don)
+                depushed2 = gbind_push_owned(vm, dot + (don - tari9), doi + (don - tari9), tari9, d->type_row, (int)d->img);
+            else
+                depushed2 = gbind_push_owned(vm, dot + 1, doi + 1, don - 1, d->type_row, (int)d->img);
+        }
     }
     int rc2 = run_in_image(vm, vimg, vrow, da, dn, out);
     if (tpushedD) targ_pop(vm);
@@ -41768,7 +41774,7 @@ static int run_in_image(wet_ilvm *vm, int idx, uint32_t row, const wet_ilv *argv
     
                         vm->mrow = row;
     vm->mimg = (int16_t)idx;
-                        if (idx == vm->cur) {
+                                if (idx == vm->cur) {
         int rr0 = run(vm, row, argv, np, rv);
                         /* A body that returns 0 without naming an obstacle leaves the CALLER to invent a reason,
          * and "run failed" is not a reason. Name the callee here, where its row is still known. */
@@ -43438,8 +43444,13 @@ static int resolve_call_raw(wet_ilvm *vm, wet_rt *rt, uint32_t token, call_t *ou
                  * answer from that frame, not from the gbind top, which is an ancestor's
                  * (measured: every binder !!T answered Foo<Z>'s Int32 marker through the
                  * ancestor frame, dtest-031). Prefer the targ top when it is owned by
-                 * the caller's declaring type. */
-                if (vm->ntarg > 0) {
+                 * the caller's declaring type -- but ONLY for a synth caller or when the
+                 * gbind top cannot answer at all: in real code !!0 is the method's own
+                 * argument and the targ top is the DECLARING TYPE's frame, whose slot 0
+                 * answered Activator.CreateInstance<!!0> with TKey=byte inside
+                 * Factory<K,B>::Constructor<T> (gtest-602 InvalidCast). */
+                if (vm->ntarg > 0 && (vm->cur < 0 || vm->img[vm->cur].binder == 2 ||
+                                      kidx2 >= (int)vm->gbind[vm->ngbind - 1].n)) {
                     wet_rt *crt2 = rt_for(vm, vm->cur);
                     uint32_t cown2 = (crt2 && vm->mrow && vm->mrow <= (uint32_t)crt2->nmethods)
                                          ? crt2->mtype[vm->mrow] : 0;
@@ -50055,16 +50066,24 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                             size_t vlen = 0;
                             const uint8_t *vbuf = synth_ibuf(vm, vimg, &vlen);
                             wet_netmeta_gparam vgp[16];
-                            int varity = vbuf ? wet_netmeta_generic_params(vbuf, vlen, 1, vrow, vgp, 16) : 0;
+                            int varity = wet_netmeta_generic_params(vm->img[vimg].buf, vm->img[vimg].len, 1, vrow, vgp, 16);
                             if (varity == don - 1 && varity > 0)
                                 depushed = gbind_push_owned(vm, dot + 1, doi + 1, don - 1,
+                                                            o->type_row, (int)o->img);
+                            else if (varity > 0 && varity < don)
+                                /* The delegate record is [type-context args..., method args...]
+                                 * (newobj mint appends the enclosing gbind frame): a generic
+                                 * target method runs under exactly its declared arity, the record
+                                 * tail -- dot+1 answered gtest-602's Constructor<T> !!0 with the
+                                 * delegate's TBase instead of its own T. */
+                                depushed = gbind_push_owned(vm, dot + (don - varity), doi + (don - varity), varity,
                                                             o->type_row, (int)o->img);
                             else if (vm->ngbind == 0)
                                 depushed = gbind_push_owned(vm, dot + 1, doi + 1, don - 1,
                                                             o->type_row, (int)o->img);
                         }
                     }
-                    int rr = run_in_image(vm, vimg, vrow, dargv, dn, &drv);
+                                        int rr = run_in_image(vm, vimg, vrow, dargv, dn, &drv);
                     if (tpushedD2) targ_pop(vm);
                     
                     if (depushed) gen_pop(vm);
@@ -55709,7 +55728,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                         isvm9 = 1;
                 }
                 int got2 = isvm9 ? 0 : type_row_any(vm, in.token, &t, &timg2);
-                if (!isvm9 && !got2 && (in.token >> 24) == 0x1B) {
+                                if (!isvm9 && !got2 && (in.token >> 24) == 0x1B) {
                     if (open_type_of_token(vm, in.token, &t, &timg2)) {
                         got2 = 1;
                     }
