@@ -2413,6 +2413,7 @@ static int i_str_index_of(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *
     }
     int32_t found = -1;
     int32_t stop = startIndex + count;
+    
     if (is_str(&a[1])) {                       /* IndexOf(string) */
         const wobj *t = obj_of(&a[1]);
         if (t->n == 0) found = startIndex;
@@ -4687,6 +4688,46 @@ static int i_obj_gettype(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *o
                 }
                 if (sw3) img_switch(vm, save3);
             }
+            *out = ref_of(tk9);
+            return 1;
+        }
+    }
+    if (!o->type_row && o->ek == 0xFD /* DELEGATE_LIST_EK */ && o->n > 0) {
+        /* A multicast delegate is an ARRAY of single delegates here (DELEGATE_LIST_EK)
+         * with no type row of its own; its runtime type is the delegate type its
+         * elements carry. Binder restrictions call GetType() on delegate-typed
+         * arguments (measured zzgen112 `dd.E += g` and zz79's sum delegate), and the
+         * refusal below aborted the bind that the restriction was about to answer. */
+        wobj *el9 = obj_of(&o->v[0]);
+        
+        uint32_t erow9 = el9 ? el9->type_row : 0;
+        int eimg9 = el9 ? (int)el9->img : 0;
+        int16_t egin9 = el9 ? el9->gin : 0;
+        if (!erow9 && egin9 > 0 && egin9 <= g_nobjgen) {
+            objgen *og9 = &g_objgen[egin9 - 1];
+            erow9 = (uint32_t)og9->klass & 0x00FFFFFFu;
+            eimg9 = (int)og9->kimg;
+        }
+        if (erow9) {
+            wobj *tk9 = mk_type_token_fresh(vm, rt, erow9, (int16_t)eimg9);
+            if (!tk9) { fail(vm, "out of memory"); return 0; }
+            if (egin9 > 0) {
+                tk9->gin = egin9;
+                /* Also write the slot pairs: naming and slot roads read v[], and a
+                 * gin-only handle names as Func<T,gBSTR> (measured zzgen112 binder
+                 * error text) while comparing equal everywhere else. */
+                if (egin9 <= g_nobjgen) {
+                    objgen *og9 = &g_objgen[egin9 - 1];
+                    if ((og9->klass & 0x00FFFFFFu) == erow9) {
+                        tk9->pri = 1;
+                        int nn9 = (int)og9->n;
+                        if (nn9 > 8) nn9 = 8;
+                        for (int i9 = 0; i9 < nn9; i9++) { tk9->v[2 * i9].i = og9->t[i9]; tk9->v[2 * i9].kind = 1; tk9->v[2 * i9 + 1].i = og9->img[i9]; tk9->v[2 * i9 + 1].kind = 1; }
+                        tk9->n = (uint16_t)(2 * nn9);
+                    }
+                }
+            }
+            else if (el9 && el9->stok && (el9->stok >> 24) == 0x1Bu) { tk9->stok = el9->stok; tk9->simg = el9->simg; }
             *out = ref_of(tk9);
             return 1;
         }
@@ -19826,6 +19867,22 @@ static int array_elem_row_of(wet_ilvm *vm, wobj *o, uint32_t *row, int *img) {
 
 static int obj_type_of(wet_ilvm *vm, wobj *o, uint32_t *row, int *img) {
     if (!o) return 0;
+    if (o->kind == WOBJ_ARR && o->ek == 0xFD /* DELEGATE_LIST_EK */ && o->n > 0) {
+        /* A multicast delegate's type is its elements' delegate type (see the GetType
+         * road): IsInstanceOfType on a combined delegate must answer from the first
+         * element rather than refuse (measured zzgen79/zzgen112 binder restrictions).
+         * This check must precede array_elem_row_of, which owns plain arrays and would
+         * otherwise answer 0 for the list shape before we are reached. */
+        wobj *el9 = obj_of(&o->v[0]);
+        
+        if (el9 && el9->type_row) { *row = el9->type_row; *img = (int)el9->img; return 1; }
+        if (el9 && el9->gin > 0 && el9->gin <= g_nobjgen) {
+            objgen *og9 = &g_objgen[el9->gin - 1];
+            *row = (uint32_t)og9->klass & 0x00FFFFFFu;
+            *img = (int)og9->kimg;
+            if (*row) return 1;
+        }
+    }
     if (o->kind == WOBJ_ARR && !o->type_row) return array_elem_row_of(vm, o, row, img);
     if (o->ek == WET_EK_TYPEBOX) {
         uint32_t r = 0;
@@ -20131,6 +20188,13 @@ static int type_arg_tok_equal(wet_ilvm *vm, uint32_t ta, int ia, uint32_t tb, in
     if (sa >= 0 || sb >= 0)
         return sa >= 0 && sb >= 0 && sa == sb && (ta & 0x00FFFFFFu) == (tb & 0x00FFFFFFu);
     if (ha == 0xFFu || hb == 0xFFu) {
+        /* The same primitive element token names the same type whatever image a mint
+         * stamped beside it: GetType() records img 0 beside 0xFF000008 (I4) while an
+         * ldtoken of a synth TypeSpec records the synth image (measured zzgen114:
+         * v1=0 vs v1=7,8,9… incrementing per rebind) -- and the token pair fell through
+         * to the named-type compare and answered false, so every binder restriction
+         * on a generic receiver failed forever. */
+        if (ta == tb) return 1;
         /* A primitive marker and a named type name the same type when the marker's
          * element resolves to that row (measured: 0xFF000003 vs the Char TypeDef row
          * in CallSite shape comparisons inside MakeUpdateDelegate). */
@@ -20207,13 +20271,63 @@ static int type_arg_tok_equal(wet_ilvm *vm, uint32_t ta, int ia, uint32_t tb, in
  * which corrupts every identity test the binder bases on Type equality. */
 static int type_args_equal9(wet_ilvm *vm, wobj *x, wobj *y) {
     if (x->pri == 1 || y->pri == 1) {
-        if (x->pri != 1 || y->pri != 1) return 0;
-        if (x->n != y->n) return 0;
-        for (int i = 0; i + 1 < x->n; i += 2)
-            if (!type_arg_tok_equal(vm, (uint32_t)x->v[i].i, (int)x->v[i + 1].i,
-                                    (uint32_t)y->v[i].i, (int)y->v[i + 1].i, 0))
-                return 0;
-        return 1;
+        if (x->pri != 1 || y->pri != 1) {
+            /* One side slot-shaped (pri1), the other gin-shaped (pri0 with a gin
+             * record: GetType() on a closed delegate instance). Compare the gin
+             * record against the slot pairs instead of answering false outright --
+             * measured zzgen112: the binder's Convert compared Func<int,int>
+             * (gin-shaped, from GetType on the combined delegate) with the field
+             * type (slot-shaped) and threw "Cannot convert Func<T,gBSTR>". */
+            wobj *g9 = x->pri != 1 ? x : y, *s9 = x->pri != 1 ? y : x;
+            uint32_t ag9[16]; int16_t aig9[16];
+            int ng9 = g9->gin > 0 ? objgen_of(g9, ag9, aig9) : 0;
+            if (ng9 > 0 && s9->n >= 2 && (s9->n % 2) == 0 && s9->n / 2 == ng9) {
+                for (int i = 0; i < ng9; i++)
+                    if (!type_arg_tok_equal(vm, ag9[i], (int)aig9[i],
+                                            (uint32_t)s9->v[2 * i].i, (int)s9->v[2 * i + 1].i, 0)) return 0;
+                return 1;
+            }
+            if (ng9 > 0 && s9->n == ng9) {
+                for (int i = 0; i < ng9; i++)
+                    if (!type_arg_tok_equal(vm, ag9[i], (int)aig9[i],
+                                            (uint32_t)s9->v[i].i, (int)s9->img, 0)) return 0;
+                return 1;
+            }
+            return 0;
+        }
+        if (x->n == y->n) {
+            int same = 1;
+            for (int i = 0; i + 1 < x->n; i += 2)
+                if (!type_arg_tok_equal(vm, (uint32_t)x->v[i].i, (int)x->v[i + 1].i,
+                                        (uint32_t)y->v[i].i, (int)y->v[i + 1].i, 0)) { same = 0; break; }
+            if (same) return 1;
+        }
+        /* The same closed type arrives gin-shaped from one road (GetType on a closed
+         * instance records the instantiation) and slot-shaped from another (ldtoken of a
+         * TypeSpec). n differs (5 vs 2 measured on List<int> in a binder restriction), so
+         * the slot compare misses a real match and the call-site rule never matches:
+         * measured zzgen114 spinning BindCore->Compile->Invoke forever. Compare the
+         * canonical argument lists instead (gin record wins, else slot pairs). */
+        {
+            uint32_t ax[16], ay[16];
+            int16_t aix[16], aiy[16];
+            int nx = x->gin > 0 ? objgen_of(x, ax, aix) : 0;
+            int ny = y->gin > 0 ? objgen_of(y, ay, aiy) : 0;
+            if (nx <= 0 && x->n >= 2 && (x->n % 2) == 0) {
+                nx = x->n / 2;
+                for (int i = 0; i < nx && i < 16; i++) { ax[i] = (uint32_t)x->v[2 * i].i; aix[i] = (int16_t)x->v[2 * i + 1].i; }
+            }
+            if (ny <= 0 && y->n >= 2 && (y->n % 2) == 0) {
+                ny = y->n / 2;
+                for (int i = 0; i < ny && i < 16; i++) { ay[i] = (uint32_t)y->v[2 * i].i; aiy[i] = (int16_t)y->v[2 * i + 1].i; }
+            }
+            if (nx > 0 && nx == ny) {
+                for (int i = 0; i < nx; i++)
+                    if (!type_arg_tok_equal(vm, ax[i], (int)aix[i], ay[i], (int)aiy[i], 0)) return 0;
+                return 1;
+            }
+            return 0;
+        }
     }
     if (x->pri == 2 && y->pri == 2) {
         /* An array token's identity is its element's instantiation, and the roads that
@@ -33046,6 +33160,8 @@ static int dl_run_now(wet_ilvm *vm, wet_rt *rt, wobj *d, wet_ilv *args, int narg
             depushed2 = gbind_push_owned(vm, dot + 1, doi + 1, don - 1, d->type_row, (int)d->img);
     }
     int rc2 = run_in_image(vm, vimg, vrow, da, dn, out);
+    
+    
     if (depushed2) gen_pop(vm);
     return rc2;
 }
@@ -41235,6 +41351,18 @@ static int run_in_image(wet_ilvm *vm, int idx, uint32_t row, const wet_ilv *argv
     }
     uint32_t save_row = vm->mrow;
     int16_t save_img = vm->mimg;
+    
+    
+    
+    
+    
+    
+    
+    
+    
+    
+    
+    
     vm->mrow = row;
     vm->mimg = (int16_t)idx;
     if (idx == vm->cur) {
@@ -41247,6 +41375,14 @@ static int run_in_image(wet_ilvm *vm, int idx, uint32_t row, const wet_ilv *argv
                      "%d, %d argument(s))", row, idx, np);
             fail(vm, why);
         }
+        
+        
+        
+        
+        
+        
+        
+        
         vm->mrow = save_row;
         vm->mimg = save_img;
         return rr0;
@@ -41266,6 +41402,9 @@ static int run_in_image(wet_ilvm *vm, int idx, uint32_t row, const wet_ilv *argv
                  "%d argument(s))", row, idx, np);
         fail(vm, why);
     }
+    
+    
+    
     img_switch(vm, save);
     vm->mrow = save_row;
     vm->mimg = save_img;
@@ -47218,6 +47357,8 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
      * the fixture harness, cstack-shaped programs). Escaping has to be a loop exit. */
     while (pc < body.code_size && ok == 1) {
         wet_g_nins++;
+        
+        
         if (--vm->budget <= 0) { fail(vm, "instruction budget exhausted"); ok = 0; break; }
         if (f.sp < 0 || f.sp >= STACKMAX) { fail(vm, "operand stack overflow"); ok = 0; break; }
         /* Branch out of a finally handler without endfinally: the CLR inlines finally
@@ -49458,6 +49599,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                     uint32_t vrow = (o->ek == 2)
                                   ? dro
                                   : delegate_virtual_row(vm, vimg, dro, recv_o, &vimg);
+                    
                     if (wet_env_flag("WET_DLG")) {
                         wobj *t0 = obj_of(&o->v[0]);
                         fprintf(stderr,
@@ -49508,6 +49650,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                         }
                     }
                     int rr = run_in_image(vm, vimg, vrow, dargv, dn, &drv);
+                    
                     if (depushed) gen_pop(vm);
                     if (tpushed3) targ_pop(vm);
                     if (pushed) gen_pop(vm);
@@ -52038,6 +52181,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                     wet_ilv bv = f.st[f.sp - 1];
                     wobj *bo = obj_of(&bv);
                     int bfit = 0;
+                    
                     /* Handle boxes (ek 0xFB..0xFF) carry `pri` as their INSTANTIATION flag --
                      * 1 for a constructed type -- which collides with prim id 1 here and sent
                      * every `isinst`/`castclass` on a constructed Type into the primitive
@@ -52147,6 +52291,13 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                         ok = 0;
                         break;
                     } else if (bo && (bo->kind == WOBJ_DELEGATE || dl_is_list(bo))) {
+                        /* A multicast delegate answers type questions through its first
+                         * element: the list carries no type row/gin/stok of its own, so
+                         * every recorded-type test below reads the element delegate
+                         * (measured zzgen79/zzgen112: castclass MarshalByRefObject on a
+                         * combined delegate refused instead of answering definite NO). */
+                        wobj *bel9 = bo;
+                        if (dl_is_list(bo) && bo->n > 0) { wobj *e9 = obj_of(&bo->v[0]); if (e9) bel9 = e9; }
                         /* A delegate cast back to its own delegate type: `Action both = a + b;`
                          * is `Delegate.Combine` followed by `castclass Action`. Every delegate
                          * this runtime builds came from `newobj <TDelegate>::.ctor`, so the class
@@ -52211,8 +52362,8 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                             if (btok_v) {
                                 wobj *btv = type_obj_from_arg_token(vm, rt, btok_v, bimg_v);
                                 if (btv && btv->type_row) {
-                                    if (bo->gin > 0 && bo->gin <= g_nobjgen) {
-                                        objgen *dg9v = &g_objgen[bo->gin - 1];
+                                    if (bel9->gin > 0 && bel9->gin <= g_nobjgen) {
+                                        objgen *dg9v = &g_objgen[bel9->gin - 1];
                                         uint32_t krow9v = dg9v->klass & 0x00FFFFFFu;
                                         int kimg9v = (int)dg9v->kimg;
                                         if ((dg9v->klass >> 24) == 0x01u) {
@@ -52267,12 +52418,12 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                             int dim3 = vm->cur;
                             if (type_row_of_name(vm, ns4, nm4, &dr3, &dim3, NULL, 0))
                                 bfit = type_derives_from(vm, dim3, dr3, "System.MulticastDelegate");
-                            if (!bfit && bo->gin > 0 && bo->gin <= g_nobjgen) {
+                            if (!bfit && bel9->gin > 0 && bel9->gin <= g_nobjgen) {
                                 /* The delegate's own type recorded at the mint: the cast fits
                                  * when that type derives from the target (MarshalByRefObject
                                  * sits ABOVE MulticastDelegate, so asking the target's chain
                                  * for MulticastDelegate answers the wrong direction). */
-                                objgen *dg9c = &g_objgen[bo->gin - 1];
+                                objgen *dg9c = &g_objgen[bel9->gin - 1];
                                 uint32_t krow9 = dg9c->klass & 0x00FFFFFFu;
                                 int kimg9 = (int)dg9c->kimg;
                                 if ((dg9c->klass >> 24) == 0x01u) {
@@ -52292,16 +52443,16 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                                 else if (krow9 == dr3 && kimg9 == dim3) bfit = 1;
                             }
                         }
-                        if (!bfit && bo->type_row)
+                        if (!bfit && bel9->type_row)
                             /* a delegate object always carries its TYPE in type_row (every mint
                              * sets it); gin/stok are the instantiation record on top. */
-                            bfit = type_derives_from(vm, (int)bo->img, bo->type_row, fq);
+                            bfit = type_derives_from(vm, (int)bel9->img, bel9->type_row, fq);
                         if (!bfit) {
                             /* The delegate's type is recorded (gin/stok/type_row): a target outside
                              * its chain is a definite NO -- a catchable InvalidCastException
                              * on the desktop (the binder's MarshalByRefObject test), not a
                              * refusal. Answerless only when no type was recorded. */
-                            if ((bo->gin > 0 && bo->gin <= g_nobjgen) || bo->stok > 0 || bo->type_row > 0) {
+                            if ((bel9->gin > 0 && bel9->gin <= g_nobjgen) || bel9->stok > 0 || bel9->type_row > 0) {
                                 if (op == 0x75) {
                                     wet_ilv nv;
                                     memset(&nv, 0, sizeof nv);
@@ -55063,12 +55214,18 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                 if (op == 0x01) {
                     wobj *oa = obj_of(&a), *ob = obj_of(&b);
                     if (oa && ob && oa->ek == WET_EK_TYPEBOX && ob->ek == WET_EK_TYPEBOX) {
-                        int same = (oa->type_row == ob->type_row && oa->img == ob->img &&
-                                    oa->pri == ob->pri && oa->n == ob->n);
-                        if (same && oa->pri)
-                            for (uint16_t i2 = 0; i2 < oa->n; i2++)
-                                if (oa->v[i2].i != ob->v[i2].i ||
-                                    oa->v[i2].kind != ob->v[i2].kind) { same = 0; break; }
+                        /* Slot-for-slot equality misses the same type minted in two shapes
+                         * (gin record vs slot pairs, n=5 vs n=2 measured on List<int>:
+                         * GetType() on the instance vs ldtoken+GetTypeFromHandle in a binder
+                         * restriction -- ceq answered 0, the rule took its fail epilogue, and
+                         * BindCore recompiled forever, measured zzgen114). Compare the
+                         * canonical argument lists, as type_args_equal9 now does. */
+                        int same = (oa->type_row == ob->type_row && oa->img == ob->img);
+                        if (same && !oa->type_row && (oa->etok || ob->etok))
+                            same = (oa->etok == ob->etok && oa->eimg == ob->eimg);
+                        if (same)
+                            same = type_args_equal9(vm, oa, ob);
+                        
                         push_i4(&f, same ? 1 : 0);
                         break;
                     }
