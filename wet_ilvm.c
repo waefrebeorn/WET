@@ -381,6 +381,15 @@ typedef struct {
                                  * dtest-005) and every field row in it became a refusal. */
     wobj    **heap;             /* everything allocated, freed by wet_ilvm_free */
     int       nheap, capheap;
+    /* Page index over heap arrays/strings, for array_in_heap: an open-addressing table of
+     * (cell-page -> wobj) pairs. array_holding used to scan every heap object per query, and
+     * ldind/stind ask it on EVERY managed-pointer access -- with a 100k-object heap (the binder's
+     * symbol preload) that is a quadratic wall the program never climbs (measured: dtest-031
+     * sampling in array_in_heap at 175 s). Objects and their cell blocks never move after
+     * allocation (flexible array member), so the index stays exact; pg_indexed is the heap
+     * watermark already folded in. Key 0 is the empty sentinel: no cell lives in page 0. */
+    struct { uintptr_t page; wobj *o; } *pg;
+    int pg_cap, pg_cnt, pg_indexed;
     rt_mc    *mc;               /* [nmethods+1] per-method parse cache (see rt_mc) */
 } wet_rt;
 
@@ -10172,6 +10181,80 @@ static int i_valuetype_hash(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv
     memset(out, 0, sizeof *out);
     out->kind = ILV_I4;
     out->i = (int32_t)wet_val_hash(vm, vrt ? vrt : rt, o, 0);
+    return 1;
+}
+
+/* Field-wise equality for System.ValueType.Equals: the bodied IL walks fields by
+ * reflection (RtFieldInfo.UnsafeGetValue per field), which needs an unboxed struct
+ * target the same way GetValue above learned to dereference -- and even then the
+ * GetType identity check on an unboxed `this` answers the wrong type. The CLR's
+ * ValueType.Equals IS field-wise equality over equal types (FastEqualsCheck for
+ * bit-compare types, the reflection loop otherwise); answering it directly here
+ * keeps one semantics for boxed and unboxed receivers alike. Slot comparison is
+ * recursive: scalars by value, strings by text, nested structs field-wise,
+ * everything else by reference (Object.Equals dispatch for class fields). */
+static int val_equals9(wet_ilvm *vm, wet_rt *rt, const wobj *a, const wobj *b, int depth);
+static int val_slot_equals9(wet_ilvm *vm, wet_rt *rt, wet_ilv x, wet_ilv y, int depth) {
+    if (depth > 16) return 0;
+    if (x.kind == ILV_R8 || y.kind == ILV_R8) {
+        double dx = x.kind == ILV_R8 ? x.d : (double)x.i;
+        double dy = y.kind == ILV_R8 ? y.d : (double)y.i;
+        uint64_t bx, by;
+        memcpy(&bx, &dx, 8);
+        memcpy(&by, &dy, 8);
+        return bx == by;
+    }
+    wobj *oa = obj_of(&x), *ob = obj_of(&y);
+    if (!oa && x.kind == ILV_ADDR) { wet_ilv *c = cell_of(&x); oa = c ? obj_of(c) : NULL; }
+    if (!ob && y.kind == ILV_ADDR) { wet_ilv *c = cell_of(&y); ob = c ? obj_of(c) : NULL; }
+    if (oa || ob) {
+        if (oa == ob) return 1;
+        if (!oa || !ob) return 0;
+        if (oa->kind == WOBJ_STR && ob->kind == WOBJ_STR) {
+            if (oa->n != ob->n) return 0;
+            for (int i = 0; i < oa->n; i++)
+                if ((oa->v[i].i & 0xFFFF) != (ob->v[i].i & 0xFFFF)) return 0;
+            return 1;
+        }
+        if ((oa->kind == WOBJ_BOX || oa->kind == WOBJ_VAL) &&
+            (ob->kind == WOBJ_BOX || ob->kind == WOBJ_VAL))
+            return val_equals9(vm, rt, oa, ob, depth + 1);
+        return 0;
+    }
+    return as_i(&x) == as_i(&y);
+}
+static int val_equals9(wet_ilvm *vm, wet_rt *rt, const wobj *a, const wobj *b, int depth) {
+    if (depth > 16) return 0;
+    /* unwrap the managed-pointer wrapper (same shape wet_val_hash unwraps) */
+    for (int u = 0; u < 4; u++) {
+        if (!a || (a->kind != WOBJ_VAL && a->kind != WOBJ_BOX) || a->n != 1) break;
+        if (a->v[0].kind != ILV_REF && a->v[0].kind != ILV_ADDR) break;
+        const wobj *in = obj_of(&a->v[0]);
+        if (!in || (in->kind != WOBJ_VAL && in->kind != WOBJ_BOX) || in->type_row != a->type_row) break;
+        a = in;
+    }
+    for (int u = 0; u < 4; u++) {
+        if (!b || (b->kind != WOBJ_VAL && b->kind != WOBJ_BOX) || b->n != 1) break;
+        if (b->v[0].kind != ILV_REF && b->v[0].kind != ILV_ADDR) break;
+        const wobj *in = obj_of(&b->v[0]);
+        if (!in || (in->kind != WOBJ_VAL && in->kind != WOBJ_BOX) || in->type_row != b->type_row) break;
+        b = in;
+    }
+    if (!a || !b) return 0;
+    if (a->type_row != b->type_row || a->img != b->img || a->gin != b->gin) return 0;
+    if (a->n != b->n) return 0;
+    for (int i = 0; i < a->n; i++)
+        if (!val_slot_equals9(vm, rt, a->v[i], b->v[i], depth)) return 0;
+    return 1;
+}
+static int i_valuetype_equals(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    if (n < 2) { fail(vm, "ValueType.Equals with no argument"); return 0; }
+    const wobj *self = obj_of(&a[0]);
+    if (!self && a[0].kind == ILV_ADDR) { wet_ilv *c = cell_of(&a[0]); self = c ? obj_of(c) : NULL; }
+    const wobj *other = obj_of(&a[1]);
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_I4;
+    out->i = (self && other && val_equals9(vm, rt, self, other, 0)) ? 1 : 0;
     return 1;
 }
 
@@ -29899,6 +29982,22 @@ static uint32_t virt_row_for_type(wet_ilvm *vm, int dimg, uint32_t row, uint32_t
             vres = ms[k].row; vimg9 = timg; goto vdone;
         }
         uint32_t ext = wet_netmeta_type_extends_token(tb, tl, trow);
+        if ((ext >> 24) == 0x01u) {
+            /* The base is a TypeRef into ANOTHER image (a program struct's base is
+             * System.ValueType by reference): resolve it and keep walking there --
+             * stopping here made every struct dispatch fall through to Object's
+             * GetHashCode/Equals, so Dictionary<struct> probes hashed by identity
+             * and always missed (dtest-031's binder Key table). */
+            uint32_t r2 = 0;
+            int i2 = -1;
+            char why2[128];
+            int save9 = (int)vm->cur;
+            if (timg != save9) img_switch(vm, timg);
+            int ok9 = type_row_of_typeref(vm, ext & 0xFFFFFFu, &r2, &i2, why2, sizeof why2);
+            if (timg != save9) img_switch(vm, save9);
+            if (ok9 && r2) { trow = r2; timg = i2; continue; }
+            break;
+        }
         if ((ext >> 24) != 0x02u) break;                  /* base is in another image */
         trow = ext & 0x00FFFFFFu;
     }
@@ -32577,14 +32676,64 @@ static int targ_elem_bytes(wet_ilvm *vm) {
  * and the answer -- "cell 7 of THAT object" -- is what a byte copy needs. */
 static wobj *array_in_heap(wet_rt *rt, wet_ilv *cell, int64_t *idx) {
     if (!rt) return NULL;
-    for (int i = 0; i < rt->nheap; i++) {
+    /* Fold new heap objects into the page index, then probe by the cell's page. Candidates
+     * are re-checked against the object's CURRENT cell range, so a stale entry can only
+     * cause a wasted probe, never a wrong answer. */
+    for (int i = rt->pg_indexed; i < rt->nheap; i++) {
         wobj *o = rt->heap[i];
-        /* A string is a char sequence with the same cell layout, and `fixed (char* p = s)` hands
-         * out its first character just as an array does. */
-        if (!o || (o->kind != WOBJ_ARR && o->kind != WOBJ_STR) || o->n <= 0) continue;
-        wet_ilv *first = &o->v[0];
-        wet_ilv *last = &o->v[o->n - 1];
-        if (cell >= first && cell <= last) { *idx = cell - first; return o; }
+        rt->pg_indexed = i + 1;
+        if (!o || (o->kind != WOBJ_ARR && o->kind != WOBJ_STR) || o->n <= 0 || !o->v) continue;
+        uintptr_t p0 = (uintptr_t)&o->v[0] >> 12;
+        uintptr_t p1 = (uintptr_t)&o->v[o->n - 1] >> 12;
+        for (uintptr_t p = p0; p <= p1; p++) {
+            if (!rt->pg || (rt->pg_cnt + 1) * 4 > rt->pg_cap * 3) {
+                int ncap = rt->pg_cap ? rt->pg_cap * 2 : 1024;
+                void *np = calloc((size_t)ncap, sizeof *rt->pg);
+                if (!np) break;
+                if (rt->pg) {
+                    for (int q = 0; q < rt->pg_cap; q++) {
+                        if (!rt->pg[q].page) continue;
+                        uintptr_t h = (rt->pg[q].page * (uintptr_t)0x9E3779B97F4A7C15ull) >> 32;
+                        size_t s = (size_t)(h & (uintptr_t)(ncap - 1));
+                        while (((__typeof__(rt->pg))np)[s].page) s = (s + 1) & (size_t)(ncap - 1);
+                        ((__typeof__(rt->pg))np)[s] = rt->pg[q];
+                    }
+                    free(rt->pg);
+                }
+                rt->pg = (__typeof__(rt->pg))np;
+                rt->pg_cap = ncap;
+            }
+            if (!rt->pg) break;
+            uintptr_t h = (p * (uintptr_t)0x9E3779B97F4A7C15ull) >> 32;
+            size_t s = (size_t)(h & (uintptr_t)(rt->pg_cap - 1));
+            while (rt->pg[s].page) s = (s + 1) & (size_t)(rt->pg_cap - 1);
+            rt->pg[s].page = p;
+            rt->pg[s].o = o;
+            rt->pg_cnt++;
+        }
+        if (!rt->pg) {
+            /* Index allocation failed: stay correct the slow way for the rest of this call. */
+            for (int j = 0; j < rt->nheap; j++) {
+                wobj *oo = rt->heap[j];
+                if (!oo || (oo->kind != WOBJ_ARR && oo->kind != WOBJ_STR) || oo->n <= 0) continue;
+                if (cell >= &oo->v[0] && cell <= &oo->v[oo->n - 1]) { *idx = cell - &oo->v[0]; return oo; }
+            }
+            return NULL;
+        }
+    }
+    if (!rt->pg) return NULL;
+    uintptr_t pg = (uintptr_t)cell >> 12;
+    uintptr_t h = (pg * (uintptr_t)0x9E3779B97F4A7C15ull) >> 32;
+    size_t s = (size_t)(h & (uintptr_t)(rt->pg_cap - 1));
+    while (rt->pg[s].page) {
+        if (rt->pg[s].page == pg) {
+            wobj *o = rt->pg[s].o;
+            if (o && o->n > 0 && cell >= &o->v[0] && cell <= &o->v[o->n - 1]) {
+                *idx = cell - &o->v[0];
+                return o;
+            }
+        }
+        s = (s + 1) & (size_t)(rt->pg_cap - 1);
     }
     return NULL;
 }
@@ -37421,6 +37570,13 @@ static int i_rfh_getvalue(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *
             } else {
                 int slot = field_slot(vm, frt ? frt : rt, (uint32_t)frow2);
                 wobj *tgt = (n > 1) ? obj_of(&a[1]) : NULL;
+                if (!tgt && n > 1 && a[1].kind == ILV_ADDR) {
+                    /* An unboxed struct target (`this` of a constrained ValueType.Equals,
+                     * whose bodied IL reads fields by reflection): the address names the
+                     * cell holding the value, and the value is the struct object there. */
+                    wet_ilv *tc9 = cell_of(&a[1]);
+                    if (tc9) tgt = obj_of(tc9);
+                }
                 if (slot < 0) { if (sw) img_switch(vm, save); goto rfh_refuse; }
                 if (!tgt) {
                     if (sw) img_switch(vm, save);
@@ -38751,6 +38907,7 @@ static const wet_intrin g_intrin[] = {
     {"System.Resources.ResourceManager", "GetString", 2, 1, i_rm_getstring, 1},
     {"System.Resources.ResourceManager", "GetString", 3, 1, i_rm_getstring, 1},
     {"System.ValueType", "GetHashCode", 0, 1, i_valuetype_hash, 1},
+    {"System.ValueType", "Equals", 1, 1, i_valuetype_equals, 1},
     {"System.ValueType", "CanCompareBits", 1, 1, i_valuetype_cancompare, 1},
     {"System.ValueType", "FastEqualsCheck", 2, 1, i_valuetype_fastequals, 1},
     {"System.Reflection.MethodInfo", "get_IsStatic", 0, 1, i_method_isstatic, 1},
@@ -41804,9 +41961,9 @@ static int run_in_image(wet_ilvm *vm, int idx, uint32_t row, const wet_ilv *argv
     
                         vm->mrow = row;
     vm->mimg = (int16_t)idx;
-                                if (idx == vm->cur) {
+                                            if (idx == vm->cur) {
         int rr0 = run(vm, row, argv, np, rv);
-                        /* A body that returns 0 without naming an obstacle leaves the CALLER to invent a reason,
+                                /* A body that returns 0 without naming an obstacle leaves the CALLER to invent a reason,
          * and "run failed" is not a reason. Name the callee here, where its row is still known. */
         if (!rr0 && !vm->error) {
             char why[160];
@@ -41835,7 +41992,7 @@ static int run_in_image(wet_ilvm *vm, int idx, uint32_t row, const wet_ilv *argv
         return 0;
     }
     int rr = run(vm, row, argv, np, rv);
-    if (!rr && !vm->error) {
+        if (!rr && !vm->error) {
         char why[160];
         snprintf(why, sizeof why, "row %u returned without a value and without a reason (image %d, "
                  "%d argument(s))", row, idx, np);
@@ -44097,11 +44254,11 @@ static int dispatch_in_image(wet_ilvm *vm, const call_t *c, uint32_t rtype, int 
  * site is closed, the declaration open, and shape is the only honest comparison), and answers only
  * when exactly one candidate matches. */
 static int dispatch_up_chain(wet_ilvm *vm, const call_t *c, uint32_t rtype, int img,
-                             uint32_t *row, int *out_img) {
+                             uint32_t *row, int *out_img, int *bodyless_out) {
     if (vm->no_chain_walk) return 0;
     int save = vm->cur;
     uint32_t t = 0, found = 0;
-    int ti = img, found_img = img, nf = 0;
+    int ti = img, found_img = img, nf = 0, found_nb9 = 0;
     /* Start at the receiver's FIRST BASE, not at the receiver: the same-image walk in
      * dispatch_once has already searched the type and its base chain as far as `rt->ext` reaches,
      * and only the step it cannot take -- cross-image, or through a generic instantiation -- is
@@ -44128,7 +44285,19 @@ static int dispatch_up_chain(wet_ilvm *vm, const call_t *c, uint32_t rtype, int 
         wet_netmeta_method ms[256];
         int nm = wet_netmeta_methods(vm->buf, vm->len, &r->types[t - 1], ms, 256);
         for (int i = 0; i < nm && nf < 2; i++) {
-            if (strcmp(ms[i].name, c->name) || !ms[i].rva) continue;
+            if (strcmp(ms[i].name, c->name)) continue;
+            if (!ms[i].rva) {
+                /* A BODYLESS candidate (internalcall) is still the override when the
+                 * intrinsic table owns it under THIS level's type name: ValueType's
+                 * GetHashCode is internalcall, so skipping it walked on to Object's
+                 * bodied GetHashCode and Dictionary<struct> hashed every key by
+                 * identity. Abstract declarations are not overrides. */
+                if (ms[i].flags & 0x0400u) continue;
+                char tnm9[2 * WET_NET_NAME_MAX + 2];
+                tnm9[0] = 0;
+                wet_netmeta_token_name(vm->buf, vm->len, 0x02000000u | t, tnm9, sizeof tnm9);
+                if (!tnm9[0] || intrin_find(tnm9, c->name, (int)c->sig.nparams) <= 0) continue;
+            }
             const uint8_t *b = NULL;
             size_t bl = 0;
             wet_sig_method sg;
@@ -44149,6 +44318,7 @@ static int dispatch_up_chain(wet_ilvm *vm, const call_t *c, uint32_t rtype, int 
             if (!allok) continue;
             found = ms[i].row;
             found_img = ti;
+            found_nb9 = !ms[i].rva;
             nf++;
         }
         if (nf) break;
@@ -44185,9 +44355,20 @@ static int dispatch_up_chain(wet_ilvm *vm, const call_t *c, uint32_t rtype, int 
     if (nf == 1 && !intrin_wins) {
         *row = found;
         *out_img = found_img;
+        if (bodyless_out) *bodyless_out = found_nb9;
         if (wet_tr())
             fprintf(stderr, "[disp]   %s found up the chain in image %d row %u\n", c->name,
                     found_img, found);
+        return 1;
+    }
+    if (nf == 1 && found_nb9) {
+        /* The override the chain found is bodyless and intrin-owned (ValueType.GetHashCode
+         * reached through EqualityComparer<T>'s constrained call, where the token names
+         * Object): hand the row back so the run road answers it from the intrinsic table
+         * by its declaring type. Returning 0 here made the caller refuse outright. */
+        *row = found;
+        *out_img = found_img;
+        if (bodyless_out) *bodyless_out = 1;
         return 1;
     }
     return 0;
@@ -44338,6 +44519,24 @@ static int dispatch_method(wet_ilvm *vm, wet_rt *rt, const call_t *c, uint32_t r
     }
     vm->error = NULL;
     if (dispatch_once(vm, rt, c, rtype, row, img, 1)) return 1;
+    /* Cross-image base peek, BODYLESS ONLY: when the receiver's base is a TypeRef into
+     * another image (a program struct : System.ValueType), the same-image walks cannot
+     * reach the override and the loose search below answers Object's bodied method from
+     * a wrong-image row walk. ValueType's internalcall GetHashCode/Equals are the
+     * measured case (Dictionary<struct> hashed by identity, every probe missed). If the
+     * chain walk finds a bodyless intrin-owned override, it outranks the loose search;
+     * a bodied find here changes nothing and the ordinary order below still applies. */
+    if (rtype >= 1 && rtype <= (uint32_t)rt->ntypes && *img >= 0 && !rt->ext[rtype - 1] &&
+        wet_netmeta_type_extends_token(vm->buf, vm->len, rtype)) {
+        uint32_t prow9 = 0;
+        int pimg9 = -1, bl9 = 0;
+        if (dispatch_up_chain(vm, c, rtype, *img, &prow9, &pimg9, &bl9) && prow9 && bl9) {
+            *row = prow9;
+            *img = pimg9;
+            return 1;
+        }
+        vm->error = NULL;
+    }
     /* An explicit interface implementation is not reachable by name: `int IFace.Do(int)` has
      * the metadata name `Ns.IFace.Do` and is private, so both name lookups above miss. The
      * MethodImpl table is the mapping the CLR uses, and it names the body outright. */
@@ -44545,7 +44744,7 @@ static int dispatch_method(wet_ilvm *vm, wet_rt *rt, const call_t *c, uint32_t r
         }
     }
     if (vm->error) vm->error = NULL;
-    if (dispatch_up_chain(vm, c, rtype, *img, row, img)) return 1;
+    if (dispatch_up_chain(vm, c, rtype, *img, row, img, NULL)) return 1;
     {
         /* Name what the reader needs: the receiver's type, the method, and how many candidates of
          * that name and arity it declares. A bare "no method" hid that `List<T>` declares
@@ -49245,13 +49444,14 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                                  * on Key itself, so the comparison called itself until the depth guard. */
                                 {
                                     wet_rt *crt = rt_for(vm, (int)vimg);
-                                    if (crt && crow && crow <= (uint32_t)crt->ntypes &&
+                                                                        if (crt && crow && crow <= (uint32_t)crt->ntypes &&
                                         !crt->isval[crow]) {
                                         *rslot = *cell;
                                         crow = 0;
                                     }
                                 }
                                 if (crow && crow_img != vm->cur) {
+                                    uint32_t crow_save9 = crow;
                                     int npq = (int)c.sig.nparams;
                                     uint32_t xrow = 0;
                                     int ximg = (int)vimg;
@@ -49259,7 +49459,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                                     int din = dispatch_in_image(vm, &c, crow, (int)vimg, &xrow,
                                                                 &ximg);
                                     vm->no_chain_walk--;
-                                    if (din && xrow) {
+                                                                        if (din && xrow) {
                                         c_ximg = ximg;
                                         c_xrow = xrow;
                                         crow = 0;
@@ -49271,6 +49471,43 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                                         /* inherited: the box keeps the value type's own row, and
                                          * the inherited method runs on it */
                                         vm->error = NULL;
+                                    }
+                                    /* A bodied base answer (Object's GetHashCode from the loose
+                                     * wrong-image walk, or the inherited box path) still loses to
+                                     * an INTRIN-OWNED override on the chain between this type and
+                                     * Object: ValueType's internalcall GetHashCode/Equals. The
+                                     * virt walk crosses TypeRef bases now, so it finds them;
+                                     * accepting only intrin-owned refinements keeps every bodied
+                                     * road exactly as it was. */
+                                    /* (An earlier gate required the loose answer to be the token's
+                                     * own row; that let a WRONG-IMAGE loose hit through -- dispatch
+                                     * with no_chain_walk still interprets the receiver row in every
+                                     * image and can return some other image's row 4, whose bodied
+                                     * GetHashCode then re-enters the comparer forever: zzgen123 as
+                                     * compiled by the FX csc, where K is typedef 2 not 4. The virt
+                                     * walk below is anchored at the constrained type, so trust ITS
+                                     * intrin-owned answer unconditionally; bodied overrides declared
+                                     * on the constrained type itself name no intrin and never swap.) */
+                                    if (crow_save9 && c.row) {
+                                        int xi2 = (int)vimg;
+                                        uint32_t xr2 = virt_row_for_type(vm, (int)c.img, c.row, crow_save9,
+                                                                         (int)vimg, &xi2);
+                                        if (xr2 && xr2 != c.row) {
+                                            wet_rt *xrt9 = rt_for(vm, xi2);
+                                            uint32_t xown9 = (xrt9 && xr2 <= (uint32_t)xrt9->nmethods)
+                                                                 ? xrt9->mtype[xr2] : 0;
+                                            if (xrt9 && xown9 && xown9 <= (uint32_t)xrt9->ntypes) {
+                                                const wet_netmeta_type *xtd = &xrt9->types[xown9 - 1];
+                                                char xfull[2 * WET_NET_NAME_MAX];
+                                                if (xtd->ns[0]) snprintf(xfull, sizeof xfull, "%s.%s", xtd->ns, xtd->name);
+                                                else snprintf(xfull, sizeof xfull, "%s", xtd->name);
+                                                if (intrin_find(xfull, c.name, (int)c.sig.nparams) >= 2) {
+                                                    c_xrow = xr2;
+                                                    c_ximg = xi2;
+                                                    crow = 0;
+                                                }
+                                            }
+                                        }
                                     }
                                 }
                             } else if (cell->kind == ILV_REF || cell->kind == ILV_VOID) {
@@ -49531,6 +49768,51 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                                 iid = intrin_find(full, c.name, npc0);
                                 iid = dict_gate(vm, &c, iid);
                                 if (iid < 2) iid = 0;
+                                if (iid < 2 && ctarget) {
+                                    /* The dispatched target's OWN declaring type owns the
+                                     * intrinsic (ValueType.GetHashCode reached on a struct K:
+                                     * the constrained type names K, the override lives on
+                                     * ValueType). Without this the bodyless row ran -- or the
+                                     * bodied Object row it replaced ran instead. */
+                                    uint32_t down9 = (ctarget <= (uint32_t)crt->nmethods) ? crt->mtype[ctarget] : 0;
+                                    if (down9 && down9 <= (uint32_t)crt->ntypes) {
+                                        const wet_netmeta_type *dtd = &crt->types[down9 - 1];
+                                        char dfull[2 * WET_NET_NAME_MAX];
+                                        if (dtd->ns[0]) snprintf(dfull, sizeof dfull, "%s.%s", dtd->ns, dtd->name);
+                                        else snprintf(dfull, sizeof dfull, "%s", dtd->name);
+                                        iid = intrin_find(dfull, c.name, npc0);
+                                        iid = dict_gate(vm, &c, iid);
+                                        if (iid < 2) iid = 0;
+                                    }
+                                }
+                            }
+                            if (iid < 2 && ctarget) {
+                                /* Same hand-off when the constrained type name already
+                                 * resolved away (crow==0 after a dispatch refine): a
+                                 * BODYLESS target is answered by its declaring type's
+                                 * intrinsic, never by running a bodiless row; a bodied
+                                 * target only when that intrinsic is marked replace_il
+                                 * (ValueType.Equals' reflection-loop IL cannot answer on
+                                 * an unboxed `this`, so the field-wise intrinsic wins). */
+                                wet_rt *crt2 = rt_for(vm, cimg >= 0 ? cimg : (int)c.img);
+                                const uint8_t *cb9 = (cimg == vm->cur) ? vm->buf
+                                     : (cimg >= 0 && cimg < vm->nimg) ? vm->img[cimg].buf : NULL;
+                                size_t cl9 = (cimg == vm->cur) ? vm->len
+                                     : (cimg >= 0 && cimg < vm->nimg) ? vm->img[cimg].len : 0;
+                                wet_netmeta_method mm9;
+                                if (crt2 && cb9 && wet_netmeta_method_at(cb9, cl9, ctarget, &mm9)) {
+                                    uint32_t down9 = (ctarget <= (uint32_t)crt2->nmethods) ? crt2->mtype[ctarget] : 0;
+                                    if (down9 && down9 <= (uint32_t)crt2->ntypes) {
+                                        const wet_netmeta_type *dtd = &crt2->types[down9 - 1];
+                                        char dfull[2 * WET_NET_NAME_MAX];
+                                        if (dtd->ns[0]) snprintf(dfull, sizeof dfull, "%s.%s", dtd->ns, dtd->name);
+                                        else snprintf(dfull, sizeof dfull, "%s", dtd->name);
+                                        iid = intrin_find(dfull, c.name, npc0);
+                                        iid = dict_gate(vm, &c, iid);
+                                        if (iid < 2) iid = 0;
+                                        else if (mm9.rva && !g_intrin[iid - 2].replace_il) iid = 0;
+                                    }
+                                }
                             }
                         }
                         /* The method row is cimg's, which is NOT always the calling image: a

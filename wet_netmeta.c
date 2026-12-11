@@ -2258,7 +2258,11 @@ int wet_netmeta_types_cached(const uint8_t *buf, size_t len, const wet_netmeta_t
 /* Drop every cache keyed by a buffer or image POINTER. Called when the host adds an image: the
  * batch runner reuses addresses across programs, and a table kept across that boundary answered
  * the next program out of the last one's metadata. */
+#define WET_NM_N 16384
+typedef struct { const uint8_t *buf; uint32_t len; uint32_t tok; uint32_t kind; uint16_t slen; char name[192]; } wet_nm_ent;
+static wet_nm_ent g_nm[WET_NM_N];
 void wet_netmeta_reset_caches(void) {
+    memset(g_nm, 0, sizeof g_nm);
     for (int i = 0; i < g_typecache_n; i++) {
         free(g_typecache[i].ts);
         free(g_typecache[i].index);
@@ -2916,7 +2920,40 @@ const char *wet_netmeta_method_name_ptr(const uint8_t *buf, size_t len, uint32_t
     return heap_str(img, nameidx);
 }
 
-int wet_netmeta_type_full_name(const uint8_t *buf, size_t len, uint32_t row, char *out, size_t cap) {
+/* Memo for token_name / type_full_name: both are pure functions of (buf, len, token|row)
+ * over immutable image bytes, and the binder's symbol preload calls them millions of times
+ * (type_full_name alone rescans every NestedClass row per call -- sampled hot in dtest-031's
+ * LoadSymbols phase). Direct-mapped, overwrite on collision; cleared by
+ * wet_netmeta_reset_caches at VM teardown, which is also when a freed buf's address could be
+ * reused by another program's image. Only successful answers are stored, and only when the
+ * rendered name fits: a truncated cache entry must never answer for a wider caller. */
+static size_t wet_nm_slot(const uint8_t *buf, uint32_t len, uint32_t tok, uint32_t kind) {
+    uint64_t h = (uint64_t)(uintptr_t)buf * (uint64_t)0x9E3779B97F4A7C15ull;
+    h ^= (uint64_t)len * (uint64_t)0xC2B2AE3D27D4EB4Full;
+    h ^= (uint64_t)(tok + kind * 0x9E3779B9u) * (uint64_t)0x165667B19E3779F9ull;
+    h ^= h >> 29;
+    return (size_t)(h & (WET_NM_N - 1));
+}
+static int wet_nm_get(const uint8_t *buf, uint32_t len, uint32_t tok, uint32_t kind, char *dst, size_t cap) {
+    wet_nm_ent *e = &g_nm[wet_nm_slot(buf, len, tok, kind)];
+    if (e->buf != buf || e->len != len || e->tok != tok || e->kind != kind) return 0;
+    if ((size_t)e->slen + 1 > cap) return 0;
+    memcpy(dst, e->name, (size_t)e->slen + 1);
+    return 1;
+}
+static void wet_nm_put(const uint8_t *buf, uint32_t len, uint32_t tok, uint32_t kind, const char *src) {
+    size_t sl = strlen(src);
+    if (sl >= sizeof g_nm[0].name) return;
+    wet_nm_ent *e = &g_nm[wet_nm_slot(buf, len, tok, kind)];
+    e->buf = buf;
+    e->len = len;
+    e->tok = tok;
+    e->kind = kind;
+    e->slen = (uint16_t)sl;
+    memcpy(e->name, src, sl + 1);
+}
+
+static int wet_netmeta_type_full_name_live(const uint8_t *buf, size_t len, uint32_t row, char *out, size_t cap) {
     if (!out || cap < 2 || !row) return 0;
     out[0] = 0;
     const char *why = "ok";
@@ -3394,7 +3431,7 @@ int wet_netmeta_typeref_scope(const uint8_t *buf, size_t len, uint32_t row, uint
     return (v & 3u) == 3u;
 }
 
-int wet_netmeta_token_name(const uint8_t *buf, size_t len, uint32_t token, char *dst,
+static int wet_netmeta_token_name_live(const uint8_t *buf, size_t len, uint32_t token, char *dst,
                            size_t cap) {
     uint32_t table = (token >> 24) & 0xFF, row = token & 0x00FFFFFFu;
     if (!dst || !cap) return 0;
@@ -3425,6 +3462,20 @@ int wet_netmeta_token_name(const uint8_t *buf, size_t len, uint32_t token, char 
     }
     snprintf(dst, cap, "token %08X", token);
     return 0;
+}
+
+int wet_netmeta_token_name(const uint8_t *buf, size_t len, uint32_t token, char *dst, size_t cap) {
+    if (dst && cap >= 2 && wet_nm_get(buf, (uint32_t)len, token, 0, dst, cap)) return 1;
+    int r = wet_netmeta_token_name_live(buf, len, token, dst, cap);
+    if (r && dst && cap >= 2) wet_nm_put(buf, (uint32_t)len, token, 0, dst);
+    return r;
+}
+
+int wet_netmeta_type_full_name(const uint8_t *buf, size_t len, uint32_t row, char *out, size_t cap) {
+    if (out && cap >= 2 && wet_nm_get(buf, (uint32_t)len, row, 1, out, cap)) return 1;
+    int r = wet_netmeta_type_full_name_live(buf, len, row, out, cap);
+    if (r && out && cap >= 2) wet_nm_put(buf, (uint32_t)len, row, 1, out);
+    return r;
 }
 
 int wet_netmeta_memberref(const uint8_t *buf, size_t len, uint32_t row, uint32_t *class_tok,
