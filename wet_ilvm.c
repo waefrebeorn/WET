@@ -1017,11 +1017,11 @@ static int push_receiver_bindings(wet_ilvm *vm, wet_rt *rt, int body_img, uint32
     wet_rt *brt = rt_for(vm, body_img);
     if (!brt || body_row > brt->nmethods) return 0;
     uint32_t brow = brt->mtype[body_row];
-    if (!brow || objgen_klass_of(recv) != brow) return 0;
+        if (!brow || objgen_klass_of(recv) != brow) return 0;
     uint32_t ot[8];
     int16_t oi[8];
     int on = objgen_of(recv, ot, oi);
-    if (on <= 0) return 0;
+        if (on <= 0) return 0;
     return targ_push_owned(vm, ot, oi, on, brow, (int16_t)body_img);
 }
 
@@ -52474,18 +52474,24 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                 {
                     /* `monkey.Jump()` names `IMonkey<float>::Jump`, but the body that runs is the
                      * IMPLEMENTATION's, whose `!n` mean its own parameters -- the receiver's record
-                     * is where those live. Prefer it whenever it carries MORE arguments than the
-                     * token (gtest-039: the interface gave 1, the object held 3), and fall back to
-                     * the token, then to the receiver, exactly as before. */
-                    uint32_t ot[8];
-                    int16_t oi[8];
-                    int on = objgen_of(o, ot, oi);
-                    if (on > 0 && on > c.nta)
-                        tpushed = targ_push_owned(vm, ot, oi, on, c.owner, c.img);
-                    else if (c.nta > 0)
+                     * is where those live. The receiver's bindings are therefore pushed FIRST,
+                     * owned by the TARGET's declaring type (push_receiver_bindings checks the
+                     * receiver's klass against it), so the body's own `!0` resolves to the
+                     * receiver's argument (Invariant<B> answering through ICovariant<A> must
+                     * still `new B()`, measured zzgen178/gtest-variance-5). The old rule --
+                     * receiver only when it carried MORE arguments than the token -- lost
+                     * exactly the equal-arity case. Token arguments remain the fallback for
+                     * receivers that carry no record of the target's type. */
+                    tpushed = push_receiver_bindings(vm, rt, timg, target, o);
+                    if (!tpushed && c.nta > 0)
                         tpushed = targ_push_owned(vm, c.ta, c.taimg, c.nta, c.owner, c.img);
-                    else if (on > 0)
-                        tpushed = targ_push_owned(vm, ot, oi, on, c.owner, c.img);
+                    if (!tpushed) {
+                        uint32_t ot[8];
+                        int16_t oi[8];
+                        int on = objgen_of(o, ot, oi);
+                        if (on > 0)
+                            tpushed = targ_push_owned(vm, ot, oi, on, c.owner, c.img);
+                    }
                 }
                 int rr = run_in_image(vm, timg, target, argv, np + 1, &rv);
                 if (tpushed) targ_pop(vm);
