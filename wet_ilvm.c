@@ -40802,14 +40802,15 @@ static uint32_t decode_type_arg(wet_ilvm *vm, const uint8_t *tb, size_t tn, size
         int16_t eim = (int16_t)vm->cur;
         uint32_t et = decode_type_arg(vm, tb, tn, o, &eim);
         if (!et) return 0;
-        uint32_t rank2 = 0, nd2 = 0, cu2 = 0;
+        uint32_t rank2 = 0, nsz2 = 0, nlo2 = 0, cu2 = 0;
         if (!rd_cu(tb, tn, o, &rank2)) return 0;
-        /* ECMA ARRAY is <elem> <rank> <numranges> (<lo> <hi>)* -- there are NO per-rank
-         * bounds. The rank loop that stood here consumed rank-1 extra values and
-         * desynced every following argument (measured test-async-11: cursor landed
-         * mid-blob and decode died on a 0x00). */
-        if (!rd_cu(tb, tn, o, &nd2)) return 0;
-        for (uint32_t k2 = 0; k2 < nd2; k2++) { if (!rd_cu(tb, tn, o, &cu2)) return 0; if (!rd_cu(tb, tn, o, &cu2)) return 0; }
+        /* ECMA ArrayShape: <rank> <NumSizes> <Size>* <NumLoBounds> <LoBound>* -- TWO
+         * counts, not one (measured zzgen197 `14 07 02 00 02 00 00`: rank2, sizes0,
+         * lobounds2 (0,0)). Reading one count desynced every following argument. */
+        if (!rd_cu(tb, tn, o, &nsz2)) return 0;
+        for (uint32_t k2 = 0; k2 < nsz2; k2++) if (!rd_cu(tb, tn, o, &cu2)) return 0;
+        if (!rd_cu(tb, tn, o, &nlo2)) return 0;
+        for (uint32_t k2 = 0; k2 < nlo2; k2++) if (!rd_cu(tb, tn, o, &cu2)) return 0;
         uint32_t ra1[1] = { et };
         int16_t ri1[1] = { eim };
         int gi = grec_find(0x14000000u, eim, ra1, ri1, 1);
@@ -44576,7 +44577,7 @@ static int resolve_call_raw(wet_ilvm *vm, wet_rt *rt, uint32_t token, call_t *ou
                                             continue;
                                         }
                                     }
-                                                                        fail(vm, "a generic instantiation argument does not decode");
+                                                                                                            fail(vm, "a generic instantiation argument does not decode");
                                     return 0;
                                 }
                                 out->taimg[ai] = aimg;
