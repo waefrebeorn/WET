@@ -261,6 +261,15 @@ typedef struct {
 static netcache_ent **g_netcache;
 static int g_netcache_n, g_netcache_cap;
 unsigned long g_net_parses, g_net_hits;
+/* Last-hit shortcut: consecutive metadata calls overwhelmingly name the same image (a dispatch
+ * walk loops over one type's methods in one image), and the linear scan below costs a 64-byte
+ * memcmp per cached image per call -- with every synth bind image ever minted still cached, that
+ * scan alone was a measurable slice of the binder preload. The entry pointer is stable (entries
+ * never move) and a forgotten slot is reused in place with buf overwritten, so the buf+len check
+ * makes a stale hit impossible; reset_caches drops it anyway. */
+static netcache_ent *g_net_last;
+static const uint8_t *g_net_last_buf;
+static size_t g_net_last_len;
 
 /* A 64-byte memcmp, not a 256-byte hash: the hash cost as much as the parse it was meant to
  * avoid, which is why the first version of this cache measured no faster than no cache. */
@@ -280,12 +289,20 @@ static const netimg *net_load(const uint8_t *b, size_t n, const char **why) {
     static netimg scratch;
     return net_parse(b, n, &scratch, why) ? &scratch : NULL;
 #endif
+    if (g_net_last && g_net_last->buf == b && g_net_last_len == n &&
+        net_same_head(b, n, g_net_last->head)) {
+        g_net_hits++;
+        return &g_net_last->img;
+    }
     int dead = -1;
     for (int i = 0; i < g_netcache_n; i++) {
         if (!g_netcache[i]->buf) { if (dead < 0) dead = i; continue; }
         if (g_netcache[i]->buf == b && g_netcache[i]->len == n &&
             net_same_head(b, n, g_netcache[i]->head)) {
             g_net_hits++;
+            g_net_last = g_netcache[i];
+            g_net_last_buf = b;
+            g_net_last_len = n;
             return &g_netcache[i]->img;
         }
     }
@@ -307,6 +324,9 @@ static const netimg *net_load(const uint8_t *b, size_t n, const char **why) {
     g_netcache[slot]->buf = b;
     g_netcache[slot]->len = n;
     memcpy(g_netcache[slot]->head, b, n < 64 ? n : 64);
+    g_net_last = g_netcache[slot];
+    g_net_last_buf = b;
+    g_net_last_len = n;
     return &g_netcache[slot]->img;
 }
 
@@ -2263,6 +2283,9 @@ typedef struct { const uint8_t *buf; uint32_t len; uint32_t tok; uint32_t kind; 
 static wet_nm_ent g_nm[WET_NM_N];
 void wet_netmeta_reset_caches(void) {
     memset(g_nm, 0, sizeof g_nm);
+    g_net_last = NULL;
+    g_net_last_buf = NULL;
+    g_net_last_len = 0;
     for (int i = 0; i < g_typecache_n; i++) {
         free(g_typecache[i].ts);
         free(g_typecache[i].index);

@@ -11415,7 +11415,7 @@ static int synth_kind_width(int kind, uint32_t switchcount) {
     }
 }
 static int synth_compact(synthb *b, dynmeth *d, sbuf *out, int **mapout) {
-    int n = (int)d->iln;
+        int n = (int)d->iln;
     int *map = (int *)malloc(((size_t)n + 1) * sizeof(int));
     if (!map) { b->err = "out of memory (synthetic IL)"; return 0; }
     for (int pass = 0; pass < 2; pass++) {
@@ -41961,9 +41961,9 @@ static int run_in_image(wet_ilvm *vm, int idx, uint32_t row, const wet_ilv *argv
     
                         vm->mrow = row;
     vm->mimg = (int16_t)idx;
-                                            if (idx == vm->cur) {
+                                                                if (idx == vm->cur) {
         int rr0 = run(vm, row, argv, np, rv);
-                                /* A body that returns 0 without naming an obstacle leaves the CALLER to invent a reason,
+                                                /* A body that returns 0 without naming an obstacle leaves the CALLER to invent a reason,
          * and "run failed" is not a reason. Name the callee here, where its row is still known. */
         if (!rr0 && !vm->error) {
             char why[160];
@@ -43802,6 +43802,15 @@ static int ret_kind_ok(const wet_sig_method *cand, const call_t *c) {
     return 1;                                             /* anything else says nothing */
 }
 
+/* Candidate-signature cache for dispatch_once: per candidate it fetched the sig blob, parsed
+ * it, and re-resolved every parameter token to a NAME (sig_type_name walks) -- all pure
+ * functions of (candidate image, row, vm->cur at resolution), re-derived on every callvirt.
+ * Keyed like g_rccache (vm + wet_cache_gen + rt + row + cur); wet_sig_method is plain data.
+ * WET_NO_SIGCACHE is the A/B control. */
+#define SIGCACHE_N 16384
+typedef struct { wet_ilvm *vm; unsigned long gen; wet_rt *rt; uint32_t row; int cur; char valid; wet_sig_method sg; } sigcache_ent;
+static sigcache_ent g_sigcache[SIGCACHE_N];
+
 static int dispatch_once(wet_ilvm *vm, wet_rt *rt, const call_t *c, uint32_t rtype,
                          uint32_t *row, int *img, int fallback) {
     uint32_t t = rtype, last = 0;
@@ -43823,28 +43832,56 @@ static int dispatch_once(wet_ilvm *vm, wet_rt *rt, const call_t *c, uint32_t rty
                 fprintf(stderr, "[dispatch]   candidate '%s' row=%u rva=%u\n", ms[k].name,
                         ms[k].row, ms[k].rva);
             if (strcmp(ms[k].name, c->name)) continue;
-            const uint8_t *blob = NULL;
-            size_t blen = 0;
             wet_sig_method sg;
-            if (!wet_netmeta_blob(vm->buf, vm->len, ms[k].sig_idx, &blob, &blen) ||
-                !wet_sig_parse_method(blob, blen, &sg)) continue;
-            /* A MethodDef's parameter types are TOKENS: `sig_type_name` on the parse would need
-             * the emitting image's row tables, so the parse leaves them spelling `class type#2`
-             * and the call site -- resolved from a MemberRef in the program's own image -- spells
-             * `class MonoVirtuals.Y`. Comparing the two without resolving the def side is why
-             * `f (X o)` won every overload race against `f (Y o)`: no candidate could ever match,
-             * so dispatch fell through to name+arity and took the first body it saw. Resolve here,
-             * with the image the method's own row came from, before any comparison. */
             {
-                char rz[WET_NET_NAME_MAX * 2];
-                sig_type_name(vm, vm->cur, sg.ret, rz, sizeof rz);
-                snprintf(sg.ret, sizeof sg.ret, "%s", rz);
-                uint32_t nq = sg.nparams < 8 ? sg.nparams : 8;
-                for (uint32_t q = 0; q < nq; q++) {
-                    sig_type_name(vm, vm->cur, sg.params[q], rz, sizeof rz);
-                    memcpy(sg.params[q], rz, sizeof rz < sizeof sg.params[q] ? sizeof rz
-                                                                          : sizeof sg.params[q]);
-                    sg.params[q][sizeof sg.params[q] - 1] = 0;
+                int sc_slot = -1, sc_hit = 0;
+                if (!wet_env_flag("WET_NO_SIGCACHE")) {
+                    uint32_t hh = ms[k].row * 2654435761u ^ (uint32_t)(uintptr_t)rt * 40503u ^
+                                  (uint32_t)(vm->cur + 1) * 97u;
+                    int s0 = (int)(hh & (SIGCACHE_N - 1));
+                    for (int probe = 0; probe < 64; probe++) {
+                        int si = (s0 + probe) & (SIGCACHE_N - 1);
+                        sigcache_ent *e = &g_sigcache[si];
+                        if (!e->valid) { sc_slot = si; break; }
+                        if (e->vm == vm && e->gen == wet_cache_gen && e->rt == rt &&
+                            e->row == ms[k].row && e->cur == vm->cur) {
+                            sg = e->sg;
+                            sc_hit = 1;
+                            break;
+                        }
+                    }
+                }
+                if (!sc_hit) {
+                    /* Miss road: fetch, parse, and resolve the candidate signature. A MethodDef's
+                     * parameter types are TOKENS the parse leaves spelling `class type#2`; the
+                     * call site spells resolved names, so sig_type_name here -- with the image the
+                     * method's own row came from -- is what makes the comparison below meaningful. */
+                    const uint8_t *blob = NULL;
+                    size_t blen = 0;
+                    if (!wet_netmeta_blob(vm->buf, vm->len, ms[k].sig_idx, &blob, &blen) ||
+                        !wet_sig_parse_method(blob, blen, &sg)) continue;
+                    {
+                        char rz[WET_NET_NAME_MAX * 2];
+                        sig_type_name(vm, vm->cur, sg.ret, rz, sizeof rz);
+                        snprintf(sg.ret, sizeof sg.ret, "%s", rz);
+                        uint32_t nq = sg.nparams < 8 ? sg.nparams : 8;
+                        for (uint32_t q = 0; q < nq; q++) {
+                            sig_type_name(vm, vm->cur, sg.params[q], rz, sizeof rz);
+                            memcpy(sg.params[q], rz, sizeof rz < sizeof sg.params[q] ? sizeof rz
+                                                                                      : sizeof sg.params[q]);
+                            sg.params[q][sizeof sg.params[q] - 1] = 0;
+                        }
+                    }
+                    if (sc_slot >= 0) {
+                        sigcache_ent *e = &g_sigcache[sc_slot];
+                        e->vm = vm;
+                        e->gen = wet_cache_gen;
+                        e->rt = rt;
+                        e->row = ms[k].row;
+                        e->cur = vm->cur;
+                        e->sg = sg;
+                        e->valid = 1;
+                    }
                 }
             }
             /* A body that RETURNS A VALUE TYPE cannot be the body of a call that declares a
@@ -48000,7 +48037,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
      * the fixture harness, cstack-shaped programs). Escaping has to be a loop exit. */
     while (pc < body.code_size && ok == 1) {
         wet_g_nins++;
-                        
+                                        
         
         if (--vm->budget <= 0) { fail(vm, "instruction budget exhausted"); ok = 0; break; }
         if (f.sp < 0 || f.sp >= STACKMAX) { fail(vm, "operand stack overflow"); ok = 0; break; }
@@ -52278,7 +52315,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                             tk9?(unsigned)tk9->type_row:0);
                 }
                 o->v[slot] = copy_val(vm, rt, val);
-                } while (0);
+                                                } while (0);
                 if (ldsw) { img_switch(vm, ldsave); rt = ldrtsave; }
                 break;
             }
@@ -56062,7 +56099,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                  * base handle and the argument handle were different objects for the same type. */
                 if (op == 0x01) {
                     wobj *oa = obj_of(&a), *ob = obj_of(&b);
-                    if (oa && ob && oa->ek == WET_EK_TYPEBOX && ob->ek == WET_EK_TYPEBOX) {
+                                        if (oa && ob && oa->ek == WET_EK_TYPEBOX && ob->ek == WET_EK_TYPEBOX) {
                         /* Slot-for-slot equality misses the same type minted in two shapes
                          * (gin record vs slot pairs, n=5 vs n=2 measured on List<int>:
                          * GetType() on the instance vs ldtoken+GetTypeFromHandle in a binder
@@ -56074,7 +56111,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                             same = (oa->etok == ob->etok && oa->eimg == ob->eimg);
                         if (same)
                             same = type_args_equal9(vm, oa, ob);
-                        
+                                                
                         push_i4(&f, same ? 1 : 0);
                         break;
                     }
