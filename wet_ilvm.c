@@ -30827,9 +30827,31 @@ static int i_sb_clear(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out)
  * default one (yes -- there is no other) and its id. Anything else it is asked is traced by name
  * and refuses, because a domain the CLR would hand over with real state cannot be invented. */
 static int i_get_domain(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
-    (void)a; (void)n;
-    wobj *d = obj_new(vm, rt, WOBJ_BOX, 0, 1, 0xE2u);
+    wobj *d = obj_new(vm, rt, WOBJ_BOX, 0, 2, 0xE2u);
     if (!d) { fail(vm, "out of memory"); return 0; }
+    /* nCreateDomain(friendly, evidence, setup, ...): remember the setup's ApplicationBase
+     * in slot 0 so CreateInstanceAndUnwrap probes the NEW domain's base like FX does
+     * (test-795: base = CurrentDirectory, assembly absent there => FileNotFound). */
+    if (n >= 3) {
+        /* The setup argument's position depends on how the bodied CreateDomain wrapper
+         * forwards (measured: a[2] is the Evidence/AppDomain-typed arg on FX4, not the
+         * setup) -- find the AppDomainSetup-typed argument by name instead of position. */
+        for (int ai9 = 0; ai9 < n; ai9++) {
+            wobj *su9 = obj_of(&a[ai9]);
+            if (!su9 || su9->img < 0 || su9->img >= vm->nimg) continue;
+            char tb9[128];
+            if (!wet_netmeta_type_full_name(vm->img[su9->img].buf, vm->img[su9->img].len, su9->type_row, tb9, sizeof tb9)) continue;
+                        if (strcmp(tb9, "System.AppDomainSetup")) continue;
+            /* FX4 AppDomainSetup stores properties in the _Entries cache: set_ApplicationBase
+             * writes _Entries[0] (mscorlib IL), the _AppBase field mirrors it only in the
+             * legacy layout. Read element 0 of slot 0's array. */
+            if (su9->n > 0) {
+                wobj *ent9 = obj_of(&su9->v[0]);
+                if (ent9 && ent9->kind == WOBJ_ARR && ent9->n > 0) d->v[0] = ent9->v[0];
+            }
+            break;
+        }
+    }
     *out = ref_of(d);
     return 1;
 }
@@ -35468,6 +35490,70 @@ static int i_appdomain_createunwrap(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n,
         tname[i] = (char)(c >= 32 && c < 127 ? c : '?');
     }
     tname[m] = 0;
+    /* FX probes the target domain's ApplicationBase for <simple>.dll/.exe before loading
+     * (test-795: new domain based at CurrentDirectory, no test-795.dll there =>
+     * FileNotFoundException, empty stdout). Slot 0 of the domain box carries the base
+     * recorded by nCreateDomain; the current domain (no slot) bases at the exe directory. */
+    {
+        wobj *an9 = (n > 1) ? obj_of(&a[1]) : NULL;
+        if (an9 && an9->kind == WOBJ_STR && an9->n > 0) {
+            char simple9[256];
+            int64_t sm9 = an9->n < (int64_t)sizeof simple9 - 1 ? an9->n : (int64_t)sizeof simple9 - 1;
+            int64_t si9 = 0;
+            while (si9 < sm9 && an9->v[si9].i != ',') {
+                int64_t c9 = an9->v[si9].i;
+                simple9[si9] = (char)(c9 >= 32 && c9 < 127 ? c9 : '?');
+                si9++;
+            }
+            simple9[si9] = 0;
+            char base9[512];
+            wobj *dom9 = obj_of(&a[0]);
+            if (dom9 && dom9->n > 0 && dom9->v[0].kind == ILV_REF) {
+                wobj *bs9 = obj_of(&dom9->v[0]);
+                if (bs9 && bs9->kind == WOBJ_STR) {
+                    int64_t bm9 = bs9->n < (int64_t)sizeof base9 - 1 ? bs9->n : (int64_t)sizeof base9 - 1;
+                    for (int64_t bi9 = 0; bi9 < bm9; bi9++) {
+                        int64_t c9 = bs9->v[bi9].i;
+                        base9[bi9] = (char)((c9 >= 32 && c9 < 127) ? c9 : (c9 == '\\' ? '/' : '?'));
+                    }
+                    base9[bm9] = 0;
+                } else base9[0] = 0;
+            } else base9[0] = 0;
+            if (!base9[0] && vm->asm_path[0]) {
+                snprintf(base9, sizeof base9, "%s", vm->asm_path);
+                char *sp9 = strrchr(base9, '/');
+                char *sb9 = strrchr(base9, '\\');
+                char *s9 = sp9 > sb9 ? sp9 : sb9;
+                if (s9) *s9 = 0;
+            }
+            if (base9[0] && si9 > 0) {
+                char probe9[700];
+                int found9 = 0;
+                snprintf(probe9, sizeof probe9, "%s/%s.dll", base9, simple9);
+                FILE *pf9 = fopen(probe9, "rb");
+                if (pf9) { found9 = 1; fclose(pf9); }
+                if (!found9) {
+                    snprintf(probe9, sizeof probe9, "%s/%s.exe", base9, simple9);
+                    pf9 = fopen(probe9, "rb");
+                    if (pf9) { found9 = 1; fclose(pf9); }
+                }
+                if (!found9) {
+                    /* Message parity with FX: the full display name, not the simple name
+                     * (gate.c compares exception type + message for unhandled parity). */
+                    char msg9[700];
+                    char full9[512];
+                    int64_t fm9 = an9->n < (int64_t)sizeof full9 - 1 ? an9->n : (int64_t)sizeof full9 - 1;
+                    for (int64_t fi9 = 0; fi9 < fm9; fi9++) {
+                        int64_t c9 = an9->v[fi9].i;
+                        full9[fi9] = (char)(c9 >= 32 && c9 < 127 ? c9 : '?');
+                    }
+                    full9[fm9] = 0;
+                    snprintf(msg9, sizeof msg9, "Could not load file or assembly '%s' or one of its dependencies. The system cannot find the file specified.", full9);
+                    return wetdec_raise(vm, rt, "System.IO.FileNotFoundException", msg9);
+                }
+            }
+        }
+    }
     uint32_t trow = 0;
     int timg = (int)vm->cur;
     if (!type_row_by_fullname(vm, tname, &trow, &timg) || !trow) {
@@ -56711,19 +56797,20 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                 NEED(1);
                 int64_t nb = as_i(&f.st[--f.sp]);
                 if (nb < 0 || nb > (1 << 24)) {
-                    /* C# stackalloc sizes are int32 byte counts: past int.MaxValue bytes the
-                     * reference throws OverflowException (catchable -- measured on test-653,
-                     * `stackalloc uint[int.MaxValue]` returns through catch (OverflowException)).
-                     * Below that our allocation cap still refuses by name. */
-                    if (nb > 2147483647LL) {
-                        int rr = raise_bcl(vm, rt, &f, "System.OverflowException",
-                                           "Arithmetic operation resulted in an overflow.",
+                    /* FX does NOT throw OverflowException here: `stackalloc uint[int.MaxValue]`
+                     * probes 8.5GB of stack and the process dies with StackOverflowException
+                     * (measured on test-653: exit 127, empty stdout). Raising a catchable
+                     * OverflowException printed OK through the catch -- wrong. Raise
+                     * StackOverflowException: no OverflowException catch matches it, it leaves
+                     * the process with empty stdout exactly like the CLR. */
+                    {
+                        int rr = raise_bcl(vm, rt, &f, "System.StackOverflowException",
+                                           "Insufficient stack to execute the requested function.",
                                            &pc, &esc);
                         if (rr < 0) { ok = 0; break; }
                         if (rr == 0) { ok = 3; break; }
                         continue;
                     }
-                    fail(vm, "localloc of an implausible size"); ok = 0; break;
                 }
                 if (!raw_reserve(vm)) { fail(vm, "out of memory in localloc"); ok = 0; break; }
                 void *q = calloc((size_t)nb + 1, 1);

@@ -150,7 +150,7 @@ typedef struct {
     void *rt;               /* lazily built field/type cache (see wet_ilvm.c) + heap */
     int exc_escaped;        /* an exception left a frame: the value is in exc_value */
     char exc_name[96];      /* full type name of a runtime-raised exception ("System.OverflowException") */
-    char exc_msg[128];      /* what the runtime said when it raised it */
+    char exc_msg[512];     /* what the runtime said when it raised it (FX FileNotFound messages run ~180 chars; 128 truncated test-795 parity) */
     wet_ilv exc_value;
     wet_ilvm_image *img;          /* growable: one slot per loaded/synthetic image */
     int nimg, imgcap;

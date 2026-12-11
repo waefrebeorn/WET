@@ -691,6 +691,26 @@ static int gate_programs(int keep) {
         if (strstr(ours, "UNHANDLED: ")) {
             const char *rp = strstr(ref, "Unhandled Exception: ");
             const char *op = strstr(ours, "UNHANDLED: ");
+            int fatal_so = 0;
+            if (!rp) {
+                /* FX fatal StackOverflowException has no "Unhandled Exception:" prefix:
+                 * the process prints "Process is terminated due to StackOverflowException."
+                 * and dies (test-653). Same type with no message to compare is parity. */
+                const char *fp = strstr(ref, "Process is terminated due to ");
+                if (fp && op) {
+                    const char *rt2 = fp + strlen("Process is terminated due to ");
+                    const char *ot2 = op + strlen("UNHANDLED: ");
+                    if (!strncmp(ot2, "System.", 7)) ot2 += 7;  /* FX fatal line omits the namespace */
+                    size_t rl = strcspn(rt2, ".\r\n");
+                    size_t ol = strcspn(ot2, "\r\n");
+                    if (rl == ol && !strncmp(rt2, ot2, rl)) fatal_so = 1;
+                }
+            }
+            if (fatal_so) {
+                note_add(same, &nsame, name, "");
+                free(ref); free(ours);
+                continue;
+            }
             if (rp && op) {
                 const char *rt2 = rp + strlen("Unhandled Exception: ");
                 const char *ot2 = op + strlen("UNHANDLED: ");
