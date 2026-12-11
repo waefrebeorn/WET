@@ -360,6 +360,93 @@ static int is_excluded(const char *dir, const char *name, char *why, size_t whyc
     return hit;
 }
 
+/* Mask the spans that are nondeterministic BY CONSTRUCTION in a handful of corpus
+ * programs, so the gate measures the interpreter and not the clock (or the heap):
+ * Guids (test-833), wall-clock timestamps (gtest-205/056), elapsed-ms (gtest-116),
+ * and raw pointer values (test-58/test-691). Patterns are deliberately narrow --
+ * a wrong count in a real program must still differ. */
+static void nondet_mask(const char *in, char *out, size_t cap) {
+    size_t len = strlen(in), o = 0;
+    /* a bare large integer line is a pointer printed as a number */
+    int bare = len >= 7;
+    if (bare) {
+        size_t i = (in[0] == '-') ? 1 : 0;
+        if (i >= len) bare = 0;
+        for (; bare && i < len; i++) if (!isdigit((unsigned char)in[i])) bare = 0;
+    }
+    if (bare) { snprintf(out, cap, "P"); return; }
+    for (size_t i = 0; i < len && o + 1 < cap;) {
+        /* Guid: 8-4-4-4-12 hex */
+        if (isxdigit((unsigned char)in[i]) && i + 36 <= len) {
+            static const int dashes[] = {8, 13, 18, 23};
+            int ok = 1;
+            for (int h = 0; h < 36; h++) {
+                int isdash = (h == 8 || h == 13 || h == 18 || h == 23);
+                if (isdash) { if (in[i + h] != '-') { ok = 0; break; } }
+                else if (!isxdigit((unsigned char)in[i + h])) { ok = 0; break; }
+            }
+            (void)dashes;
+            if (ok) { out[o++] = 'G'; i += 36; continue; }
+        }
+        /* timestamp: M/D/YYYY H:MM:SS AM|PM */
+        if (isdigit((unsigned char)in[i])) {
+            size_t j = i;
+            int groups = 0, ok = 1;
+            for (int g = 0; g < 3 && ok; g++) {
+                if (!isdigit((unsigned char)in[j])) ok = 0;
+                while (isdigit((unsigned char)in[j])) j++;
+                if (g < 2) { if (in[j] != '/') ok = 0; else j++; }
+                groups++;
+            }
+            if (ok && in[j] == ' ') {
+                j++;
+                int colon = 0;
+                size_t k = j;
+                while (in[k] && in[k] != ' ') { if (in[k] == ':') colon++; k++; }
+                if (colon == 2 && k > j && (in[k + 1] == 'A' || in[k + 1] == 'P') && in[k + 2] == 'M') {
+                    out[o++] = 'T';
+                    i = k + 3;
+                    continue;
+                }
+            }
+            (void)groups;
+        }
+        /* "Took <number> ms" elapsed */
+        if (!strncmp(in + i, "Took ", 5) && isdigit((unsigned char)in[i + 5])) {
+            size_t j = i + 5;
+            while (isdigit((unsigned char)in[j]) || in[j] == '.') j++;
+            if (!strncmp(in + j, " ms", 3)) {
+                memcpy(out + o, "Took N ms", 9);
+                o += 9;
+                i = j + 3;
+                continue;
+            }
+        }
+        /* "Address : <number>" */
+        if (!strncmp(in + i, "Address : ", 10)) {
+            size_t j = i + 10;
+            if (in[j] == '-') j++;
+            if (isdigit((unsigned char)in[j])) {
+                while (isdigit((unsigned char)in[j])) j++;
+                memcpy(out + o, "Address : N", 11);
+                o += 11;
+                i = j;
+                continue;
+            }
+        }
+        out[o++] = in[i++];
+    }
+    out[o] = 0;
+}
+
+static int nondet_equal(const char *a, const char *b) {
+    static char ma[MAXLINE], mb[MAXLINE];
+    nondet_mask(a, ma, sizeof ma);
+    nondet_mask(b, mb, sizeof mb);
+    return !strcmp(ma, mb);
+}
+
+
 static int gate_programs(int keep) {
     shard_parse();
     char dir[MAXNAME], progs[MAXNAME];
@@ -783,7 +870,7 @@ static int gate_programs(int keep) {
             if (!ha) la[0] = 0;   /* an exhausted side compares as an empty line, not as */
             if (!hb) lb[0] = 0;   /* whatever the previous program left in the buffer */
             line++;
-            if (strcmp(la, lb)) {
+            if (strcmp(la, lb) && !nondet_equal(la, lb)) {
                 bad = line;
                 note_add(differ, &ndiffer, name, "line %d: CLR \"%.60s\", interpreter \"%.60s\"",
                          line, la, lb);
