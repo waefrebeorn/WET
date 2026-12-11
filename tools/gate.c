@@ -743,6 +743,8 @@ static int gate_programs(int keep) {
             int ha = next_line(&a, la, sizeof la);
             int hb = next_line(&b, lb, sizeof lb);
             if (!ha && !hb) break;
+            if (!ha) la[0] = 0;   /* an exhausted side compares as an empty line, not as */
+            if (!hb) lb[0] = 0;   /* whatever the previous program left in the buffer */
             line++;
             if (strcmp(la, lb)) {
                 bad = line;

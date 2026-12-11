@@ -1514,7 +1514,7 @@ int wet_netmeta_events_of_type(const uint8_t *buf, size_t len, uint32_t typedef_
         end = d->nrows[T_EVENT] + 1;               /* the run ends at the next map row, if any */
         if (r < d->nrows[T_EVENTMAP]) {
             int ok2 = 1;
-            uint32_t el2 = rd_idx(img->tbl, img->tblsz, o + d->rowsize[T_EVENTMAP], wel == 4, &ok2);
+            uint32_t el2 = rd_idx(img->tbl, img->tblsz, o + d->rowsize[T_EVENTMAP] + wpar, wel == 4, &ok2);
             if (ok2 && el2 > el) end = el2;
         }
         found = 1;
