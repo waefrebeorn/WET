@@ -1001,7 +1001,10 @@ int wet_netmeta_generic_params(const uint8_t *buf, size_t len, int kind, uint32_
         uint16_t flags = (uint16_t)((uint32_t)img->tbl[o + 2] | ((uint32_t)img->tbl[o + 3] << 8));
         size_t noff = o + 4 + (wown ? 4u : 2u);
         if (noff + 2 > img->tblsz) break;
-        uint32_t sidx = (uint32_t)img->tbl[noff] | ((uint32_t)img->tbl[noff + 1] << 8);
+        /* Name is a #Strings index: 4 bytes when the heap exceeds 64K (System.Core's
+         * "TRet" sits at 135308; reading 2 bytes gave a mid-heap fragment). */
+        uint32_t sidx = rd_idx(img->tbl, img->tblsz, noff, d->wide_str, &ok);
+        if (!ok) break;
         copy_name(tmp[n].name, WET_NET_NAME_MAX, heap_str(img, sidx));
         tmp[n].row = r;
         tmp[n].number = number;
@@ -1204,7 +1207,8 @@ static int own_generic_names(const netimg *img, uint32_t row,
         uint32_t number = (uint32_t)img->tbl[o] | ((uint32_t)img->tbl[o + 1] << 8);
         size_t noff = o + 4 + (wown ? 4u : 2u);
         if (noff + 2 > img->tblsz) break;
-        uint32_t sidx = (uint32_t)img->tbl[noff] | ((uint32_t)img->tbl[noff + 1] << 8);
+        uint32_t sidx = rd_idx(img->tbl, img->tblsz, noff, d->wide_str, &ok);
+        if (!ok) break;
         num[n] = number;
         nm[n] = heap_str(img, sidx);
         n++;

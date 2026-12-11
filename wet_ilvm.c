@@ -9306,10 +9306,76 @@ static void type_display_name(wet_ilvm *vm, uint32_t trow, char *out, size_t cap
     }
 }
 
-static size_t frames_text(wet_ilvm *vm, char *txt, size_t cap) {
+/* FX stack-trace parameter types (measured zzgen199): the SHORT type name -- generic
+ * arguments dropped (List`1, Dictionary`2), C# aliases expanded to CLR names (String,
+ * Int32[]), and generic parameters by their declared names (T, U). Parameter NAMES
+ * follow each type. */
+static void trace_short_type(wet_ilvm *vm, uint32_t trow, uint32_t mrow, const char *pn, char *out, size_t cap) {
+    out[0] = 0;
+    const char *s = pn;
+    if (!strncmp(s, "class ", 6)) s += 6;
+    else if (!strncmp(s, "valuetype ", 10)) s += 10;
+    /* array/byref suffix rides after the base (after '>' for instantiations) */
+    char suf[24]; suf[0] = 0;
+    if (strchr(s, '<')) {
+        const char *lt = strchr(s, '<');
+        const char *e = lt;
+        int depth = 0;
+        while (*e) { if (*e == '<') depth++; else if (*e == '>') { depth--; if (!depth) { e++; break; } } e++; }
+        snprintf(suf, sizeof suf, "%s", e);
+    } else {
+        const char *b = strchr(s, '[');
+        if (b) snprintf(suf, sizeof suf, "%s", b);
+    }
+    char base[WET_SIG_NAME_MAX * 2];
+    size_t bl = strchr(s, '<') ? (size_t)(strchr(s, '<') - s) : (strchr(s, '[') ? (size_t)(strchr(s, '[') - s) : strlen(s));
+    if (bl >= sizeof base) bl = sizeof base - 1;
+    memcpy(base, s, bl);
+    base[bl] = 0;
+    /* generic parameter by declared name */
+    if (base[0] == '!') {
+        int meth = base[1] == '!';
+        int idx = atoi(base + (meth ? 2 : 1));
+        wet_netmeta_gparam gp[16];
+        int ng = wet_netmeta_generic_params(vm->buf, vm->len, meth ? 1 : 0, meth ? mrow : trow, gp, 16);
+        if (idx >= 0 && idx < ng) { snprintf(out, cap, "%s%s", gp[idx].name, suf); return; }
+        snprintf(out, cap, "%s%s", base, suf);
+        return;
+    }
+    /* primitive alias -> CLR short name */
+    {
+        static const struct { const char *a, *c; } pm[] = {
+            {"void","Void"},{"bool","Boolean"},{"char","Char"},{"int8","SByte"},{"uint8","Byte"},
+            {"int16","Int16"},{"uint16","UInt16"},{"int32","Int32"},{"uint32","UInt32"},
+            {"int64","Int64"},{"uint64","UInt64"},{"float32","Single"},{"float64","Double"},
+            {"string","String"},{"object","Object"},{"intptr","IntPtr"},{"uintptr","UIntPtr"},
+        };
+        for (size_t i = 0; i < sizeof pm / sizeof pm[0]; i++)
+            if (!strcmp(base, pm[i].a)) { snprintf(out, cap, "%s%s", pm[i].c, suf); return; }
+    }
+    /* full name -> after the last separator */
+    const char *short_n = base;
+    for (const char *p = base; *p; p++)
+        if (*p == '.' || *p == '/' || *p == '+') short_n = p + 1;
+    snprintf(out, cap, "%s%s", short_n, suf);
+}
+static size_t frames_text_m(wet_ilvm *vm, char *txt, size_t cap, int outer) {
     size_t at = 0;
     int cur = (int)vm->cur;
-    for (int d = vm->depth; d >= 0 && d < WET_CRING && at < cap - 256; d--) {
+    int boundary = (vm->ninv > 0) ? vm->inv_bound[vm->ninv - 1] : -1;
+    if (outer && boundary >= 0) {
+        int kind = vm->inv_kind[vm->ninv - 1];
+        at += (size_t)snprintf(txt + at, cap - at,
+            "   at System.RuntimeMethodHandle.InvokeMethod(Object target, Object[] arguments, Signature sig, Boolean constructor)\n"
+            "   at System.Reflection.RuntimeMethodInfo.UnsafeInvokeInternal(Object obj, Object[] parameters, Object[] arguments)\n");
+        at += (size_t)snprintf(txt + at, cap - at,
+            kind ? "   at System.Reflection.RuntimeConstructorInfo.Invoke(Object obj, BindingFlags invokeAttr, Binder binder, Object[] parameters, CultureInfo culture)\n"
+                 : "   at System.Reflection.RuntimeMethodInfo.Invoke(Object obj, BindingFlags invokeAttr, Binder binder, Object[] parameters, CultureInfo culture)\n");
+    }
+    int dtop = vm->depth;
+    if (outer && boundary >= 0) dtop = boundary;
+    for (int d = dtop; d >= 0 && d < WET_CRING && at < cap - 256; d--) {
+        if (!outer && boundary >= 0 && d <= boundary) break;
         uint32_t mrow = vm->stkrow[d];
         int mimg = (int)vm->stkimg[d];
         if (!mrow) continue;
@@ -9347,18 +9413,49 @@ static size_t frames_text(wet_ilvm *vm, char *txt, size_t cap) {
             size_t sbl = 0;
             wet_sig_method sg;
             uint32_t tok = 0x06000000u | (mrow & 0xFFFFFFu);
+            /* parameter names by Sequence, from the Param rows this method owns */
+            wet_netmeta_method mm9;
+            char pnm[16][WET_NET_NAME_MAX];
+            memset(pnm, 0, sizeof pnm);
+            if (wet_netmeta_method_at(vm->buf, vm->len, mrow, &mm9) && mm9.param_first) {
+                for (uint32_t prow9 = mm9.param_first; prow9 <= mm9.param_last && prow9 < mm9.param_first + 24; prow9++) {
+                    uint32_t sq9 = 0, fl9 = 0;
+                    char nm9[WET_NET_NAME_MAX]; nm9[0] = 0;
+                    if (wet_netmeta_param_at(vm->buf, vm->len, prow9, nm9, sizeof nm9, &fl9, &sq9) && sq9 >= 1 && sq9 <= 16)
+                        snprintf(pnm[sq9 - 1], WET_NET_NAME_MAX, "%s", nm9);
+                }
+            }
+            /* method generic parameter names, for the [T,...] suffix */
+            char gsuf[128]; gsuf[0] = 0;
+            {
+                wet_netmeta_gparam gp9[16];
+                int ng9 = wet_netmeta_generic_params(vm->buf, vm->len, 1, mrow, gp9, 16);
+                if (ng9 > 0) {
+                    size_t ga = (size_t)snprintf(gsuf, sizeof gsuf, "[");
+                    for (int gi = 0; gi < ng9 && ga < sizeof gsuf - 2; gi++)
+                        ga += (size_t)snprintf(gsuf + ga, sizeof gsuf - ga, "%s%s", gi ? "," : "", gp9[gi].name);
+                    snprintf(gsuf + ga, sizeof gsuf - ga, "]");
+                }
+            }
             if (wet_netmeta_method_sig_blob(vm->buf, vm->len, tok, &sb, &sbl) &&
                 wet_sig_parse_method(sb, sbl, &sg)) {
                 for (uint32_t i = 0; i < sg.nparams && i < 16 && pa < (int)sizeof plist - 80; i++) {
                     char pn[WET_SIG_NAME_MAX * 2];
                     pn[0] = 0;
                     sig_type_name(vm, mimg, sg.params[i], pn, sizeof pn);
-                    const char *lead = pn;
-                    if (!strncmp(lead, "class ", 6)) lead += 6;
-                    else if (!strncmp(lead, "valuetype ", 10)) lead += 10;
-                    if (!lead[0]) continue;
-                    pa += snprintf(plist + pa, sizeof plist - (size_t)pa, "%s%s", i ? ", " : "", lead);
+                    char sn[WET_SIG_NAME_MAX * 2]; sn[0] = 0;
+                    trace_short_type(vm, trow, mrow, pn, sn, sizeof sn);
+                    if (!sn[0]) continue;
+                    /* Param rows are in order; index by row offset, Sequence matches i+1
+                     * in well-formed metadata, and the FX name comes from that row. */
+                    const char *pname = pnm[i];
+                    pa += snprintf(plist + pa, sizeof plist - (size_t)pa, "%s%s%s%s", i ? ", " : "", sn,
+                                   pname[0] ? " " : "", pname);
                 }
+            }
+            if (gsuf[0]) {
+                size_t ml = strlen(mn);
+                if (ml + strlen(gsuf) + 1 < sizeof mn) strcat(mn, gsuf);
             }
         }
         if (sw) {
@@ -9373,6 +9470,7 @@ static size_t frames_text(wet_ilvm *vm, char *txt, size_t cap) {
 }
 
 /* Put `text` INTO the exception's _stackTraceString. Returns 1 when the field took it. */
+static size_t frames_text(wet_ilvm *vm, char *txt, size_t cap) { return frames_text_m(vm, txt, cap, 0); }
 static int set_trace_string(wet_ilvm *vm, wet_ilv exv, const char *text) {
     wobj *o = obj_of(&exv);
     if (!o || o->kind != WOBJ_OBJ || !o->type_row) return 0;
@@ -15025,6 +15123,8 @@ static int i_method_invoke(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv 
         if (gr9->klass == mrow)
             gpushed9 = gbind_push_owned(vm, gr9->t, gr9->img, gr9->n, mrow, mimg);
     }
+    int invpushed9 = 0;
+    if (vm->ninv < 16) { vm->inv_bound[vm->ninv] = vm->depth; vm->inv_kind[vm->ninv] = 0; vm->ninv++; invpushed9 = 1; }
     int rc = run_in_image(vm, mimg, mrow, av, np, &rv);
     if (gpushed9) gen_pop(vm);
     /* Byref writeback: box any primitive the callee stored through the address
@@ -15080,15 +15180,22 @@ static int i_method_invoke(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv 
                 wet_ilv wrapped;
                 memset(&wrapped, 0, sizeof wrapped);
                 if (wrap_target_invocation(vm, rt, inner, &wrapped)) {
+                    /* The wrapper's trace: reflection frames, then the invoker's
+                     * frames (measured on dtest-003). Boundary still pushed. */
+                    static char txt9[8192];
+                    if (frames_text_m(vm, txt9, sizeof txt9, 1)) set_trace_string(vm, wrapped, txt9);
+                    if (invpushed9) vm->ninv--;
                     set_exc_name(vm, "System.Reflection.TargetInvocationException");
                     vm->exc_value = wrapped;
                     return 2;
                 }
+                if (invpushed9) vm->ninv--;
                 return intrin_raise(vm, rt, "System.Reflection.TargetInvocationException");
             }
         }
         return 2;
     }
+    if (invpushed9) vm->ninv--;
     if (rc == 0) { memset(out, 0, sizeof *out); out->kind = ILV_REF; return 1; }
     if (rv.kind == ILV_REF && rv.i == 0 && have_sg9) {
         int pk9 = prim_kind9(vm, sg9.ret, mbox, obj_of(&recv));
@@ -19425,7 +19532,10 @@ static int i_rmh_invokemethod(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_i
     }
     wet_ilv rv;
     memset(&rv, 0, sizeof rv);
+    int invpushed9 = 0;
+    if (vm->ninv < 16) { vm->inv_bound[vm->ninv] = vm->depth; vm->inv_kind[vm->ninv] = 0; vm->ninv++; invpushed9 = 1; }
     int rr = run_in_image(vm, mimg, mrow, argv, na, &rv);
+    if (invpushed9) vm->ninv--;
     if (npushed) gen_pop(vm);
     if (sw) {  img_switch(vm, save); }
     if (rr == 2) return 2;

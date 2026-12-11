@@ -199,6 +199,14 @@ typedef struct {
         int16_t owner_img;
     } targ[WET_ILVM_GENSTACK];
     int ntarg;
+    /* Reflection-invoke boundaries for stack-trace segmentation (measured on
+     * dtest-003): FX captures the INNER exception's trace only down to the invoked
+     * method, and the TargetInvocationException's trace starts at the reflection
+     * frames (InvokeMethod/UnsafeInvokeInternal/Invoke) and continues with the
+     * invoker. inv_bound[k] is the invoker's frame index; inv_kind 0=method, 1=ctor. */
+    int inv_bound[16];
+    int inv_kind[16];
+    int ninv;
     /* The CLOSED argument list of the generic instantiation that a keyed static read is about to
      * run a .cctor for. `cctor_run_once` pushes it as the binding so the body's OPEN tokens
      * (`Foo`1<!0>::tag`) resolve to the SAME key the reader computed -- otherwise the .cctor mints
