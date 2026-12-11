@@ -14091,6 +14091,18 @@ static int i_rth_getinterfaces(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_
     int switched = 0;
     uint32_t cr = tt->type_row;
     int ci = (int)tt->img;
+    /* An SZARRAY typebox carries its ELEMENT's row (int[] walks Int32's interfaces and
+     * answers IComparable/IConvertible -- measured zzgen182). The CLR answers Array's own
+     * interfaces (ICloneable, IList, ICollection, IEnumerable, IStructuralComparable,
+     * IStructuralEquatable) plus the five generic instantiations appended below. */
+    if (tt->pri == 2) {
+        uint32_t arow = 0;
+        int aimg = 0;
+        if (type_row_by_fullname(vm, "System.Array", &arow, &aimg) && arow) {
+            cr = arow;
+            ci = aimg;
+        }
+    }
     for (int depth = 0; depth < 32 && cr; depth++) {
         if (ci >= 0 && ci < vm->nimg && ci != (int)vm->cur) {
             if (!switched) {  switched = 1; }
@@ -41404,8 +41416,137 @@ static int array_fits_iface(wet_ilvm *vm, const char *iname, uint32_t arg, int h
                 fprintf(stderr, "[iface] %s elem=0x%08X/%d arg=0x%08X/%d -> %s\n", iname,
                         (unsigned)er, ei, (unsigned)ar, ai,
                         (er == ar && ei == ai) ? "yes" : "no");
-            return (er == ar && ei == ai) ? 1 : 0;
+            if (er == ar && ei == ai) return 1;
+            /* Reference covariance (zzgen181): `string[]` IS an `IList<object>` -- the CLR
+             * asks whether the ELEMENT type is assignable to the argument, walking the
+             * element's base chain. Identity alone answered no to every supertype. */
+            {
+                char an9[2 * WET_NET_NAME_MAX + 2];
+                an9[0] = 0;
+                if (type_full_in(vm, ai, ar, an9, sizeof an9)) {
+                    uint32_t r9 = er;
+                    int i9 = ei, sv9 = (int)vm->cur;
+                    for (int d9 = 0; d9 < 24 && r9; d9++) {
+                        char bn9[2 * WET_NET_NAME_MAX + 2];
+                        bn9[0] = 0;
+                        if (type_full_in(vm, i9, r9, bn9, sizeof bn9) && !strcmp(bn9, an9)) {
+                            if ((int)vm->cur != sv9) img_switch(vm, sv9);
+                            return 1;
+                        }
+                        if (i9 != sv9) { if (!img_switch(vm, i9)) break; }
+                        uint32_t xt9 = wet_netmeta_type_extends_token(vm->buf, vm->len, r9);
+                        if ((int)vm->cur != sv9) img_switch(vm, sv9);
+                        if (!xt9) break;
+                        if (!type_identity9(vm, xt9, i9, &r9, &i9)) break;
+                    }
+                    if ((int)vm->cur != sv9) img_switch(vm, sv9);
+                }
+            }
+            return 0;
         }
+    }
+    /* Representation identity, not ILV-kind identity (zzgen181, gtest-284): the ILV kinds
+     * are coarse -- every <=4-byte integer is ILV_I4 -- so kind equality called int[] an
+     * ICollection<short> and byte[] an IList<short>. The CLR's rule is the signedness-erased
+     * representation: sbyte/byte, short/ushort, int/uint, long/ulong, IntPtr/UIntPtr pair
+     * up; char pairs with NOTHING (not ushort), bool/float/double with nothing. */
+    {
+        int grp_of = 0;
+        /* argument group */
+        int ag = -1, eg = -1;
+        if ((arg >> 24) == 0xFFu) {
+            switch (arg & 0xFF) {
+            case 0x04: case 0x05: ag = 1; break;              /* I1 U1 */
+            case 0x06: case 0x07: ag = 2; break;              /* I2 U2 */
+            case 0x08: case 0x09: ag = 3; break;              /* I4 U4 */
+            case 0x0A: case 0x0B: ag = 4; break;              /* I8 U8 */
+            case 0x0F: ag = 5; break;                         /* I (IntPtr) */
+            case 0x18: ag = 5; break;                         /* NATIVEINT spelling code */
+            case 0x02: ag = 6; break;                         /* CHAR alone */
+            case 0x0C: ag = 8; break;                         /* R4 alone */
+            case 0x0D: ag = 9; break;                         /* R8 alone */
+            }
+            if ((arg & 0xFF) == 0x0C) ag = 8;
+            if ((arg & 0xFF) == 0x0B) ag = 4;
+        }
+        (void)grp_of;
+        if (ag < 0) {
+            char an9[2 * WET_NET_NAME_MAX + 2];
+            an9[0] = 0;
+            if (type_name_of_token(vm, arg, an9, sizeof an9)) {
+                static const char *const g1[] = {"System.SByte", "System.Byte", NULL};
+                static const char *const g2[] = {"System.Int16", "System.UInt16", NULL};
+                static const char *const g3[] = {"System.Int32", "System.UInt32", NULL};
+                static const char *const g4[] = {"System.Int64", "System.UInt64", NULL};
+                static const char *const g5[] = {"System.IntPtr", "System.UIntPtr", NULL};
+                const char *const *gs[] = {g1, g2, g3, g4, g5, NULL};
+                for (int gi = 0; gs[gi]; gi++)
+                    for (int j = 0; gs[gi][j]; j++)
+                        if (!strcmp(an9, gs[gi][j])) ag = gi + 1;
+                if (ag < 0 && !strcmp(an9, "System.Char")) ag = 6;
+                else if (ag < 0 && !strcmp(an9, "System.Boolean")) ag = 7;
+                else if (ag < 0 && !strcmp(an9, "System.Single")) ag = 8;
+                else if (ag < 0 && !strcmp(an9, "System.Double")) ag = 9;
+            }
+        }
+        /* element group, from the recorded element token */
+        if (aetok) {
+            if ((aetok >> 24) == 0xFFu) {
+                switch (aetok & 0xFF) {
+                case 0x04: case 0x05: eg = 1; break;
+                case 0x06: case 0x07: eg = 2; break;
+                case 0x08: case 0x09: eg = 3; break;
+                case 0x0A: case 0x0B: eg = 4; break;
+                case 0x02: eg = 6; break;
+                case 0x0C: eg = 8; break;
+                case 0x0D: eg = 9; break;
+                }
+                if ((aetok & 0xFF) == 0x0C) eg = 8;
+                if ((aetok & 0xFF) == 0x0B) eg = 4;
+                if ((aetok & 0xFF) == 0x18) eg = 5;
+                if ((aetok & 0xFF) == 0x0F) eg = 5;
+                if ((aetok & 0xFF) == 0x1C) eg = 10;   /* object elements */
+                if ((aetok & 0xFF) == 0x0E) eg = 11;   /* string elements */
+            } else {
+                char en9[2 * WET_NET_NAME_MAX + 2];
+                en9[0] = 0;
+                int sv9 = (int)vm->cur;
+                if (aeimg != sv9) img_switch(vm, aeimg);
+                type_name_of_token(vm, aetok, en9, sizeof en9);
+                if ((int)vm->cur != sv9) img_switch(vm, sv9);
+                if (!strcmp(en9, "System.SByte") || !strcmp(en9, "System.Byte")) eg = 1;
+                else if (!strcmp(en9, "System.Int16") || !strcmp(en9, "System.UInt16")) eg = 2;
+                else if (!strcmp(en9, "System.Int32") || !strcmp(en9, "System.UInt32")) eg = 3;
+                else if (!strcmp(en9, "System.Int64") || !strcmp(en9, "System.UInt64")) eg = 4;
+                else if (!strcmp(en9, "System.IntPtr") || !strcmp(en9, "System.UIntPtr")) eg = 5;
+                else if (!strcmp(en9, "System.Char")) eg = 6;
+                else if (!strcmp(en9, "System.Boolean")) eg = 7;
+                else if (!strcmp(en9, "System.Single")) eg = 8;
+                else if (!strcmp(en9, "System.Double")) eg = 9;
+                else if (!strcmp(en9, "System.Object")) eg = 10;
+                else if (!strcmp(en9, "System.String")) eg = 11;
+            }
+        }
+        if (ag < 0 && eg > 0) {
+            char an9[2 * WET_NET_NAME_MAX + 2];
+            an9[0] = 0;
+            if (type_name_of_token(vm, arg, an9, sizeof an9)) {
+                if (!strcmp(an9, "System.Object")) ag = 10;
+                else if (!strcmp(an9, "System.String")) ag = 11;
+            }
+        }
+        if (ag > 0 && eg > 0) return ag == eg ? 1 : 0;
+        /* object[] fits ONLY IList<object> (zzgen181: object[]->IList<string> is False);
+         * the kind fallback below would call any two ILV_REF kinds equal. */
+        if (eg == 10 && ag != 10 && ag > 0) return 0;
+        if (eg == 10 && ag < 0) {
+            char an9[2 * WET_NET_NAME_MAX + 2];
+            an9[0] = 0;
+            if (type_name_of_token(vm, arg, an9, sizeof an9) && strcmp(an9, "System.Object"))
+                return 0;
+        }
+        /* string elements covary to object (string[] is IList<object>) */
+        if (eg == 11 && ag == 10) return 1;
     }
     int k = elem_kind_of(vm, arg);
     if (k < 0) return -1;
@@ -41676,6 +41817,120 @@ static int variance_fits(wet_ilvm *vm, wobj *bo, uint32_t token) {
     }
     if (save != vm->cur) img_switch(vm, save);
     return answer;
+}
+
+/* Arrays answer castclass/isinst to the interfaces every array carries, under the CLR's
+ * representation rule (measured zzgen181 + gtest-284): `int[]` IS an `IList<uint>` (the
+ * signed/unsigned pairs share a representation) but is NOT an `IList<long>`, a
+ * `ICollection<short>`, or a `string[]` an `IList<object>` only through reference
+ * covariance. Pairs: sbyte/byte, short/ushort, int/uint, long/ulong, IntPtr/UIntPtr --
+ * char is NOT ushort's pair, and float/double/bool pair with nothing. An `is` to the
+ * wrong width answered TRUE here before (the name walk found the open interface on the
+ * array's synthetic name), and the right width answered FALSE. 1 fit, 0 definite no,
+ * -1 not the array-interface question. */
+static int type_implements(wet_ilvm *vm, int img, uint32_t row, const char *fq);
+static int array_iface_fits(wet_ilvm *vm, wobj *bo, uint32_t token) {
+    if (!bo || bo->kind != WOBJ_ARR) return -1;
+    int save = vm->cur;
+    char want_open[2 * WET_NET_NAME_MAX + 2];
+    char wargs[8][WET_SIG_NAME_MAX];
+    uint32_t orow = 0;
+    int okind = -1;
+    int nw = spec_split(vm, token, want_open, sizeof want_open, wargs, 8, &orow, &okind);
+        if (nw < 0 || !want_open[0]) return -1;
+    static const char *const ifaces9[] = {
+        "System.Collections.Generic.IList`1", "System.Collections.Generic.ICollection`1",
+        "System.Collections.Generic.IEnumerable`1",
+        "System.Collections.Generic.IReadOnlyList`1", "System.Collections.Generic.IReadOnlyCollection`1",
+        NULL
+    };
+    static const char *const ifaces0[] = {
+        "System.Collections.IList", "System.Collections.ICollection",
+        "System.Collections.IEnumerable", NULL
+    };
+    int is_gen = 0, is_plain = 0;
+    for (int i = 0; ifaces9[i]; i++) if (!strcmp(want_open, ifaces9[i])) is_gen = 1;
+    for (int i = 0; ifaces0[i]; i++) if (!strcmp(want_open, ifaces0[i])) is_plain = 1;
+    if (!is_gen && !is_plain) return -1;
+    if (is_plain) return 1;    /* every array implements the non-generic trio */
+    if (nw != 1) return -1;
+    if ((int)vm->cur != save) img_switch(vm, save);
+    /* the argument, in the image the token was spelled in (the executing one) */
+    char wn[2 * WET_NET_NAME_MAX + 2];
+    wn[0] = 0;
+    if (!arg_full_name(vm, save, wargs[0], bo, wn, sizeof wn)) {
+        if ((int)vm->cur != save) img_switch(vm, save);
+        return -1;
+    }
+    if ((int)vm->cur != save) img_switch(vm, save);
+    /* the element type's full name */
+    char en[2 * WET_NET_NAME_MAX + 2];
+    en[0] = 0;
+    uint32_t et = (uint32_t)bo->etok;
+    int eimg = (int)bo->eimg;
+    int elem_is_ref = 0;
+    if ((et >> 24) == 0xFFu) {
+        const char *fn = prim_full_name_e((uint8_t)(et & 0xFFu));
+        if (!fn) return -1;
+        snprintf(en, sizeof en, "%s", fn);
+    } else if (et) {
+        if (eimg != save) { if (!img_switch(vm, eimg)) return -1; }
+        int got9 = type_name_of_token(vm, et, en, sizeof en);
+        if (!got9) {
+            /* a TypeRef spelling: read its own strings in the element's image */
+            if ((et >> 24) == 0x01u) {
+                char ns9[WET_NET_NAME_MAX], nm9[WET_NET_NAME_MAX];
+                if (wet_netmeta_typeref_name(vm->buf, vm->len, et & 0x00FFFFFFu, ns9, sizeof ns9, nm9, sizeof nm9))
+                    snprintf(en, sizeof en, "%s%s%s", ns9, ns9[0] ? "." : "", nm9);
+            }
+        }
+        if ((int)vm->cur != save) img_switch(vm, save);
+        if (!en[0]) return -1;
+        elem_is_ref = 1;
+    } else {
+        /* no element token (generic element): the kind says reference or not */
+        elem_is_ref = (bo->ek == ILV_REF);
+        if (!elem_is_ref) return -1;
+        snprintf(en, sizeof en, "%s", "?");
+    }
+    if (!strcmp(en, wn)) return 1;
+    /* representation pairs (signedness-erased identity) */
+    static const char *const pairs9[][2] = {
+        {"System.SByte", "System.Byte"}, {"System.Int16", "System.UInt16"},
+        {"System.Int32", "System.UInt32"}, {"System.Int64", "System.UInt64"},
+        {"System.IntPtr", "System.UIntPtr"}, {NULL, NULL}
+    };
+    for (int i = 0; pairs9[i][0]; i++)
+        if ((!strcmp(en, pairs9[i][0]) && !strcmp(wn, pairs9[i][1])) ||
+            (!strcmp(en, pairs9[i][1]) && !strcmp(wn, pairs9[i][0])))
+            return 1;
+    if (elem_is_ref) {
+        /* reference covariance: the element type must be assignable to the argument */
+        if (!strcmp(wn, "System.Object")) return 1;
+        if ((et >> 24) == 0x02u) {
+            /* walk the element type's base chain and interface list by full name */
+            uint32_t r9 = et & 0x00FFFFFFu;
+            int i9 = eimg;
+            for (int d9 = 0; d9 < 24 && r9; d9++) {
+                if (i9 != save) { if (!img_switch(vm, i9)) break; }
+                char bn[2 * WET_NET_NAME_MAX + 2];
+                if (type_full_in(vm, i9, r9, bn, sizeof bn) && !strcmp(bn, wn)) {
+                    if ((int)vm->cur != save) img_switch(vm, save);
+                    return 1;
+                }
+                if (type_implements(vm, i9, r9, wn)) {
+                    if ((int)vm->cur != save) img_switch(vm, save);
+                    return 1;
+                }
+                uint32_t etok9 = wet_netmeta_type_extends_token(vm->buf, vm->len, r9);
+                if ((etok9 >> 24) != 0x02u) break;
+                r9 = etok9 & 0x00FFFFFFu;
+            }
+            if ((int)vm->cur != save) img_switch(vm, save);
+        }
+        return 0;
+    }
+    return 0;
 }
 
 /* Does the type at (img,row) list `fq` among its interfaces? An interface is matched by its open
@@ -43841,7 +44096,24 @@ static int resolve_call_raw(wet_ilvm *vm, wet_rt *rt, uint32_t token, call_t *ou
                             hask = method_by_row(vm, row, &mm) && mm.rva != 0;
                             img_switch(vm, savek);
                         } else hask = method_by_row(vm, row, &mm) && mm.rva != 0;
-                        if (!hask) continue;
+                        if (!hask) {
+                            /* A bodyless INSTANCE member (`Type.GetInterfaces`, abstract in
+                             * mscorlib) is not a dead end: dispatch by name on the receiver
+                             * finds the modelled body (RuntimeTypeHandle.GetInterfaces).
+                             * Skipping it fell into the <array> road below, which read a
+                             * TypeRef row as a TypeSpec row and refused with an array
+                             * message about a call on System.Type (zzgen182). */
+                            if ((out->sig.cc & 0x20) && strcmp(nm, ".ctor") && strcmp(nm, "Invoke")) {
+                                out->owner = owner;
+                                out->row = row;
+                                out->img = k;
+                                if (trace)
+                                    fprintf(stderr, "[resolve]   bodyless instance %s.%s in image %d: "
+                                                    "row %u -> dispatch by name\n", tns, tnm, k, row);
+                                return 1;
+                            }
+                            continue;
+                        }
                     }
                     out->owner = owner;
                     out->row = row;
@@ -44260,7 +44532,8 @@ static int resolve_call_raw(wet_ilvm *vm, wet_rt *rt, uint32_t token, call_t *ou
                 uint8_t aek = 0;
                 int arank = 0;
                 uint8_t aesz = 0;
-            if (typespec_array_kind(vm, class_tok & 0x00FFFFFFu, &aek, &arank, &aesz)) {
+            if (((class_tok >> 24) & 0xFF) == 0x1B &&
+                typespec_array_kind(vm, class_tok & 0x00FFFFFFu, &aek, &arank, &aesz)) {
                 int id = intrin_find("<array>", nm, (int)out->sig.nparams);
                 if (id && !wet_pil()) {
                     out->intrin = id;
@@ -44289,7 +44562,7 @@ static int resolve_call_raw(wet_ilvm *vm, wet_rt *rt, uint32_t token, call_t *ou
                     return 1;
                 }
                 char why2[WET_NET_NAME_MAX * 2];
-                snprintf(why2, sizeof why2, "call to '%s' on an array type: only the runtime's own "
+                                snprintf(why2, sizeof why2, "call to '%s' on an array type: only the runtime's own "
                          "array members (Get/Set/Address/.ctor) are modelled", nm);
                 fail(vm, why2);
                 return 0;
@@ -54885,6 +55158,14 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                             vf = variance_fits(vm, bo, in.token);
                             if (vf >= 0) bfit = vf;
                             else if (obj_fits_name(vm, bo, fq2)) bfit = 1;
+                            /* An ARRAY against IList<T>/ICollection<T>/IEnumerable<T> is
+                             * decided by representation, not by name (zzgen181): the name
+                             * walk called int[] an ICollection<short> and refused it an
+                             * IList<uint>; both wrong. A definite answer here overrides. */
+                            if (bo->kind == WOBJ_ARR) {
+                                int af9 = array_iface_fits(vm, bo, in.token);
+                                if (af9 >= 0) bfit = af9;
+                            }
                             /* A boxed inner value `is Nullable<Inner>` (the pri==0 shapes never
                              * reach the primitive road's nullable branch): the box's recorded
                              * type is the INNER type, so identity with the spec's inner is a fit. */
@@ -54915,6 +55196,13 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                          * Enumerable.Where needs when the source is a List. `castclass` keeps
                          * throwing, because a wrong castclass is a real program error. */
                         if (!bfit && handle_fits_name(vm, bo, fq2)) bfit = 1;
+                        /* Outside the fq2 block too: a TypeSpec target can leave fq2 empty,
+                         * skipping the name roads entirely while the array question is
+                         * still decidable from the token alone (gtest-284). */
+                        if (bo && bo->kind == WOBJ_ARR) {
+                            int af9 = array_iface_fits(vm, bo, in.token);
+                            if (af9 >= 0) bfit = af9;
+                        }
                         if (!bfit && fq2[0] && op == 0x75) {
                             wet_ilv nv;
                             memset(&nv, 0, sizeof nv);
