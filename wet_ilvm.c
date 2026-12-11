@@ -55031,9 +55031,40 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                      * stelems the `out` argument's address (ldarg.3) directly, and the
                      * binder's CreateArgumentMetaObjects then reads _value as an ADDR cell
                      * whose pointee is a stale frame local (measured on dtest-031:
-                     * DynamicMetaObject._value / Value.GetType() null-callvirt). */
+                     * DynamicMetaObject._value / Value.GetType() null-callvirt). BUT an
+                     * array whose ELEMENT TYPE is itself a pointer (int32*[] from
+                     * `fixed`) must keep the address: dereferencing there stored the
+                     * pointee (10) as the element and the following stind faulted at
+                     * address 10 (test-442 segfault). Element blob: [CMODs] [1D] elem --
+                     * pointer iff elem begins 0x0F (PTR) or 0x1B (FNPTR). */
+                    int ptr_elem9 = 0;
+                    if (arr->etok) {
+                        const uint8_t *eb9 = NULL;
+                        size_t el9 = 0;
+                        int eim9 = (int)arr->eimg;
+                        if (eim9 >= 0 && eim9 < vm->nimg &&
+                            wet_netmeta_typespec_blob(vm->img[eim9].buf, vm->img[eim9].len,
+                                                      (uint32_t)arr->etok & 0x00FFFFFFu, &eb9, &el9) && el9) {
+                            size_t o9 = 0;
+                            uint32_t dum9 = 0;
+                            while (o9 < el9 && (eb9[o9] == 0x1F || eb9[o9] == 0x20)) {
+                                size_t no9 = o9 + 1;
+                                if (!rd_cu(eb9, el9, &no9, &dum9)) break;
+                                o9 = no9;
+                            }
+                            if (o9 < el9 && eb9[o9] == 0x1D) o9++;
+                            while (o9 < el9 && (eb9[o9] == 0x1F || eb9[o9] == 0x20)) {
+                                size_t no9 = o9 + 1;
+                                if (!rd_cu(eb9, el9, &no9, &dum9)) break;
+                                o9 = no9;
+                            }
+                            if (o9 < el9 && (eb9[o9] == 0x0F || eb9[o9] == 0x1B)) ptr_elem9 = 1;
+                        }
+                    }
+                    if (!ptr_elem9) {
                     wet_ilv *cp9 = cell_of(&v);
                     if (cp9) v = copy_val(vm, rt, *cp9);
+                    }
                 }
                 arr->v[idx] = v;
                 break;
