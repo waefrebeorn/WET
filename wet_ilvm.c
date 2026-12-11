@@ -9794,7 +9794,7 @@ static int i_param_ptype(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *o
          * that argument, not the open parameter. Measured with gprobe.exe: `Func<int,string,bool>
          * .Invoke`'s first parameter printed "a type token whose type is not in any loaded image",
          * i.e. the open `!0`, where the desktop answers System.Int32. */
-        if (gin_dim_ok9(vm, pp, ism, mrow, pgimg, ism ? 0 : owner)) {
+                if (gin_dim_ok9(vm, pp, ism, mrow, pgimg, ism ? 0 : owner)) {
             uint32_t ot[8];
             int16_t oi[8];
             int on2 = objgen_of_gin(gin_pick9(pp, ism), ot, oi);
@@ -12812,7 +12812,7 @@ static int i_type_getctors(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv 
 static int i_type_getmethodimpl(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     if (n < 2) { fail(vm, "GetMethodImpl with fewer than two arguments"); return 0; }
     wobj *tt = type_token(a[0], 0xFF);
-    if (!tt) { fail(vm, "GetMethodImpl on a receiver that is not a type handle"); return 0; }
+        if (!tt) { fail(vm, "GetMethodImpl on a receiver that is not a type handle"); return 0; }
     char want[WET_NET_NAME_MAX * 2];
     if (!str_ascii_of(a[1], want, sizeof want) || !want[0]) {
         fail(vm, "GetMethodImpl without a name: this runtime resolves methods by NAME only, and a "
@@ -13028,7 +13028,7 @@ static int i_type_getmethodimpl(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet
          * DLR then asked its `!2` for the third and got a zero token (measured: test-async-21, whose
          * get_ReturnType refused with gin=49 and ot=CallSite,0,0). */
         int ar = type_arity_declared(vm, tt->type_row, (int)tt->img);
-        uint32_t gt[8];
+                uint32_t gt[8];
         int16_t gi[8];
         int gn = (int)tt->n / 2;
         if (gn > ar) gn = ar;
@@ -13045,7 +13045,7 @@ static int i_type_getmethodimpl(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet
              * A<int> answered ParameterType Int32 for !!0 -- the type argument -- where
              * the enumeration road already answered U). */
             int16_t tg9 = (int16_t)objgen_record_class(tt->type_row, (int16_t)tt->img, gt, gi, gn);
-            int to2_9 = 0;
+                        int to2_9 = 0;
             if (timg >= 0 && timg < vm->nimg && m->type_row) {
                 wet_netmeta_gparam gp9[16];
                 if (wet_netmeta_generic_params(vm->img[timg].buf, vm->img[timg].len, 1, m->type_row, gp9, 16) > 0)
@@ -13054,6 +13054,21 @@ static int i_type_getmethodimpl(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet
             if (to2_9) m->gin2 = tg9;
             else m->gin = tg9;
         }
+    } else if (tt->gin > 0 && tt->gin <= g_nobjgen) {
+        /* A closed handle kept ONLY as a gin record (pri 0 -- the MakeGenericType form):
+         * the stamp above never ran, so GetParameters stamped gin=gin2=0 and every
+         * parameter substituted against the OPEN definition (measured zzgen130:
+         * site-delegate Invoke `!0&` answered the open generic parameter, the binder
+         * rule's type restriction failed forever, and the call spun). Stamp the record
+         * itself, dimension by the same rule. */
+        int to2_9 = 0;
+        if (timg >= 0 && timg < vm->nimg && m->type_row) {
+            wet_netmeta_gparam gp9[16];
+            if (wet_netmeta_generic_params(vm->img[timg].buf, vm->img[timg].len, 1, m->type_row, gp9, 16) > 0)
+                to2_9 = 1;
+        }
+        if (to2_9) m->gin2 = tt->gin;
+        else m->gin = tt->gin;
     }
     *out = ref_of(m);
     return 1;
@@ -13072,6 +13087,15 @@ static int type_arity_declared(wet_ilvm *vm, uint32_t trow, int timg) {
     if (ok) {
         const char *bt = strrchr(t.name, '`');
         if (bt) ar = atoi(bt + 1);
+    }
+    if (!ar) {
+        /* Nested compiler-generated types (`<>q__SiteDelegate1` inside a site container)
+         * carry no backtick suffix: the GenericParam table is the only arity record.
+         * Without it the closed handle read as arity 0 and GetMethodImpl never stamped
+         * the type record (measured zzgen130: ar=0 on the site delegate). */
+        wet_netmeta_gparam gp9[32];
+        int ng9 = wet_netmeta_generic_params(vm->buf, vm->len, 0, trow, gp9, 32);
+        if (ng9 > 0) ar = ng9;
     }
     if (sw) img_switch(vm, save);
     return ar;
@@ -14308,6 +14332,67 @@ static int wrap_target_invocation(wet_ilvm *vm, wet_rt *rt, wet_ilv inner, wet_i
     return 1;
 }
 
+/* Primitive runtime kind an invoke-signature element name denotes, or 0 when it is a
+ * reference type. `!!k` reads the method handle's instantiation record, `!k` the
+ * receiver type's (or the handle's type instantiation, gin2). */
+static int prim_kind9(wet_ilvm *vm, const char *name, wobj *mbox, wobj *recvobj) {
+    (void)vm;
+    if (!name || !*name) return 0;
+    size_t ln = strlen(name);
+    if (ln > 0 && name[ln - 1] == '&') ln--;
+    char buf[WET_SIG_NAME_MAX];
+    if (ln >= sizeof buf) return 0;
+    memcpy(buf, name, ln); buf[ln] = 0;
+    if (!strcmp(buf, "int32") || !strcmp(buf, "int16") || !strcmp(buf, "int8") ||
+        !strcmp(buf, "uint32") || !strcmp(buf, "uint16") || !strcmp(buf, "uint8") ||
+        !strcmp(buf, "char") || !strcmp(buf, "bool")) return ILV_I4;
+    if (!strcmp(buf, "int64") || !strcmp(buf, "uint64") || !strcmp(buf, "intptr") ||
+        !strcmp(buf, "uintptr")) return ILV_I8;
+    if (!strcmp(buf, "float32") || !strcmp(buf, "float64")) return ILV_R8;
+    uint32_t tok = 0;
+    int16_t tokimg = -1;
+    if (buf[0] == '!' && buf[1] == '!') {
+        int k = atoi(buf + 2);
+        if (k >= 0 && k < 8 && mbox) {
+            if (mbox->gin > 0 && mbox->gin <= (uint32_t)g_nobjgen) {
+                tok = g_objgen[mbox->gin - 1].t[k];
+                tokimg = g_objgen[mbox->gin - 1].img[k];
+            }
+            if (!tok && mbox->gin2 > 0 && mbox->gin2 <= (uint32_t)g_nobjgen) {
+                tok = g_objgen[mbox->gin2 - 1].t[k];
+                tokimg = g_objgen[mbox->gin2 - 1].img[k];
+            }
+        }
+    } else if (buf[0] == '!') {
+        int k = atoi(buf + 1);
+        wobj *src = recvobj;
+        if (!src || !(src->gin > 0)) src = mbox && mbox->gin2 > 0 ? mbox : NULL;
+        uint32_t gin = src ? (src == mbox ? src->gin2 : src->gin) : 0;
+        if (gin > 0 && gin <= (uint32_t)g_nobjgen && k >= 0 && k < 8) {
+            tok = g_objgen[gin - 1].t[k];
+            tokimg = g_objgen[gin - 1].img[k];
+        }
+    }
+    if ((tok >> 24) == 0xFFu) {
+        uint8_t e = (uint8_t)(tok & 0xFFu);
+        if (e == 0x0Au || e == 0x0Fu) return ILV_I8;
+        if (e == 0x0Cu || e == 0x0Du) return ILV_R8;
+        if (e >= 0x02u && e <= 0x09u) return ILV_I4;
+    }
+    /* A MakeGenericMethod argument for a primitive is a TypeDef token (System.Int32),
+     * not a 0xFF marker: resolve it by full name in its own image. */
+    if ((tok >> 24) == 0x02u && tokimg >= 0 && tokimg < vm->nimg && vm->img[tokimg].buf) {
+        char nm[256];
+        if (wet_netmeta_type_full_name(vm->img[tokimg].buf, vm->img[tokimg].len,
+                                       tok & 0xFFFFFFu, nm, sizeof nm)) {
+            int pr = prim_of_name(nm);
+            if (pr == PRI_I8 || pr == PRI_U8) return ILV_I8;
+            if (pr == PRI_R4 || pr == PRI_R8) return ILV_R8;
+            if (pr) return ILV_I4;
+        }
+    }
+    return 0;
+}
 static int i_method_invoke(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     uint32_t mrow = 0; int mimg = -1; wobj *mbox = NULL;
     if (!method_handle_row_img(vm, a[0], &mrow, &mimg, &mbox, 0)) {
@@ -14338,12 +14423,46 @@ static int i_method_invoke(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv 
     }
     wobj *args = (n >= 3) ? obj_of(&a[2]) : NULL;
     /* a null arguments array means NO ARGUMENTS */
+    /* By-reference parameters travel as addresses of the caller's array cells, or
+     * the callee writes into a stack copy and the writeback vanishes (zzgen134).
+     * The signature blob names say which parameters those are (trailing '&'). */
+    int byref_mask = 0;
+    wet_sig_method sg9;
+    int have_sg9 = 0;
+    memset(&sg9, 0, sizeof sg9);
+    {
+        const uint8_t *sb = NULL; size_t sbl = 0;
+        uint32_t mtok = (mrow & 0xFFFFFFu) | (0x06u << 24);
+        if (mimg >= 0 && wet_netmeta_method_sig_blob(vm->img[mimg].buf, vm->img[mimg].len, mtok, &sb, &sbl)) {
+            if (wet_sig_parse_method(sb, sbl, &sg9)) {
+                have_sg9 = 1;
+                                int lim = (int)sg9.nparams < 8 ? (int)sg9.nparams : 8;
+                for (int q = 0; q < lim; q++) {
+                    size_t ln = strlen(sg9.params[q]);
+                    if (ln > 0 && sg9.params[q][ln - 1] == '&')
+                        byref_mask |= 1 << q;
+                }
+            }
+        }
+    }
+    /* A generic default (`t = default(T)`) stores REF 0 through a VAR/MVAR cell,
+     * but the EE marshals the instantiated element type: resolve the sig elem
+     * name to a primitive runtime kind so the writeback boxes 0, not null. */
+    /* (resolved inline below via prim_kind9) */
     wet_ilv av[16];
     int np = 0;
     if (has_recv && !is_static) av[np++] = recv;
     if (args && args->kind == WOBJ_ARR) {
         if (args->n > 15 - np) { fail(vm, "Invoke with more arguments than this runtime models"); return 0; }
         for (int32_t i2 = 0; i2 < args->n; i2++) {
+            if (byref_mask & (1 << i2)) {
+                wet_ilv ac;
+                memset(&ac, 0, sizeof ac);
+                ac.kind = ILV_ADDR;
+                ac.i = (int64_t)(intptr_t)&args->v[i2];
+                av[np++] = ac;
+                continue;
+            }
             wet_ilv e = args->v[i2];
             wobj *eo = obj_of(&e);
             if (eo && eo->kind == WOBJ_BOX && eo->n == 1 && eo->ek <= 0x1D) av[np++] = eo->v[0];
@@ -14365,6 +14484,25 @@ static int i_method_invoke(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv 
     }
     int rc = run_in_image(vm, mimg, mrow, av, np, &rv);
     if (gpushed9) gen_pop(vm);
+    /* Byref writeback: box any primitive the callee stored through the address
+     * into the caller's cell, as the EE does for the args array. */
+    if (rc == 1 && args && args->kind == WOBJ_ARR) {
+        for (int32_t i2 = 0; i2 < args->n && i2 < 24; i2++) {
+            if (!(byref_mask & (1 << i2))) continue;
+            wet_ilv *cell = &args->v[i2];
+                        if (cell->kind == ILV_REF && cell->i == 0 && have_sg9 && i2 < 8) {
+                int pk9 = prim_kind9(vm, sg9.params[i2], mbox, obj_of(&recv));
+                if (pk9) { cell->kind = (wet_ilv_kind)pk9; cell->i = 0; }
+            }
+            if (cell->kind == ILV_I4 || cell->kind == ILV_I8 || cell->kind == ILV_R8) {
+                wobj *pb = obj_new(vm, rt, WOBJ_BOX, 0, 1, elem_of_kind((uint8_t)cell->kind));
+                if (!pb) continue;
+                pb->pri = (uint8_t)pri_of_elem(pb->ek);
+                pb->v[0] = *cell;
+                *cell = ref_of(pb);
+            }
+        }
+    }
 
     if (rc < 0) { fail(vm, "Invoke: the called method did not finish"); return 0; }
     if (rc == 2) {
@@ -14409,6 +14547,10 @@ static int i_method_invoke(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv 
         return 2;
     }
     if (rc == 0) { memset(out, 0, sizeof *out); out->kind = ILV_REF; return 1; }
+    if (rv.kind == ILV_REF && rv.i == 0 && have_sg9) {
+        int pk9 = prim_kind9(vm, sg9.ret, mbox, obj_of(&recv));
+        if (pk9) rv.kind = (wet_ilv_kind)pk9;
+    }
     if (rv.kind == ILV_REF || rv.kind == ILV_VOID) { *out = rv; return 1; }
     wobj *bx = obj_new(vm, rt, WOBJ_BOX, 0, 1, elem_of_kind((uint8_t)rv.kind));
     if (!bx) { fail(vm, "out of memory"); return 0; }
@@ -18693,9 +18835,39 @@ static int i_rmh_invokemethod(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_i
         if (na >= 24) { fail(vm, "InvokeMethod: too many arguments"); return 0; }
         argv[na++] = *tcell;
     }
-    for (int32_t q = 0; q < argsarr->n; q++) {
+    /* By-reference parameters must travel as ADDRESSES of the caller's array cells,
+     * or the callee writes into a stack copy and the writeback vanishes (zzgen134:
+     * B.Set(ref int) left the args element at its input value). The EE marshals
+     * these as managed pointers into the argument array; the interpreter's ADDR
+     * cells are exactly that. Which parameters are byref comes from the signature
+     * blob (names render a trailing '&'), matching the params the EE would see. */
+    int byref_mask = 0;
+    {
+        const uint8_t *sb = NULL; size_t sbl = 0;
+        uint32_t mtok = (mrow & 0xFFFFFFu) | (0x06u << 24);
+        if (wet_netmeta_method_sig_blob(vm->img[mimg].buf, vm->img[mimg].len, mtok, &sb, &sbl)) {
+            wet_sig_method sg;
+            if (wet_sig_parse_method(sb, sbl, &sg)) {
+                int lim = (int)sg.nparams < 8 ? (int)sg.nparams : 8;
+                for (int q = 0; q < lim; q++) {
+                    size_t ln = strlen(sg.params[q]);
+                    if (ln > 0 && sg.params[q][ln - 1] == '&')
+                        byref_mask |= 1 << q;
+                }
+            }
+        }
+    }
+        for (int32_t q = 0; q < argsarr->n; q++) {
         if (na >= 24) { fail(vm, "InvokeMethod: too many arguments"); return 0; }
-        argv[na++] = argsarr->v[q];
+        if (q < 24 && (byref_mask & (1 << q))) {
+            wet_ilv acell2;
+            memset(&acell2, 0, sizeof acell2);
+            acell2.kind = ILV_ADDR;
+            acell2.i = (int64_t)(intptr_t)&argsarr->v[q];
+            argv[na++] = acell2;
+        } else {
+            argv[na++] = argsarr->v[q];
+        }
     }
     wet_ilv rv;
     memset(&rv, 0, sizeof rv);
@@ -18704,6 +18876,19 @@ static int i_rmh_invokemethod(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_i
     if (sw) {  img_switch(vm, save); }
     if (rr == 2) return 2;
     if (!rr) return 0;
+    /* Byref writeback: the callee stored through the address into the array cell;
+     * the EE hands back boxed values, so box any primitive the store left behind. */
+    for (int32_t q = 0; q < argsarr->n && q < 24; q++) {
+        if (!(byref_mask & (1 << q))) continue;
+        wet_ilv *cell = &argsarr->v[q];
+        if (cell->kind == ILV_I4 || cell->kind == ILV_I8 || cell->kind == ILV_R8) {
+            wobj *pb = obj_new(vm, rt, WOBJ_BOX, 0, 1, elem_of_kind((uint8_t)cell->kind));
+            if (!pb) continue;
+            pb->pri = (uint8_t)pri_of_elem(pb->ek);
+            pb->v[0] = *cell;
+            *cell = ref_of(pb);
+        }
+    }
     if (rv.kind == ILV_I4 || rv.kind == ILV_I8 || rv.kind == ILV_R8) {
         /* The EE returns boxed: a raw primitive cell fails the caller's unbox.any. */
         wobj *pb = obj_new(vm, rt, WOBJ_BOX, 0, 1, elem_of_kind((uint8_t)rv.kind));
@@ -19495,6 +19680,32 @@ static int i_type_makegeneric(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_i
             }
             ta[i] = 0xF0000000u | (uint32_t)gi_rec;
             ti[i] = (int16_t)at->img;
+            continue;
+        }
+        if (at->pri >= 2 && at->pri <= 4) {
+            /* An array/byref/pointer argument (`int&`): the bare-token record below
+             * dropped the element shape, so ParameterType of the closed type answered
+             * the ELEMENT (measured zzgen132: MakeGenericType(Func<...>, int&) then
+             * Invoke param2 printed Int32, IsByRef=false). Record element-form, which
+             * every consumer already reads (klass 0x1D/0x0F/0x10, a[0] = element). */
+            uint32_t eklass = (at->pri == 2) ? 0x1D000000u : (at->pri == 4) ? 0x0F000000u : 0x10000000u;
+            uint32_t etok9 = at->etok > 0 ? (uint32_t)at->etok : (0x02000000u | at->type_row);
+            int16_t eimg9 = at->eimg >= 0 ? at->eimg : (int16_t)at->img;
+            uint32_t ra9[1] = { etok9 };
+            int16_t ri9[1] = { eimg9 };
+            int gi_rec = grec_find(eklass, eimg9, ra9, ri9, 1);
+            if (gi_rec < 0) {
+                if (!grec_reserve()) { fail(vm, "out of memory"); return 0; }
+                gi_rec = g_ngrec++;
+                g_grec[gi_rec].klass = eklass;
+                g_grec[gi_rec].kimg = eimg9;
+                g_grec[gi_rec].n = 1;
+                g_grec[gi_rec].a[0] = etok9;
+                g_grec[gi_rec].aimg[0] = eimg9;
+                grec_idx9_insert(gi_rec);
+            }
+            ta[i] = 0xF0000000u | (uint32_t)gi_rec;
+            ti[i] = eimg9;
             continue;
         }
         ta[i] = 0x02000000u | at->type_row;
@@ -39735,6 +39946,31 @@ static uint32_t decode_type_arg(wet_ilvm *vm, const uint8_t *tb, size_t tn, size
                     vm->ngbind);
         return 0xF0000000u | (uint32_t)gi;
     }
+    case 0x10: {                                               /* BYREF as a TYPE ARGUMENT */
+        /* `Func<CallSite,object,!!0&,object>` (a dynamic site delegate over an `out`
+         * generic-method argument) instantiates over `10 1E 00`: without this case the
+         * whole GENERICINST decode failed and the argument degraded to its bare element
+         * (measured on zzgen130: the byref vanished everywhere downstream). Recorded as
+         * an element-form grec (klass 0x10/0x0F, a[0] = element), like SZARRAY below. */
+        int16_t eim = (int16_t)vm->cur;
+        uint32_t et = decode_type_arg(vm, tb, tn, o, &eim);
+        if (!et) return 0;
+        uint32_t eklass = (e == 0x10) ? 0x10000000u : 0x0F000000u;
+        uint32_t ra1[1] = { et };
+        int16_t ri1[1] = { eim };
+        int gi = grec_find(eklass, eim, ra1, ri1, 1);
+        if (gi < 0) {
+            if (!grec_reserve()) return 0;
+            gi = g_ngrec++;
+            g_grec[gi].klass = eklass;
+            g_grec[gi].kimg = eim;
+            g_grec[gi].n = 1;
+            g_grec[gi].a[0] = et;
+            g_grec[gi].aimg[0] = eim;
+            grec_idx9_insert(gi);
+        }
+        return 0xF0000000u | (uint32_t)gi;
+    }
     case 0x1D: {                                               /* SZARRAY as a TYPE ARGUMENT */
         /* `Foo<int?>.TestB()` instantiates over `0A 01 1D 08` -- one argument, int[]. An array
          * names no TypeDef row, so it is recorded the way every other tokenless type here is: as a
@@ -41959,8 +42195,7 @@ static int run_in_image(wet_ilvm *vm, int idx, uint32_t row, const wet_ilv *argv
     
     
     
-                        vm->mrow = row;
-    vm->mimg = (int16_t)idx;
+                            vm->mrow = row;
                                                                 if (idx == vm->cur) {
         int rr0 = run(vm, row, argv, np, rv);
                                                 /* A body that returns 0 without naming an obstacle leaves the CALLER to invent a reason,
@@ -48037,7 +48272,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
      * the fixture harness, cstack-shaped programs). Escaping has to be a loop exit. */
     while (pc < body.code_size && ok == 1) {
         wet_g_nins++;
-                                        
+                                                
         
         if (--vm->budget <= 0) { fail(vm, "instruction budget exhausted"); ok = 0; break; }
         if (f.sp < 0 || f.sp >= STACKMAX) { fail(vm, "operand stack overflow"); ok = 0; break; }
