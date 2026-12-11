@@ -41690,11 +41690,11 @@ static int run_in_image(wet_ilvm *vm, int idx, uint32_t row, const wet_ilv *argv
     
     
     
-    vm->mrow = row;
+                        vm->mrow = row;
     vm->mimg = (int16_t)idx;
-            if (idx == vm->cur) {
+                if (idx == vm->cur) {
         int rr0 = run(vm, row, argv, np, rv);
-                /* A body that returns 0 without naming an obstacle leaves the CALLER to invent a reason,
+                        /* A body that returns 0 without naming an obstacle leaves the CALLER to invent a reason,
          * and "run failed" is not a reason. Name the callee here, where its row is still known. */
         if (!rr0 && !vm->error) {
             char why[160];
@@ -47684,7 +47684,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
      * the fixture harness, cstack-shaped programs). Escaping has to be a loop exit. */
     while (pc < body.code_size && ok == 1) {
         wet_g_nins++;
-                
+                        
         
         if (--vm->budget <= 0) { fail(vm, "instruction budget exhausted"); ok = 0; break; }
         if (f.sp < 0 || f.sp >= STACKMAX) { fail(vm, "operand stack overflow"); ok = 0; break; }
@@ -48937,7 +48937,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
             case 0x6F: {                                                       /* callvirt */
                 call_t c;
                 if (!resolve_call(vm, rt, in.token, &c)) { ok = 0; break; }
-                                                /* MEASURED NON-FIX, reverted: running a delegate's `Invoke` through `dl_run_now` at
+                                                                /* MEASURED NON-FIX, reverted: running a delegate's `Invoke` through `dl_run_now` at
                  * the top of callvirt costs 9 fixtures (corpus 505 -> 503, suite 92 -> 84; the
                  * regressions are test-anon-124, test-async-21 and dtest-050, which all work today).
                  * The existing dispatch already handles those delegates correctly, so this hook must
@@ -54825,7 +54825,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                     continue;
                 }
                 wet_ilv v = arr->v[idx];
-                /* An element of a STRUCT array is not a reference at all: the CLI gives every slot
+                                /* An element of a STRUCT array is not a reference at all: the CLI gives every slot
                  * of `bucket[]` its own storage, so a fresh array holds a ZEROED struct and
                  * `ldfld bucket::key` answers null -- it does not raise. This runtime stores struct
                  * values as objects, so a fresh slot is a null REFERENCE and reading it raised a
@@ -55617,8 +55617,28 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                 uint32_t t = 0;
                 int timg2 = (int)vm->cur;
                 int cellset = 0;      /* set when a branch has already written the destination */
-                int got2 = type_row_any(vm, in.token, &t, &timg2);
-                if (!got2 && (in.token >> 24) == 0x1B) {
+                /* MEASURED (dtest-025): a TypeSpec that is JUST a generic parameter
+                 * (`1E 00` = !!0, BindDelegate's `initobj !!T`) must not be answered by
+                 * the name roads: type_name_of_token names MVAR 0 through whichever
+                 * gbind frame it finds first, and type_row_any then resolves that NAME
+                 * to a real row -- UpdateAndExecuteVoid2's own [S, int] frame made
+                 * BindDelegate zero an S and return it as the delegate. A parameter's
+                 * default is the BOUND type's zero, answered only by the tb5 walk. */
+                int isvm9 = 0;
+                if ((in.token >> 24) == 0x1B) {
+                    const uint8_t *vb9 = NULL;
+                    size_t vn9 = 0;
+                    if (wet_netmeta_typespec_blob(vm->buf, vm->len, in.token & 0xFFFFFFu, &vb9, &vn9) &&
+                        vn9 == 2 && (vb9[0] == 0x13 || vb9[0] == 0x1E))
+                        isvm9 = 1;
+                }
+                int got2 = isvm9 ? 0 : type_row_any(vm, in.token, &t, &timg2);
+                if (!isvm9 && !got2 && (in.token >> 24) == 0x1B) {
+                    if (open_type_of_token(vm, in.token, &t, &timg2)) {
+                        got2 = 1;
+                    }
+                }
+                if (0 && !got2 && (in.token >> 24) == 0x1B) {
                     /* A TYPESPEC destination: `initobj IEnumerator<!1>` clears a generic field
                      * whose type is only known through a generic instantiation. Resolving the
                      * spec names the real type, and a reference type's default is null. */
@@ -55669,7 +55689,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                                          * through to an I4 zero, which the following box
                                          * then carried as the site delegate object. */
                                         uint32_t gi9 = tk5 & 0x00FFFFFFu;
-                                        if (gi9 >= 1 && (int)gi9 <= g_ngrec) {
+                                                                                if (gi9 >= 1 && (int)gi9 <= g_ngrec) {
                                             grec_ent *ge9 = &g_grec[gi9 - 1];
                                             if ((ge9->klass >> 24) == 0x02) {
                                                 t = ge9->klass & 0x00FFFFFFu;
