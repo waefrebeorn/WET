@@ -5421,7 +5421,7 @@ static int i_type_shape(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *ou
         out->kind = ILV_I4;
         out->i = (which == 0 && tt->pri == 3) ? 1 : (which == 1 && tt->pri >= 4) ? 1 : 0;
         out->d = 0;
-        return 1;
+                return 1;
     }
     uint32_t row = 0;
     wet_rt *r2 = NULL;
@@ -8040,6 +8040,31 @@ static int i_rth_isinterface(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_il
     return 1;
 }
 
+/* RuntimeTypeHandle.IsPointer / IsByRef (InternalCalls behind RuntimeType.IsPointerImpl /
+ * IsByRefImpl): the EE answers from the handle's shape markers -- the same pri stamps
+ * i_type_shape reads for Type.get_IsPointer. Measured missing: dtest-003's bind road
+ * runs bodied TypeUtils.ValidateType, whose IsPointer check threw for a return type
+ * that is not a pointer -- with no row here the InternalCall had no answer at all. */
+static int i_rth_isptr10(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out, int which) {
+    (void)rt;
+    if (n < 1) { fail(vm, "RuntimeTypeHandle.IsPointer/IsByRef with no argument"); return 0; }
+    wobj *tt = obj_of(&a[0]);
+    if (!tt || tt->ek != WET_EK_TYPEBOX) {
+        fail(vm, "RuntimeTypeHandle.IsPointer/IsByRef on something that is not a type handle");
+        return 0;
+    }
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_I4;
+    out->i = which == 0 ? (tt->pri == 3) : (tt->pri >= 4);
+        return 1;
+}
+static int i_rth_isbyref(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    return i_rth_isptr10(vm, rt, a, n, out, 0);
+}
+static int i_rth_ispointer(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    return i_rth_isptr10(vm, rt, a, n, out, 1);
+}
+
 static int genericinst_args(wet_ilvm *vm, const uint8_t *tb, size_t tn, uint32_t *t, int16_t *img,
                             int cap, int *np);
 
@@ -9775,9 +9800,39 @@ static wobj *type_token_of_generic_name(wet_ilvm *vm, wet_rt *rt, const char *fu
                 }
             } else {
                 /* No instantiation on the handle: the desktop answers the OPEN constructed
-                 * type (its argument is the parameter itself). */
-                ta[na] = (ism ? 0x1E000000u : 0x13000000u) | num;
-                tai[na] = (int16_t)defimg;
+                 * type (its argument is the parameter itself) -- UNLESS the parameter is
+                 * bound by a live frame right now, in which case recording the bare number
+                 * loses the owner and every later reader (ReturnType under LambdaSignature)
+                 * finds it unresolvable once the frame pops (measured dtest-003 Func`5 TRet
+                 * 1E000003). Resolve through the live frames first. */
+                int res9 = 0;
+                if (ism) {
+                    for (int fi9 = vm->ngbind - 1; fi9 >= 0 && !res9; fi9--) {
+                        if ((int)num >= vm->gbind[fi9].n) continue;
+                        uint32_t bt9 = (uint32_t)vm->gbind[fi9].t[num];
+                        uint32_t bt9t = (bt9 >> 24) & 0xFFu;
+                        if (bt9t == 0x01u || bt9t == 0x02u || bt9t == 0xFFu || bt9t == 0xF0u) {
+                            ta[na] = bt9;
+                            tai[na] = vm->gbind[fi9].img[num];
+                            res9 = 1;
+                        }
+                    }
+                } else {
+                    for (int fi9 = vm->ntarg - 1; fi9 >= 0 && !res9; fi9--) {
+                        if ((int)num >= vm->targ[fi9].n) continue;
+                        uint32_t bt9 = (uint32_t)vm->targ[fi9].t[num];
+                        uint32_t bt9t = (bt9 >> 24) & 0xFFu;
+                        if (bt9t == 0x01u || bt9t == 0x02u || bt9t == 0xFFu || bt9t == 0xF0u) {
+                            ta[na] = bt9;
+                            tai[na] = vm->targ[fi9].img[num];
+                            res9 = 1;
+                        }
+                    }
+                }
+                if (!res9) {
+                    ta[na] = (ism ? 0x1E000000u : 0x13000000u) | num;
+                    tai[na] = (int16_t)defimg;
+                }
             }
         } else if (strchr(sp, '<')) {
             wobj *ans = type_token_of_generic_name(vm, rt, sp, ginbox, defimg);
@@ -13774,7 +13829,7 @@ static wobj *stamp_method_gin(wet_ilvm *vm, const wobj *tt, wobj *m) {
         gi[j] = (int8_t)tt->v[2 * j + 1].i;
         if (!gt[j]) all = 0;
     }
-    if (!all) return m;
+        if (!all) return m;
     int16_t gin9 = (int16_t)objgen_record_class(tt->type_row, (int16_t)tt->img, gt, gi, gn);
         if (!gin9) return m;
     /* Interned by (row, image, instantiation): the same closed method asked twice is the
@@ -15161,7 +15216,7 @@ static int i_method_invoke(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv 
     int gpushed9 = 0;
     if (mbox && mbox->gin > 0 && mbox->gin <= g_nobjgen) {
         objgen *gr9 = &g_objgen[mbox->gin - 1];
-        if (gr9->klass == mrow)
+                if (gr9->klass == mrow)
             gpushed9 = gbind_push_owned(vm, gr9->t, gr9->img, gr9->n, mrow, mimg);
     }
     int invpushed9 = 0;
@@ -19892,7 +19947,7 @@ static int i_method_returntype(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_
     }
     int save = vm->cur, sw = (mimg != save);
     if (sw && !img_switch(vm, mimg)) { fail(vm, "get_ReturnType: cannot switch image"); return 0; }
-    const uint8_t *b = NULL;
+        const uint8_t *b = NULL;
     size_t bl = 0;
     wobj *tt = NULL;
     if (wet_netmeta_method_sig_blob(vm->buf, vm->len, 0x06000000u | mrow, &b, &bl) && bl > 1) {
@@ -19917,11 +19972,18 @@ static int i_method_returntype(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_
              * `!2`): the answer is the handle's own instantiation argument, which type_obj_of_sig
              * cannot see because no frame is running. Measured: this is the step right after
              * parameter substitution in CallSite<T>.IsSimpleSignature. */
-            if ((!tt || is_gparam_token(tt)) && ret_at < bl && (b[ret_at] == 0x13 || b[ret_at] == 0x1E) && mbox && mbox->gin > 0) {
+            if ((!tt || is_gparam_token(tt)) && ret_at < bl && (b[ret_at] == 0x13 || b[ret_at] == 0x1E) && mbox) {
                 uint32_t ot[8];
                 int16_t oi[8];
                 uint32_t num = (ret_at + 1 < bl) ? b[ret_at + 1] : 0;
-                int on = objgen_of(mbox, ot, oi);
+                /* VAR (0x13) reads the declaring type's record, MVAR (0x1E) the method's --
+                 * gin_pick9's split. objgen_of read gin only, so a closed delegate type's
+                 * Invoke (declaring record in gin2, method gin 0) answered the declared
+                 * `TRet` parameter itself: ContainsGenericParameters true, and bodied
+                 * LambdaSignature rejected it in ValidateType (measured etok=27 box on
+                 * dtest-003 GetIndex_2, in-suite only). */
+                int16_t pick9 = gin_pick9(mbox, b[ret_at] == 0x1E ? 1 : 0);
+                int on = objgen_of_gin(pick9, ot, oi);
                 if (on > 0 && (int)num < on && ot[num]) {
                     uint32_t tr4 = 0;
                     int ti4 = (int)oi[num];
@@ -19932,7 +19994,7 @@ static int i_method_returntype(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_
                      * CLOSED instantiation: open_type_of_token gave the open row and
                      * LambdaSignature's ReturnLabel ValidateType refused it (dtest-035). */
                     wobj *ans4 = type_obj_from_arg_token(vm, rt, ot[num], (int)oi[num]);
-                    if (sw4) {  img_switch(vm, cur4); }
+                                        if (sw4) {  img_switch(vm, cur4); }
                     (void)tr4;
                     if (ans4) tt = ans4;
                 }
@@ -20403,6 +20465,33 @@ static int i_type_makegeneric(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_i
              * parameter's own GenericParam token instead; type_obj_from_arg_token names it. */
             if (gkind9 == 0 && grow9 == tt->type_row && gimg9 == (int)tt->img)
                 ta[i] = 0x2A000000u | (uint32_t)at->etok;
+            else if (gkind9 == 1) {
+                /* A METHOD parameter (`MakeGenericType(Func<,>, [!!3])` from inside a generic
+                 * method): record the FD form only if nothing better exists. The binding
+                 * frame is LIVE NOW -- the caller is that generic method -- and it pops
+                 * before later readers (MethodInfo.ReturnType under LambdaSignature) ask,
+                 * leaving the FD/MVAR number unresolvable and the declared parameter
+                 * itself answering where the concrete type belongs (measured dtest-003:
+                 * Func`5 TRet recorded 1E000003, ReturnType answered the GP box, bodied
+                 * ValidateType threw). Resolve through the live gbind frames now; an
+                 * unbound parameter keeps its own GenericParam identity (0x2A), which at
+                 * least names the right parameter instead of a bare number. */
+                int resolved9 = 0;
+                for (int fi9 = vm->ngbind - 1; fi9 >= 0 && !resolved9; fi9--) {
+                    if ((int)gnum9 >= vm->gbind[fi9].n) continue;
+                    uint32_t bt9 = (uint32_t)vm->gbind[fi9].t[gnum9];
+                    uint32_t bt9t = (bt9 >> 24) & 0xFFu;
+                    if (bt9t == 0x01u || bt9t == 0x02u || bt9t == 0xFFu || bt9t == 0xF0u) {
+                        ta[i] = bt9;
+                        ti[i] = vm->gbind[fi9].img[gnum9];
+                        resolved9 = 1;
+                    }
+                }
+                if (!resolved9) {
+                    ta[i] = 0x2A000000u | (uint32_t)at->etok;
+                    ti[i] = (int16_t)gimg9;
+                }
+            }
             else
                 ta[i] = ((gkind9 == 0 ? 0xFE000000u : 0xFD000000u) | (uint32_t)gnum9);
             ti[i] = (int16_t)gimg9;
@@ -20634,7 +20723,7 @@ static int i_type_containsgvars(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet
     memset(out, 0, sizeof *out);
     out->kind = ILV_I4;
     out->i = type_has_gvars(vm, obj_of(&a[0]), 0);
-    return 1;
+        return 1;
 }
 
 /* Type.get_IsGenericTypeDefinition: an OPEN definition -- it declares parameters AND carries no
@@ -21369,7 +21458,10 @@ static int i_type_issubclassof(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_
     }
     memset(out, 0, sizeof *out);
     out->kind = ILV_I4;
-    if (!is_gparam_token(me)) {
+    char an9[WET_NET_NAME_MAX * 2], mn9[WET_NET_NAME_MAX * 2];
+    int probe9 = 0;
+    an9[0] = mn9[0] = 0;
+        if (!is_gparam_token(me)) {
         /* a normal receiver: IsSubclassOf(T) is T.IsAssignableFrom(this) minus identity,
          * the same walk IsAssignableFrom answers with */
         if (me->type_row == arg->type_row && me->img == arg->img && !me->pri && !arg->pri) {
@@ -21389,6 +21481,9 @@ static int i_type_issubclassof(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_
         }
         int rc = assignable_walk(vm, arg, me->type_row, (int)me->img, 0, fargs, faimgs,
                                  me->pri == 1 ? fna : 0);
+        if (probe9)
+            fprintf(stderr, "[fn9] subclass me='%s' row=%u img=%d pri=%d gin=%d n=%d arg='%s' -> rc=%d\n",
+                    mn9, (unsigned)me->type_row, (int)me->img, (int)me->pri, (int)me->gin, (int)me->n, an9, rc);
         if (rc < 0) {
             fail(vm, "Type.IsSubclassOf: this type's graph names a type this runtime cannot compare");
             return 0;
@@ -34862,7 +34957,7 @@ static int delegate_wants_target_slot(wet_ilvm *vm, wobj *d, int vimg, uint32_t 
 static void targ_pop(wet_ilvm *vm);
 static int dl_run_now(wet_ilvm *vm, wet_rt *rt, wobj *d, wet_ilv *args, int nargs, wet_ilv *out) {
     memset(out, 0, sizeof *out);
-    if (d->kind != WOBJ_DELEGATE) return 0;
+        if (d->kind != WOBJ_DELEGATE) return 0;
     if (d->ek == 1 && d->n >= 2) {        /* a delegate over an intrinsic */
                     wet_ilv ia[17];
         for (int i = 0; i < nargs && i < 17; i++) ia[i] = args[i];
@@ -34941,12 +35036,19 @@ static int dl_run_now(wet_ilvm *vm, wet_rt *rt, wobj *d, wet_ilv *args, int narg
             int tari9 = wet_netmeta_generic_params(vm->img[vimg].buf, vm->img[vimg].len, 1, vrow, vgp9, 16);
             if (tari9 > 0 && tari9 < don)
                 depushed2 = gbind_push_owned(vm, dot + (don - tari9), doi + (don - tari9), tari9, d->type_row, (int)d->img);
+            else if (tari9 > 0 && tari9 == don)
+                /* The record IS the method's argument list (a delegate over a closed generic
+                 * METHOD: UpdateAndExecute3's four args). Pushing dot+1 here shifted every
+                 * !!n one slot down, so !!3 (TRet) read past the frame and later readers of
+                 * the recorded Func type found the bare parameter token (measured dtest-003:
+                 * LambdaSignature's ReturnType answered the GP box and ValidateType threw). */
+                depushed2 = gbind_push_owned(vm, dot, doi, don, d->type_row, (int)d->img);
             else
                 depushed2 = gbind_push_owned(vm, dot + 1, doi + 1, don - 1, d->type_row, (int)d->img);
         }
     }
     int rc2 = run_in_image(vm, vimg, vrow, da, dn, out);
-    if (tpushedD) targ_pop(vm);
+        if (tpushedD) targ_pop(vm);
     
     
     if (depushed2) gen_pop(vm);
@@ -40336,6 +40438,8 @@ static const wet_intrin g_intrin[] = {
     {"System.RuntimeFieldHandle", "SetValue", 7, 1, i_rfh_setvalue, 1},
     {"System.Delegate", "FindMethodHandle", 0, 0, i_delegate_findmethodhandle, 1},
     {"System.RuntimeTypeHandle", "IsGenericTypeDefinition", 1, 1, i_type_isgenericdef, 1},
+    {"System.RuntimeTypeHandle", "IsByRef", 1, 0, i_rth_isbyref, 0},
+    {"System.RuntimeTypeHandle", "IsPointer", 1, 0, i_rth_ispointer, 0},
     {"System.RuntimeTypeHandle", "HasInstantiation", 1, 1, i_rth_hasinst, 1},
     {"System.Exception", "GetStackTracesDeepCopy", 3, 1, i_void_, 1},
     {"System.ModuleHandle", "GetToken", 1, 1, i_modhandle_gettoken, 1},
@@ -44220,7 +44324,7 @@ static int find_in_image_mangled(wet_ilvm *vm, int idx, const char *ns, const ch
 /* Run a method that lives in image `idx`, leaving the caller's image current afterwards. */
 static int run_in_image(wet_ilvm *vm, int idx, uint32_t row, const wet_ilv *argv, int np,
                         wet_ilv *rv) {
-    /* The binder's IL is not wrong, it is unaffordable here: it builds a symbol table for every
+        /* The binder's IL is not wrong, it is unaffordable here: it builds a symbol table for every
      * type in mscorlib before its first dispatch (measured: 4 min and 193 inserts for dtest-005).
      * Refusing it was a policy choice and it was the wrong metric: a refusal is a hole in the
      * corpus, a differing answer is a WORK ITEM. The road stays closed only on request
@@ -44517,7 +44621,7 @@ static int gbind_push_owned(wet_ilvm *vm, const uint32_t *t, const int16_t *img,
                             uint32_t owner, int owner_img) {
     (void)owner;
     (void)owner_img;
-        if (!vm || n <= 0 || vm->ngbind >= WET_ILVM_GENSTACK) return 0;
+            if (!vm || n <= 0 || vm->ngbind >= WET_ILVM_GENSTACK) return 0;
     uint32_t res[8];
     int16_t rimg[8];
     for (int i = 0; i < n && i < 8; i++) {
@@ -47626,7 +47730,7 @@ static int eh_advance(wet_ilvm *vm, wet_rt *rt, frame *f, uint32_t *pc) {
 static int exc_text_of(wet_ilvm *vm, wet_rt *rt, wobj *xo, char *out, size_t cap);
 static int eh_throw(wet_ilvm *vm, wet_rt *rt, frame *f, uint32_t from, wet_ilv exc,
                     uint32_t *pc) {
-    /* The SAME exception leaving the SAME instruction twice in one frame means the previous
+        /* The SAME exception leaving the SAME instruction twice in one frame means the previous
      * search found no handler and nothing advanced: re-searching cannot find one either, it just
      * spins (measured: mscorlib's FormatHelper looped forever here). Once per frame is enough. */
     if (f->uw_active && f->uw_kind == 1 && f->uw_from == from) {
@@ -53308,6 +53412,15 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                             int varity = wet_netmeta_generic_params(vm->img[vimg].buf, vm->img[vimg].len, 1, vrow, vgp, 16);
                             if (varity == don - 1 && varity > 0)
                                 depushed = gbind_push_owned(vm, dot + 1, doi + 1, don - 1,
+                                                            o->type_row, (int)o->img);
+                            else if (varity > 0 && varity == don)
+                                /* The record IS the method's argument list (a delegate over a
+                                 * closed generic METHOD via CreateDelegate: UpdateAndExecute3's
+                                 * four args). No branch matched varity==don, and the ngbind==0
+                                 * fallback was refused by an ambient frame, so the target ran
+                                 * with no gbind frame at all -- its !!3 later answered the bare
+                                 * parameter token under LambdaSignature (measured dtest-003). */
+                                depushed = gbind_push_owned(vm, dot, doi, don,
                                                             o->type_row, (int)o->img);
                             else if (varity > 0 && varity < don)
                                 /* The delegate record is [type-context args..., method args...]
