@@ -31784,9 +31784,19 @@ static int i_eic_gettypecode(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_il
             ek = enum_underlying_et(vm, b->type_row);
         }
     } else {
-        /* A primitive box carries its ELEMENT kind in ek (0x08 = Int32) and no type row:
-         * the enum value arrived boxed as its underlying scalar. */
-        ek = (uint8_t)b->ek;
+        /* A primitive box records its primitive in pri (PRI_* ids: a boxed byte is pri=4,
+         * PRI_U1) -- ek is the BOX kind tag (0x08), NOT an element code: reading ek here
+         * answered Int32 for every primitive box and Enum.ToObject's switch then unboxed
+         * the wrong type (dtest-006 AddAssignEnumTest). PRI_* order IS TypeCode order
+         * shifted by 2 (PRI_BOOL=1 -> Boolean=3 ... PRI_U8=10 -> UInt64=12). */
+        if (b->pri >= PRI_BOOL && b->pri <= PRI_U8) {
+            memset(out, 0, sizeof *out);
+            out->kind = ILV_I4;
+            out->i = (int)b->pri + 2;
+            return 1;
+        }
+        fail(vm, "IConvertible.GetTypeCode: primitive box without a primitive kind");
+        return 0;
     }
     int tc = 0;
     switch (ek) {
@@ -31807,6 +31817,52 @@ static int i_eic_gettypecode(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_il
     memset(out, 0, sizeof *out);
     out->kind = ILV_I4;
     out->i = tc;
+    return 1;
+}
+
+/* AssemblyName.ReferenceMatchesDefinitionInternal is an InternalCall (the binder's
+ * InternalsVisibleTo check calls it): simple-name equality, case-insensitive, per the
+ * public wrapper's documented semantics (referencesource assemblyname.cs). */
+static int i_asm_refmatches(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)rt;
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_I4;
+    if (n < 2) return 1;
+    wobj *r9 = obj_of(&a[0]);
+    wobj *d9 = obj_of(&a[1]);
+    if (!r9 || !d9) return 1;    /* nulls are the bodied wrapper's ArgumentNullException */
+    if (r9 == d9) { out->i = 1; return 1; }
+    int32_t rs9 = type_field_slot_named(vm, r9->type_row, r9->img, "_Name");
+    int32_t ds9 = type_field_slot_named(vm, d9->type_row, d9->img, "_Name");
+    if (rs9 < 0 || ds9 < 0 || rs9 >= r9->n || ds9 >= d9->n) return 1;
+    wobj *rn9 = obj_of(&r9->v[rs9]);
+    wobj *dn9 = obj_of(&d9->v[ds9]);
+    if (!rn9 || !dn9 || rn9->kind != WOBJ_STR || dn9->kind != WOBJ_STR) return 1;
+    if (rn9->n != dn9->n) return 1;
+    for (int32_t i9 = 0; i9 < rn9->n; i9++) {
+        int64_t c1 = rn9->v[i9].i, c2 = dn9->v[i9].i;
+        if (c1 >= 'A' && c1 <= 'Z') c1 += 32;
+        if (c2 >= 'A' && c2 <= 'Z') c2 += 32;
+        if (c1 != c2) return 1;
+    }
+    out->i = 1;
+    return 1;
+}
+
+/* JitHelpers.UnsafeEnumCastLong<T>(T val): the enum value as its underlying int64 bit
+ * pattern (the LongEnumEqualityComparer asks it before comparing; the generic
+ * internalcall had no intrin and the VAL-placeholder refusal surfaced as a catchable
+ * InvalidOperationException inside Assert -- dtest-006 AddAssignEnumTest). */
+static int i_jit_unsafeenumcastlong(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)vm; (void)rt;
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_I8;
+    if (n < 1) return 1;
+    wobj *o9 = obj_of(&a[0]);
+    if (o9 && (o9->kind == WOBJ_VAL || o9->kind == WOBJ_BOX) && o9->n > 0)
+        out->i = o9->v[0].i;
+    else
+        out->i = a[0].i;
     return 1;
 }
 
@@ -40285,6 +40341,8 @@ static const wet_intrin g_intrin[] = {
     {"System.Text.StringBuilder", "set_Chars", 2, 1, i_sb_setchars, 1},
     {"System.IConvertible", "ToBoolean", 1, 1, i_eic_bool, 1},
     {"System.IConvertible", "GetTypeCode", 0, 1, i_eic_gettypecode, 1},
+    {"System.Reflection.AssemblyName", "ReferenceMatchesDefinitionInternal", 3, 0, i_asm_refmatches, 1},
+    {"System.Runtime.CompilerServices.JitHelpers", "UnsafeEnumCastLong", 1, 0, i_jit_unsafeenumcastlong, 1},
     {"System.IConvertible", "ToByte", 1, 1, i_eic_byte, 1},
     {"System.IConvertible", "ToChar", 1, 1, i_eic_char, 1},
     {"System.IConvertible", "ToDouble", 1, 1, i_eic_dbl, 1},
@@ -58443,14 +58501,15 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
             }
             case 0xA5: {                                                       /* unbox.any */
                 NEED(1);
-                if (wet_env_flag("WET_UBX") && (in.token >> 24) == 0x1Bu) {
+                if (wet_env_flag("WET_UBX") && ((in.token >> 24) == 0x1Bu || in.token == 0x020000FCu)) {
                     wobj *ub = obj_of(&f.st[f.sp - 1]);
                     uint32_t nt0 = 0;
                     int16_t ni0 = 0;
                     printf("%s", "");
-                    fprintf(stderr, "[ua] pc=%u tok=0x%08X mrow=%u mimg=%d uk=%d bk=%d btr=%u "
+                    fprintf(stderr, "[ua] pc=%u tok=0x%08X mrow=%u mimg=%d uk=%d bk=%d bek=%d betok=%08X btr=%u "
                             "nullable=%d\n", (unsigned)pc, (unsigned)in.token, (unsigned)vm->mrow,
                             (int)vm->mimg, (int)f.st[f.sp - 1].kind, ub ? (int)ub->kind : -1,
+                            ub ? (int)ub->ek : -1, ub ? (unsigned)ub->etok : 0u,
                             ub ? ub->type_row : 0, nullable_spec(vm, in.token, &nt0, &ni0));
                 }
                 wet_ilv uv = f.st[f.sp - 1];
