@@ -10831,7 +10831,7 @@ static int i_ilg_emit(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out)
         return 1;
     }
     if (!oo) {
-                fail(vm, "ILGenerator.Emit: operand is not an object this runtime made"); return 0;
+                                fail(vm, "ILGenerator.Emit: operand is not an object this runtime made"); return 0;
     }
     if (oo->kind == WOBJ_STR) {
         if (!dm_patch_add(d, 3, d->iln, 0, oo)) { fail(vm, "out of memory (IL patches)"); return 0; }
@@ -11378,7 +11378,15 @@ static int synth_elem_wobj(synthb *b, sbuf *out, wobj *tok) {
     }
     if (tok->pri == 2) {
         if (!sb_b(out, 0x1D)) return 0;
-        return synth_elem_open(b, out, (int)tok->img, tok->type_row);
+        if (tok->rank <= 1) return synth_elem_open(b, out, (int)tok->img, tok->type_row);
+        /* MDARRAY: element, rank, rank compressed-0 dimension sizes, compressed-0 bounds.
+         * Writing only `1D <elem>` (the old road) truncated the spec -- the binder's
+         * Convert to int[,] then decoded rank 0 from the following zero bytes and
+         * refused the castclass (zzgen231). */
+        if (!synth_elem_open(b, out, (int)tok->img, tok->type_row)) return 0;
+        if (tok->rank > 8 || !sb_cu(out, (uint32_t)tok->rank)) return 0;
+        for (int d9 = 0; d9 < tok->rank; d9++) if (!sb_cu(out, 0)) return 0;
+        return sb_cu(out, 0);
     }
     if (tok->pri >= 3) {
         /* BYREF (0x10) / PTR (0x0F) marker: the element rides in type_row/img (or a gin
@@ -11612,6 +11620,32 @@ static uint32_t synth_token_operand(synthb *b, dynpatch *pt) {
         wobj *box = NULL;
         int ismeth = (o->ek == WET_EK_METHHANDLE) ||
                      method_handle_row_img(vm, cell, &mrow, &mimg, &box, 0);
+        if (ismeth && o->ek == WET_EK_METHHANDLE && o->pri == 2 && !o->type_row) {
+            /* Synthesized array Get/Set (see i_type_getmethodimpl): no MethodDef exists,
+             * so encode a MemberRef named Get/Set on System.Array with the element
+             * signature; do_call intercepts that name on an array receiver. */
+            if (pt->auxobj) { b->err = "a synthesized array Get/Set takes no generic arguments"; return 0; }
+            uint32_t arow9 = 0; int aimg9 = -1;
+            if (!type_row_by_fullname(vm, "System.Array", &arow9, &aimg9) || !arow9) {
+                b->err = "System.Array not found for a synthesized array method"; return 0;
+            }
+            uint32_t parent9 = synth_owner_token(b, aimg9, arow9, 0);
+            if (!parent9) return 0;
+            wobj *el9 = (o->n >= 1) ? obj_of(&o->v[0]) : NULL;
+            if (!el9) { b->err = "a synthesized array Get/Set has no element type"; return 0; }
+            sbuf tsig9 = {0};
+            int rank9 = o->mowner_img > 0 ? o->mowner_img : 1;
+            int is_set9 = o->mowner != 0;
+            int ok9 = sb_b(&tsig9, 0x20) && sb_b(&tsig9, (uint8_t)(rank9 + (is_set9 ? 1 : 0)));
+            if (ok9 && !is_set9) ok9 = synth_elem_wobj(b, &tsig9, el9);
+            if (ok9 && is_set9) ok9 = sb_b(&tsig9, 0x01);
+            for (int q9 = 0; ok9 && q9 < rank9; q9++) ok9 = sb_b(&tsig9, 0x08);
+            if (ok9 && is_set9) ok9 = synth_elem_wobj(b, &tsig9, el9);
+            if (!ok9) { free(tsig9.b); return 0; }
+            uint32_t mref9 = synth_memberref(b, parent9, is_set9 ? "Set" : "Get", tsig9.b, tsig9.n);
+            free(tsig9.b);
+            return mref9 ? (0x0A000000u | mref9) : 0;
+        }
         if (ismeth) {
         if (o->ek == WET_EK_METHHANDLE && !mrow &&
             !method_handle_row_img(vm, cell, &mrow, &mimg, &box, 0)) {
@@ -13469,7 +13503,7 @@ static int i_type_getmethodimpl(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet
         if (n < 2) { fail(vm, "GetMethodImpl with fewer than two arguments"); return 0; }
     wobj *tt = type_token(a[0], 0xFF);
         if (!tt) { fail(vm, "GetMethodImpl on a receiver that is not a type handle"); return 0; }
-    char want[WET_NET_NAME_MAX * 2];
+        char want[WET_NET_NAME_MAX * 2];
     if (!str_ascii_of(a[1], want, sizeof want) || !want[0]) {
         fail(vm, "GetMethodImpl without a name: this runtime resolves methods by NAME only, and a "
                  "null name selects by binding flags alone");
@@ -13532,9 +13566,46 @@ static int i_type_getmethodimpl(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet
             if (!full_name_of(vm, th, fn, sizeof fn) || !fn[0]) { npnames = 0; break; }
             snprintf(pnames[npnames], sizeof pnames[0], "%s", fn);
             npnames++;
-        }
-    }
-    /* The method table can be long: `Console` has 126 methods, and a fixed 64-slot buffer read only
+            }
+            }
+            /* Array types SYNTHESIZE Get/Set (there is no MethodDef in System.Array): the CLR
+            * answers `typeof(int[,]).GetMethod("Get", Public|Instance)` with
+            * `Int32 Get(Int32, Int32)` (measured zzgen234), and LambdaCompiler's
+            * EmitGetArrayElement on multidimensional arrays emits a CALL to exactly that
+            * handle -- answering null made the emitter record a null operand and refuse.
+            * Mint a marker handle (METHHANDLE, type_row 0, pri 2; mowner = isSet,
+            * mowner_img = rank, v[0] = element typebox, etok/eimg = element token) that
+            * synth_token_operand encodes as a MemberRef `Get`/`Set` on System.Array and
+            * do_call intercepts as the element load/store it denotes. */
+            if (tt->ek == WET_EK_TYPEBOX && tt->pri == 2 && arrRank9 >= 1 &&
+            ((!strcmp(want, "Get") && (!npnames || npnames == (int)arrRank9)) ||
+            (!strcmp(want, "Set") && (!npnames || npnames == (int)arrRank9 + 1)))) {
+            int is_set9 = !strcmp(want, "Set");
+            if (!npnames) {
+            for (int q9 = 0; q9 < (int)arrRank9; q9++) snprintf(pnames[q9], sizeof pnames[0], "System.Int32");
+            npnames = arrRank9 + (is_set9 ? 1 : 0);
+            } else if (is_set9) {
+            for (int q9 = 0; q9 < (int)arrRank9; q9++)
+            if (strcmp(pnames[q9], "System.Int32") && strcmp(pnames[q9], "System.Int64")) break;
+            }
+            wobj *h9 = mk_row_token(vm, rt, 0, timg, WET_EK_METHHANDLE);
+            if (!h9) { fail(vm, "out of memory (array Get/Set handle)"); return 0; }
+            h9->pri = 2;
+            h9->rank = arrRank9;
+            /* tt->etok is 0 on ldtoken-minted MDARRAY boxes; arrElem9 holds the element token
+             * (a bare TypeDef row there -- tag it so token roads recognize it). */
+            h9->etok = tt->etok ? tt->etok : (arrElem9 < 0x01000000 ? (0x02000000 | arrElem9) : arrElem9);
+            h9->eimg = tt->etok ? tt->eimg : arrElemImg9;
+            h9->mowner = is_set9 ? 1u : 0u;
+            h9->mowner_img = (int16_t)arrRank9;
+            {
+            wobj *el9 = type_obj_from_arg_token(vm, rt, (uint32_t)h9->etok, h9->eimg);
+                        if (el9 && h9->n >= 1) h9->v[0].kind = ILV_REF, h9->v[0].i = (int64_t)(intptr_t)el9;
+            }
+            *out = ref_of(h9);
+            return 1;
+            }
+            /* The method table can be long: `Console` has 126 methods, and a fixed 64-slot buffer read only
      * the first 64 -- `WriteLine` was never looked at, so `typeof(Console).GetMethod("WriteLine",
      * new[]{typeof(string)})` answered null where the desktop answers the method. Size it from the
      * type's own method range. */
@@ -17267,7 +17338,8 @@ static int i_prop_getmethod(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv
     memset(&aa[1], 0, sizeof aa[1]);
     aa[1].kind = ILV_I4;
     aa[1].i = 0;
-    return i_prop_accessor(vm, rt, aa, 2, out);
+    int rc9 = i_prop_accessor(vm, rt, aa, 2, out);
+        return rc9;
 }
 
 static int i_prop_setmethod(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
@@ -38691,6 +38763,51 @@ static void sig_tostring(wet_ilvm *vm, wet_rt *rt, wobj *o, char *out, size_t ca
  * `Void Ref(Int32 ByRef, System.String ByRef)`, `T Gen[T](T, ...List`1[T])`. */
 static int i_method_tostring(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     (void)n;
+    {
+        wobj *sb9 = obj_of(&a[0]);
+        if (sb9 && sb9->ek == WET_EK_METHHANDLE && sb9->pri == 2 && !sb9->type_row) {
+            /* Synthesized array Get/Set: `Int32 Get(Int32, Int32)` / `Void Set(...)`. */
+            char buf9[WET_NET_NAME_MAX * 8];
+            char en9[WET_NET_NAME_MAX * 2];
+            en9[0] = 0;
+            wobj *el9 = sb9->n >= 1 ? obj_of(&sb9->v[0]) : NULL;
+            if (el9) {
+                int sv9 = (int)vm->cur;
+                if ((int)el9->img != sv9 && img_switch(vm, (int)el9->img)) {
+                    sig_tostring(vm, rt, el9, en9, sizeof en9);
+                    img_switch(vm, sv9);
+                } else sig_tostring(vm, rt, el9, en9, sizeof en9);
+            }
+            if (!en9[0]) {
+                char fn9[WET_NET_NAME_MAX * 2];
+                fn9[0] = 0;
+                if ((uint32_t)sb9->etok && name_in_image9(vm, (uint32_t)sb9->etok, (int)sb9->eimg, fn9, sizeof fn9)) {
+                    const char *dot9 = strrchr(fn9, '+');
+                    const char *dot8 = strrchr(fn9, '.');
+                    const char *use9 = dot9 && dot9 > (dot8 ? dot8 : fn9) ? dot9 + 1 : dot8 ? dot8 + 1 : fn9;
+                    snprintf(en9, sizeof en9, "%s", use9);
+                }
+            }
+            int rank9 = sb9->mowner_img > 0 ? sb9->mowner_img : 1;
+                        if (sb9->mowner) {
+                snprintf(buf9, sizeof buf9, "Void Set(");
+                for (int q9 = 0; q9 < rank9; q9++)
+                    strncat(buf9, q9 ? ", Int32" : "Int32", sizeof buf9 - strlen(buf9) - 1);
+                strncat(buf9, ", ", sizeof buf9 - strlen(buf9) - 1);
+                strncat(buf9, en9, sizeof buf9 - strlen(buf9) - 1);
+                strncat(buf9, ")", sizeof buf9 - strlen(buf9) - 1);
+            } else {
+                snprintf(buf9, sizeof buf9, "%s Get(", en9);
+                for (int q9 = 0; q9 < rank9; q9++)
+                    strncat(buf9, q9 ? ", Int32" : "Int32", sizeof buf9 - strlen(buf9) - 1);
+                strncat(buf9, ")", sizeof buf9 - strlen(buf9) - 1);
+            }
+            wet_ilv sc9 = mk_str_c(vm, rt, buf9);
+            if (!obj_of(&sc9)) { fail(vm, "out of memory (MethodInfo.ToString)"); return 0; }
+            *out = sc9;
+            return 1;
+        }
+    }
     uint32_t mrow = 0;
     int mimg = -1;
     wobj *mbox = NULL;
@@ -50475,6 +50592,45 @@ static int do_call(wet_ilvm *vm, frame *f, uint32_t token, wet_ilv *out) {
      * `'A'.GetHashCode()` the same with a char. mscorlib's bodies read `this` as a managed pointer
      * (`ldind.r4` on ldarg.0), which this stack has no cell for; the value answers directly, with
      * exactly the arithmetic its own IL performs -- Char's `v | v << 16`, Single's bit pattern. */
+    /* Synthesized array Get/Set: a MemberRef `Get`/`Set` on System.Array has no
+     * MethodDef (the CLR synthesizes these per array type); on an array receiver it
+     * is the element load/store. Bounds failure is the catchable
+     * IndexOutOfRangeException the synthesized method throws. */
+    if (!c.row && c.owner && (!strcmp(c.name, "Get") || !strcmp(c.name, "Set")) && np >= 1) {
+        static uint32_t s_array_row9 = 0;
+        static int s_array_img9 = -1;
+        if (!s_array_row9) type_row_by_fullname(vm, "System.Array", &s_array_row9, &s_array_img9);
+        wobj *arr9 = obj_of(&argv[0]);
+        if (arr9 && arr9->kind == WOBJ_ARR && s_array_row9 && c.owner == s_array_row9 &&
+            (c.img == s_array_img9 || s_array_img9 < 0)) {
+            int is_set9 = !strcmp(c.name, "Set");
+            int rank9 = arr9->rank > 0 ? (int)arr9->rank : 1;
+            int need9 = 1 + rank9 + (is_set9 ? 1 : 0);
+            if (np < need9) { fail(vm, "synthesized array Get/Set with too few arguments"); return 0; }
+            int64_t flat9 = 0;
+            int oob9 = 0;
+            if (rank9 > 1 && arr9->dims) {
+                for (int d9 = 0; d9 < rank9; d9++) {
+                    int64_t ix9 = as_i(&argv[1 + d9]);
+                    if (ix9 < 0 || ix9 >= arr9->dims[d9]) { oob9 = 1; break; }
+                    flat9 = flat9 * arr9->dims[d9] + ix9;
+                }
+            } else {
+                int64_t ix9 = as_i(&argv[1]);
+                if (ix9 < 0 || ix9 >= arr9->n) oob9 = 1;
+                else flat9 = ix9;
+            }
+            if (oob9 || flat9 < 0 || flat9 >= arr9->n)
+                return intrin_raise(vm, rt, "System.IndexOutOfRangeException");
+            if (is_set9) {
+                arr9->v[flat9] = copy_val(vm, rt, argv[need9 - 1]);
+                out->kind = ILV_VOID; out->i = 0; out->d = 0;
+            } else {
+                *out = copy_val(vm, rt, arr9->v[flat9]);
+            }
+            return 1;
+        }
+    }
     if (c.prim && (sg.cc & 0x20) && np >= 1 && !obj_of(&argv[0])) {
         wet_ilv recv = argv[0];
         wet_ilv *rc = cell_of(&recv);
@@ -55481,7 +55637,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                     break;
                 }
                 o = unbox_val(o);
-                /* ExplicitLayout: the field lives at a BYTE offset, shared with its neighbours. */
+                                /* ExplicitLayout: the field lives at a BYTE offset, shared with its neighbours. */
                 {
                     uint32_t xoff = 0;
                     int xfound = 0;
@@ -55646,7 +55802,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                             tk9?(unsigned)tk9->type_row:0);
                 }
                 o->v[slot] = copy_val(vm, rt, val);
-                                                                                } while (0);
+                                                                                                } while (0);
                 if (ldsw) { img_switch(vm, ldsave); rt = ldrtsave; }
                 break;
             }
@@ -57199,12 +57355,26 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                                 if (fit > 0) { aok = 1; }
                                 else if (fit == 0) ano4 = 1;    /* a comparison was made, and it fails */
                             }
-                        } else if (tbl4 == 0x1B && bo->rank <= 1 &&
+                        } else if (tbl4 == 0x1B &&
                             typespec_blob_mine(vm, r4, &sb4, &sl4) &&
                             sl4 >= 2 && sb4[0] == 0x1D) {
                             size_t o4 = 1;
                             int16_t ei4 = 0;
                             et4 = decode_type_arg(vm, sb4, sl4, &o4, &ei4);
+                            /* MDARRAY target: after the element comes the rank (SZARRAY ends).
+                             * A rank mismatch is a definite NO; a match falls through to the
+                             * element comparisons below (the rank<=1 gate used to skip this
+                             * branch entirely, leaving blob NULL and refusing int[,] casts). */
+                            int rankno4 = 0;
+                            if (o4 < sl4) {
+                                uint32_t trank4 = 1;
+                                if (rd_cu(sb4, sl4, &o4, &trank4) &&
+                                    (int)trank4 != (bo->rank > 0 ? (int)bo->rank : 1))
+                                    rankno4 = 1;
+                            } else if (bo->rank > 1) {
+                                rankno4 = 1;
+                            }
+                            if (rankno4) ano4 = 1;
                             /* `x is T[]` / `x is !!T[]`: the element is a type VARIABLE, and
                              * `decode_type_arg` answers 0 for one that is not currently bound --
                              * which left `want4` at -1 and the whole comparison skipped, so
@@ -57237,7 +57407,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                              * same array type whatever the binding turns out to be. Comparing
                              * names alone refused this cast, which is what mscorlib's
                              * `ICollection<T>.CopyTo` asks of its own array. */
-                            if (et4 && bo->etok > 0 && (uint32_t)bo->etok == et4 &&
+                            if (!rankno4 && et4 && bo->etok > 0 && (uint32_t)bo->etok == et4 &&
                                 bo->eimg == (uint8_t)ei4)
                                 aok = 1;
                             /* The element the TARGET names fixes the kind of slot the array
@@ -57280,7 +57450,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                              * the target names? `MethodInfo[]` is `TSource[]` when TSource binds
                              * to System.Reflection.MethodInfo -- through mscorlib's TypeDef row,
                              * whatever TypeRef spelled it. */
-                            if (want4 < 0 && et4 && bo->etok > 0) {
+                            if (want4 < 0 && !rankno4 && et4 && bo->etok > 0) {
                                 uint32_t br4 = 0;
                                 int bi4 = -1;
                                 if (type_identity9(vm, et4, ei4, &br4, &bi4)) {
@@ -57364,7 +57534,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                                     }
                                 }
                             }
-                            if (want4 >= 0) {
+                            if (want4 >= 0 && !rankno4) {
                                 /* WHICH element fixed the expectation: a VAR that was never
                                  * substituted cannot tell `TKey[]` from `long[]`, and answering
                                  * "no" on that basis is what dict.cs paid for. */
@@ -57448,7 +57618,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                                         }
                                     }
                                 }
-                                if (!handled4) {
+                                if (!handled4 && !rankno4) {
                                     if ((int)bo->ek == want4) {
                                         /* Storage kind is LOSSY: int[] and byte[] both widen into
                                          * I4 cells, so kind equality answered `int[] is byte[]`
