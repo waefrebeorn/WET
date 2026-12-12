@@ -1611,6 +1611,7 @@ static int i_mon_try1(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out)
 }
 
 static int i_obj_tostring(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out);
+static int i_method_tostring(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out);
 static int wetdec_raise(wet_ilvm *vm, wet_rt *rt, const char *name, const char *msg);
 static int i_i32_tostring(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out);
 static int i_i64_tostring(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out);
@@ -33100,6 +33101,15 @@ static int i_obj_tostring(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *
         free(sb9.u);
         return obj_of(out) != NULL;
     }
+    /* A METHOD HANDLE overrides Object.ToString with the signature form
+     * (`T get_Value()`, measured zzgen216/224) -- a callvirt typed Object must still land there.
+     * Guarded on the handle ek: a boxed primitive's slots can otherwise be misread as a
+     * handle (measured: boxed int printed "System.String ToString()"). */
+    {
+        wobj *mo9 = obj_of(&a[0]);
+        if (mo9 && mo9->ek == WET_EK_METHHANDLE)
+            return i_method_tostring(vm, rt, a, n, out);
+    }
     /* A TYPE TOKEN (`GetType()`, `typeof(X)`) is a WOBJ_BOX with ek 0xFF. Its ToString is the
      * type's full name -- the CLR prints "System.Int32" where this runtime printed a row number,
      * because the token fell through to "an object with no type row". */
@@ -38216,6 +38226,296 @@ static int i_member_metadatatoken(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, w
     return 0;
 }
 
+/* Type.SigToString (FX4 Type.cs): the element type reached through arrays/byrefs; a NESTED
+ * element answers just its Name; otherwise Type.ToString -- with a leading "System." stripped
+ * when the element is primitive, void or TypedReference (so `int` renders "Int32" but `string`
+ * keeps "System.String": measured zzgen224). The ToString form of a closed generic is
+ * `System.Collections.Generic.List`1[System.Int32]` -- args in brackets, rendered recursively. */
+static int sig_is_prim_elem(wet_ilvm *vm, wet_rt *rt, wobj *o) {
+    for (int d = 0; d < 8 && o; d++) {
+        if (o->pri == 2) {          /* array: element row rides in type_row/etok */
+            wobj *e = NULL;
+            if (o->gin > 0) {
+                uint32_t ot[8]; int16_t oi[8];
+                int on = objgen_of_gin(o->gin, ot, oi);
+                (void)on;
+                e = type_obj_from_arg_token(vm, rt, 0x02000000u | o->type_row, o->img);
+            } else if (!o->type_row && o->etok > 0) {
+                e = mk_gparam_token(vm, rt, o->etok, o->eimg);
+            } else {
+                e = mk_type_token(vm, rt, o->type_row, o->img);
+            }
+            o = e;
+            continue;
+        }
+        break;
+    }
+    if (!o) return 0;
+    if (o->pri == 3 || o->pri == 4) { wobj sv9 = *o; o->pri = o->gin > 0 ? 1 : 0; int r9 = sig_is_prim_elem(vm, rt, o); *o = sv9; return r9; }
+    if (!o->type_row && o->etok > 0) return 0;                            /* a generic parameter */
+    char fn[WET_NET_NAME_MAX * 2];
+    fn[0] = 0;
+    { int sv9 = (int)vm->cur, sw9 = 0;
+      if (o->img >= 0 && o->img != sv9 && img_switch(vm, o->img)) sw9 = 1;
+      full_name_of(vm, o, fn, sizeof fn);
+      if (sw9) img_switch(vm, sv9); }
+    char *br = strchr(fn, '[');
+    if (br) *br = 0;
+    return prim_of_name(fn) > 0 || !strcmp(fn, "System.Void") || !strcmp(fn, "System.TypedReference");
+}
+
+static void sig_render_into(wet_ilvm *vm, wet_rt *rt, wobj *o, char *out, size_t cap);
+
+/* The method whose signature is being rendered (`MethodInfo.ToString`): an unbound VAR/MVAR
+ * argument token (`List<!!0>`'s `!!0`) still names that method's parameter by NUMBER --
+ * frame resolution has no frame here. */
+static uint32_t g_sig_mrow = 0;
+static uint32_t g_sig_trow = 0;
+static int g_sig_mimg = -1;
+static wobj *sig_gp_by_num(wet_ilvm *vm, wet_rt *rt, int kind, uint32_t owner, int img, uint32_t num) {
+    if (!owner || img < 0 || img >= vm->nimg) return NULL;
+    wet_netmeta_gparam gp[16];
+    int ng = wet_netmeta_generic_params(vm->img[img].buf, vm->img[img].len, kind, owner, gp, 16);
+    for (int k = 0; k < ng; k++)
+        if (gp[k].number == num) return mk_gparam_token(vm, rt, gp[k].row, img);
+    return NULL;
+}
+static wobj *sig_arg_box(wet_ilvm *vm, wet_rt *rt, uint32_t tok, int aimg) {
+    wobj *ab = type_obj_from_arg_token(vm, rt, tok, aimg);
+    if (ab) return ab;
+    uint32_t tbl = (tok >> 24) & 0xFFu;
+    uint32_t idx = (tbl == 0x1E || tbl == 0x13) ? (tok & 0xFFu) : (tok & 0x00FFFFFFu);
+    if (tbl == 0x1E || tbl == 0xFD) return sig_gp_by_num(vm, rt, 1, g_sig_mrow, g_sig_mimg, idx);
+    if (tbl == 0x13 || tbl == 0xFE) return sig_gp_by_num(vm, rt, 0, g_sig_trow, g_sig_mimg >= 0 ? g_sig_mimg : aimg, idx);
+    return NULL;
+}
+
+static void sig_render_elem(wet_ilvm *vm, wet_rt *rt, wobj *o, char *out, size_t cap) {
+    /* the box with any byref/pointer wrap removed (the wrap rides in pri, element fields shared) */
+    if (o->pri != 3 && o->pri != 4) { sig_render_into(vm, rt, o, out, cap); return; }
+    wobj save = *o;
+    o->pri = o->gin > 0 ? 1 : 0;
+    sig_render_into(vm, rt, o, out, cap);
+    *o = save;
+}
+
+static void sig_render_into(wet_ilvm *vm, wet_rt *rt, wobj *o, char *out, size_t cap) {
+    out[0] = 0;
+    if (!o) return;
+    if (o->pri == 3) { sig_render_elem(vm, rt, o, out, cap); strncat(out, " ByRef", cap - strlen(out) - 1); return; }
+    if (o->pri == 4) { sig_render_elem(vm, rt, o, out, cap); strncat(out, "*", cap - strlen(out) - 1); return; }
+    char fn[WET_NET_NAME_MAX * 2];
+    fn[0] = 0;
+    { int sv9 = (int)vm->cur, sw9 = 0;
+      if (o->img >= 0 && o->img != sv9 && img_switch(vm, o->img)) sw9 = 1;
+      full_name_of(vm, o, fn, sizeof fn);
+      if (sw9) img_switch(vm, sv9); }
+    if (o->pri == 2) {
+        /* array: render the element, then the rank brackets */
+        wobj *e = NULL;
+        if (o->gin > 0) {
+            uint32_t ot[8]; int16_t oi[8];
+            int on = objgen_of_gin(o->gin, ot, oi);
+            if (on > 0) e = mk_type_token_inst(vm, rt, o->type_row, o->img, ot, oi, on);
+        }
+        if (!e && !o->type_row && o->etok > 0) e = mk_gparam_token(vm, rt, o->etok, o->eimg);
+        if (!e) e = mk_type_token(vm, rt, o->type_row, o->img);
+        if (e) sig_render_elem(vm, rt, e, out, cap);
+        size_t L = strlen(out);
+        if (L < cap) out[L++] = '[';
+        for (int k = 1; k < (o->rank ? o->rank : 1) && L < cap - 1; k++) out[L++] = ',';
+        if (L < cap) out[L++] = ']';
+        out[L] = 0;
+        return;
+    }
+    if (!o->type_row && o->etok > 0) {                  /* generic parameter: its declared name */
+        int im2 = o->eimg >= 0 ? o->eimg : (int)o->img;
+        if (im2 >= 0 && im2 < vm->nimg) {
+            int knd9 = 0;
+            uint32_t own9 = 0;
+            uint16_t num9 = 0;
+            if (wet_netmeta_generic_param_row(vm->img[im2].buf, vm->img[im2].len, (uint32_t)o->etok, &knd9, &own9, &num9)) {
+                wet_netmeta_gparam gp9[16];
+                int ng9 = wet_netmeta_generic_params(vm->img[im2].buf, vm->img[im2].len, knd9, own9, gp9, 16);
+                for (int q9 = 0; q9 < ng9; q9++)
+                    if (gp9[q9].row == (uint32_t)o->etok) { snprintf(out, cap, "%s", gp9[q9].name); break; }
+            }
+        }
+        return;
+    }
+    /* closed generic: full name up to the `[[`, then args rendered in single brackets */
+    char *br = strstr(fn, "[[");
+    uint32_t atoks[8];
+    int16_t aims[8];
+    int na = 0;
+    if (o->gin > 0) {
+        na = objgen_of_gin(o->gin, atoks, aims);
+        if (na > 8) na = 8;
+    } else if (o->pri == 1 && o->n >= 2) {
+        na = (int)o->n / 2;
+        if (na > 8) na = 8;
+        for (int k = 0; k < na; k++) { atoks[k] = (uint32_t)o->v[2 * k].i; aims[k] = (int16_t)o->v[2 * k + 1].i; }
+    }
+    if (na > 0) {
+        if (br) *br = 0;
+        snprintf(out, cap, "%s[", fn);
+        for (int k = 0; k < na; k++) {
+            wobj *ab = sig_arg_box(vm, rt, atoks[k], aims[k]);
+            char tmp[WET_NET_NAME_MAX * 2];
+            tmp[0] = 0;
+            if (ab) sig_render_elem(vm, rt, ab, tmp, sizeof tmp);
+            if (k) strncat(out, ", ", cap - strlen(out) - 1);
+            strncat(out, tmp, cap - strlen(out) - 1);
+        }
+        strncat(out, "]", cap - strlen(out) - 1);
+        return;
+    }
+    snprintf(out, cap, "%s", fn);
+}
+
+static void sig_tostring(wet_ilvm *vm, wet_rt *rt, wobj *o, char *out, size_t cap) {
+    sig_render_into(vm, rt, o, out, cap);
+    /* a nested element type answers its bare Name */
+    char *pl = strchr(out, '+');
+    if (pl && !strchr(out, '[')) { /* plain nested name: keep after the last '+' */
+        char *last = pl;
+        for (char *p = pl; (p = strchr(p, '+')) != NULL; ) last = p++;
+        memmove(out, last + 1, strlen(last + 1) + 1);
+        return;
+    }
+    if (sig_is_prim_elem(vm, rt, o) && !strncmp(out, "System.", 7))
+        memmove(out, out + 7, strlen(out + 7) + 1);
+}
+
+/* RuntimeMethodInfo/RuntimeConstructorInfo.ToString (FX4 XXXInfos.cs):
+ * `ReturnType.SigToString() + " " + ConstructName()`, ConstructName being
+ * Name + (generic method: "[args]") + "(" + params + ")". Measured zzgen224:
+ * `Void Ref(Int32 ByRef, System.String ByRef)`, `T Gen[T](T, ...List`1[T])`. */
+static int i_method_tostring(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)n;
+    uint32_t mrow = 0;
+    int mimg = -1;
+    wobj *mbox = NULL;
+    if (!method_handle_row_img(vm, a[0], &mrow, &mimg, &mbox, 0)) {
+        fail(vm, "MethodInfo.ToString on a receiver that is not a method this runtime produced");
+        return 0;
+    }
+    int save = (int)vm->cur, sw = (mimg != save);
+    if (sw && !img_switch(vm, mimg)) { fail(vm, "MethodInfo.ToString: cannot switch image"); return 0; }
+    wet_netmeta_method md;
+    int okm = wet_netmeta_method_at(vm->buf, vm->len, mrow, &md);
+    if (okm && sw) img_switch(vm, save);
+    if (!okm) { fail(vm, "MethodInfo.ToString: method row missing"); return 0; }
+    char buf[WET_NET_NAME_MAX * 8];
+    buf[0] = 0;
+    {   /* signature-render GP context: this method + its declaring type */
+        uint32_t sv_m = g_sig_mrow, sv_t = g_sig_trow;
+        int sv_i = g_sig_mimg;
+        g_sig_mrow = mrow; g_sig_mimg = mimg; g_sig_trow = 0;
+        if (sw && !img_switch(vm, mimg)) { fail(vm, "MethodInfo.ToString: cannot switch image"); return 0; }
+        type_of_method(vm->buf, vm->len, mrow, &g_sig_trow);
+        if (sw) img_switch(vm, save);
+        /* return type */
+    {
+        wet_ilv ro;
+        wet_ilv synth[1];
+        synth[0] = a[0];
+        if (i_method_returntype(vm, rt, synth, 1, &ro)) {
+            wobj *rb = obj_of(&ro);
+            char rs[WET_NET_NAME_MAX * 2];
+            rs[0] = 0;
+            if (rb) sig_tostring(vm, rt, rb, rs, sizeof rs);
+            snprintf(buf, sizeof buf, "%s %s", rs, md.name);
+        } else {
+            snprintf(buf, sizeof buf, "Void %s", md.name);
+        }
+    }
+    /* generic method instantiation suffix */
+    {
+        wet_netmeta_gparam gp[16];
+        int ngp = 0;
+        if (sw && !img_switch(vm, mimg)) { fail(vm, "MethodInfo.ToString: cannot switch image"); return 0; }
+        ngp = wet_netmeta_generic_params(vm->buf, vm->len, 1, mrow, gp, 16);
+        if (ngp > 0) {
+            strncat(buf, "[", sizeof buf - strlen(buf) - 1);
+            int done = 0;
+            if (mbox && mbox->gin2 > 0) {
+                uint32_t ot[8]; int16_t oi[8];
+                int on = objgen_of_gin(mbox->gin2, ot, oi);
+                for (int k = 0; k < on && k < 8; k++) {
+                    wobj *ab = type_obj_from_arg_token(vm, rt, ot[k], oi[k]);
+                    char tmp[WET_NET_NAME_MAX * 2];
+                    tmp[0] = 0;
+                    if (ab) sig_tostring(vm, rt, ab, tmp, sizeof tmp);
+                    if (done) strncat(buf, ", ", sizeof buf - strlen(buf) - 1);
+                    strncat(buf, tmp, sizeof buf - strlen(buf) - 1);
+                    done = 1;
+                }
+            }
+            if (!done) {
+                for (int k = 0; k < ngp; k++) {
+                    if (done) strncat(buf, ", ", sizeof buf - strlen(buf) - 1);
+                    strncat(buf, gp[k].name, sizeof buf - strlen(buf) - 1);
+                    done = 1;
+                }
+            }
+            strncat(buf, "]", sizeof buf - strlen(buf) - 1);
+        }
+        if (sw) img_switch(vm, save);
+    }
+    /* parameters */
+    strncat(buf, "(", sizeof buf - strlen(buf) - 1);
+    {
+        uint32_t first = md.param_first, last = md.param_last;
+        int cnt = 0, done = 0;
+        for (uint32_t r = first; first && r <= last && cnt < 32; r++) {
+            char pn[WET_NET_NAME_MAX];
+            uint32_t sq = 0;
+            int swr = (mimg != (int)vm->cur);
+            if (swr && !img_switch(vm, mimg)) { fail(vm, "MethodInfo.ToString: cannot switch image"); return 0; }
+            int okp = wet_netmeta_param_at(vm->buf, vm->len, r, pn, sizeof pn, NULL, &sq);
+            if (swr) img_switch(vm, save);
+            if (!okp || sq == 0) continue;
+            cnt++;
+            wobj *p = mk_row_token(vm, rt, r, mimg, 0xFC);
+            if (!p) continue;
+            p->gin = mbox ? mbox->gin : 0;
+            p->gin2 = mbox ? mbox->gin2 : 0;
+            wet_ilv pcell, pout;
+            pcell = ref_of(p);
+            char ps[WET_NET_NAME_MAX * 2];
+            ps[0] = 0;
+            if (i_param_ptype(vm, rt, &pcell, 1, &pout)) {
+                wobj *pb = obj_of(&pout);
+                if (pb) sig_tostring(vm, rt, pb, ps, sizeof ps);
+            }
+            if (done) strncat(buf, ", ", sizeof buf - strlen(buf) - 1);
+            strncat(buf, ps, sizeof buf - strlen(buf) - 1);
+            done = 1;
+        }
+        /* VarArgs calling convention (0x05 in the sig header): FX4 appends ", ..." */
+        const uint8_t *sb = NULL;
+        size_t sbl = 0;
+        if (wet_netmeta_method_sig_blob(vm->buf, vm->len, 0x06000000u | mrow, &sb, &sbl) && sbl >= 1 && (sb[0] & 0x05) == 0x05) {
+            if (done) strncat(buf, ", ", sizeof buf - strlen(buf) - 1);
+            strncat(buf, "...", sizeof buf - strlen(buf) - 1);
+        }
+    }
+    strncat(buf, ")", sizeof buf - strlen(buf) - 1);
+    g_sig_mrow = sv_m; g_sig_trow = sv_t; g_sig_mimg = sv_i;
+    }
+    return mk_str_u8(vm, rt, buf, out);
+}
+
+/* MemberInfo.ToString dispatch: a method handle answers the signature form, a type handle
+ * its full name (i_type_fullname also serves get_FullName, which must not delegate). */
+static int i_member_tostring(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    wobj *mo9 = n >= 1 ? obj_of(&a[0]) : NULL;
+    if (mo9 && mo9->ek == WET_EK_METHHANDLE)
+        return i_method_tostring(vm, rt, a, n, out);
+    return i_type_fullname(vm, rt, a, n, out);
+}
+
 static int mk_type_handle_from_name(wet_ilvm *vm, wet_rt *rt, const char *name, wet_ilv *out);
 
 /* RuntimeMethodHandle._GetMethodBody(IntPtr declaringType) (InternalCall): mint the framework
@@ -40547,7 +40847,12 @@ static const wet_intrin g_intrin[] = {
     {"System.Environment", "GetResourceFromDefault", 1, 0, i_env_resstring, 1},
     {"System.Reflection.MemberInfo", "get_Name", 0, 1, i_type_name, 0},
     {"System.Reflection.MemberInfo", "get_FullName", 0, 1, i_type_fullname, 0},
-    {"System.Reflection.MemberInfo", "ToString", 0, 1, i_type_fullname, 0},
+    {"System.Reflection.MemberInfo", "ToString", 0, 1, i_member_tostring, 1},
+    {"System.Reflection.MethodInfo", "ToString", 0, 1, i_method_tostring, 1},
+    {"System.Reflection.RuntimeMethodInfo", "ToString", 0, 1, i_method_tostring, 1},
+    {"System.Reflection.ConstructorInfo", "ToString", 0, 1, i_method_tostring, 1},
+    {"System.Reflection.RuntimeConstructorInfo", "ToString", 0, 1, i_method_tostring, 1},
+    {"System.Reflection.MethodBase", "ToString", 0, 1, i_method_tostring, 1},
     {"System.Type", "get_Name", 0, 1, i_type_name, 0},
     {"System.Type", "get_FullName", 0, 1, i_type_fullname, 0},
     {"System.Type", "ToString", 0, 1, i_type_fullname, 0},
