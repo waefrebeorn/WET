@@ -10823,8 +10823,13 @@ static int i_ilg_emit(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out)
                 return 1;
             }
         }
-        /* numeric operand: size decided by the opcode at encode time (patch kind 4) */
-        int64_t val = (ov.kind == ILV_R8) ? ov.i : ov.i;
+        /* numeric operand: size decided by the opcode at encode time (patch kind 4).
+         * ILV_R8 keeps its value in .d (i and d are separate fields): the patch needs
+         * the IEEE bits, so reinterpret .d, never read .i for an R8 (measured: compiled
+         * Equal(param, Constant(1.0)) delegates answered False -- the constant emitted
+         * as whatever .i held, usually 0). */
+        int64_t val = ov.i;
+        if (ov.kind == ILV_R8) { double dv9 = ov.d; memcpy(&val, &dv9, 8); }
         if (!dm_patch_add(d, 4, d->iln, val, NULL)) { fail(vm, "out of memory (IL patches)"); return 0; }
         /* placeholder widest form; trimmed at encode time */
         for (int i = 0; i < 8; i++) if (!dm_put(d, 0)) { fail(vm, "out of memory (IL stream)"); return 0; }
@@ -18996,7 +19001,28 @@ static int dict_key_eq(wet_ilv *a, wet_ilv *b) {
                 if ((x->v[i].i & 0xFFFF) != (y->v[i].i & 0xFFFF)) return 0;
             return 1;
         }
+        /* Handle objects are minted fresh per reference (every typeof/GetType/GetMethod
+         * call), so pointer equality never matches a second mint of the same handle --
+         * the binder's Dictionary<Type,AggregateType> and Dictionary<IRuntimeMethodInfo,_>
+         * caches then miss forever and LoadSymbolsFromType reloads the same types in a
+         * loop (measured: dynamic float += spins in SymbolTable.Lookup). FX equality for
+         * both is by the underlying handle identity, modelled here by the identity fields
+         * the mint stamps. */
+        if (x->ek == WET_EK_TYPEBOX && y->ek == WET_EK_TYPEBOX)
+            return x->type_row == y->type_row && x->img == y->img && x->gin == y->gin &&
+                   x->pri == y->pri && x->etok == y->etok && x->eimg == y->eimg;
+        if (x->ek == WET_EK_METHHANDLE && y->ek == WET_EK_METHHANDLE)
+            return x->type_row == y->type_row && x->img == y->img && x->gin == y->gin &&
+                   x->mowner == y->mowner && x->mowner_img == y->mowner_img;
         return x == y;
+    }
+    /* Value-type keys (RuntimeTypeHandle structs in the binder caches): equality is the
+     * packed handle bits, and two mints of the same handle carry the same bits. */
+    if (a->kind == ILV_REF || b->kind == ILV_REF) {
+        wobj *x = obj_of(a), *y = obj_of(b);
+        if (x && y && x->kind == WOBJ_VAL && y->kind == WOBJ_VAL && x->type_row == y->type_row &&
+            x->img == y->img && x->n == y->n && x->n >= 1 && x->n <= 2)
+            return x->v[0].i == y->v[0].i && (x->n < 2 || x->v[1].i == y->v[1].i);
     }
     if (a->kind == ILV_R8 || b->kind == ILV_R8) {
         double x = a->kind == ILV_R8 ? a->d : (double)a->i;
@@ -31740,19 +31766,29 @@ static int enum_iconvert(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *o
     wobj *b = obj_of(&v);
     if (b && b->kind == WOBJ_BOX && b->n > 0) v = b->v[0];
     memset(out, 0, sizeof *out);
+    /* A primitive box's payload cell is ILV_R8 (.d) for Double and ILV_I4 float bits
+     * for Single; enum_iconvert was written for enum underlying values in .i, and a
+     * Double box read .i==0 (measured: LambdaCompiler's Convert.ToDouble on the boxed
+     * literal in a dynamic AddAssign rule emitted ldc.r8 0.0, so d += 1.0 added zero).
+     * Normalize floating sources to .d before the switch. */
+    double dv9 = 0; int have_d9 = 0;
+    if (b && b->kind == WOBJ_BOX && b->pri == PRI_R8) { dv9 = v.d; have_d9 = 1; }
+    else if (b && b->kind == WOBJ_BOX && b->pri == PRI_R4) {
+        uint32_t bits9 = (uint32_t)v.i; float fv9; memcpy(&fv9, &bits9, 4); dv9 = fv9; have_d9 = 1;
+    } else if (v.kind == ILV_R8) { dv9 = v.d; have_d9 = 1; }
     switch (code) {
-    case 0: out->kind = ILV_I4; out->i = v.i != 0; return 1;                    /* ToBoolean */
-    case 1: out->kind = ILV_I4; out->i = (uint8_t)v.i; return 1;                /* ToByte */
-    case 3: out->kind = ILV_I4; out->i = (uint16_t)v.i; return 1;               /* ToChar */
-    case 5: out->kind = ILV_R8; out->d = (double)(uint64_t)v.i; return 1;       /* ToDouble approx unsigned */
-    case 6: out->kind = ILV_I4; out->i = (int16_t)v.i; return 1;                /* ToInt16 */
-    case 7: out->kind = ILV_I4; out->i = (int32_t)v.i; return 1;                /* ToInt32 */
-    case 8: out->kind = ILV_I8; out->i = v.i; return 1;                         /* ToInt64 */
-    case 9: out->kind = ILV_I4; out->i = (int8_t)v.i; return 1;                 /* ToSByte */
-    case 10: out->kind = ILV_R8; out->d = (double)(uint64_t)v.i; return 1;      /* ToSingle (R8 slot) */
-    case 12: out->kind = ILV_I4; out->i = (uint16_t)v.i; return 1;              /* ToUInt16 */
-    case 13: out->kind = ILV_I4; out->i = (uint32_t)v.i; return 1;              /* ToUInt32 */
-    case 14: out->kind = ILV_I8; out->i = (int64_t)(uint64_t)v.i; return 1;     /* ToUInt64 */
+    case 0: out->kind = ILV_I4; out->i = have_d9 ? (dv9 != 0) : (v.i != 0); return 1;                    /* ToBoolean */
+    case 1: out->kind = ILV_I4; out->i = have_d9 ? (uint8_t)dv9 : (uint8_t)v.i; return 1;                /* ToByte */
+    case 3: out->kind = ILV_I4; out->i = have_d9 ? (uint16_t)dv9 : (uint16_t)v.i; return 1;               /* ToChar */
+    case 5: out->kind = ILV_R8; out->d = have_d9 ? dv9 : (double)(uint64_t)v.i; return 1;       /* ToDouble approx unsigned */
+    case 6: out->kind = ILV_I4; out->i = have_d9 ? (int16_t)dv9 : (int16_t)v.i; return 1;                /* ToInt16 */
+    case 7: out->kind = ILV_I4; out->i = have_d9 ? (int32_t)dv9 : (int32_t)v.i; return 1;                /* ToInt32 */
+    case 8: out->kind = ILV_I8; out->i = have_d9 ? (int64_t)dv9 : v.i; return 1;                         /* ToInt64 */
+    case 9: out->kind = ILV_I4; out->i = have_d9 ? (int8_t)dv9 : (int8_t)v.i; return 1;                 /* ToSByte */
+    case 10: out->kind = ILV_R8; out->d = have_d9 ? dv9 : (double)(uint64_t)v.i; return 1;      /* ToSingle (R8 slot) */
+    case 12: out->kind = ILV_I4; out->i = have_d9 ? (uint16_t)dv9 : (uint16_t)v.i; return 1;              /* ToUInt16 */
+    case 13: out->kind = ILV_I4; out->i = have_d9 ? (uint32_t)dv9 : (uint32_t)v.i; return 1;              /* ToUInt32 */
+    case 14: out->kind = ILV_I8; out->i = have_d9 ? (int64_t)(uint64_t)dv9 : (int64_t)(uint64_t)v.i; return 1;                         /* ToUInt64 */
     default: fail(vm, "IConvertible conversion of an enum value"); return 0;
     }
 }
@@ -35225,7 +35261,38 @@ static int dl_run_now(wet_ilvm *vm, wet_rt *rt, wobj *d, wet_ilv *args, int narg
                 int isprim9 = 0;
                 for (size_t q9 = 0; q9 < sizeof prim_names / sizeof prim_names[0]; q9++)
                     if (!strcmp(pn9, prim_names[q9])) isprim9 = 1;
-                if (pn9[0] && pn9[0] != '?' && !isprim9) {
+                int pn9_known = pn9[0] && pn9[0] != '?' && pn9[0] != '!';
+                if (!pn9_known && d->gin2 > 0 && d->gin2 <= g_nobjgen) {
+                    /* A generic parameter ("?" from the sig parser) is decided by the
+                     * CLOSED type's argument token, not guessed: a T bound to object (a
+                     * reference) boxes a scalar arg, a T bound to double does not. */
+                    const objgen *og9 = &g_objgen[d->gin2 - 1];
+                    if (i < og9->n) {
+                        uint32_t tk9 = og9->t[i];
+                        if ((tk9 >> 24) == 0xFF) {
+                            uint32_t ec9 = tk9 & 0xFFu;
+                            if ((ec9 >= 0x02 && ec9 <= 0x0D) || ec9 == 0x0E || ec9 == 0x1F)
+                                isprim9 = 1;
+                            else
+                                pn9_known = 1; /* a reference token: box */
+                        } else if ((tk9 >> 24) == 2) {
+                            char tn9[128];
+                            if (type_full_in(vm, og9->img[i], tk9 & 0xFFFFFFu, tn9, sizeof tn9)) {
+                                pn9_known = 1;
+                                for (size_t q9 = 0; q9 < sizeof prim_names / sizeof prim_names[0]; q9++)
+                                    if (!strcmp(tn9, prim_names[q9])) isprim9 = 1;
+                                if (!strcmp(tn9, "System.Double") || !strcmp(tn9, "System.Single") ||
+                                    !strcmp(tn9, "System.Int32") || !strcmp(tn9, "System.Int64") ||
+                                    !strcmp(tn9, "System.UInt32") || !strcmp(tn9, "System.UInt64") ||
+                                    !strcmp(tn9, "System.Int16") || !strcmp(tn9, "System.UInt16") ||
+                                    !strcmp(tn9, "System.SByte") || !strcmp(tn9, "System.Byte") ||
+                                    !strcmp(tn9, "System.Boolean") || !strcmp(tn9, "System.Char"))
+                                    isprim9 = 1;
+                            }
+                        }
+                    }
+                }
+                if ((pn9_known && !isprim9)) {
                     uint8_t pt9 = (cv9.kind == ILV_I4) ? 0x08 : (cv9.kind == ILV_I8) ? 0x0A : 0x0D;
                     wobj *bx9 = obj_new(vm, rt, WOBJ_BOX, 0, 1, pt9);
                     if (bx9) {
@@ -47438,13 +47505,18 @@ static int dispatch_method(wet_ilvm *vm, wet_rt *rt, const call_t *c, uint32_t r
         }
     }
     if (dispatch_once(vm, rt, c, rtype, row, img, 0)) {
+        /* A successful dispatch owns no error: a speculative first attempt inside
+         * dispatch_once may have fail()ed stickily before the fallback answered
+         * (measured: constrained GetType found its row via fallback with the first
+         * attempt's refusal still latched, refusing the whole run). */
+        vm->error = NULL;
         if (wet_tr())
             fprintf(stderr, "[disp] %s np=%d rtype=%u -> row=%u img=%d\n", c->name,
                     (int)c->sig.nparams, rtype, *row, *img);
         return 1;
     }
     vm->error = NULL;
-    if (dispatch_once(vm, rt, c, rtype, row, img, 1)) return 1;
+    if (dispatch_once(vm, rt, c, rtype, row, img, 1)) { vm->error = NULL; return 1; }
     /* Cross-image base peek, BODYLESS ONLY: when the receiver's base is a TypeRef into
      * another image (a program struct : System.ValueType), the same-image walks cannot
      * reach the override and the loose search below answers Object's bodied method from
@@ -51287,7 +51359,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
     if (trace_on()) fprintf(stderr, "[enter] img=%d row=%u %s depth=%d ntarg=%d ngbind=%d\n",
                             vm->cur, row, m.name, vm->depth, vm->ntarg, vm->ngbind);
             if (wet_pdbg() && vm->cur == 3 &&
-        (row == 933 || row == 935 || row == 937 || row == 938 || !strcmp(m.name, "AreTypeParametersEquivalent") || !strcmp(m.name, "FindMatchingMethod") || !strcmp(m.name, "IsEquivalentTo") || !strcmp(m.name, "ProcessMethodTypeParameter") || !strcmp(m.name, "LoadMethodTypeParameter") || !strcmp(m.name, "LookupSym") || !strcmp(m.name, "LookupAggMember") || !strcmp(m.name, "LookupNextSym") ||
+        (row == 933 || row == 935 || row == 937 || row == 938 || row == 236 || row == 240 || row == 244 || !strcmp(m.name, "AreTypeParametersEquivalent") || !strcmp(m.name, "FindMatchingMethod") || !strcmp(m.name, "IsEquivalentTo") || !strcmp(m.name, "ProcessMethodTypeParameter") || !strcmp(m.name, "LoadMethodTypeParameter") || !strcmp(m.name, "LookupSym") || !strcmp(m.name, "LookupAggMember") || !strcmp(m.name, "LookupNextSym") ||
          !strcmp(m.name, "AddMethodToSymbolTable") || !strcmp(m.name, "AddPredefinedMethodToSymbolTable"))) {
         fprintf(stderr, "[pm2] row=%u %s nargs=%d", row, m.name, nargs);
         for (int q9 = 0; q9 < nargs && q9 < 10; q9++) {
@@ -52963,6 +53035,19 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                                 uint8_t pe = (uint8_t)(vtok & 0xFF);
                                 if (pe == 0x0E || pe == 0x1C || pe == 0x18 || pe == 0x19) {
                                     *rslot = *cell;               /* a reference: the prefix is a no-op */
+                                    /* ...unless the cell holds a scalar primitive (measured:
+                                     * Assert<object>'s expected arrived as scalar R8, so the
+                                     * deref left a scalar receiver and callvirt threw NRE).
+                                     * ECMA-335 boxes a value receiver for the inherited call. */
+                                    if (rslot->kind == ILV_I4 || rslot->kind == ILV_I8 || rslot->kind == ILV_R8) {
+                                        uint8_t ptb3 = (rslot->kind == ILV_I4) ? 0x08 : (rslot->kind == ILV_I8) ? 0x0A : 0x0D;
+                                        wobj *bxb3 = obj_new(vm, rt, WOBJ_BOX, 0, 1, ptb3);
+                                        if (bxb3) {
+                                            bxb3->v[0] = *rslot;
+                                            bxb3->pri = (uint8_t)pri_of_elem(ptb3);
+                                            *rslot = ref_of(bxb3);
+                                        }
+                                    }
                                     crow = 0;
                                 } else if ((cprim = pri_of_elem(pe)) != 0) {
                                     crow = 0;                     /* boxed below, layout is exact */
@@ -53009,6 +53094,15 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                                                                         if (crt && crow && crow <= (uint32_t)crt->ntypes &&
                                         !crt->isval[crow]) {
                                         *rslot = *cell;
+                                        if (rslot->kind == ILV_I4 || rslot->kind == ILV_I8 || rslot->kind == ILV_R8) {
+                                            uint8_t ptb4 = (rslot->kind == ILV_I4) ? 0x08 : (rslot->kind == ILV_I8) ? 0x0A : 0x0D;
+                                            wobj *bxb4 = obj_new(vm, rt, WOBJ_BOX, 0, 1, ptb4);
+                                            if (bxb4) {
+                                                bxb4->v[0] = *rslot;
+                                                bxb4->pri = (uint8_t)pri_of_elem(ptb4);
+                                                *rslot = ref_of(bxb4);
+                                            }
+                                        }
                                         crow = 0;
                                     }
                                 }
@@ -53267,6 +53361,11 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                     if (!cfound ||
                         (cimg != vm->cur && c_ximg < 0 && (crow_img_early < 0 || cimg != crow_img_early)))
                     { vm->error = NULL; cfound = 0; }
+                    /* The dispatch ANSWERED: any error latched by speculative attempts
+                     * before the answer (dispatch_once fail()s on a bodyless exact
+                     * candidate before the fallback row is accepted) must not refuse
+                     * a call that found its body. */
+                    if (cfound && ctarget) vm->error = NULL;
                     if (cfound && ctarget && !strcmp(c.name, "ToString") &&
                         f.sp >= (int)c.sig.nparams + 1) {
                         /* An enum's ToString through the prefix: the bodied form walks
@@ -53379,8 +53478,49 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                         }
                         /* The method row is cimg's, which is NOT always the calling image: a
                     * TypeRef-resolved constrained type carries its own row space. */
+                        /* An intrinsic wants the receiver OBJECT; a value-type receiver
+                         * arrives as a managed pointer (ILV_ADDR to the arg cell holding the
+                         * prim box). Deref for the intrin only -- the bodied road below
+                         * keeps the managed pointer it was designed for (measured:
+                         * constrained GetType in a compiled bind delegate passed ILV_ADDR
+                         * and i_obj_gettype answered "GetType on null"). A scalar cell
+                         * (unboxed double arg of a bind delegate) is not an object at all:
+                         * mint the prim box the constrained type names (crow) around it,
+                         * the box ECMA-335 would make for the inherited call. */
+                        wet_ilv cargv_i[17];
+                        wet_ilv *cargv_use = cargv;
+                        if (iid >= 2) {
+                            memcpy(cargv_i, cargv, sizeof cargv_i);
+                            if (cargv_i[0].kind == ILV_ADDR) {
+                                wet_ilv *cp9 = cell_of(&cargv_i[0]);
+                                if (cp9) cargv_i[0] = *cp9;
+                            }
+                            if (!obj_of(&cargv_i[0]) && crow && cargv_i[0].kind != ILV_VOID &&
+                                cargv_i[0].kind != ILV_REF) {
+                                char cfn[160];
+                                int cimgp = cimg >= 0 ? cimg : (int)c.img;
+                                if (type_full_in(vm, cimgp, crow, cfn, sizeof cfn)) {
+                                    int cpri = cprim;
+                                    if (!cpri) {
+                                        for (int e9 = 0x02; e9 <= 0x0D; e9++) {
+                                            const char *pn9 = prim_full_name_e((uint8_t)e9);
+                                            if (pn9 && !strcmp(pn9, cfn)) { cpri = e9 - 1; break; }
+                                        }
+                                    }
+                                    if (cpri) {
+                                        wobj *pbox = obj_new(vm, rt, WOBJ_BOX, 0, 1, 0);
+                                        if (pbox) {
+                                            pbox->pri = (uint8_t)cpri;
+                                            pbox->v[0] = copy_val(vm, rt, cargv_i[0]);
+                                            cargv_i[0] = ref_of(pbox);
+                                        }
+                                    }
+                                }
+                            }
+                            cargv_use = cargv_i;
+                        }
                         int rr = iid >= 2
-                                     ? g_intrin[iid - 2].fn(vm, rt, cargv, npc0 + 1, &crv)
+                                     ? g_intrin[iid - 2].fn(vm, rt, cargv_use, npc0 + 1, &crv)
                                      : run_in_image(vm, cimg >= 0 ? cimg : (int)c.img, ctarget,
                                                     cargv, npc0 + 1, &crv);
                         if (rr == 3)
@@ -53460,6 +53600,21 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                                     break;
                                 }
                                 *recvd = *cellp;
+                                /* The dereferenced cell holds a SCALAR primitive, not the
+                                 * reference the no-op prefix assumed (measured: Assert<object>
+                                 * received its `expected` as a scalar R8 through the site
+                                 * delegate, so the constrained Equals receiver was kind=ILV_R8
+                                 * and callvirt threw NRE on a null object). ECMA-335 boxes a
+                                 * value-type receiver for the inherited call. */
+                                if (recvd->kind == ILV_I4 || recvd->kind == ILV_I8 || recvd->kind == ILV_R8) {
+                                    uint8_t ptb2 = (recvd->kind == ILV_I4) ? 0x08 : (recvd->kind == ILV_I8) ? 0x0A : 0x0D;
+                                    wobj *bxb2 = obj_new(vm, rt, WOBJ_BOX, 0, 1, ptb2);
+                                    if (bxb2) {
+                                        bxb2->v[0] = *recvd;
+                                        bxb2->pri = (uint8_t)pri_of_elem(ptb2);
+                                        *recvd = ref_of(bxb2);
+                                    }
+                                }
                             }
                         }
                     }
@@ -53966,7 +54121,75 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                                                             o->type_row, (int)o->img);
                         }
                     }
-                                        int rr = run_in_image(vm, vimg, vrow, dargv, dn, &drv);
+                    int rr = 0;
+                    /* Box scalar args the TARGET signature takes through a generic
+                     * parameter bound to a reference type: the deleg road copied dargv
+                     * verbatim, so a scalar double from a dynamic AddAssign result
+                     * reached Assert<object> unboxed (measured zzgen243). Generic !!k
+                     * resolves through the closed type's gin2 tokens (measured: !!1 ->
+                     * row61 System.Object boxes, !!2 -> row216 Double keeps the scalar).
+                     * Named params stay verbatim here (dl_run_now owns named boxing on
+                     * its road; broadening to named "class " params regressed fixtures). */
+                    {
+                        const uint8_t *sbb = NULL;
+                        size_t slb = 0;
+                        wet_sig_method sgb;
+                        int haveb = vimg >= 0 && vimg < vm->nimg &&
+                                    wet_netmeta_method_sig_blob(vm->img[vimg].buf, vm->img[vimg].len,
+                                                              0x06000000u | vrow, &sbb, &slb) &&
+                                    wet_sig_parse_method(sbb, slb, &sgb);
+                        const objgen *ogb = (o->gin2 > 0 && o->gin2 <= g_nobjgen) ? &g_objgen[o->gin2 - 1] : NULL;
+                        uint32_t dotb[8] = {0};
+                        int16_t doib[8] = {0};
+                        int donb = objgen_of(o, dotb, doib);
+                        int dn0b = dn - np;
+                        if (dn0b < 0) dn0b = 0;
+                        if (haveb && !wet_env_flag("WET_NO_PBOX")) {
+                            static const char *prim_full_b[] = {
+                                "System.Double", "System.Single", "System.Int32", "System.Int64",
+                                "System.UInt32", "System.UInt64", "System.Int16", "System.UInt16",
+                                "System.SByte", "System.Byte", "System.Boolean", "System.Char",
+                                "System.IntPtr", "System.UIntPtr", NULL };
+                            for (int q = dn0b; q < dn && q < 17; q++) {
+                                wet_ilv *cellb = &dargv[q];
+                                int pq = q - dn0b;
+                                if (pq < 0 || pq >= 8) continue;
+                                if (cellb->kind != ILV_I4 && cellb->kind != ILV_I8 && cellb->kind != ILV_R8) continue;
+                                const char *pnb = sgb.params[pq];
+                                int refb = 0;
+                                if (pnb[0] == '!') {
+                                    int kk = atoi(pnb + (pnb[1] == '!' ? 2 : 1));
+                                    uint32_t tkb = 0;
+                                    int tkimg = -1;
+                                    if (ogb && kk >= 0 && kk < ogb->n) { tkb = ogb->t[kk]; tkimg = ogb->img[kk]; }
+                                    else if (kk >= 0 && kk + 1 < donb) { tkb = dotb[kk + 1]; tkimg = doib[kk + 1]; }
+                                    if (tkb) {
+                                        if ((tkb >> 24) == 0xFF) {
+                                            uint32_t ecb = tkb & 0xFFu;
+                                            refb = !((ecb >= 0x02 && ecb <= 0x0D) || ecb == 0x0E || ecb == 0x1F);
+                                        } else if ((tkb >> 24) == 2) {
+                                            char tnb[128];
+                                            if (type_full_in(vm, tkimg, tkb & 0xFFFFFFu, tnb, sizeof tnb)) {
+                                                refb = 1;
+                                                for (int e9 = 0; prim_full_b[e9]; e9++)
+                                                    if (!strcmp(tnb, prim_full_b[e9])) { refb = 0; break; }
+                                            }
+                                        }
+                                    }
+                                }
+                                if (refb) {
+                                    uint8_t ptb = (cellb->kind == ILV_I4) ? 0x08 : (cellb->kind == ILV_I8) ? 0x0A : 0x0D;
+                                    wobj *bxb = obj_new(vm, rt, WOBJ_BOX, 0, 1, ptb);
+                                    if (bxb) {
+                                        bxb->v[0] = *cellb;
+                                        bxb->pri = (uint8_t)pri_of_elem(ptb);
+                                        *cellb = ref_of(bxb);
+                                    }
+                                }
+                            }
+                        }
+                        rr = run_in_image(vm, vimg, vrow, dargv, dn, &drv);
+                        }
                     if (tpushedD2) targ_pop(vm);
                     
                     if (depushed) gen_pop(vm);
@@ -54499,7 +54722,15 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                         break;
                     }
                 }
-                if (o->kind == WOBJ_STR || (!o->type_row && o->kind != WOBJ_ARR)) {
+                if (o->kind == WOBJ_STR ||
+                    (!o->type_row && o->kind != WOBJ_ARR &&
+                     !(o->kind == WOBJ_BOX && o->pri >= PRI_BOOL && o->pri <= PRI_R8))) {
+                    /* A primitive BOX (type_row==0 by construction) must NOT take this
+                     * road: sown answered "System.String" for it, so `Equals` ran
+                     * String.Equals on a double box and threw NRE inside
+                     * ObjectEqualityComparer`1.Equals (measured zzgen243/dtest-006
+                     * AddAssignTest). Prim boxes fall through to the receiver-type
+                     * intrinsic lookup below (System.Double -> ValueType -> Object). */
                     /* A string's runtime type is String, so its overrides are what `callvirt` on a
                      * String virtual reaches -- `a.GetHashCode()` compiles to
                      * `callvirt object::GetHashCode()` and lands here.
@@ -54606,21 +54837,33 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                         break;
                     }
                 }
-                if (o->type_row) {
+                if (o->type_row ||
+                    (o->kind == WOBJ_BOX && o->pri >= PRI_BOOL && o->pri <= PRI_R8)) {
                     char fq3[2 * WET_NET_NAME_MAX + 2];
                     int save3 = vm->cur;
-                    if ((int)o->img != save3) {
-                        
+                    if (o->type_row && (int)o->img != save3) {
                         if (!img_switch(vm, (int)o->img)) { ok = 0; break; }
                     }
                     /* Full nested name (`Dictionary`2+KeyCollection`), not the leaf:
                      * wet_netmeta_token_name answers only `KeyCollection`, which no
-                     * intrinsic table entry can ever match. */
-                    int named3 = type_full_in(vm, (int)o->img, o->type_row, fq3, sizeof fq3);
-                    if ((int)o->img != save3) {
+                     * intrinsic table entry can ever match. A primitive BOX has
+                     * type_row==0: it was skipped here entirely, so Object.GetType()
+                     * (no bodied override on Double) hit the no-body refusal although
+                     * the System.Object intrin answers it (measured zzgen277). Its
+                     * name is prim_full_name_e(pri+1); bases are ValueType/Object. */
+                    int named3 = 0;
+                    if (o->type_row) named3 = type_full_in(vm, (int)o->img, o->type_row, fq3, sizeof fq3);
+                    else {
+                        const char *pf3 = prim_full_name_e((uint8_t)(o->pri + 1));
+                        if (pf3) { snprintf(fq3, sizeof fq3, "%s", pf3); named3 = 1; }
+                    }
+                    if (o->type_row && (int)o->img != save3) {
                         img_switch(vm, save3);
                     }
                     int sid3 = named3 ? intrin_find(fq3, c.name, np) : 0;
+                    if (!sid3 && !o->type_row && o->kind == WOBJ_BOX) {
+                        sid3 = intrin_find("System.ValueType", c.name, np);
+                    }
                     sid3 = dict_gate_recv(vm, o, sid3);
                     if (!sid3 && o->ek == WET_EK_METHHANDLE) {
                         /* A method handle's type_row is a MethodDef row, so the fq3 above named
@@ -54716,6 +54959,10 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                         uint32_t prow2 = 0;
                         int pimg2 = pvimg;
                         int savep = vm->cur;
+                        const char *save_errp = vm->error;
+                        char save_errb[1024];
+                        save_errb[0] = 0;
+                        if (vm->error) snprintf(save_errb, sizeof save_errb, "%s", vm->errbuf);
                         if (pvimg != savep) {
                             
                             img_switch(vm, pvimg);
@@ -54724,6 +54971,15 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                             wet_netmeta_method pmm;
                             if (wet_netmeta_method_at(vm->buf, vm->len, prow2, &pmm) && pmm.rva)
                                 sid3 = 0;
+                        }
+                        /* SPECULATIVE probe: dispatch_once fail()s on an exact candidate with
+                         * no body (Object.GetType InternalCall rva=0) and fail() is sticky
+                         * (first error wins forever). Restore prior error state so a probe
+                         * miss cannot refuse the whole run (measured: zzgen277 died at
+                         * binder-internal AggregateType.GetType() though the intrin hit). */
+                        if (vm->error != save_errp) {
+                            vm->error = save_errp;
+                            if (save_errp) snprintf(vm->errbuf, sizeof vm->errbuf, "%s", save_errb);
                         }
                         if (pvimg != savep) img_switch(vm, savep);
                     }
