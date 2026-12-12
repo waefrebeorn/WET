@@ -13189,7 +13189,7 @@ static int i_type_getctorimpl(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_i
         if (o2 && (o2->ek == WET_EK_TYPEBOX || o2->type_row)) tt = o2;
     }
     if (!tt) { fail(vm, "GetConstructorImpl on a receiver that is not a type handle"); return 0; }
-    wet_ilv synth[4];
+        wet_ilv synth[4];
     memset(synth, 0, sizeof synth);
     synth[0] = a[0];
     if (!mk_str_u8(vm, rt, ".ctor", &synth[1])) return 0;
@@ -13216,8 +13216,8 @@ static int i_type_getctors(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv 
         synth[2].i = 0x16;
         synth[2].d = 0;
     }
-    if (!i_type_getmethods(vm, rt, synth, n >= 2 ? 3 : 3, out)) return 0;
-    wobj *arr = obj_of(out);
+        if (!i_type_getmethods(vm, rt, synth, n >= 2 ? 3 : 3, out)) return 0;
+        wobj *arr = obj_of(out);
     if (arr) arr_elem_type(vm, arr, "System.Reflection", "ConstructorInfo");
     return 1;
 }
@@ -13401,7 +13401,7 @@ static int i_type_getmethodimpl(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet
     int allow_nonpub = (bf & 0x20u) != 0;              /* BindingFlags.NonPublic */
     int only_static = (bf & 0x08u) != 0 && !(bf & 0x04u);
     int only_inst = (bf & 0x04u) != 0 && !(bf & 0x08u);
-    uint32_t trow = tt->type_row;
+        uint32_t trow = tt->type_row;
     int timg = (int)tt->img;
     /* An ARRAY typebox carries its ELEMENT's row; the methods of int[,] are System.Array's
      * (GetValue and friends -- the C# binder enumerates them to build a dynamic index).
@@ -17837,6 +17837,35 @@ static int module_same_image(wet_ilv *x, wet_ilv *y) {
     wobj *a = obj_of(x), *b = obj_of(y);
     if (!a || !b) return a == b;
     return a->pri == b->pri && a->img == b->img && a->type_row == b->type_row;
+}
+/* MemberInfo/MethodBase equality: the desktop compares by member identity -- the same
+ * (row, image, closed instantiation) -- not by object identity. This runtime mints a
+ * distinct box per lookup road (GetMethods stamps gin, GetMethod re-stamps a clone), so
+ * the bodied FX comparison of box fields answered False for the same member (measured
+ * on zzgen208: GetMethods()[get_HasValue] == GetMethod("get_HasValue") was False here,
+ * True on the CLR; the C# binder's predefined-member table keys on exactly this). */
+static int i_member_op_eq(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)vm; (void)rt;
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_I4;
+    out->i = 0;
+    if (n < 2) return 1;
+    wobj *x = obj_of(&a[0]), *y = obj_of(&a[1]);
+        if (!x || !y) { out->i = (x == y) ? 1 : 0; return 1; }
+    if (x == y) { out->i = 1; return 1; }
+    if (x->ek == y->ek && x->type_row == y->type_row && x->img == y->img &&
+        x->gin == y->gin && x->gin2 == y->gin2 && x->etok == y->etok)
+        out->i = 1;
+    return 1;
+}
+static int i_member_op_neq(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    wet_ilv eq;
+    memset(&eq, 0, sizeof eq);
+    if (!i_member_op_eq(vm, rt, a, n, &eq)) return 0;
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_I4;
+    out->i = eq.i ? 0 : 1;
+    return 1;
 }
 static int i_module_equals(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     (void)vm; (void)rt;
@@ -39859,6 +39888,20 @@ static const wet_intrin g_intrin[] = {
     {"System.Reflection.RuntimeModule", "op_Equality", 2, 0, i_module_equals, 1},
     {"System.Reflection.Module", "op_Inequality", 2, 0, i_module_notequals, 1},
     {"System.Reflection.RuntimeModule", "op_Inequality", 2, 0, i_module_notequals, 1},
+    {"System.Reflection.MemberInfo", "op_Equality", 2, 0, i_member_op_eq, 1},
+    {"System.Reflection.MemberInfo", "op_Inequality", 2, 0, i_member_op_neq, 1},
+    {"System.Reflection.MethodBase", "op_Equality", 2, 0, i_member_op_eq, 1},
+    {"System.Reflection.MethodBase", "op_Inequality", 2, 0, i_member_op_neq, 1},
+    {"System.Reflection.MethodInfo", "op_Equality", 2, 0, i_member_op_eq, 1},
+    {"System.Reflection.MethodInfo", "op_Inequality", 2, 0, i_member_op_neq, 1},
+    {"System.Reflection.RuntimeMethodInfo", "op_Equality", 2, 0, i_member_op_eq, 1},
+    {"System.Reflection.RuntimeMethodInfo", "op_Inequality", 2, 0, i_member_op_neq, 1},
+    {"System.Reflection.ConstructorInfo", "op_Equality", 2, 0, i_member_op_eq, 1},
+    {"System.Reflection.ConstructorInfo", "op_Inequality", 2, 0, i_member_op_neq, 1},
+    {"System.Reflection.PropertyInfo", "op_Equality", 2, 0, i_member_op_eq, 1},
+    {"System.Reflection.PropertyInfo", "op_Inequality", 2, 0, i_member_op_neq, 1},
+    {"System.Reflection.FieldInfo", "op_Equality", 2, 0, i_member_op_eq, 1},
+    {"System.Reflection.FieldInfo", "op_Inequality", 2, 0, i_member_op_neq, 1},
     {"System.Reflection.Module", "GetHashCode", 0, 1, i_module_hash, 1},
     {"System.Reflection.RuntimeModule", "GetHashCode", 0, 1, i_module_hash, 1},
     {"System.Reflection.Module", "GetCustomAttributes", 1, 0, i_module_getattrs, 1},
