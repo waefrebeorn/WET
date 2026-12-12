@@ -34785,7 +34785,7 @@ static int dl_run_now(wet_ilvm *vm, wet_rt *rt, wobj *d, wet_ilv *args, int narg
                                         0x06000000u | vrow, &sb9, &sl9) &&
             wet_sig_parse_method(sb9, sl9, &sg9))
             have_sg9 = 1;
-        for (int i = 0; i < nargs && dn < 17; i++) {
+                for (int i = 0; i < nargs && dn < 17; i++) {
             wet_ilv cv9 = args[i];
             if (wet_env_flag("WET_NO_PBOX")) { da[dn++] = cv9; continue; }
             if (have_sg9 && i < 8 && (cv9.kind == ILV_I4 || cv9.kind == ILV_I8 || cv9.kind == ILV_R8)) {
@@ -47242,7 +47242,7 @@ static int bcl_catch_matches(wet_ilvm *vm, uint32_t class_token, const wobj *exo
 /* 1 = caught (pc updated), 0 = escapes this frame (caller propagates), -1 = refused. */
 static int raise_bcl(wet_ilvm *vm, wet_rt *rt, frame *f, const char *name, const char *msg,
                      uint32_t *pc, wet_ilv *esc) {
-                wobj *e = exc_mint(vm, rt, name);
+                        wobj *e = exc_mint(vm, rt, name);
     if (!e) { fail(vm, "out of memory while raising an exception"); return -1; }
     set_exc_name(vm, name);
         if (wet_tr() || wet_env_flag("WET_PDBG"))
@@ -50023,7 +50023,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
         mce->have_body = 1;
     }
     if (mce) body = mce->body;
-    if (mce ? !mce->body_ok : !wet_cil_body_info(vm->buf, vm->len, m.rva, &body)) {
+        if (mce ? !mce->body_ok : !wet_cil_body_info(vm->buf, vm->len, m.rva, &body)) {
         /* No IL. An InternalCall may still be one this runtime implements: ask the intrinsic
          * table by declaring type + name + arity before refusing, so a MethodDef reached inside
          * mscorlib gets the same answer a cross-image MemberRef to it would. */
@@ -50221,7 +50221,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                 mce->sig_ok = 1; mce->have_sig = 1;
             }
         } else if (mce) { mce->sig_ok = 0; mce->have_sig = 1; }
-        if (sig_ok9) {
+                if (sig_ok9) {
             int off9 = (sg9.cc & 0x20) ? 1 : 0;
             int lim9 = (int)sg9.nparams < 8 ? (int)sg9.nparams : 8;
             for (int i9 = 0; i9 < lim9; i9++) {
@@ -50252,6 +50252,18 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                         }
                     if (!btok9 || !name_in_image9(vm, btok9, bimg9, pnbuf9, sizeof pnbuf9)) continue;
                     pn9 = pnbuf9;
+                }
+                if (!strcmp(pn9, "class ref#") || !strncmp(pn9, "class ref#", 10)) {
+                    /* A synth-image signature spells a TypeRef parameter by token
+                     * (`class ref#1` = System.Object in the binder's generated Target
+                     * methods, measured on zzgen202): resolve it before the spelling
+                     * test, or a primitive dynamic argument stays unboxed where the
+                     * CLR boxes it at the call boundary and the body's GetType /
+                     * unbox.any on it faults. */
+                    uint32_t trow9 = (uint32_t)strtol(pn9 + 10, NULL, 10);
+                    char onm9[WET_NET_NAME_MAX];
+                    if (trow9 && name_in_image9(vm, 0x01000000u | trow9, (int)vm->cur, onm9, sizeof onm9))
+                        pn9 = onm9;
                 }
                 if (strcmp(pn9, "object") && strcmp(pn9, "System.Object")) continue;
                 wet_ilv *cv9 = &f.arg[ai9];
@@ -50383,7 +50395,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
         /* Per-instruction stack trace for ONE method body: `WET_OP_TRACE=<MethodDef row>`.
          * A stack-shape refusal names the instruction that reports it, not the one that caused
          * it; this is how the cause is read instead of guessed. */
-        if (trace_on() && g_op_row == (int)row) {
+                if (trace_on() && g_op_row == (int)row) {
             fprintf(stderr, "[op] il_%04X %02X sp=%d", pc, op, f.sp);
             for (int q = f.sp - 1; q >= 0 && q >= f.sp - 4; q--) {
                 wobj *qo = obj_of(&f.st[q]);
