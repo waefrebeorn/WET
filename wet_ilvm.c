@@ -14225,6 +14225,11 @@ static wobj *type_obj_from_arg_token(wet_ilvm *vm, wet_rt *rt, uint32_t tok, int
             return mk_type_token(vm, rt, r2, (uint8_t)i2);
         return NULL;
     }
+    if (tbl == 0x2A && row) {
+        /* a recorded generic PARAMETER (`MakeGenericType(Nullable<>, [T])`): the parameter's
+         * own GenericParam row in its image -- name it directly, no frame walk */
+        return mk_gparam_token(vm, rt, row, (int)aimg);
+    }
     if (tbl == 0xF0) {
         uint32_t gi9 = row;
         if (gi9 < (uint32_t)g_ngrec) {
@@ -20346,7 +20351,17 @@ static int i_type_makegeneric(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_i
                 fail(vm, "Type.MakeGenericType with a generic parameter this runtime cannot name");
                 return 0;
             }
-            ta[i] = ((gkind9 == 0 ? 0xFE000000u : 0xFD000000u) | (uint32_t)gnum9);
+            /* A parameter of the TYPE BEING CLOSED (`MakeGenericType(Nullable<>,
+             * [T-of-Nullable])` -- what the binder's AggregateType.AssociatedSystemType
+             * computes for an open aggregate): the FE form loses the parameter's identity
+             * and later frame-resolution binds it to whatever targ frame is live then
+             * (measured zzgen205: SubstEqual compared AggregateType(int) against T and the
+             * predefined Nullable..ctor load reported itself missing). Record the
+             * parameter's own GenericParam token instead; type_obj_from_arg_token names it. */
+            if (gkind9 == 0 && grow9 == tt->type_row && gimg9 == (int)tt->img)
+                ta[i] = 0x2A000000u | (uint32_t)at->etok;
+            else
+                ta[i] = ((gkind9 == 0 ? 0xFE000000u : 0xFD000000u) | (uint32_t)gnum9);
             ti[i] = (int16_t)gimg9;
             if (gkind9 == 1) { mown9 = grow9; mownimg9 = gimg9; }
             continue;
