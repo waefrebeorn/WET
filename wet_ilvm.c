@@ -15237,7 +15237,14 @@ static int i_method_invoke(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv 
         return 2;
     }
     if (invpushed9) vm->ninv--;
-    if (rc == 0) { memset(out, 0, sizeof *out); out->kind = ILV_REF; return 1; }
+    if (rc == 0) {
+        /* run_in_image refused (0, never a void completion -- run_body returns 1 for
+         * those). Answering success-with-null here turned a refusal inside the invoked
+         * method into a silent return: measured dtest-003 GetIndex_2, whose bind road
+         * refused, Invoke returned null, and the harness reported a HitCounter failure
+         * for an operation that never ran. A refusal stays a refusal. */
+        return 0;
+    }
     if (rv.kind == ILV_REF && rv.i == 0 && have_sg9) {
         int pk9 = prim_kind9(vm, sg9.ret, mbox, obj_of(&recv));
         if (pk9) rv.kind = (wet_ilv_kind)pk9;
