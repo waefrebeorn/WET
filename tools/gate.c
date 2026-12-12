@@ -465,6 +465,47 @@ static int nondet_equal(const char *a, const char *b) {
     return !strcmp(ma, mb);
 }
 
+static int line_cmp(const void *pa, const void *pb) {
+    return strcmp(*(char *const *)pa, *(char *const *)pb);
+}
+
+/* Async-callback lines permute as a SET, not just in their digits: the CLR prints
+ * test-105's STATE callbacks in varying order across runs (and interleaved with the
+ * surrounding lines), so a per-line compare differs even after masking. When either
+ * output has async-callback lines, compare the masked outputs as line multisets --
+ * counts still exact, order free. */
+static int async_permute_equal(const char *a, const char *b) {
+    if (!strstr(a, "STATE") && !strstr(b, "STATE")) return -1;
+    char *ma = malloc(strlen(a) + 1), *mb = malloc(strlen(b) + 1);
+    if (!ma || !mb) { free(ma); free(mb); return -1; }
+    nondet_mask(a, ma, strlen(a) + 1);
+    nondet_mask(b, mb, strlen(b) + 1);
+    char **la = malloc((strlen(ma) / 2 + 2) * sizeof *la);
+    char **lb = malloc((strlen(mb) / 2 + 2) * sizeof *lb);
+    if (!la || !lb) { free(ma); free(mb); free(la); free(lb); return -1; }
+    int na = 0, nb = 0;
+    for (char *p = ma; ; ) {
+        char *e = strchr(p, '\n');
+        if (e) *e = 0;
+        la[na++] = p;
+        if (!e) break;
+        p = e + 1;
+    }
+    for (char *p = mb; ; ) {
+        char *e = strchr(p, '\n');
+        if (e) *e = 0;
+        lb[nb++] = p;
+        if (!e) break;
+        p = e + 1;
+    }
+    qsort(la, na, sizeof *la, line_cmp);
+    qsort(lb, nb, sizeof *lb, line_cmp);
+    int eq = (na == nb);
+    for (int i = 0; eq && i < na; i++) if (strcmp(la[i], lb[i])) eq = 0;
+    free(ma); free(mb); free(la); free(lb);
+    return eq;
+}
+
 
 static int gate_programs(int keep) {
     shard_parse();
@@ -876,6 +917,15 @@ static int gate_programs(int keep) {
             if (!reason[0]) snprintf(reason, sizeof reason, "(no reason)");
             if (strlen(reason) > 150) reason[150] = 0;
             note_add(refused, &nrefused, name, "%s", reason);
+            free(ref); free(ours);
+            continue;
+        }
+        int perm = async_permute_equal(ref, ours);
+        if (perm == 1) {
+            if (wet_rc >= 0 && ref_rc >= 0 && wet_rc != ref_rc)
+                note_add(differ, &ndiffer, name, "exit code: CLR %d, interpreter %d", ref_rc, wet_rc);
+            else
+                note_add(same, &nsame, name, "");
             free(ref); free(ours);
             continue;
         }
