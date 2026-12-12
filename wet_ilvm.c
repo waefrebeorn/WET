@@ -1061,7 +1061,7 @@ static wobj *obj_new(wet_ilvm *vm, wet_rt *rt, int kind, uint32_t type_row, int3
             fprintf(stderr, "%u(%d),", (unsigned)vm->stkrow[d9], (int)vm->stkimg[d9]);
         fprintf(stderr, "\n");
     }
-    /* The object's LAST member is a flexible array, so the allocation needs at least one slot --
+        /* The object's LAST member is a flexible array, so the allocation needs at least one slot --
      * but the LOGICAL length may be zero, and `n` is what Length and ldlen answer. Writing `n`
      * back as 1 made every empty string and every zero-length array report a length of one:
      * `"" .Length` was 1, `new int[0].Length` was 1, and `"" + "0"` was two characters with a
@@ -19994,7 +19994,7 @@ static int i_method_returntype(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_
                      * CLOSED instantiation: open_type_of_token gave the open row and
                      * LambdaSignature's ReturnLabel ValidateType refused it (dtest-035). */
                     wobj *ans4 = type_obj_from_arg_token(vm, rt, ot[num], (int)oi[num]);
-                                        if (sw4) {  img_switch(vm, cur4); }
+                                                            if (sw4) {  img_switch(vm, cur4); }
                     (void)tr4;
                     if (ans4) tt = ans4;
                 }
@@ -37376,11 +37376,15 @@ static int i_delegate_createdelegate(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n
          * delegate's instantiation must be recorded from the type token's argument pairs --
          * the invoke path reads them back as the target method's generic bindings. */
         int ar2 = type_arity_declared(vm, dt->type_row, (int)dt->img);
-        uint32_t gt2[4];
-        int16_t gi2[4];
+        uint32_t gt2[8];
+        int16_t gi2[8];
         int gn2 = (int)dt->n / 2;
         if (gn2 > ar2) gn2 = ar2;
-        if (gn2 > 4) gn2 = 4;
+        /* Was capped at 4: a site delegate over Func`5/Func`6 (SetIndex with two indices,
+         * dtest-003) lost its trailing TRet binding, and the invoke then ran the open
+         * UpdateAndExecute body with !!TRet unbound -- ValidateType refused the return label
+         * inside LambdaSignature's cctor. objgen records hold 8. */
+        if (gn2 > 8) gn2 = 8;
         int all2 = gn2 > 0;
         for (int j2 = 0; j2 < gn2; j2++) {
             gt2[j2] = (uint32_t)dt->v[2 * j2].i;
@@ -41735,7 +41739,7 @@ static uint32_t decode_type_arg(wet_ilvm *vm, const uint8_t *tb, size_t tn, size
             }
         }
         if (!klass) {
-            /* skip the arguments so the caller stays aligned */
+                        /* skip the arguments so the caller stays aligned */
             for (uint32_t i = 0; i < argc2; i++) { int16_t ign = 0; (void)decode_type_arg(vm, tb, tn, o, &ign); }
             return 0;
         }
@@ -41752,7 +41756,7 @@ static uint32_t decode_type_arg(wet_ilvm *vm, const uint8_t *tb, size_t tn, size
          * a PTR) must not be recorded: the record would carry a hole that every later
          * consumer (synthesis, FullName, equality) meets as garbage. Fail the decode. */
         for (uint32_t i = 0; i < argc2; i++)
-            if (!ra[i]) return 0;
+            if (!ra[i]) {  return 0; }
         int gi = grec_find(klass, kimg, ra, ri, (int)argc2);
         if (gi < 0) {
             if (!grec_reserve()) return 0;
@@ -41868,7 +41872,7 @@ static uint32_t decode_type_arg(wet_ilvm *vm, const uint8_t *tb, size_t tn, size
     case 0x13: case 0x1E: {                                    /* VAR / MVAR: a parameter of one */
         uint32_t idx2 = 0;
         if (!rd_cu(tb, tn, o, &idx2)) return 0;
-        /* `EqualityComparer<TKey>.get_Default` is reached with the argument `!0`, so this
+                /* `EqualityComparer<TKey>.get_Default` is reached with the argument `!0`, so this
          * instantiation's argument IS the one already in flight. Substituting it is what lets
          * `typeof(TKey)` inside Dictionary<int,string> answer Int32. */
         /* ECMA-335 II.23.2.8: `!0` is a parameter of the TYPE, `!!0` of the METHOD. The two stacks
@@ -41876,11 +41880,11 @@ static uint32_t decode_type_arg(wet_ilvm *vm, const uint8_t *tb, size_t tn, size
          * found none, and left the VARIABLE unresolved -- gtest-134's `int?` boxed as an untyped
          * struct. The other stack stays as a fallback, because a frame can be entered with only one
          * of the two recorded. */
-        if (e == 0x13 && vm->ntarg > 0 && (int)idx2 < vm->targ[vm->ntarg - 1].n) {
+        if (e == 0x13 && vm->ntarg > 0 && (int)idx2 < vm->targ[vm->ntarg - 1].n && vm->targ[vm->ntarg - 1].t[idx2]) {
             *img = vm->targ[vm->ntarg - 1].img[idx2];
                         return vm->targ[vm->ntarg - 1].t[idx2];
         }
-        if (e == 0x1E && vm->ngbind > 0 && (int)idx2 < vm->gbind[vm->ngbind - 1].n) {
+        if (e == 0x1E && vm->ngbind > 0 && (int)idx2 < vm->gbind[vm->ngbind - 1].n && vm->gbind[vm->ngbind - 1].t[idx2]) {
             *img = vm->gbind[vm->ngbind - 1].img[idx2];
                         return vm->gbind[vm->ngbind - 1].t[idx2];
         }
@@ -41890,11 +41894,11 @@ static uint32_t decode_type_arg(wet_ilvm *vm, const uint8_t *tb, size_t tn, size
          * asked with ntarg=0 -- the missing stack is what turned a SAME program into an unbox.any
          * refusal. A non-empty preferred stack still WINS: the two are not interchangeable when
          * both are recorded, so this only fills silence, never overrides. */
-        if (vm->ntarg == 0 && vm->ngbind > 0 && (int)idx2 < vm->gbind[vm->ngbind - 1].n) {
+        if (vm->ntarg == 0 && vm->ngbind > 0 && (int)idx2 < vm->gbind[vm->ngbind - 1].n && vm->gbind[vm->ngbind - 1].t[idx2]) {
             *img = vm->gbind[vm->ngbind - 1].img[idx2];
             return vm->gbind[vm->ngbind - 1].t[idx2];
         }
-        if (vm->ngbind == 0 && vm->ntarg > 0 && (int)idx2 < vm->targ[vm->ntarg - 1].n) {
+        if (vm->ngbind == 0 && vm->ntarg > 0 && (int)idx2 < vm->targ[vm->ntarg - 1].n && vm->targ[vm->ntarg - 1].t[idx2]) {
             *img = vm->targ[vm->ntarg - 1].img[idx2];
             return vm->targ[vm->ntarg - 1].t[idx2];
         }
@@ -46010,7 +46014,7 @@ static int resolve_call_raw(wet_ilvm *vm, wet_rt *rt, uint32_t token, call_t *ou
                     row, out->name, (unsigned)out->row, (unsigned)out->sig.cc,
                     (unsigned)out->sig.nparams, (out->sig.cc & 0x20) ? 1 : 0);
         if (!parse_geninst(vm, inst, ilen, out->mv, &out->nmv)) {
-            if (wet_tr()) {
+                        if (wet_tr()) {
                 fprintf(stderr, "[geninst] fail len=%zu bytes:", ilen);
                 for (size_t i = 0; i < ilen && i < 40; i++) fprintf(stderr, " %02X", inst[i]);
                 fprintf(stderr, "\n");
@@ -50721,11 +50725,23 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
          * dispatch resolves correctly. */
         if (args && nargs >= 1 && !strcmp(m.name, "Invoke")) {
             wobj *rd9 = obj_of(&args[0]);
-            if (rd9 && rd9->kind == WOBJ_DELEGATE) {
+                        if (rd9 && rd9->kind == WOBJ_DELEGATE) {
                 wet_ilv dv9;
                 int dr9 = dl_run_now(vm, rt, rd9, args + 1, nargs - 1, &dv9);
                 if (dr9 == 1) { *result = dv9; vm->depth--; return 1; }
                 if (dr9 == 0) { vm->depth--; return 0; }   /* was: leaked one depth level per refused delegate invoke -- the binder's depth counter ran away to CALLMAX on dtest-050 */
+            }
+            if (rd9 && rd9->kind == WOBJ_VAL) {
+                /* A synth rule body (LambdaCompiler's DynamicMethod) calling a delegate
+                 * Invoke whose receiver arrived as a VALUE copy (measured dtest-003
+                 * InvokeMember_4: the compiled rule for a byref site loads its target as a
+                 * VAL temp, never the DELEGATE box the deleg_invoke road above expects).
+                 * Refusing here is FATAL in this runtime (fail() stops the program), which
+                 * aborted the remaining 23 binder tests; the desktop runs the delegate.
+                 * Until the synth mint is understood, answer with a catchable throw so the
+                 * program continues and the failure is local, not terminal. */
+                vm->depth--;
+                return intrin_raise(vm, rt, "System.InvalidOperationException");
             }
         }
         /* Name it: "method has no body (abstract or native)" made the reader go back to the
@@ -53231,7 +53247,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                  * f.Target` answered "M!" (the RESULT of f()) and `string s = "jaj"; D d =
                  * s.Test_1; (string)d.Target != "jaj"` made gtest-exmethod-19 return 10. */
                 int deleg_invoke = !c.name || !strcmp(c.name, "Invoke");
-                if (o->kind == WOBJ_DELEGATE && o->ek == 1 && o->n >= 2 && deleg_invoke) {
+                                if (o->kind == WOBJ_DELEGATE && o->ek == 1 && o->n >= 2 && deleg_invoke) {
                     /* A delegate over an intrinsic still carries a TARGET when the method it names
                      * is an instance method, and the receiver is the intrinsic's FIRST argument --
                      * exactly as the multicast path below and dl_run_now already do. This branch did
@@ -53356,7 +53372,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                     uint32_t vrow = (o->ek == 2)
                                   ? dro
                                   : delegate_virtual_row(vm, vimg, dro, recv_o, &vimg);
-                    
+                                        
                     if (wet_env_flag("WET_DLG")) {
                         wobj *t0 = obj_of(&o->v[0]);
                         fprintf(stderr,
@@ -55111,7 +55127,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                             (long long)f.st[f.sp - 1].i,
                             f.sp >= 2 ? (long long)f.st[f.sp - 2].i : 0LL);
                 if (slot < 0) { ok = 0; break; }
-                wobj *o = NULL;
+                                wobj *o = NULL;
                 wet_ilv *direct = NULL;
                 if (!resolve_obj(vm, rt, &f.st[f.sp - 1], rt->fdecl[frow], &o, &direct)) {
                     /* Name the field and the receiver: "ldfld on a null reference" alone cannot say
@@ -55426,7 +55442,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                 NEED(1);
                 int slot = field_slot(vm, rt, in.token & 0x00FFFFFFu);
                 if (slot < 0) { ok = 0; break; }
-                wobj *o = NULL;
+                                wobj *o = NULL;
                 wet_ilv *direct = NULL;
                 /* `&ptr->field` on a native pointer: raw memory, so the answer is ILV_RAW. */
                 if ((f.st[f.sp - 1].kind == ILV_I8 || f.st[f.sp - 1].kind == ILV_RAW) &&
