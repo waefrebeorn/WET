@@ -20642,6 +20642,21 @@ static int i_type_getgenericdef(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet
         fail(vm, "Type.GetGenericTypeDefinition on something that is not a type handle");
         return 0;
     }
+    if (!tt->type_row && tt->etok > 0 && tt->pri != 2 && tt->pri != 3 && tt->pri != 4) {
+        /* a generic PARAMETER handle: the desktop throws InvalidOperationException
+         * ("This operation is only valid on generic types.", measured on zzgen218
+         * via ga.GetGenericTypeDefinition()); refusing here is fatal instead of
+         * catchable, and the binder's GetOriginalTypeParameterType walks this road */
+        int rc9 = intrin_raise(vm, rt, "System.InvalidOperationException");
+        wobj *ex = obj_of(&vm->exc_value);
+        if (ex) {
+            int64_t uu[64];
+            int nu = u8_units("This operation is only valid on generic types.", uu, 64);
+            int fm9 = type_field_slot_named(vm, ex->type_row, (int)ex->img, "_message");
+            if (fm9 >= 0 && fm9 < (int)ex->n) ex->v[fm9] = mk_str(vm, rt, uu, nu);
+        }
+        return rc9;
+    }
     if (!tt->pri) {
         /* Not an instantiation -- but an open DEFINITION (np > 0 generic parameters: measured
          * row 69 of mscorlib from the binder's LoadSymbolsFromType) IS its own definition and
