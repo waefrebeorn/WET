@@ -50395,7 +50395,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
         /* Per-instruction stack trace for ONE method body: `WET_OP_TRACE=<MethodDef row>`.
          * A stack-shape refusal names the instruction that reports it, not the one that caused
          * it; this is how the cause is read instead of guessed. */
-                if (trace_on() && g_op_row == (int)row) {
+                        if (trace_on() && g_op_row == (int)row) {
             fprintf(stderr, "[op] il_%04X %02X sp=%d", pc, op, f.sp);
             for (int q = f.sp - 1; q >= 0 && q >= f.sp - 4; q--) {
                 wobj *qo = obj_of(&f.st[q]);
@@ -57763,9 +57763,20 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                             /* A bound argument is often a PRIMITIVE marker (0xFF000008 for
                              * Int32) rather than a TypeDef row: Dictionary<int,string>'s `TKey`
                              * binds that way, and rejecting it left `new TKey[3]` an ILV_REF array. */
-                            if (tb3 == 0x01 || tb3 == 0x02 || tb3 == 0xFF) {
+                            if (tb3 == 0x01 || tb3 == 0x02 || tb3 == 0xFF || tb3 == 0xF0) {
                                 etok_eff = tk3;
-                                eimg_eff = (tb3 == 0xFF) ? vm->cur : ti[vi];
+                                /* A generic-record argument (`0xF0000000 | index`, the binder's
+                                 * delegate instantiations) is a whole instantiation: skipping it
+                                 * fell through to an OUTER frame's binding -- measured on
+                                 * zzgen203, where AddLast<!!0>'s own frame carried the Func grec
+                                 * and the scan landed on UpdateAndExecute2's int32, minting an
+                                 * ILV_I4 array whose stelem truncated the rule delegate to its
+                                 * pointer's low bits. The record's image travels with it. */
+                                if (tb3 == 0xF0) {
+                                    uint32_t gi9 = tk3 & 0x00FFFFFFu;
+                                    eimg_eff = (gi9 < (uint32_t)g_ngrec && g_grec) ? g_grec[gi9].kimg : ti[vi];
+                                } else
+                                    eimg_eff = (tb3 == 0xFF) ? vm->cur : ti[vi];
                                 break;
                             }
                         }
@@ -57796,7 +57807,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                     esz = elem_size(vm, etok_eff);
                 }
                 if (vm->cur != save_cur) img_switch(vm, save_cur);
-                if (wet_tr())
+                                if (wet_tr())
                     fprintf(stderr, "[newarr] tok=0x%08X eff=0x%08X ek=%d esz=%d len=%ld ntarg=%d "
                             "ngbind=%d method=%u pc=%u\n", (unsigned)in.token, (unsigned)etok_eff,
                             (int)ek, (int)esz, (long)len, vm->ntarg, vm->ngbind, (unsigned)vm->mrow,
