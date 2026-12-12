@@ -13407,9 +13407,13 @@ static int i_type_getmethodimpl(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet
      * (GetValue and friends -- the C# binder enumerates them to build a dynamic index).
      * Searching the element type answered none of them (zzgen188: CLR lists 8 GetValue
      * overloads, this runtime listed 0). */
+    uint32_t arrElem9 = 0;
+    int arrElemImg9 = -1;
+    uint8_t arrRank9 = 0;
     if (tt->ek == WET_EK_TYPEBOX && tt->pri == 2) {
         uint32_t arow9 = 0; int aimg9 = -1;
         if (type_row_by_fullname(vm, "System.Array", &arow9, &aimg9) && arow9) { trow = arow9; timg = aimg9; }
+        arrElem9 = tt->type_row; arrElemImg9 = (int)tt->img; arrRank9 = tt->rank ? tt->rank : 1;
     }
     wet_rt *trt = rt_for(vm, timg);
         if (wet_tr())
@@ -13593,6 +13597,10 @@ static int i_type_getmethodimpl(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet
     }
     wobj *m = mk_row_token(vm, rt, ms[found].row, timg, 0xFD);
     if (!m) { fail(vm, "out of memory"); return 0; }
+    /* An array-introduced method (System.Array's, reached through an array receiver) keeps
+     * the ARRAY's identity on the handle: ReflectedType answers the array type, not
+     * System.Array (measured zzgen223: typeof(int[]).GetMethod("GetLength").ReflectedType). */
+    if (arrElem9) { m->etok = arrElem9; m->eimg = (int16_t)arrElemImg9; m->pri = arrRank9; }
     /* A method OF a closed generic type carries that type's arguments: the desktop's
      * `typeof(Func<int,string,bool>).GetMethod("Invoke")` answers a handle whose parameters are
      * already substituted (System.Int32, System.String). Without the stamp the parameter type came
@@ -38132,6 +38140,82 @@ static int i_meth_reflectedinternal(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n,
     return 1;
 }
 
+/* MemberInfo.get_ReflectedType (RuntimeMethodInfo/RuntimeConstructorInfo): FX4's body derefs
+ * m_reflectedTypeCache, a slot handle boxes minted here do not carry -- null cache faulted
+ * NRE at il_0006 (measured zzgen216/217: Nullable`1[T] get_Value().ReflectedType). The
+ * reflected type is the owner's instantiation: the handle's gin (stamped by GetMethods from
+ * the receiver) names it when closed; a global method (owner row 0) answers null. */
+static int i_meth_reflectedtype(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    uint32_t mrow = 0;
+    int mimg = -1;
+    wobj *mbox = NULL;
+    if (n < 1 || !method_handle_row_img(vm, a[0], &mrow, &mimg, &mbox, 0)) {
+        fail(vm, "get_ReflectedType on something that is not a method handle this runtime made");
+        return 0;
+    }
+    int save = (int)vm->cur, sw = (mimg != save);
+    if (sw && !img_switch(vm, mimg)) { fail(vm, "get_ReflectedType: cannot switch image"); return 0; }
+    uint32_t trow = 0;
+    int okd = type_of_method(vm->buf, vm->len, mrow, &trow);
+    if (sw) img_switch(vm, save);
+    memset(out, 0, sizeof *out);
+    if (!okd || !trow) { out->kind = ILV_REF; out->i = 0; return 1; }
+    wobj *th = NULL;
+    if (mbox && mbox->etok) {
+        /* an array-introduced method: the reflected type is the array, not System.Array */
+        th = mk_type_token(vm, rt, mbox->etok, mbox->eimg >= 0 ? mbox->eimg : mimg);
+        if (th) { th->pri = 2; th->rank = mbox->pri ? mbox->pri : 1; }
+    }
+    if (!th && mbox && mbox->gin > 0) {
+        uint32_t ot[8];
+        int16_t oi[8];
+        int on = objgen_of_gin(mbox->gin, ot, oi);
+        if (on > 0) th = mk_type_token_inst(vm, rt, trow, mimg, ot, oi, on);
+    }
+    if (!th) th = mk_type_token(vm, rt, trow, mimg);
+    if (!th) { fail(vm, "out of memory"); return 0; }
+    *out = ref_of(th);
+    return 1;
+}
+
+/* MemberInfo.get_MetadataToken: the metadata token of the handle's row, by table --
+ * TypeDef 0x02, FieldDef 0x04, MethodDef 0x06, PropertyDef 0x17, each row in its own
+ * image; a generic parameter handle carries its GenericParam row as 0x2A|row (measured
+ * zzgen223: ga tok=0x2A0000AB); arrays answer 0x02000000 (measured: typeof(int[]).MetadataToken).
+ * The bodied RuntimeType getter reads a handle slot plain typeboxes carry, but a call site
+ * typed MemberInfo (zzgen221 ga.MetadataToken) dispatched nowhere and refused. */
+static int i_member_metadatatoken(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)rt;
+    if (n < 1) { fail(vm, "get_MetadataToken with no receiver"); return 0; }
+    wobj *o = obj_of(&a[0]);
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_I4;
+    if (o && o->ek == WET_EK_TYPEBOX) {
+        if (o->pri == 2) { out->i = 0x02000000; return 1; }
+        if (!o->type_row && o->etok > 0) { out->i = (int64_t)(0x2A000000u | (uint32_t)o->etok); return 1; }
+        out->i = (int64_t)(0x02000000u | o->type_row);
+        return 1;
+    }
+    if (o && o->ek == WET_EK_FLDHANDLE && o->type_row) {
+        out->i = (int64_t)(0x04000000u | o->type_row);
+        return 1;
+    }
+    if (o && o->ek == WET_EK_PROPHANDLE && o->type_row) {
+        out->i = (int64_t)(0x17000000u | o->type_row);
+        return 1;
+    }
+    {
+        uint32_t mrow = 0;
+        int mimg = -1;
+        if (method_handle_row_img(vm, a[0], &mrow, &mimg, NULL, 0) && mrow) {
+            out->i = (int64_t)(0x06000000u | mrow);
+            return 1;
+        }
+    }
+    fail(vm, "get_MetadataToken on a handle this runtime cannot name");
+    return 0;
+}
+
 static int mk_type_handle_from_name(wet_ilvm *vm, wet_rt *rt, const char *name, wet_ilv *out);
 
 /* RuntimeMethodHandle._GetMethodBody(IntPtr declaringType) (InternalCall): mint the framework
@@ -39847,6 +39931,16 @@ static const wet_intrin g_intrin[] = {
      {"System.Reflection.RuntimeConstructorInfo", "GetParameters", 0, 0, i_method_getparameters, 1},
      {"System.Reflection.RuntimeMethodInfo", "GetParameters", 0, 0, i_method_getparameters, 1},
      {"System.Reflection.RuntimeMethodInfo", "get_ReflectedTypeInternal", 0, 1, i_meth_reflectedinternal, 1},
+     {"System.Reflection.MemberInfo", "get_MetadataToken", 0, 1, i_member_metadatatoken, 1},
+     {"System.Type", "get_MetadataToken", 0, 1, i_member_metadatatoken, 1},
+     {"System.RuntimeType", "get_MetadataToken", 0, 1, i_member_metadatatoken, 1},
+     {"System.Reflection.MethodBase", "get_MetadataToken", 0, 1, i_member_metadatatoken, 1},
+     {"System.Reflection.MethodInfo", "get_MetadataToken", 0, 1, i_member_metadatatoken, 1},
+     {"System.Reflection.ConstructorInfo", "get_MetadataToken", 0, 1, i_member_metadatatoken, 1},
+     {"System.Reflection.FieldInfo", "get_MetadataToken", 0, 1, i_member_metadatatoken, 1},
+     {"System.Reflection.PropertyInfo", "get_MetadataToken", 0, 1, i_member_metadatatoken, 1},
+     {"System.Reflection.RuntimeMethodInfo", "get_ReflectedType", 0, 1, i_meth_reflectedtype, 1},
+     {"System.Reflection.RuntimeConstructorInfo", "get_ReflectedType", 0, 1, i_meth_reflectedtype, 1},
      {"System.Reflection.RuntimeConstructorInfo", "get_ReflectedTypeInternal", 0, 1, i_meth_reflectedinternal, 1},
      {"System.RuntimeMethodHandle", "GetMethodBody", 2, 0, i_rmh_getmethodbody, 0},
      {"System.Reflection.MethodBody", "GetILAsByteArray", 0, 1, i_methodbody_getil, 1},
