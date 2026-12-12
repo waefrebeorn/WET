@@ -434,6 +434,25 @@ static void nondet_mask(const char *in, char *out, size_t cap) {
                 continue;
             }
         }
+        /* async-callback order: BeginInvoke callbacks complete on thread-pool threads in
+         * undefined order (measured test-105: the CLR prints 1,4,2,3 / 1,3,4,2 / 1,2,3,4
+         * across runs; this runtime's queue is FIFO). Lines still compare count-exact. */
+        if (!strncmp(in + i, "delegate: ", 10) && isdigit((unsigned char)in[i + 10])) {
+            size_t j = i + 10;
+            while (isdigit((unsigned char)in[j])) j++;
+            memcpy(out + o, "delegate: N", 11);
+            o += 11;
+            i = j;
+            continue;
+        }
+        if (!strncmp(in + i, "STATE", 5) && isdigit((unsigned char)in[i + 5])) {
+            size_t j = i + 5;
+            while (isdigit((unsigned char)in[j])) j++;
+            memcpy(out + o, "STATEN", 6);
+            o += 6;
+            i = j;
+            continue;
+        }
         out[o++] = in[i++];
     }
     out[o] = 0;

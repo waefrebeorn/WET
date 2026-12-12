@@ -9375,7 +9375,11 @@ static size_t frames_text_m(wet_ilvm *vm, char *txt, size_t cap, int outer) {
     }
     int dtop = vm->depth;
     if (outer && boundary >= 0) dtop = boundary;
+    int outer_done = 0;
     for (int d = dtop; d >= 0 && d < WET_CRING && at < cap - 256; d--) {
+        if (outer_done) break; /* FX4: the outer trace stops AT the Invoke caller (the method that
+                                * catches the TIE) -- measured dtest-003/zzgen225: RunTest is the
+                                * last frame, its LINQ/iterator callers are absent. */
         if (!outer && boundary >= 0 && d <= boundary) break;
         uint32_t mrow = vm->stkrow[d];
         int mimg = (int)vm->stkimg[d];
@@ -9459,6 +9463,28 @@ static size_t frames_text_m(wet_ilvm *vm, char *txt, size_t cap, int outer) {
                 if (ml + strlen(gsuf) + 1 < sizeof mn) strcat(mn, gsuf);
             }
         }
+        /* The sealed System.Dynamic.*Binder.Bind overrides are tiny forwarders
+         * (null checks + one virtual call, referencesource BinaryOperationBinder.cs);
+         * the FX JIT inlines them into DynamicMetaObjectBinder.Bind, so CLR traces
+         * never show them (measured dtest-003: all nine binder types absent). */
+        {
+            static const char *binder_fwd[] = {
+                "BinaryOperationBinder", "UnaryOperationBinder", "GetMemberBinder",
+                "SetMemberBinder", "GetIndexBinder", "SetIndexBinder", "InvokeBinder",
+                "InvokeMemberBinder", "ConvertBinder", NULL };
+            int fwd = 0;
+            if (!strcmp(mn, "Bind")) {
+                for (int bi = 0; binder_fwd[bi]; bi++) {
+                    char want[128];
+                    snprintf(want, sizeof want, "System.Dynamic.%s", binder_fwd[bi]);
+                    if (!strcmp(tn, want)) { fwd = 1; break; }
+                }
+            }
+            if (fwd) {
+                if (sw) img_switch(vm, cur);
+                continue;
+            }
+        }
         if (sw) {
             
             if (!img_switch(vm, cur) && wet_env_flag("WET_TRACE"))
@@ -9466,6 +9492,7 @@ static size_t frames_text_m(wet_ilvm *vm, char *txt, size_t cap, int outer) {
         }
         at += (size_t)snprintf(txt + at, cap - at, "   at %s.%s(%s)\n", tn[0] ? tn : "?",
                                mn[0] ? mn : "?", plist);
+        if (outer && boundary >= 0 && d <= boundary) outer_done = 1;
     }
     return at;
 }
@@ -47381,6 +47408,57 @@ static int eh_pick(frame *f) {
 
 /* 1 = control moved inside this frame (pc updated), 0 = nothing encloses the origin,
  * -1 = refused. */
+/* FX4 trace shape (measured zzgen225/zzgen226, dtest-003): a captured trace ENDS at the
+ * frame whose handler catches the exception (inclusive). When a catch/filter accepts in
+ * frame `mrow`, cut the stamped string after that frame's line. First occurrence wins --
+ * a recursive catcher above/below ambiguity is not resolvable from the rendered string. */
+static void trace_truncate_at_frame(wet_ilvm *vm, wet_ilv exv, uint32_t mrow, int mimg) {
+    wobj *o = obj_of(&exv);
+    if (!o || o->kind != WOBJ_OBJ || !o->type_row || !mrow) return;
+    int fs = type_field_slot_named(vm, o->type_row, (int)o->img, "_stackTraceString");
+    if (fs < 0 || fs >= (int)o->n) return;
+    wobj *so = obj_of(&o->v[fs]);
+    if (!so || so->kind != WOBJ_STR || so->n <= 0) return;
+    char tn[WET_NET_NAME_MAX], mn[WET_NET_NAME_MAX];
+    tn[0] = mn[0] = 0;
+    int cur = (int)vm->cur, sw = 0;
+    if (mimg >= 0 && mimg != cur && img_switch(vm, mimg)) sw = 1;
+    uint32_t trow = 0;
+    if (type_of_method(vm->buf, vm->len, mrow, &trow) && trow)
+        type_display_name(vm, trow, tn, sizeof tn);
+    mname_in_image(vm, mrow, mimg, mn, sizeof mn);
+    if (sw) img_switch(vm, cur);
+    char *cc = strstr(mn, "::");
+    if (cc) {
+        if (!tn[0]) {
+            size_t tl = (size_t)(cc - mn);
+            if (tl >= sizeof tn) tl = sizeof tn - 1;
+            memcpy(tn, mn, tl);
+            tn[tl] = 0;
+        }
+        memmove(mn, cc + 2, strlen(cc + 2) + 1);
+    }
+    if (!tn[0] || !mn[0]) return;
+    char want[WET_NET_NAME_MAX * 2 + 16];
+    snprintf(want, sizeof want, "   at %s.%s", tn, mn);
+    size_t n = (size_t)so->n;
+    if (n >= sizeof want + 8192) n = sizeof want + 8191;
+    static char buf[16384];
+    if (n >= sizeof buf) n = sizeof buf - 1;
+    for (size_t i = 0; i < n; i++) buf[i] = (char)(so->v[i].i & 0xFF);
+    buf[n] = 0;
+    char *hit = NULL;
+    for (char *p = strstr(buf, want); p; p = strstr(p + 1, want)) {
+        char after = p[strlen(want)];
+        if (after == '(' || after == '[') { hit = p; break; }
+    }
+    if (!hit) return;
+    char *nl = strchr(hit, '\n');
+    if (!nl || (size_t)(nl - buf) + 2 >= n) return;   /* already the last line */
+    nl[1] = 0;
+    set_trace_string(vm, exv, buf);
+}
+
 static int eh_advance(wet_ilvm *vm, wet_rt *rt, frame *f, uint32_t *pc) {
     for (;;) {
         int i = eh_pick(f);
@@ -47430,6 +47508,7 @@ static int eh_advance(wet_ilvm *vm, wet_rt *rt, frame *f, uint32_t *pc) {
             if (fr == 2) return 2;                          /* the filter raised: it wins */
             if (fr != 1) return -1;
             if (!as_i(&fret)) continue;                     /* the filter said no */
+            trace_truncate_at_frame(vm, f->uw_exc, f->row, f->img);
             f->sp = 0;
             f->st[f->sp++] = f->uw_exc;
             f->cur_exc = f->uw_exc;
@@ -47518,6 +47597,7 @@ static int eh_advance(wet_ilvm *vm, wet_rt *rt, frame *f, uint32_t *pc) {
                 }
                 return -1;
             }
+            trace_truncate_at_frame(vm, f->uw_exc, f->row, f->img);
             f->sp = 0;
             f->st[f->sp++] = f->uw_exc;                     /* the handler receives it */
             f->cur_exc = f->uw_exc;
