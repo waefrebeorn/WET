@@ -31656,6 +31656,48 @@ static int i_eic_s8(wet_ilvm *v, wet_rt *r, wet_ilv *a, int n, wet_ilv *o) { ret
 static int i_eic_u16(wet_ilvm *v, wet_rt *r, wet_ilv *a, int n, wet_ilv *o) { return enum_iconvert(v, r, a, n, o, 12); }
 static int i_eic_u32(wet_ilvm *v, wet_rt *r, wet_ilv *a, int n, wet_ilv *o) { return enum_iconvert(v, r, a, n, o, 13); }
 static int i_eic_u64(wet_ilvm *v, wet_rt *r, wet_ilv *a, int n, wet_ilv *o) { return enum_iconvert(v, r, a, n, o, 14); }
+/* IConvertible.GetTypeCode on an enum: the TypeCode of the UNDERLYING type (the binder asks
+ * before promoting, dtest-006 AddAssignEnumTest refused here). */
+static int i_eic_gettypecode(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)rt;
+    wobj *b = (n >= 1) ? obj_of(&a[0]) : NULL;
+    if (!b) { fail(vm, "IConvertible.GetTypeCode on a receiver with no type"); return 0; }
+    int save = (int)vm->cur;
+    uint8_t ek = 0;
+    if (b->type_row) {
+        if ((int)b->img != save) {
+            if (!img_switch(vm, (int)b->img)) { fail(vm, "IConvertible.GetTypeCode: cannot switch image"); return 0; }
+            ek = enum_underlying_et(vm, b->type_row);
+            img_switch(vm, save);
+        } else {
+            ek = enum_underlying_et(vm, b->type_row);
+        }
+    } else {
+        /* A primitive box carries its ELEMENT kind in ek (0x08 = Int32) and no type row:
+         * the enum value arrived boxed as its underlying scalar. */
+        ek = (uint8_t)b->ek;
+    }
+    int tc = 0;
+    switch (ek) {
+    case 0x02: tc = 3; break;   /* Boolean */
+    case 0x03: tc = 4; break;   /* Char */
+    case 0x04: tc = 5; break;   /* SByte */
+    case 0x05: tc = 6; break;   /* Byte */
+    case 0x06: tc = 7; break;   /* Int16 */
+    case 0x07: tc = 8; break;   /* UInt16 */
+    case 0x08: tc = 9; break;   /* Int32 */
+    case 0x09: tc = 10; break;  /* UInt32 */
+    case 0x0A: tc = 11; break;  /* Int64 */
+    case 0x0B: tc = 12; break;  /* UInt64 */
+    default:
+        fail(vm, "IConvertible.GetTypeCode: enum underlying element not modeled");
+        return 0;
+    }
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_I4;
+    out->i = tc;
+    return 1;
+}
 
 static int i_sb_length(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     wobj *sb = obj_of(&a[0]);
@@ -40009,6 +40051,7 @@ static const wet_intrin g_intrin[] = {
     {"System.Text.StringBuilder", "get_Chars", 1, 1, i_sb_getchars, 1},
     {"System.Text.StringBuilder", "set_Chars", 2, 1, i_sb_setchars, 1},
     {"System.IConvertible", "ToBoolean", 1, 1, i_eic_bool, 1},
+    {"System.IConvertible", "GetTypeCode", 0, 1, i_eic_gettypecode, 1},
     {"System.IConvertible", "ToByte", 1, 1, i_eic_byte, 1},
     {"System.IConvertible", "ToChar", 1, 1, i_eic_char, 1},
     {"System.IConvertible", "ToDouble", 1, 1, i_eic_dbl, 1},
@@ -44327,8 +44370,8 @@ static int find_in_image_mangled(wet_ilvm *vm, int idx, const char *ns, const ch
 
 /* Run a method that lives in image `idx`, leaving the caller's image current afterwards. */
 static int run_in_image(wet_ilvm *vm, int idx, uint32_t row, const wet_ilv *argv, int np,
-                        wet_ilv *rv) {
-        /* The binder's IL is not wrong, it is unaffordable here: it builds a symbol table for every
+ wet_ilv *rv) {
+            /* The binder's IL is not wrong, it is unaffordable here: it builds a symbol table for every
      * type in mscorlib before its first dispatch (measured: 4 min and 193 inserts for dtest-005).
      * Refusing it was a policy choice and it was the wrong metric: a refusal is a hole in the
      * corpus, a differing answer is a WORK ITEM. The road stays closed only on request
@@ -47208,7 +47251,7 @@ static int dispatch_method(wet_ilvm *vm, wet_rt *rt, const call_t *c, uint32_t r
     }
     if (vm->error) vm->error = NULL;
     if (dispatch_up_chain(vm, c, rtype, *img, row, img, NULL)) return 1;
-    {
+        {
         /* Name what the reader needs: the receiver's type, the method, and how many candidates of
          * that name and arity it declares. A bare "no method" hid that `List<T>` declares
          * `Sort(IComparer<T>)` and `Sort(Comparison<T>)` both with one parameter, which is an
@@ -54247,7 +54290,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                 uint32_t drowv = o->type_row;
                 int dimgv = (int)o->img;
                 recv_runtime_type(vm, o, &drowv, &dimgv);
-                if (!dispatch_in_image(vm, &c, drowv, dimgv, &target, &timg)) { ok = 0; break; }
+                                if (!dispatch_in_image(vm, &c, drowv, dimgv, &target, &timg)) { ok = 0; break; }
                 if (wet_tr())
                     fprintf(stderr, "[cv] %.40s kind=%d ek=0x%02X row=%u img=%u -> drow=%u dimg=%d tgt=%u\n",
                             c.name, (int)o->kind, (unsigned)o->ek, (unsigned)o->type_row,
@@ -55129,7 +55172,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                 if (slot < 0) { ok = 0; break; }
                                 wobj *o = NULL;
                 wet_ilv *direct = NULL;
-                if (!resolve_obj(vm, rt, &f.st[f.sp - 1], rt->fdecl[frow], &o, &direct)) {
+                                if (!resolve_obj(vm, rt, &f.st[f.sp - 1], rt->fdecl[frow], &o, &direct)) {
                     /* Name the field and the receiver: "ldfld on a null reference" alone cannot say
                      * WHICH of a method's loads was null, and the answer is usually a field this
                      * runtime never filled rather than a bug in the program. */
@@ -55294,7 +55337,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                             (long long)f.st[f.sp - 2].i, (unsigned)vm->mrow);
                 wobj *o = NULL;
                 wet_ilv *direct = NULL;
-                if (!resolve_obj(vm, rt, &f.st[f.sp - 2], rt->fdecl[frow], &o, &direct)) {
+                                if (!resolve_obj(vm, rt, &f.st[f.sp - 2], rt->fdecl[frow], &o, &direct)) {
                     if (wet_tr())
                     {
                         wet_netmeta_method mm;
@@ -55444,7 +55487,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                 if (slot < 0) { ok = 0; break; }
                                 wobj *o = NULL;
                 wet_ilv *direct = NULL;
-                /* `&ptr->field` on a native pointer: raw memory, so the answer is ILV_RAW. */
+                                /* `&ptr->field` on a native pointer: raw memory, so the answer is ILV_RAW. */
                 if ((f.st[f.sp - 1].kind == ILV_I8 || f.st[f.sp - 1].kind == ILV_RAW) &&
                     !obj_of(&f.st[f.sp - 1])) {
                     int rn = ldflda_native_addr(vm, rt, (uint32_t)(in.token & 0x00FFFFFFu),
