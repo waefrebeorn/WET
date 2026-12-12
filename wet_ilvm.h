@@ -303,6 +303,10 @@ void wet_ilvm_set_asm_loader(wet_ilvm *vm, wet_asm_fetch fn, void *ud);
 int wet_ilvm_call(wet_ilvm *vm, uint32_t method_row, const wet_ilv *args, int nargs,
                   wet_ilv *result);
 
+/* The escaping exception's full FX Exception.ToString text (for hosts printing an
+ * unhandled exception the CLR way). Returns 0 when there is none. */
+int wet_ilvm_exc_text(wet_ilvm *vm, char *out, size_t cap);
+
 /* Free the field/type cache and everything the interpreter allocated. Safe to call twice;
  * a vm used after this rebuilds its cache. */
 void wet_ilvm_set_asm_path(wet_ilvm *vm, const char *path);

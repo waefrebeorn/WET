@@ -16,6 +16,8 @@ extern volatile unsigned long long wet_g_nbytes;
 
 #include <stdio.h>
 #include <windows.h>
+#include <fcntl.h>
+#include <io.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -215,8 +217,17 @@ static int run_one(const char *asm_path, const char *ref_path, const char *want_
     if (rr && vm.exc_escaped) {
         /* An unhandled exception left Main. The CLR prints it and exits non-zero; calling that
          * success would let a program that produced no output look like a program that agreed. */
-        /* The exception's own message and the frames it was thrown through: "UNHANDLED:" alone
-         * names the type and leaves the reader to guess which of its raises this was. */
+        /* The CLR host report: a blank line, "Unhandled Exception: " and Exception.ToString()
+         * (measured byte-for-byte on test-async-11's AggregateException). WET_TRACE keeps the
+         * row-level witness on stderr as well. */
+        {
+            static char etxt[16384];
+            if (wet_ilvm_exc_text(&vm, etxt, sizeof etxt))
+                fprintf(stderr, "\nUnhandled Exception: %s\n", etxt);
+            else
+                fprintf(stderr, "\nUnhandled Exception: %s\n", vm.exc_name[0] ? vm.exc_name : "(unnamed)");
+        }
+        if (getenv("WET_TRACE")) {
         fprintf(stderr, "UNHANDLED: %s\n", vm.exc_name[0] ? vm.exc_name : "(unnamed)");
         fprintf(stderr, "  raised in row=%u il_%04X\n", (unsigned)vm.exc_row, (unsigned)vm.exc_pc);
         if (vm.exc_msg[0]) fprintf(stderr, "  message: %s\n", vm.exc_msg);
@@ -237,6 +248,7 @@ static int run_one(const char *asm_path, const char *ref_path, const char *want_
                 fprintf(stderr, "  frames: (depth %d)", d);
                 fprintf(stderr, "\n");
             }
+        }
         }
         rc = 1;
     } else if (!rr) {
@@ -281,6 +293,8 @@ static LONG WINAPI crash_filter(EXCEPTION_POINTERS *ep) {
 }
 
 int main(int argc, char **argv) {
+    /* stderr carries CLR-shaped text with CRLF joins; text mode would double the CR. */
+    _setmode(_fileno(stderr), _O_BINARY);
     if (getenv("WET_CRASH_TRACE")) SetUnhandledExceptionFilter(crash_filter);
     /* Batch mode: `runmain --batch <list>`, one line per assembly, with a `=== <path>` marker
      * before each. The gate uses it to run the whole corpus in ONE process: the mscorlib parse

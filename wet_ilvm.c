@@ -9375,6 +9375,7 @@ static void trace_short_type(wet_ilvm *vm, uint32_t trow, uint32_t mrow, const c
             {"int16","Int16"},{"uint16","UInt16"},{"int32","Int32"},{"uint32","UInt32"},
             {"int64","Int64"},{"uint64","UInt64"},{"float32","Single"},{"float64","Double"},
             {"string","String"},{"object","Object"},{"intptr","IntPtr"},{"uintptr","UIntPtr"},
+            {"typedref","TypedReference"},{"native int","IntPtr"},{"native uint","UIntPtr"},
         };
         for (size_t i = 0; i < sizeof pm / sizeof pm[0]; i++)
             if (!strcmp(base, pm[i].a)) { snprintf(out, cap, "%s%s", pm[i].c, suf); return; }
@@ -22314,7 +22315,35 @@ static wobj *exc_mint(wet_ilvm *vm, wet_rt *rt, const char *name) {
         wet_rt *ert = rt_for(vm, eimg);
         int32_t slots = ert ? base_slots(vm, ert, eimg, erow) + (erow <= (uint32_t)ert->ntypes ? ert->ninst[erow] : 0) : 0;
         wobj *e = obj_new(vm, ert ? ert : rt, WOBJ_OBJ, erow, slots > 0 ? slots : 1, 0);
-        if (e) { e->img = (int16_t)eimg; return e; }
+        if (e) {
+            e->img = (int16_t)eimg;
+            /* The parameterless FX constructors preset _message from resources; a zero slot
+             * printed as a bare typename with no `: message` (measured test-async-11's inner
+             * NRE). Only the unambiguous resource texts live here. */
+            static const struct { const char *name; const char *msg; } mx9[] = {
+                { "System.NullReferenceException", "Object reference not set to an instance of an object." },
+                { "System.DivideByZeroException", "Attempted to divide by zero." },
+                { "System.OverflowException", "Arithmetic operation resulted in an overflow." },
+                { "System.IndexOutOfRangeException", "Index was outside the bounds of the array." },
+                { "System.InvalidOperationException", "Operation is not valid due to the current state of the object." },
+                { "System.ArgumentException", "Value does not fall within the expected range." },
+                { "System.ArgumentNullException", "Value cannot be null." },
+                { "System.NotSupportedException", "Specified method is not supported." },
+                { "System.OutOfMemoryException", "Out of memory." },
+                { "System.StackOverflowException", "Stack overflow." },
+                { "System.AggregateException", "One or more errors occurred." },
+                { "System.BadImageFormatException", "Bad class token." },
+                { "System.InvalidCastException", "Unable to cast object of type '' to type ''." },
+            };
+            const char *m9 = NULL;
+            for (size_t i9 = 0; i9 < sizeof mx9 / sizeof mx9[0]; i9++)
+                if (!strcmp(name, mx9[i9].name)) { m9 = mx9[i9].msg; break; }
+            if (m9) {
+                int fm9 = type_field_slot_named(vm, erow, eimg, "_message");
+                if (fm9 >= 0 && fm9 < e->n) e->v[fm9] = mk_str_c(vm, rt, m9);
+            }
+            return e;
+        }
     }
     wobj *e = obj_new(vm, rt, WOBJ_OBJ, 0, 1, 0);
     if (e) e->img = 255;
@@ -22332,6 +22361,7 @@ static int intrin_raise(wet_ilvm *vm, wet_rt *rt, const char *name) {
         if (wet_env_flag("WET_PDBG"))
         fprintf(stderr, "[raise] %s (intrin_raise mrow=%u img=%d depth=%d)\n", name, (unsigned)vm->mrow, (int)vm->cur, vm->depth);
     vm->exc_value = ref_of(e);
+    stamp_stack(vm, vm->exc_value);
     return 2;
 }
 
@@ -23026,6 +23056,15 @@ static int wetdec_raise(wet_ilvm *vm, wet_rt *rt, const char *name, const char *
     set_exc_name(vm, name);
     vm->exc_value = ref_of(e);
     snprintf(vm->exc_msg, sizeof vm->exc_msg, "%s", msg);
+    /* The message must ALSO live in the object's _message slot: Exception.ToString (and the
+     * host's unhandled report through it) reads the slot, not exc_msg -- a raise that only
+     * set exc_msg printed a bare typename (measured zzgen143's BadImageFormatException).
+     * And the trace is stamped HERE, while the frames still exist. */
+    if (msg && msg[0] && e->type_row && e->img >= 0) {
+        int fm9 = type_field_slot_named(vm, e->type_row, e->img, "_message");
+        if (fm9 >= 0 && fm9 < e->n) e->v[fm9] = mk_str_c(vm, rt, msg);
+    }
+    stamp_stack(vm, vm->exc_value);
     return 2;
 }
 
@@ -33247,6 +33286,23 @@ static int exc_tostring_rec(wet_ilvm *vm, wet_rt *rt, wobj *o, int depth, ustr9 
     (void)rt;
     return 1;
 }
+
+/* The escaping exception's full FX Exception.ToString text, for hosts (runmain) that print
+ * an unhandled exception the way the CLR host does. Returns 0 when there is no escaping
+ * exception or it is not exception-shaped. */
+int wet_ilvm_exc_text(wet_ilvm *vm, char *out, size_t cap) {
+    wobj *o = obj_of(&vm->exc_value);
+    if (!o || !exc_is_exception(vm, o) || !cap) return 0;
+    ustr9 sb9;
+    memset(&sb9, 0, sizeof sb9);
+    if (!exc_tostring_rec(vm, NULL, o, 0, &sb9)) { free(sb9.u); return 0; }
+    size_t k9 = sb9.n < cap - 1 ? sb9.n : cap - 1;
+    for (size_t i9 = 0; i9 < k9; i9++) out[i9] = (char)(sb9.u[i9] & 0xFF);
+    out[k9] = 0;
+    free(sb9.u);
+    return 1;
+}
+
 static int i_obj_tostring(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     (void)n;
     wobj *o = obj_of(&a[0]);
@@ -35674,6 +35730,10 @@ static int i_task_waitall(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *
         fail(vm, "Task.WaitAll on something that is not an array of tasks");
         return 0;
     }
+    wet_ilv first_inner;
+    memset(&first_inner, 0, sizeof first_inner);
+    wet_ilv inners9[64];
+    int n_faulted = 0;
     for (int32_t i = 0; i < arr->n; i++) {
         wobj *t = obj_of(&arr->v[i]);
         if (!t) return intrin_raise(vm, rt, "System.ArgumentException");   /* a null element */
@@ -35683,7 +35743,63 @@ static int i_task_waitall(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *
              * answered false for a task the program had already awaited (measured: astest2). */
             if (t->v[0].kind == ILV_I4 && t->v[0].i == 0) drain_pending(vm, rt, t);
             if (t->v[0].kind == ILV_I4 && t->v[0].i == 0) out->i = 0;
+            /* FX4 WaitAll: once every task has completed (or the timeout already lapsed the
+             * question), any FAULTED task makes WaitAll throw AggregateException wrapping the
+             * tasks' exceptions -- measured test-async-11 (TestStack_4's MoveNext NRE reaches
+             * Main as AggregateException at WaitAll, never reaching the .Result read). Only a
+             * timeout (out->i == 0, some task still running) answers false instead. */
+            if (t->v[0].kind == ILV_I4 && t->v[0].i == 2) {
+                if (!n_faulted) first_inner = t->v[2];
+                if (n_faulted < 64) inners9[n_faulted] = t->v[2];
+                n_faulted++;
+            }
         }
+    }
+    if (n_faulted && out->i) {
+        int rc = intrin_raise(vm, rt, "System.AggregateException");
+        wobj *e = (rc == 2) ? obj_of(&vm->exc_value) : NULL;
+        if (e) {
+            int fm = type_field_slot_named(vm, e->type_row, (int)e->img, "_message");
+            if (fm >= 0 && fm < e->n) e->v[fm] = mk_str_c(vm, rt, "One or more errors occurred.");
+            int fi = type_field_slot_named(vm, e->type_row, (int)e->img, "_innerException");
+            if (fi >= 0 && fi < e->n) e->v[fi] = first_inner;
+            /* FX4's ctor sets m_innerExceptions to a ReadOnlyCollection<Exception> over the
+             * inners (its `list` field holds the array); the bodied AggregateException.ToString
+             * enumerates it and NREs on a null slot -- measured test-async-13 escaping its
+             * RunTest print. Mint the collection the same way exc_mint mints the exception. */
+            {
+                int nv9 = n_faulted < 64 ? n_faulted : 64;
+                wobj *ia9 = obj_new(vm, rt, WOBJ_ARR, 0, nv9, ILV_REF);
+                uint32_t rrow9 = 0; int rimg9 = 255;
+                if (type_row_by_fullname(vm, "System.Collections.ObjectModel.ReadOnlyCollection`1", &rrow9, &rimg9) && rrow9) {
+                    wet_rt *rrt9 = rt_for(vm, rimg9);
+                    int32_t rslots9 = rrt9 ? base_slots(vm, rrt9, rimg9, rrow9) + (rrow9 <= (uint32_t)rrt9->ntypes ? rrt9->ninst[rrow9] : 0) : 0;
+                    wobj *roc9 = obj_new(vm, rrt9 ? rrt9 : rt, WOBJ_OBJ, rrow9, rslots9 > 0 ? rslots9 : 1, 0);
+                    if (roc9) {
+                        roc9->img = (int16_t)rimg9;
+                        if (ia9) {
+                            for (int i9 = 0; i9 < nv9; i9++) ia9->v[i9] = inners9[i9];
+                            int fl9 = type_field_slot_named(vm, rrow9, rimg9, "list");
+                            if (fl9 >= 0 && fl9 < roc9->n) roc9->v[fl9] = ref_of(ia9);
+                        }
+                        int fx9 = type_field_slot_named(vm, e->type_row, (int)e->img, "m_innerExceptions");
+                        if (fx9 >= 0 && fx9 < e->n) e->v[fx9] = ref_of(roc9);
+                    }
+                }
+            }
+            /* The intrinsic has no frame of its own, but FX4's bodied WaitAll does: the CLR
+             * trace is WaitAll(...) then the caller (measured test-async-11). Overwrite the
+             * generic stamp with the bodied frame prepended. */
+            /* FX4's 1- and 2-argument WaitAll delegate to the 3-argument overload, so the bodied
+             * frame the CLR trace names is always the 3-argument signature (measured
+             * test-async-11: a 2-argument call still traces the 3-parameter form). */
+            static char wtxt[8192];
+            const char *sig9 = "   at System.Threading.Tasks.Task.WaitAll(Task[] tasks, Int32 millisecondsTimeout, CancellationToken cancellationToken)\n";
+            size_t wa = (size_t)snprintf(wtxt, sizeof wtxt, "%s", sig9);
+            wa += frames_text(vm, wtxt + wa, sizeof wtxt - wa);
+            set_trace_string(vm, vm->exc_value, wtxt);
+        }
+        return rc;
     }
     return 1;
 }
@@ -43573,6 +43689,48 @@ static int name_is_open_form(const char *have, const char *want) {
     return h == w && h > 0 && !strncmp(have, want, h);
 }
 
+/* Build the `E[]...` name of an SZARRAY TypeSpec blob (`1D 1D 08` -> `System.Int32[][]`).
+ * type_name_of_token answers the placeholder `array` for SZARRAY specs, which is why this
+ * exists: parse the leading SZARRAY bytes, then name the element (primitive code, primitive
+ * marker, or a coded token through the generic namer). Returns 0 when unnamed. */
+static int arr_name_from_spec(wet_ilvm *vm, const uint8_t *blob, size_t len, int16_t img,
+                              char *out, size_t cap) {
+    int dims = 0;
+    size_t o = 0;
+    while (o < len && blob[o] == 0x1D) { dims++; o++; }
+    if (!dims || o >= len) return 0;
+    uint8_t e = blob[o];
+    const char *pn = NULL;
+    if (e >= 0x02 && e <= 0x1C && e != 0x13 && e != 0x15 && e != 0x1D && e != 0x1E)
+        pn = prim_full_name_e(e);
+    char en[2 * WET_NET_NAME_MAX + 2];
+    en[0] = 0;
+    if (pn) snprintf(en, sizeof en, "%s", pn);
+    else {
+        size_t off = 0;
+        int16_t ei = img;
+        uint32_t tk = decode_type_arg(vm, blob + o, len - o, &off, &ei);
+        if (!tk) return 0;
+        if ((tk >> 24) == 0xFFu) {
+            pn = prim_full_name_e((uint8_t)(tk & 0xFF));
+            if (!pn) return 0;
+            snprintf(en, sizeof en, "%s", pn);
+        } else {
+            int sv = (int)vm->cur;
+            if ((int)ei != sv && !img_switch(vm, ei)) return 0;
+            int got = type_name_of_token(vm, tk, en, sizeof en);
+            if (sv != (int)vm->cur && sv >= 0 && sv < vm->nimg) img_switch(vm, sv);
+            if (!got || !en[0]) return 0;
+        }
+    }
+    size_t nl = strlen(en);
+    if (nl + 2 * (size_t)dims + 1 > cap) return 0;
+    memcpy(out, en, nl);
+    for (int d = 0; d < dims; d++) { out[nl++] = '['; out[nl++] = ']'; }
+    out[nl] = 0;
+    return 1;
+}
+
 static int obj_fits_name(wet_ilvm *vm, wobj *o, const char *fq) {
     if (!o || !fq[0]) return 0;
     if (!strcmp(fq, "System.Object")) return 1;
@@ -43623,6 +43781,93 @@ static int obj_fits_name(wet_ilvm *vm, wobj *o, const char *fq) {
         r = g_objgen[o->gin - 1].klass;
     }
     int answer = 0;
+    /* An ARRAY asked for as `T[]`: the chain walk below starts at type_row 0 (arrays carry
+     * none) and never ran, so `unbox.any bool[]` on a bool[] raised InvalidCast -- measured
+     * test-async-13's ArrayAccessTest_1, whose resumption lattice unboxes the spilled bool[]
+     * from <>t__stack. The array's element token IS its identity: a primitive marker compares
+     * by kind, a row token by full name, and any reference array fits Object[] (covariance). */
+    if (o->kind == WOBJ_ARR) {
+        size_t fl9 = strlen(fq);
+        if (fl9 > 2 && fq[fl9 - 1] == ']' && fq[fl9 - 2] == '[') {
+            char en9[2 * WET_NET_NAME_MAX + 2];
+            size_t el9 = fl9 - 2 < sizeof en9 - 1 ? fl9 - 2 : sizeof en9 - 1;
+            memcpy(en9, fq, el9);
+            en9[el9] = 0;
+            if (!strcmp(en9, "System.Object")) return 1;
+            /* Rebuild the array's own type name from its element token (newarr stamps etok
+             * with the element token: an SZARRAY TypeSpec for jagged arrays, a GENERICINST
+             * TypeSpec for Nullable<short>[], a TypeRef for bool[]). */
+            if (o->etok) {
+                int sv9 = vm->cur;
+                char fn9[2 * WET_NET_NAME_MAX + 2];
+                fn9[0] = 0;
+                int named9 = 0;
+                if ((o->etok >> 24) == 0xFFu) {
+                    const char *pf9 = prim_full_name_e((uint8_t)(o->etok & 0xFF));
+                    if (pf9) { snprintf(fn9, sizeof fn9, "%s[]", pf9); named9 = 1; }
+                } else if ((o->etok >> 24) == 0x1Bu && (int)o->img == sv9) {
+                    const uint8_t *ib9 = NULL;
+                    size_t il9 = 0;
+                    if (wet_netmeta_typespec_blob(vm->buf, vm->len, o->etok & 0x00FFFFFFu, &ib9, &il9) && il9) {
+                        if (ib9[0] == 0x1D) {
+                            /* etok is the ELEMENT token and is itself an array spec (`int[]`
+                             * for an int[][]): the array's own name adds one more bracket. */
+                            named9 = arr_name_from_spec(vm, ib9, il9, (int16_t)o->img, fn9, sizeof fn9);
+                            if (named9) {
+                                size_t nl9 = strlen(fn9);
+                                if (nl9 + 2 < sizeof fn9) { fn9[nl9++] = '['; fn9[nl9++] = ']'; fn9[nl9] = 0; }
+                                else named9 = 0;
+                            }
+                        }
+                        else if (type_name_of_token(vm, o->etok, fn9, sizeof fn9)) {
+                            size_t nl9 = strlen(fn9);
+                            if (nl9 + 2 < sizeof fn9) { fn9[nl9++] = '['; fn9[nl9++] = ']'; fn9[nl9] = 0; named9 = 1; }
+                        }
+                    }
+                } else if ((o->etok >> 24) == 0x1Bu) {
+                    if (img_switch(vm, (int16_t)o->img)) {
+                        const uint8_t *ib9 = NULL;
+                        size_t il9 = 0;
+                        if (wet_netmeta_typespec_blob(vm->buf, vm->len, o->etok & 0x00FFFFFFu, &ib9, &il9) && il9) {
+                            if (ib9[0] == 0x1D) {
+                            /* etok is the ELEMENT token and is itself an array spec (`int[]`
+                             * for an int[][]): the array's own name adds one more bracket. */
+                            named9 = arr_name_from_spec(vm, ib9, il9, (int16_t)o->img, fn9, sizeof fn9);
+                            if (named9) {
+                                size_t nl9 = strlen(fn9);
+                                if (nl9 + 2 < sizeof fn9) { fn9[nl9++] = '['; fn9[nl9++] = ']'; fn9[nl9] = 0; }
+                                else named9 = 0;
+                            }
+                        }
+                            else if (type_name_of_token(vm, o->etok, fn9, sizeof fn9)) {
+                                size_t nl9 = strlen(fn9);
+                                if (nl9 + 2 < sizeof fn9) { fn9[nl9++] = '['; fn9[nl9++] = ']'; fn9[nl9] = 0; named9 = 1; }
+                            }
+                        }
+                    }
+                } else {
+                    uint32_t er9 = 0;
+                    int ei9 = (int)o->img;
+                    if (open_type_of_token(vm, o->etok, &er9, &ei9) && er9 &&
+                        (ei9 == vm->cur || img_switch(vm, ei9)) &&
+                        type_full_in(vm, ei9, er9, fn9, sizeof fn9)) {
+                        size_t nl9 = strlen(fn9);
+                        if (nl9 + 2 < sizeof fn9) { fn9[nl9++] = '['; fn9[nl9++] = ']'; fn9[nl9] = 0; named9 = 1; }
+                    }
+                }
+                int hit9 = named9 && !strcmp(fn9, fq);
+                if (sv9 != vm->cur && sv9 >= 0 && sv9 < vm->nimg) img_switch(vm, sv9);
+                if (hit9) return 1;
+                if (named9) return 0;
+            }
+            {
+                int p9 = prim_of_name(en9);
+                if (p9 && (int)o->ek == p9) return 1;
+            }
+            return 0;
+        }
+        if (!strcmp(fq, "System.Object") || !strcmp(fq, "System.Array")) return 1;
+    }
     /* A BOXED PRIMITIVE HAS NO TYPE ROW EITHER: `object o = 1; o is T` with T = int asked for
      * "System.Int32", the chain below started at row 0 and never ran, and the answer was False
      * where the CLR answers True. A box knows its own primitive kind, so the comparison is one
@@ -47974,6 +48219,19 @@ static int raise_bcl(wet_ilvm *vm, wet_rt *rt, frame *f, const char *name, const
                 (unsigned)rr, rn[0] ? rn : "-", ri, (unsigned)*pc);
     }
     wet_ilv ex = ref_of(e);
+    /* Stamp BEFORE eh_throw unwinds the rings: an escaping exception's trace is the stack at
+     * the raise, and after the unwind vm->depth is 0 (measured test-async-11: the host printed
+     * "frames: (depth 0)" for an AggregateException raised three frames deep). stamp_stack
+     * keeps the first throw's trace, exactly as the desktop does. */
+    stamp_stack(vm, ex);
+    {
+        int pd9 = (vm->depth < 64) ? (int)vm->depth : 64;
+        if (pd9 > 0) {
+            memcpy(vm->exc_stkrow, vm->stkrow, sizeof(uint32_t) * (size_t)pd9);
+            memcpy(vm->exc_stkimg, vm->stkimg, sizeof(uint8_t) * (size_t)pd9);
+        }
+        vm->exc_depth = pd9;
+    }
     uint32_t npc = *pc;
     int h = eh_throw(vm, rt, f, *pc, ex, &npc);
     if (h < 0) return -1;
@@ -55388,7 +55646,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                             tk9?(unsigned)tk9->type_row:0);
                 }
                 o->v[slot] = copy_val(vm, rt, val);
-                                                                } while (0);
+                                                                                } while (0);
                 if (ldsw) { img_switch(vm, ldsave); rt = ldrtsave; }
                 break;
             }
@@ -58295,6 +58553,21 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                     if (lt && lt > tn && lt[-1] >= '0' && lt[-1] <= '9') *lt = 0;
                 }
                 int tprim = named ? prim_of_name(tn) : 0;
+                /* A SZARRAY target names its ELEMENT through the open-type road above
+                 * (`System.Boolean` for bool[], or the placeholder `array` the generic namer
+                 * answers): without the real element the array fits test below compares an
+                 * array against a wrong name and refuses -- measured test-async-13. Rebuild
+                 * the name from the blob's element token. */
+                if (named && in.token >> 24 == 0x1Bu) {
+                    const uint8_t *sb9 = NULL;
+                    size_t sl9 = 0;
+                    if (wet_netmeta_typespec_blob(vm->buf, vm->len, in.token & 0x00FFFFFFu, &sb9, &sl9) &&
+                        sl9 && sb9[0] == 0x1D) {
+                        char an9[2 * WET_NET_NAME_MAX + 2];
+                        if (arr_name_from_spec(vm, sb9, sl9, (int16_t)vm->cur, an9, sizeof an9))
+                            snprintf(tn, sizeof tn, "%s", an9);
+                    }
+                }
                 if (b && b->kind == WOBJ_BOX) {
                     /* A box of the target value type: the value. A box asked for as `object` (or as
                      * an interface its type implements) is the box itself -- it IS a reference.
@@ -58425,7 +58698,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                     if (lb9b) *lb9b = 0;
                     if (dn9[0] && !strcmp(dn9, tn)) break;
                 }
-                if (b && obj_fits_name(vm, b, tn)) break;              /* castclass: same reference */
+                                if (b && obj_fits_name(vm, b, tn)) break;              /* castclass: same reference */
                 if (!b && !tprim && as_i(&uv) == 0) break;             /* null to a class: null */
                 /* The CLR raises here, catchably: a null to a value type is NullReference, a
                  * reference that is not of the type is InvalidCast. */
