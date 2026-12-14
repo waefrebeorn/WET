@@ -14209,6 +14209,26 @@ static wobj *stamp_method_gin(wet_ilvm *vm, const wobj *tt, wobj *m) {
     return m;
 }
 
+/* `Type.GetMethods` HIDES a base member that a more derived type overrides: the desktop reports
+ * ConstantExpression's public instance methods as 11 with a single `ToString`, while a plain
+ * hierarchy walk reports 14 with both `Expression::ToString` and `Object::ToString` (measured
+ * zts70). The hide key is the metadata NAME plus the rendered parameter list -- overloads differ
+ * in that list and every one of them must survive. */
+static char gm_hide[512][512];
+static int gm_hide_n;
+static void gm_hide_key(wet_ilvm *vm, int img, const wet_netmeta_method *m, char *out, size_t cap) {
+    const uint8_t *sb = NULL;
+    size_t sl = 0;
+    wet_sig_method sg;
+    snprintf(out, cap, "%s|", m->name);
+    if (!wet_netmeta_blob(vm->buf, vm->len, m->sig_idx, &sb, &sl) || !wet_sig_parse_method(sb, sl, &sg))
+        return;
+    sig_expand_sig(vm, img, &sg);
+    size_t used = strlen(out);
+    for (int i = 0; i < (int)sg.nparams && used + 3 < cap; i++)
+        used += (size_t)snprintf(out + used, cap - used, "%s%s", i ? "," : "", sg.params[i]);
+}
+
 static int gm_collect(wet_ilvm *vm, wet_rt *rt, wobj *arr, int img, uint32_t trow,
                       const char *want, uint32_t bf, int depth, int *kout, int *at,
                       const wobj *tt, int ctor_mode) {
@@ -14219,6 +14239,7 @@ static int gm_collect(wet_ilvm *vm, wet_rt *rt, wobj *arr, int img, uint32_t tro
     int declared_only = (bf & 0x02u) != 0;
     int save = vm->cur, sw = (img != save);
     if (sw && !img_switch(vm, img)) { fail(vm, "GetMethods: cannot switch image"); return 0; }
+    if (depth == 0) gm_hide_n = 0;      /* a fresh enumeration: the hide list is per walk */
     wet_rt *trt = rt_for(vm, img);
     int n = 0;
     if (trt && trow && trow <= (uint32_t)trt->ntypes) {
@@ -14253,6 +14274,20 @@ static int gm_collect(wet_ilvm *vm, wet_rt *rt, wobj *arr, int img, uint32_t tro
                 int hit = !strcmp(mn, want) ||
                           (ml > wl && mn[ml - wl - 1] == '.' && !strcmp(mn + ml - wl, want));
                 if (!hit) continue;
+            }
+            /* Hide a base member the derived chain already provides with the same name and
+             * parameter list (see gm_hide_key). */
+            char hk9[512];
+            gm_hide_key(vm, img, &msuse[i2], hk9, sizeof hk9);
+            if (depth > 0 && hk9[0]) {
+                int hidden9 = 0;
+                for (int q = 0; q < gm_hide_n; q++)
+                    if (!strcmp(gm_hide[q], hk9)) { hidden9 = 1; break; }
+                if (hidden9) continue;
+            }
+            if (hk9[0] && gm_hide_n < 512) {
+                snprintf(gm_hide[gm_hide_n], sizeof gm_hide[0], "%s", hk9);
+                gm_hide_n++;
             }
             if (arr && at) {
                 wobj *m = mk_row_token(vm, rt, msuse[i2].row, img, 0xFD);
