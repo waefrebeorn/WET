@@ -54301,8 +54301,9 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                             }
                             if (tr9)
                                 fprintf(stderr, "[constr] %s vtok=0x%08X tbl=0x%02X vimg=%d cur=%d "
-                                        "cellkind=%d npr=%d\n", c.name, vtok, (unsigned)tb[0],
-                                        (int)vimg, (int)vm->cur, (int)cell->kind, npr);
+                                        "cellkind=%d npr=%d mrow=%u\n", c.name, vtok, (unsigned)tb[0],
+                                        (int)vimg, (int)vm->cur, (int)cell->kind, npr,
+                                        (unsigned)vm->mrow);
                             if ((vtok >> 24) == 0xFFu) {
                                 uint8_t pe = (uint8_t)(vtok & 0xFF);
                                 if (pe == 0x0E || pe == 0x1C || pe == 0x18 || pe == 0x19) {
