@@ -1583,6 +1583,8 @@ static int trace_on(void) {
 }
 
 static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_ilv *result);
+static int method_on_row_in_image(wet_ilvm *vm, int idx, uint32_t tyrow, const char *mname,
+                                  int nparams, uint32_t *out_row, char *why, size_t whylen);
 static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_ilv *result);
 /* A FILTER clause is a first-pass construct (ECMA-335 II.19.1.5): when an exception is raised, the
  * filter body runs BEFORE any unwinding, with the exception object as its only stack item, and its
@@ -51661,6 +51663,18 @@ static int decl_type_full_name(wet_ilvm *vm, uint32_t row, char *fq, size_t cap)
     return ok;
 }
 
+/* Does type `trow` in image `idx` DECLARE (not inherit) a method named `name` with `np` parameters?
+ * The call fast paths below answer for a NAME across every type, so they have to step aside when the
+ * receiver's own type supplies the body: ECMA-335 II.9.2 -- a virtual call reaches the most derived
+ * implementation. */
+static int type_declares9(wet_ilvm *vm, int idx, uint32_t trow, const char *name, int np) {
+    uint32_t r9 = 0;
+    char w9[128];
+    if (!method_on_row_in_image(vm, idx, trow, name, np, &r9, w9, sizeof w9) || !r9) return 0;
+    wet_rt *rt9 = rt_for(vm, idx);
+    return (rt9 && r9 <= (uint32_t)rt9->nmethods && rt9->mtype[r9] == trow) ? 1 : 0;
+}
+
 static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_ilv *result) {
     int mark = vm->nraw;
     /* WHICH METHOD IS EXECUTING, published for the intrinsics that have to name it. Measured:
@@ -55510,8 +55524,18 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                      * ADDRESS of the field, so no box exists and the answer was the identity of a
                      * stack address -- a new number on every call. Resolve the cell first. */
                     wobj *vrecv = o;
+                    /* ...and the claim "every program-defined override keeps the path it had" was
+                     * FALSE: the guard below only asked whether the type is a value type, so a
+                     * struct's OWN GetHashCode was replaced by the field-wise hash. Measured on
+                     * zts34: `struct Q{int v,w; override int GetHashCode(){return v;}}` boxed and
+                     * hashed answered 346948977 where the CLR answers 42, while Q::ToString and
+                     * Q::Equals through the same box were right. The same bypass is behind
+                     * `Assert<T>`/`EqualityComparer<T>.Default` reporting equal values unequal
+                     * (#3: 154 != 154, zzgen248/249; ng int=False, zts28). */
                     if (vrecv && np == 0 && !strcmp(c.name, "GetHashCode") &&
-                        (vrecv->kind == WOBJ_VAL || (vrecv->kind == WOBJ_BOX && vrecv->type_row))) {
+                        (vrecv->kind == WOBJ_VAL || (vrecv->kind == WOBJ_BOX && vrecv->type_row)) &&
+                        !(vrecv->type_row && type_declares9(vm, (int)vrecv->img, vrecv->type_row,
+                                                            "GetHashCode", 0))) {
                         wet_rt *vrt = rt_for(vm, (int)vrecv->img);
                         if (vrecv->type_row && vrt && vrecv->type_row <= (uint32_t)vrt->ntypes &&
                             vrt->isval[vrecv->type_row]) {
@@ -55705,7 +55729,8 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                         sid3 = intrin_find("System.RuntimeType", c.name, np);
                         if (!sid3) sid3 = intrin_find("System.Type", c.name, np);
                     }
-                    if (!sid3 && named3) {
+                    if (!sid3 && named3 &&
+                        !(o->type_row && type_declares9(vm, (int)o->img, o->type_row, c.name, (int)np))) {
                         /* An intrinsic declared on a BASE type covers its derived instances --
                          * that is what "this runtime implements this method for this type" means.
                          * The name chain is read straight from the metadata (extends tokens), so
