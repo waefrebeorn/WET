@@ -14580,6 +14580,25 @@ static int pri_of_name9(const char *n) {
     return 0;
 }
 
+/* The ELEMENT_TYPE code of a primitive class: the inverse of pri_of_elem. */
+static int elem9_of_pri(int p) {
+    switch (p) {
+    case PRI_BOOL: return 0x02;
+    case PRI_CHAR: return 0x03;
+    case PRI_I1:   return 0x04;
+    case PRI_U1:   return 0x05;
+    case PRI_I2:   return 0x06;
+    case PRI_U2:   return 0x07;
+    case PRI_I4:   return 0x08;
+    case PRI_U4:   return 0x09;
+    case PRI_I8:   return 0x0A;
+    case PRI_U8:   return 0x0B;
+    case PRI_R4:   return 0x0C;
+    case PRI_R8:   return 0x0D;
+    default:       return 0;
+    }
+}
+
 static uint32_t bound_var_token(wet_ilvm *vm, wet_rt *rt, uint32_t token, int *img_out) {
     *img_out = (int)vm->cur;
     uint32_t vtok = token;
@@ -21681,6 +21700,8 @@ static int iface_target(wet_ilvm *vm, uint32_t tok, uint32_t *row, int *img, uin
 /* Does the type token `tt` name exactly (row, img) with these arguments? A token that carries no
  * arguments cannot be compared against a closed instantiation, and says so with -1 instead of
  * quietly answering "no match". */
+static int type_arg_tok_equal(wet_ilvm *vm, uint32_t ta, int ia, uint32_t tb, int ib, int depth);
+
 static int tok_is(wet_ilvm *vm, wobj *tt, uint32_t row, int img, const uint32_t *args,
                   const int16_t *aimgs, int nargs) {
     if (!tt || tt->ek != WET_EK_TYPEBOX) return 0;
@@ -21691,10 +21712,19 @@ static int tok_is(wet_ilvm *vm, wobj *tt, uint32_t row, int img, const uint32_t 
     for (int i = 0; i < nargs; i++) {
         uint32_t at = (uint32_t)tt->v[2 * i].i;
         int8_t ai = (int8_t)tt->v[2 * i + 1].i;
-        if (at != args[i]) return 0;
-        if ((at >> 24) == 0x02 && ai != aimgs[i]) return 0;
+        if (at == args[i]) {
+            if ((at >> 24) == 0x02 && ai != aimgs[i]) return 0;
+            continue;
+        }
+        /* The same type minted by different roads carries a different STAMP: a compiler TypeSpec
+         * names `IEquatable<int>` with the ELEMENT_TYPE marker (0xFF000008), a `MakeGenericType`
+         * result with the TypeDef row (0x020000FC), and `IEquatable<string>` as a TypeRef (0x01..)
+         * on one side against a TypeDef row on the other. They are one type (ECMA-335 II.9.1), so
+         * compare what each token NAMES. Measured zts59: EVERY
+         * `typeof(IEquatable<>).MakeGenericType(t).IsAssignableFrom(t)` answered FALSE. */
+        if ((at >> 24) == (args[i] >> 24)) return 0;
+        if (!type_arg_tok_equal(vm, at, ai, args[i], (int)aimgs[i], 0)) return 0;
     }
-    (void)vm;
     return 1;
 }
 
@@ -31970,6 +32000,23 @@ static int i_create_for_generic_param(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int 
             ta9[0] = 0x02000000u | (arg9->type_row & 0x00FFFFFFu);
             ti9[0] = (int16_t)arg9->img;
             tna9 = 1;
+            /* A PRIMITIVE is spelled the way the compiler spells it in a TypeSpec -- the
+             * ELEMENT_TYPE marker -- because that is what an interface map records for its
+             * argument. Recording the TypeDef row here made the minted comparer disagree with
+             * `ICollection<byte>` in the type's own map (measured zts20: after
+             * MakeGenericType(...).IsAssignableFrom(...) started answering TRUE,
+             * NullableEqualityComparer<byte> was minted and `by?` compared FALSE). */
+            {
+                char pn9[WET_NET_NAME_MAX];
+                pn9[0] = 0;
+                int pr9 = 0;
+                if (type_full_in(vm, (int)arg9->img, arg9->type_row, pn9, sizeof pn9))
+                    pr9 = pri_of_name9(pn9);
+                if (pr9 > PRI_NONE && pr9 <= PRI_R8) {
+                    ta9[0] = 0xFF000000u | (uint32_t)elem9_of_pri(pr9);
+                    ti9[0] = 0;
+                }
+            }
         } else if (arg9->pri) {
             /* a PRIMITIVE argument (`typeof(int)`) is a marker, the spelling every binding
              * consumer already understands */
