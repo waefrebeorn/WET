@@ -48391,6 +48391,10 @@ static int dispatch_method(wet_ilvm *vm, wet_rt *rt, const call_t *c, uint32_t r
      * abstract member leaves the flag clear. Both are calls through an interface, and the owner's
      * flags say so without a second resolution. */
     int iface_call = c->iface;
+    if (wet_tr() && !strcmp(c->name, "Equals") && rtype <= 8u)
+        fprintf(stderr, "[dm0] rtype=%u crow=%u cowner=%u cimg=%d iface=%d npar=%d p0='%s'\n",
+                rtype, (unsigned)c->row, (unsigned)c->owner, (int)c->img, (int)c->iface,
+                (int)c->sig.nparams, c->sig.nparams > 0 ? c->sig.params[0] : "-");
     if (!iface_call && c->owner) {
         /* The owner's row is in the OWNER's image, not the current one: a constrained
          * call through `IEnumerable` from user code reads row 1244 of the WRONG table
