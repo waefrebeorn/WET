@@ -1684,6 +1684,7 @@ enum { PRI_NONE = 0, PRI_BOOL, PRI_CHAR, PRI_I1, PRI_U1, PRI_I2, PRI_U2, PRI_I4,
 
 /* Defined with the boxed-primitive helpers below; the string intrinsics need it first. */
 static int intrin_raise(wet_ilvm *vm, wet_rt *rt, const char *name);
+static int intrin_raise_msg(wet_ilvm *vm, wet_rt *rt, const char *name, const char *msg);
 static int obj_fits_name(wet_ilvm *vm, wobj *o, const char *fq);
 static uint32_t typedef_nested_child(wet_ilvm *vm, int img, uint32_t prow, const char *nm);
 static int type_field_slot_named(wet_ilvm *vm, uint32_t trow, int timg, const char *nm);
@@ -1944,11 +1945,24 @@ static wet_ilv mk_str(wet_ilvm *vm, wet_rt *rt, const int64_t *u, int n) {
 
 /* A string from a C string -- the format-specifier path needs one and building the int64 array by
  * hand at every call site is how the two get out of step. */
+/* A C string as a CLI string. The 128-unit stack buffer this used to carry silently TRUNCATED
+ * every longer message: the desktop's ArgumentException for a generic-arity mismatch is 159 units
+ * and printed as "... must be provided for " (zts51). A message limit is not a string limit, so
+ * the buffer is sized from the string. */
 static wet_ilv mk_str_c(wet_ilvm *vm, wet_rt *rt, const char *z) {
-    int64_t u[128];
-    int k = 0;
-    for (; z[k] && k < 128; k++) u[k] = (unsigned char)z[k];
-    return mk_str(vm, rt, u, k);
+    size_t n = z ? strlen(z) : 0;
+    if (n > 65536) n = 65536;
+    int64_t *u = (int64_t *)malloc((n ? n : 1) * sizeof(int64_t));
+    if (!u) {
+        wet_ilv z0;
+        memset(&z0, 0, sizeof z0);
+        z0.kind = ILV_REF;
+        return z0;
+    }
+    for (size_t k = 0; k < n; k++) u[k] = (unsigned char)z[k];
+    wet_ilv r = mk_str(vm, rt, u, (int)n);
+    free(u);
+    return r;
 }
 
 /* String.CompareTo: the ORDER a comparer needs, without a culture. .NET's own `String.CompareTo`
@@ -9155,6 +9169,20 @@ static int method_gparam_count(wet_ilvm *vm, wobj *m) {
     return n > 0;
 }
 
+/* The NUMBER of generic parameters a method handle declares. `method_gparam_count` above answers a
+ * DIFFERENT question -- "is it generic at all" -- and reading it as a count made every generic
+ * method look like arity 1, which then refused the DLR's own three-argument MakeGenericMethod
+ * (measured: zts9 went from matching the CLR to failing inside CallSite`1.MakeUpdateDelegate). */
+static int method_gparam_count_n(wet_ilvm *vm, wobj *m) {
+    if (!m || m->ek != WET_EK_METHHANDLE || !m->type_row) return 0;
+    int save = vm->cur, sw = ((int)m->img != save);
+    if (sw && !img_switch(vm, (int)m->img)) return 0;
+    wet_netmeta_gparam g[32];
+    int n = wet_netmeta_generic_params(vm->buf, vm->len, 1, m->type_row, g, 32);
+    if (sw) img_switch(vm, save);
+    return n;
+}
+
 static void sig_type_name(wet_ilvm *vm, int img, const char *in, char *out, size_t cap);
 static int attrs_build(wet_ilvm *vm, wet_rt *rt, uint32_t ptag, uint32_t prow, int timg,
                        wet_ilv *out);
@@ -9534,6 +9562,14 @@ static void trace_short_type(wet_ilvm *vm, uint32_t trow, uint32_t mrow, const c
 }
 static size_t frames_text_m(wet_ilvm *vm, char *txt, size_t cap, int outer) {
     size_t at = 0;
+    /* Frames the raise passed THROUGH before it reached the frame this runtime can see. An
+     * intrinsic that replaces framework IL (MakeGenericMethod validating its arity, say) has no
+     * row of its own, so the desktop's `at System.RuntimeType.SanityCheckGenericArguments(...)`
+     * / `at ...MakeGenericMethod(...)` lines were missing entirely (zts51). */
+    if (!outer && vm->exc_pren > 0) {
+        for (int i = 0; i < vm->exc_pren && i < 4 && at < cap - 8; i++)
+            at += (size_t)snprintf(txt + at, cap - at, "   at %s\n", vm->exc_pre[i]);
+    }
     int cur = (int)vm->cur;
     int boundary = (vm->ninv > 0) ? vm->inv_bound[vm->ninv - 1] : -1;
     if (outer && boundary >= 0) {
@@ -20568,6 +20604,38 @@ static int i_method_makegeneric(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet
     wobj *arr = obj_of(&a[1]);
     if (!arr || arr->kind != WOBJ_ARR) { fail(vm, "MakeGenericMethod without a Type[]"); return 0; }
     int k = (int)arr->n;
+    /* The desktop validates the COUNT before it looks at the arguments, in
+     * RuntimeType.SanityCheckGenericArguments, and throws ArgumentException with
+     * Arg_GenericParameterCountMismatch:
+     *
+     *   The type or method has 1 generic parameter(s), but 2 generic argument(s) were provided.
+     *   A generic argument must be provided for each generic parameter.
+     *
+     * Answering a closed handle anyway runs a method the program could not have called (zts51:
+     * `M1<T>` closed with two arguments still executed and printed its result). */
+    {
+        wobj *self9 = obj_of(&a[0]);
+        int declared9 = self9 ? method_gparam_count_n(vm, self9) : -1;
+        if (declared9 >= 0 && declared9 != k) {
+            char mm9[384];
+            snprintf(mm9, sizeof mm9,
+                     "The type or method has %d generic parameter(s), but %d generic argument(s) "
+                     "were provided. A generic argument must be provided for each generic parameter.",
+                     declared9, k);
+            {
+                /* The frames the desktop reports for this validation, verbatim -- including the
+                 * framework's own typo in `genericParamters` (zts51 compares text). */
+                static const char *const fr9[2] = {
+                    "System.RuntimeType.SanityCheckGenericArguments(RuntimeType[] genericArguments, RuntimeType[] genericParamters)",
+                    "System.Reflection.RuntimeMethodInfo.MakeGenericMethod(Type[] methodInstantiation)",
+                };
+                for (int q = 0; q < 2; q++)
+                    snprintf(vm->exc_pre[q], sizeof vm->exc_pre[0], "%s", fr9[q]);
+                vm->exc_pren = 2;
+            }
+            return intrin_raise_msg(vm, rt, "System.ArgumentException", mm9);
+        }
+    }
     if (k <= 0 || k > 8) {
         fail(vm, "MakeGenericMethod with a generic arity this runtime does not bind (1..8)");
         return 0;
@@ -23095,7 +23163,26 @@ static wobj *exc_mint(wet_ilvm *vm, wet_rt *rt, const char *name) {
     return e;
 }
 
+/* Same as intrin_raise, with the CLR's own wording in the exception's `_message`. Metadata
+ * validation fails with texts that name the offending counts, and the desktop prints them. */
+static int intrin_raise_msg(wet_ilvm *vm, wet_rt *rt, const char *name, const char *msg) {
+    wobj *e = exc_mint(vm, rt, name);
+    if (!e) { fail(vm, "out of memory while raising an exception"); return 0; }
+    if (msg && msg[0] && e->type_row) {
+        int em = (int)e->img;
+        if (em < 0 || em >= vm->nimg) em = (int)vm->cur;
+        int fm = type_field_slot_named(vm, e->type_row, em, "_message");
+        if (fm >= 0 && fm < e->n) e->v[fm] = mk_str_c(vm, rt, msg);
+    }
+    set_exc_name(vm, name);
+    vm->exc_value = ref_of(e);
+    stamp_stack(vm, vm->exc_value);
+    vm->exc_pren = 0;                 /* the prefix belongs to the exception it was built for */
+    return 2;
+}
+
 static int intrin_raise(wet_ilvm *vm, wet_rt *rt, const char *name) {
+    vm->exc_pren = 0;
     wobj *e = exc_mint(vm, rt, name);
     if (!e) { fail(vm, "out of memory while raising an exception"); return 0; }
     /* The exception's type row is a FACT ABOUT THE OBJECT, not something to discover later.
@@ -49684,6 +49771,7 @@ static int raise_bcl(wet_ilvm *vm, wet_rt *rt, frame *f, const char *name, const
         if (fm9 >= 0 && fm9 < e->n) e->v[fm9] = mk_str_c(vm, rt, msg);
     }
     wet_ilv ex = ref_of(e);
+    vm->exc_pren = 0;                 /* only an intrinsic that asked for a prefix sets it */
     /* Stamp BEFORE eh_throw unwinds the rings: an escaping exception's trace is the stack at
      * the raise, and after the unwind vm->depth is 0 (measured test-async-11: the host printed
      * "frames: (depth 0)" for an AggregateException raised three frames deep). stamp_stack
