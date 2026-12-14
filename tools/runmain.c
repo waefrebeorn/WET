@@ -70,6 +70,9 @@ static DWORD WINAPI watchdog(LPVOID arg) {
                     "find_by_name=%lu own_method=%lu on_row=%lu expl_iface=%lu expl_any=%lu dispatch=%lu\n",
                     wet_g_prof[0], wet_g_prof[1], wet_g_prof[2], wet_g_prof[3], wet_g_prof[4],
                     wet_g_prof[5], wet_g_prof[6], wet_g_prof[7], wet_g_prof[8], wet_g_prof[9]);
+            fprintf(stderr, "WETPROF2 field_slot=%lu field_named=%lu struct_off=%lu run_body=%lu "
+                    "mchit=%lu mcmiss=%lu\n", wet_g_prof[12], wet_g_prof[13], wet_g_prof[14],
+                    wet_g_prof[15], wet_g_prof[10], wet_g_prof[11]);
         }
     }
     fprintf(stderr, "TIMEOUT: still running after %lu ms without finishing; the interpreter is "

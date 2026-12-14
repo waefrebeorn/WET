@@ -13181,7 +13181,7 @@ static int i_gparam_constraints(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet
  * done field by field so one field's offset can be named. Answers 0 when the row is not an
  * instance field of that type or a size cannot be computed honestly. */
 static int struct_field_off_by_row(wet_ilvm *vm, wet_rt *rt, uint32_t trow, uint32_t frow,
-                                   int *off, int *fsz, uint8_t *fek) {
+                                   int *off, int *fsz, uint8_t *fek) { wet_g_prof[14]++;
     if (!rt || trow < 1 || trow > (uint32_t)rt->ntypes) return 0;
     wet_netmeta_field fs[128];
     int cnt = wet_netmeta_fields(vm->buf, vm->len, &rt->types[trow - 1], fs, 128);
@@ -34936,7 +34936,7 @@ static int own_method_in_image(wet_ilvm *vm, int img, uint32_t type_row, const c
  * mapped through the same function the IL uses. m_stateFlags is the sixth field of Task in
  * referencesource's declaration order, which is why the measured slot is 5 -- measured, then
  * explained, not assumed. */
-static int type_field_slot_named(wet_ilvm *vm, uint32_t trow, int timg, const char *nm) {
+static int type_field_slot_named(wet_ilvm *vm, uint32_t trow, int timg, const char *nm) { wet_g_prof[13]++;
     if (!trow) return -1;
     int save = (int)vm->cur, sw = (timg != save && timg >= 0);
     if (sw && !img_switch(vm, timg)) return -1;
@@ -48274,7 +48274,7 @@ static int is_a(wet_rt *rt, uint32_t type_row, uint32_t want) {
 
 /* Slot of an instance field inside an object of its declaring type, or -1 with the reason
  * in vm->error. */
-static int field_slot(wet_ilvm *vm, wet_rt *rt, uint32_t frow) {
+static int field_slot(wet_ilvm *vm, wet_rt *rt, uint32_t frow) { wet_g_prof[12]++;
     /* A FieldDef row is relative to the image that DECLARES it. Entering another image's body
      * through run_in_image switches vm->cur but not the caller's `rt`, so a ctor reached from the
      * program image looked up a mscorlib field row in the program's 4-field table and refused
@@ -48381,7 +48381,20 @@ static int cctor_run_once(wet_ilvm *vm, wet_rt *rt, uint32_t trow) {
             fail(vm, why);
             return 0;
         }
-        if (rr != 1) return 0;               /* refused, or threw: the reason is in vm->error */
+        if (rr != 1) {
+            /* `run_in_image` returned 0 with vm->error already cleared by a speculative probe (or
+             * never set): name the .cctor that refused so the caller can locate it instead of
+             * reporting "nothing said why". */
+            if (!vm->error) {
+                char why[192];
+                snprintf(why, sizeof why, "the static constructor of type row %u (method row %u, "
+                         "image %d) refused and left no reason", trow, (unsigned)ms[k].row,
+                         (int)vm->cur);
+                fail(vm, why);
+            }
+            methods_release(ms);
+            return 0;
+        }
         return 1;
     }
     if (ms != ms_small) methods_release(ms);
@@ -51518,7 +51531,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
  * MemberRef resolve where the table is normally consulted -- so `Debugger.get_IsAttached`
  * resolved while `Thread.IsDefaultThreadSecurityInfo` refused, for no difference the metadata
  * justifies. */
-static int decl_type_full_name(wet_ilvm *vm, uint32_t row, char *fq, size_t cap) {
+static int decl_type_full_name(wet_ilvm *vm, uint32_t row, char *fq, size_t cap) { wet_g_prof[15]++;
     wet_netmeta m;
     if (!wet_netmeta_parse(vm->buf, vm->len, &m)) return 0;
     int cap2 = (int)m.nrows_typedef + 4;
