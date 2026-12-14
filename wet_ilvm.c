@@ -42860,6 +42860,28 @@ static int nullable_spec(wet_ilvm *vm, uint32_t token, uint32_t *inner, int16_t 
  * primitive (`0xFF..EE`), a row (`0x02|row`, `0x01|row` resolved), and a generic RECORD
  * (`0xF0|index`, a constructed argument such as `Nullable<E>`). A nullable record asks about its
  * ARGUMENT, because a `Nullable<U>` with a value boxes as a boxed U (ECMA-335 III.4.6). */
+/* Does generic record `gi` name `System.Nullable`1`? The row alone cannot say: a record's klass
+ * is indexed in the image where it was recorded, which is not always the image the row lives in
+ * (measured zts61: row 355 recorded in image 1, named in image 1, box in image 0). */
+static int rec_names_nullable9(wet_ilvm *vm, uint32_t gi) {
+    if (gi >= (uint32_t)g_ngrec) return 0;
+    uint32_t kl = g_grec[gi].klass;
+    uint32_t krow = 0;
+    if ((kl >> 24) == 0x02u) krow = kl & 0x00FFFFFFu;
+    else if ((kl >> 24) == 0x01u) {
+        int kim = (int)g_grec[gi].kimg;
+        if (!type_row_any(vm, kl, &krow, &kim)) return 0;
+    } else return 0;
+    if (!krow) return 0;
+    for (int im = 0; im < vm->nimg; im++) {
+        char kn[2 * WET_NET_NAME_MAX + 2];
+        kn[0] = 0;
+        if (!type_full_in(vm, im, krow, kn, sizeof kn) || !kn[0]) continue;
+        if (!strcmp(kn, "System.Nullable`1")) return 1;
+    }
+    return 0;
+}
+
 static int box_fits_tok9(wet_ilvm *vm, wobj *bo, uint32_t tok, int16_t img, int depth) {
     if (!bo || !tok || depth > 4) return 0;
     uint8_t tb = (uint8_t)(tok >> 24);
@@ -42878,8 +42900,22 @@ static int box_fits_tok9(wet_ilvm *vm, wobj *bo, uint32_t tok, int16_t img, int 
         int im = img;
         if (tb == 0x01u && !type_row_any(vm, tok, &row, &im)) return 0;
         if (bo->type_row == row && (int)bo->img == im) return 1;
+        /* The same row in another image: the argument list came from the receiver's
+         * instantiation record, whose images are keyed to where the type was MINTED, while a box
+         * records the image its own row lives in (measured zts61: record klass=Nullable`1,
+         * a[0]=0x02000002 with kimg=1 against a box of row 2 in image 0, both naming `E`). Ask
+         * both images; the name is the identity, the index is bookkeeping. */
         char tn[2 * WET_NET_NAME_MAX + 2];
         tn[0] = 0;
+        if (bo->type_row == row) {
+            if (bn[0]) {
+                type_full_in(vm, im, row, tn, sizeof tn);
+                if (tn[0] && !strcmp(bn, tn)) return 1;
+                type_full_in(vm, (int)bo->img, row, tn, sizeof tn);
+                if (tn[0] && !strcmp(bn, tn)) return 1;
+            }
+            return 0;
+        }
         type_full_in(vm, im, row, tn, sizeof tn);
         return bn[0] && tn[0] && !strcmp(bn, tn);
     }
@@ -42894,9 +42930,24 @@ static int box_fits_tok9(wet_ilvm *vm, wobj *bo, uint32_t tok, int16_t img, int 
         if (!krow) return 0;
         char kn[2 * WET_NET_NAME_MAX + 2];
         kn[0] = 0;
-        if (type_full_in(vm, kim, krow, kn, sizeof kn) && !strcmp(kn, "System.Nullable`1") &&
-            g_grec[gi].n == 1)
+        /* The row in a record is indexed in the image where it was recorded, which is not
+         * necessarily where that row lives (measured zts61: klass row 355 recorded in image 1
+         * while the type is in image 0). Ask every image that HAS the row and take the name that
+         * answers; the row alone cannot say which one is meant. */
+        int kim9 = kim;
+        for (int im9 = 0; im9 < vm->nimg && !kn[0]; im9++) {
+            uint32_t trow9 = 0;
+            int im92 = im9;
+            if (!type_row_any(vm, 0x02000000u | krow, &trow9, &im92) || im92 != im9) continue;
+            char t9[2 * WET_NET_NAME_MAX + 2];
+            t9[0] = 0;
+            if (!type_full_in(vm, im9, krow, t9, sizeof t9) || !t9[0]) continue;
+            if (!strcmp(t9, "System.Nullable`1")) { strcpy(kn, t9); kim9 = im9; break; }
+            if (!kn[0] && bn[0] && !strcmp(bn, t9)) { strcpy(kn, t9); kim9 = im9; }
+        }
+        if (!strcmp(kn, "System.Nullable`1") && g_grec[gi].n == 1)
             return box_fits_tok9(vm, bo, g_grec[gi].a[0], g_grec[gi].aimg[0], depth + 1);
+        (void)kim9;
         return bn[0] && kn[0] && !strcmp(bn, kn);
     }
     return 0;
@@ -58230,9 +58281,9 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                     if (tbl == 0x1B && bo) {
                         int vi8 = (int)vm->cur;
                         uint32_t vt8 = bound_var_token_x(vm, rt, in.token, &vi8, 1);
-                        if (vt8 && (vt8 >> 24) == 0xF0u &&
-                            box_fits_tok9(vm, bo, vt8, (int16_t)vi8, 0))
-                            break;
+                        int f9 = (vt8 && (vt8 >> 24) == 0xF0u)
+                                     ? box_fits_tok9(vm, bo, vt8, (int16_t)vi8, 0) : -1;
+                        if (f9 == 1) break;
                     }
                     
                     /* Handle boxes (ek 0xFB..0xFF) carry `pri` as their INSTANTIATION flag --
@@ -59907,7 +59958,27 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                     uint32_t inner_tok = 0;
                     int16_t inner_img = 0;
                     int nspb = nullable_spec(vm, boxtok, &inner_tok, &inner_img);
-                                        if (nspb) {
+                    /* `box !0` with `!0` bound to a CONSTRUCTED `Nullable<E>`: the token names a
+                     * type PARAMETER, so nullable_spec sees no Nullable and the value (a nullable
+                     * laid out by `unbox.any`, hasValue in slot 0) fell through to the refusal
+                     * below. Follow the binding to its record, exactly as `unbox.any` now does
+                     * (measured zts61: the box of a valid nullable came back refused, so
+                     * `x != null` read false and ObjectEqualityComparer answered False for equal
+                     * values where the CLR answers True). */
+                    if (!nspb) {
+                        int vib = (int)vm->cur;
+                        uint32_t vtb = bound_var_token_x(vm, rt, boxtok, &vib, 1);
+                        if (vtb && (vtb >> 24) == 0xF0u) {
+                            uint32_t gib = vtb & 0x00FFFFFFu;
+                            if (gib < (uint32_t)g_ngrec && g_grec[gib].n == 1 &&
+                                rec_names_nullable9(vm, gib)) {
+                                nspb = 1;
+                                inner_tok = g_grec[gib].a[0];
+                                inner_img = g_grec[gib].aimg[0];
+                            }
+                        }
+                    }
+                    if (nspb) {
                         wet_ilv nv = v;
                         if (nv.kind == ILV_ADDR) {
                             wet_ilv *cp = cell_of(&nv);
@@ -60174,7 +60245,28 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                      * as garbage -- gtest-605's `(Boolean?)l & (Boolean?)r` answered null. */
                     uint32_t ntok = 0;
                     int16_t nimg = 0;
-                    if (nullable_spec(vm, in.token, &ntok, &nimg)) {
+                    int nspu9 = nullable_spec(vm, in.token, &ntok, &nimg);
+                    /* `unbox.any !0` where `!0` is a CONSTRUCTED argument (`Nullable<E>` inside
+                     * `EqualityComparer<Nullable<E>>`): the token names a type PARAMETER, so
+                     * nullable_spec cannot see a Nullable, and the bound-var road below hands the
+                     * box back unchanged. III.4.33 still applies -- it IS a `unbox.any Nullable<T>`
+                     * -- so follow the binding to the record and use ITS argument (measured
+                     * zts61/zts63: `(T)boxedEnum` came back as a bare box, and the `box !0` that
+                     * followed then refused it). */
+                    if (!nspu9) {
+                        int vi9u = (int)vm->cur;
+                        uint32_t vt9u = b ? bound_var_token_x(vm, rt, in.token, &vi9u, 1) : 0;
+                        if (vt9u && (vt9u >> 24) == 0xF0u) {
+                            uint32_t gi9 = vt9u & 0x00FFFFFFu;
+                            if (gi9 < (uint32_t)g_ngrec && g_grec[gi9].n == 1 &&
+                                rec_names_nullable9(vm, gi9)) {
+                                nspu9 = 1;
+                                ntok = g_grec[gi9].a[0];
+                                nimg = g_grec[gi9].aimg[0];
+                            }
+                        }
+                    }
+                    if (nspu9) {
                         if (b && b->kind == WOBJ_VAL) break;      /* already the struct */
                         uint32_t nrow = 0;
                         int nri = -1;
