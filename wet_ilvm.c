@@ -19934,6 +19934,44 @@ static int i_obj_equals(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *ou
  * Measured (zts25/zts21): `Nullable<enum>.Equals(object)` False for equal values while
  * Nullable<int>/Nullable<ulong> answered True, and zzgen241's Assert over EqualityComparer<enum?>
  * reported a false failure. */
+/* System.Enum.GetHashCode: the hash of the UNDERLYING VALUE.
+ *
+ * The mscorlib body is not modelling material -- it aliases the object's data pointer
+ * (`fixed (void* p = &JitHelpers.GetPinningHelper(this).m_data)` over a chain of `ldind`), and a
+ * nullable hands that body an ADDRESS to its `value` slot rather than an object, which is where
+ * `ldflda PinningHelper::m_data` stopped with "an address that is already the field"
+ * (measured zts66/zts65: `((E?)(object)E.A).GetHashCode()`).
+ *
+ * The ANSWER, though, is canonical: the hash of the value widened to its underlying type. Every
+ * shape a receiver can arrive in (box, bare value cell, ADDRESS from `constrained.`) names that one
+ * quantity -- the same three shapes i_enum_equals reduces. Measured zts67: `E.A.GetHashCode()` and
+ * `((object)E.A).GetHashCode()` already agree through the IL road, and this intrinsic must not
+ * change them (`ulong 1` hashes to 1). */
+static int i_enum_hash(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)rt;
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_I4;
+    if (n < 1) return 1;
+    wobj *x = obj_of(&a[0]);
+    wet_ilv *xs = NULL;
+    if (!x) {
+        if (a[0].kind == ILV_ADDR) {
+            wet_ilv *c = cell_of(&a[0]);
+            if (c) { x = obj_of(c); if (!x) xs = c; }
+        } else {
+            xs = &a[0];
+        }
+    }
+    wet_ilv v = x ? ((x->n > 0) ? x->v[0] : (wet_ilv){0}) : (xs ? *xs : (wet_ilv){0});
+    if (x && x->n <= 0) return 1;
+    int64_t iv = as_i(&v);
+    if (v.kind == ILV_I8 || v.kind == ILV_R8)
+        out->i = (int32_t)((uint64_t)iv ^ ((uint64_t)iv >> 32));
+    else
+        out->i = (int32_t)iv;
+    return 1;
+}
+
 static int i_enum_equals(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     (void)rt;
     memset(out, 0, sizeof *out);
@@ -40911,6 +40949,7 @@ static const wet_intrin g_intrin[] = {
     /* The same answer through the property that LINQ's iterators ask it through. */
     {"System.Threading.Thread", "get_ManagedThreadId", 0, 0, i_cur_thread_id, 1},
     {"System.Enum", "Equals", 1, 1, i_enum_equals, 1},
+    {"System.Enum", "GetHashCode", 0, 1, i_enum_hash, 1},
     {"System.Enum", "ToString", 0, 1, i_enum_tostring, 1},
     {"System.Enum", "CompareTo", 1, 1, i_enum_compareto, 1},
     {"System.Enum", "InternalHasFlag", 1, 1, i_enum_hasflag, 0},
