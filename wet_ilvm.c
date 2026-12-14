@@ -14484,7 +14484,38 @@ static int i_rtype_newdefault(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_i
         fail(vm, why);
         return 0;
     }
-    return make_instance_of_row(vm, rt, tt->type_row, (int)tt->img, out);
+    /* ECMA-335 II.9.4: "Objects of instantiated types shall carry sufficient information to
+     * recover at runtime their exact type (including the types and number of their generic
+     * arguments)." The Type handle names a CONSTRUCTED type, and the instance must remember its
+     * arguments: an explicit interface implementation on a generic class (`EqualityComparer`1`)
+     * is reached through the interface, where the call site names no instantiation at all, so
+     * without the record its `x is T` answered False and every non-generic IEqualityComparer call
+     * threw "Type of argument is not compatible with the generic comparer" (measured: zts28).
+     * The arguments are the handle's: inline (pri==1) pairs in the box, or the closed-type record
+     * it already points at. */
+    if (!make_instance_of_row(vm, rt, tt->type_row, (int)tt->img, out)) return 0;
+    wobj *inst9 = obj_of(out);
+    if (inst9 && !inst9->gin) {
+        uint32_t ta9[8];
+        int16_t ti9[8];
+        int tna9 = 0;
+        if (tt->pri == 1) {
+            tna9 = tt->n / 2;
+            for (int q9 = 0; q9 < tna9 && q9 < 8; q9++) {
+                ta9[q9] = (uint32_t)tt->v[2 * q9].i;
+                ti9[q9] = (int8_t)tt->v[2 * q9 + 1].i;
+            }
+        } else if (tt->gin > 0 && tt->gin <= g_nobjgen) {
+            objgen *g9 = &g_objgen[tt->gin - 1];
+            if ((int32_t)g9->klass == (int32_t)tt->type_row) {
+                tna9 = g9->n;
+                for (int q9 = 0; q9 < tna9 && q9 < 8; q9++) { ta9[q9] = g9->t[q9]; ti9[q9] = g9->img[q9]; }
+            }
+        }
+        if (tna9 > 0)
+            inst9->gin = (int16_t)objgen_record_class(tt->type_row, (int16_t)tt->img, ta9, ti9, tna9);
+    }
+    return 1;
 }
 
 /* The token that a VAR/MVAR TypeSpec is BOUND to by the instantiation in flight, or 0.
@@ -31836,7 +31867,42 @@ static int i_create_for_generic_param(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int 
         fail(vm, "CreateInstanceForAnotherGenericParameter on something that is not a type");
         return 0;
     }
-    return make_instance_of_row(vm, rt, tt->type_row, (int)tt->img, out);
+    /* The SECOND argument is the generic argument: the instance is `t<arg>`, not the open row.
+     * ECMA-335 II.9.4 requires an object of an instantiated type to carry its exact type, and
+     * without the record an explicit interface implementation on it cannot answer `x is T`:
+     * `((IEqualityComparer)EqualityComparer<int>.Default).Equals(1,1)` threw ArgumentException
+     * where the CLR compares (measured: zts28; EqualityComparer<T>.Default's CreateComparer
+     * reaches here through RuntimeTypeHandle::CreateInstanceForAnotherGenericParameter, row
+     * 4567 -- it never touches CreateInstanceDefaultCtor). */
+    if (!make_instance_of_row(vm, rt, tt->type_row, (int)tt->img, out)) return 0;
+    wobj *inst9 = obj_of(out);
+    wobj *arg9 = obj_of(&a[1]);
+    if (!arg9 && a[1].kind == ILV_ADDR) {
+        wet_ilv *ac9 = cell_of(&a[1]);
+        if (ac9) arg9 = obj_of(ac9);
+    }
+    if (inst9 && arg9 && arg9->ek == WET_EK_TYPEBOX) {
+        uint32_t ta9[1];
+        int16_t ti9[1];
+        int tna9 = 0;
+        if (arg9->type_row) {
+            /* a generic argument is a TYPE TOKEN (0x02 TypeDef), never a bare row: the bindings
+             * that consume it switch on the top byte, and a bare 252 read as table 0x00 and
+             * matched nothing (measured: zts28 kept `x is T` false until this was spelled). */
+            ta9[0] = 0x02000000u | (arg9->type_row & 0x00FFFFFFu);
+            ti9[0] = (int16_t)arg9->img;
+            tna9 = 1;
+        } else if (arg9->pri) {
+            /* a PRIMITIVE argument (`typeof(int)`) is a marker, the spelling every binding
+             * consumer already understands */
+            ta9[0] = 0xFF000000u | (uint32_t)(arg9->ek ? arg9->ek : 0x08);
+            ti9[0] = (int16_t)vm->cur;
+            tna9 = 1;
+        }
+        if (tna9 > 0)
+            inst9->gin = (int16_t)objgen_record_class(tt->type_row, (int16_t)tt->img, ta9, ti9, tna9);
+    }
+    return 1;
 }
 
 
@@ -51623,7 +51689,25 @@ static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_i
             fprintf(stderr, "\n");
         }
     }
+    /* `!0` inside a generic type's method reads the TYPE binding (gbind), and the interface road
+     * pushes only the method frame -- so `EqualityComparer`1`'s explicit IEqualityComparer.Equals
+     * ran with an EMPTY type binding, `x is T` answered False for a boxed Int32, and the body threw
+     * ArgumentException("Type of argument is not compatible with the generic comparer") where the
+     * CLR compares (measured: zts28; the same gate left EqualityComparer<enum?>.Default.Equals False
+     * for equal values -- zts20/zts12/zzgen241). The method frame the call site pushed IS that
+     * instantiation, so mirror it into the type frame when nothing else did. Only a generic type's
+     * body can reference `!0`, so an extra frame is inert for every other body. */
+    int rbind_pushed = 0;
+    if (vm->ngbind == 0 && vm->ntarg > 0 && row) {
+        int k9 = vm->ntarg - 1;
+        wet_rt *rrt9 = rt_get(vm);
+        uint32_t own9 = (rrt9 && row <= (uint32_t)rrt9->nmethods) ? rrt9->mtype[row] : 0;
+        if (own9 && vm->targ[k9].n > 0 && vm->targ[k9].owner == own9)
+            rbind_pushed = gbind_push_owned(vm, vm->targ[k9].t, vm->targ[k9].img, vm->targ[k9].n,
+                                            vm->targ[k9].owner, (int)vm->targ[k9].owner_img);
+    }
     int r = run_body(vm, row, args, nargs, result);
+    if (rbind_pushed) gen_pop(vm);
     vm->mrow = save_row;
     vm->mimg = save_img;
     while (vm->nraw > mark) free(vm->raw[--vm->nraw]);
@@ -57600,6 +57684,26 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                      * `isinst Type` on IComparable<bool>). A boxed primitive's ek is its
                      * ELEMENT byte, never in the handle-marker range. */
                     if (bo && bo->kind == WOBJ_BOX && bo->pri && bo->ek < 0xFAu) {
+                        /* `o is T` for a generic PARAMETER is a TypeSpec naming VAR/MVAR
+                         * (0x1B0000E6 is `13 00`), and the metadata tables spell no name for it:
+                         * follow the generic binding to the type in flight -- the helper
+                         * newarr/castclass already use -- before asking for a name. Without this
+                         * `x is T` answered False for a boxed Int32, so
+                         * EqualityComparer`1's explicit IEqualityComparer.Equals threw
+                         * ArgumentException where the CLR compares (measured: zts28; the same
+                         * gate left EqualityComparer<enum?>.Default.Equals False for equal
+                         * values -- zts20/zts12/zzgen241). */
+                        if (tbl == 0x1B) {
+                            int vi9 = (int)vm->cur;
+                            uint32_t vt9 = bound_var_token(vm, rt, in.token, &vi9);
+                            if ((vt9 >> 24) == 0xFFu) {
+                                int pv9 = pri_of_elem((uint8_t)(vt9 & 0xFFu));
+                                if (pv9) bfit = (pv9 == (int)bo->pri);
+                            } else if ((vt9 >> 24) == 0x02u) {
+                                if (bo->type_row == (vt9 & 0x00FFFFFFu) && (int)bo->img == vi9)
+                                    bfit = 1;
+                            }
+                        }
                                                 /* The token may be a TypeSpec or a Var (`o is T`): wet_netmeta_token_name
                          * reads tables, and a chain of tables is not a name. type_name_of_token
                          * follows the generic binding to the type in flight, which is what the
