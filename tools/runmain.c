@@ -305,7 +305,7 @@ int main(int argc, char **argv) {
                                         : "C:/Windows/Microsoft.NET/Framework64/v4.0.30319/mscorlib.dll";
         size_t rlen = 0;
         uint8_t *rbuf = slurp(ref_path, &rlen);
-        DWORD wd_ms = 30000;
+        DWORD wd_ms = 30000; { const char *we9 = getenv("WET_WATCHDOG_MS"); if (we9 && *we9) { int v9 = atoi(we9); if (v9 > 0) wd_ms = (DWORD)v9; } } /* WET_WATCHDOG_MS: measure how long a fixture really needs */
         if (getenv("WET_TIMEOUT_MS")) wd_ms = (DWORD)atoi(getenv("WET_TIMEOUT_MS"));
         if (wd_ms) CreateThread(NULL, 0, watchdog, (LPVOID)(uintptr_t)wd_ms, 0, NULL);
         FILE *lf = fopen(argv[2], "r");
@@ -338,7 +338,7 @@ int main(int argc, char **argv) {
     const char *want_name = (argc > 3) ? argv[3] : "Main";
     const char *ref_path = (argc > 4) ? argv[4]
                                       : "C:/Windows/Microsoft.NET/Framework64/v4.0.30319/mscorlib.dll";
-    DWORD wd_ms = 30000;
+    DWORD wd_ms = 30000; { const char *we9 = getenv("WET_WATCHDOG_MS"); if (we9 && *we9) { int v9 = atoi(we9); if (v9 > 0) wd_ms = (DWORD)v9; } } /* WET_WATCHDOG_MS: measure how long a fixture really needs */
     if (getenv("WET_TIMEOUT_MS")) wd_ms = (DWORD)atoi(getenv("WET_TIMEOUT_MS"));
     if (wd_ms) CreateThread(NULL, 0, watchdog, (LPVOID)(uintptr_t)wd_ms, 0, NULL);
     size_t rlen = 0;
