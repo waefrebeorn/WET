@@ -51833,7 +51833,8 @@ static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_i
         fprintf(stderr, "\n");
     }
     int r = run_body(vm, row, args, nargs, result);
-    if ((row == 5588 || row == 3589 || row == 14984) && wet_env_flag("WET_IEQ7"))
+    if ((row == 5588 || row == 3589 || row == 14984 || row == 14970 || row == 3917) &&
+        wet_env_flag("WET_IEQ7"))
         fprintf(stderr, "[ieq7] row=%u r=%d out.kind=%d out.i=%lld\n", row, r,
                 (int)result->kind, (long long)result->i);
     if (rbind_pushed) gen_pop(vm);
@@ -52403,7 +52404,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
         int sz = wet_cil_decode(vm->buf, vm->len, &body, pc, &in);
         static int ieq8_on = -1;
         if (ieq8_on < 0) ieq8_on = wet_env_flag("WET_IEQ7") ? 1 : 0;
-        if (ieq8_on && vm->mrow == 5588) {
+        if (ieq8_on && (vm->mrow == 5588 || vm->mrow == 14970)) {
             fprintf(stderr, "[ieq8] pc=%u op=0x%02X sz=%d sp=%d", (unsigned)pc,
                     (unsigned)(sz > 0 ? in.op : 0xFF), sz, (int)f.sp);
             if (f.sp > 0)
@@ -54330,8 +54331,10 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                          * mint the prim box the constrained type names (crow) around it,
                          * the box ECMA-335 would make for the inherited call. */
                         if (wet_env_flag("WET_IEQ7"))
-                            fprintf(stderr, "[cst] %s crow=%u ctarget=%u iid=%d npc0=%d\n",
-                                    c.name, crow, ctarget, iid, npc0);
+                            fprintf(stderr, "[cst] %s crow=%u ctarget=%u iid=%d npc0=%d mrow=%u"
+                                            " nargs=%d a0k=%d a1k=%d\n",
+                                    c.name, crow, ctarget, iid, npc0, vm->mrow, nargs,
+                                    (int)cargv[0].kind, npc0 ? (int)cargv[1].kind : -1);
                         wet_ilv cargv_i[17];
                         wet_ilv *cargv_use = cargv;
                         if (iid >= 2) {
