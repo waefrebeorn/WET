@@ -344,6 +344,9 @@ static int wet_env_flag(const char *name) {
 static int wet_pdbg(void) { static int v = -1; if (v < 0) v = wet_env_flag("WET_PDBG") ? 1 : 0; return v; }
 static int wet_tr(void)  { static int v = -1; if (v < 0) v = wet_env_flag("WET_TRACE") ? 1 : 0; return v; }
 static int wet_pil(void) { static int v = -1; if (v < 0) v = wet_env_flag("WET_PREFER_IL") ? 1 : 0; return v; }
+/* WET_IEQ7 guards probes on the constrained road, which runs once per virtual call: the getenv
+ * itself must not be paid there. */
+static int ieq7_cached(void) { static int v = -1; if (v < 0) v = wet_env_flag("WET_IEQ7") ? 1 : 0; return v; }
 
 volatile unsigned long wet_g_ndisp = 0, wet_g_nenter = 0, wet_g_nins = 0, wet_g_nobj = 0;
 volatile unsigned long wet_g_mbrhit = 0, wet_g_mbrfull = 0;
@@ -10712,7 +10715,7 @@ static int val_equals9(wet_ilvm *vm, wet_rt *rt, const wobj *a, const wobj *b, i
 }
 static int i_valuetype_equals(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     if (n < 2) { fail(vm, "ValueType.Equals with no argument"); return 0; }
-    if (wet_env_flag("WET_IEQ7")) {
+    if (ieq7_cached()) {
         wobj *z0 = obj_of(&a[0]), *z1 = obj_of(&a[1]);
         wet_ilv *cc0 = (a[0].kind == ILV_ADDR) ? cell_of(&a[0]) : NULL;
         fprintf(stderr, "[ieq7] i_valuetype_equals n=%d a0 k=%d o=%d a1 k=%d o=%d cellkind=%d\n",
@@ -43054,6 +43057,58 @@ static int method_on_row_in_image(wet_ilvm *vm, int idx, uint32_t tyrow, const c
     return found;
 }
 
+/* Pick among same-name, same-arity overloads by the type their FIRST parameter names, for the
+ * `constrained.` road where the call site's parameter is a generic parameter
+ * (`IEquatable<!0>::Equals(!0)`) and the concrete type is the receiver's. System.UInt32 declares
+ * BOTH `Equals(uint)` and `Equals(object)`; the CLR binds `IEquatable<uint>` to the former, while a
+ * row-order search takes the latter, whose `isinst System.UInt32` fails on an unboxed value --
+ * measured zts58: `EqualityComparer<uint>.Default.Equals(1u,1u)` answered FALSE while
+ * `((object)1u).Equals(1u)` answered TRUE. */
+static uint32_t overload_by_param9(wet_ilvm *vm, int idx, uint32_t tyrow, const char *mname,
+                                   int nparams, const char *psimple, int *out_img) {
+    if (!psimple || !*psimple) return 0;
+    int save = vm->cur;
+    uint32_t hit = 0;
+    int cands = 0;
+    if (idx != save) {
+        if (!img_switch(vm, idx)) return 0;
+    }
+    wet_netmeta_type t1;
+    if (wet_netmeta_type_row(vm->buf, vm->len, tyrow, &t1)) {
+        wet_netmeta_method ms_small[256];
+        wet_netmeta_method *ms = NULL;
+        int nm = methods_of(vm, &t1, ms_small, &ms);
+        for (int k = 0; ms && k < nm; k++) {
+            if (strcmp(ms[k].name, mname)) continue;
+            const uint8_t *blob = NULL;
+            size_t blen = 0;
+            wet_sig_method sg;
+            if (!wet_netmeta_blob(vm->buf, vm->len, ms[k].sig_idx, &blob, &blen) ||
+                !wet_sig_parse_method(blob, blen, &sg))
+                continue;
+            if ((int)sg.nparams != nparams || sg.nparams < 1 || !ms[k].rva) continue;
+            /* The rendered signature spells a primitive the C# way (`uint32`), while the type's
+             * full name is `System.UInt32`: compare without case. */
+            {
+                const char *hay = sg.params[0];
+                size_t nl = strlen(psimple);
+                int hit9 = 0;
+                for (const char *q = hay; *q && !hit9; q++)
+                    if (!strncasecmp(q, psimple, nl)) hit9 = 1;
+                if (!hit9) continue;
+            }
+            if (strstr(sg.params[0], "object") && !strcmp(psimple, "object")) continue;
+            hit = ms[k].row;
+            cands++;
+        }
+        if (ms && ms != ms_small) methods_release(ms);
+    }
+    if (idx != save) img_switch(vm, save);
+    if (cands != 1) hit = 0;
+    if (hit && out_img) *out_img = idx;
+    return hit;
+}
+
 /* The TYPE NAME behind a rendered generic instantiation: `class#1233<!0>` is a TypeRef row (or a
  * TypeDef row) in the image being read, and that row is what has a name. Two overloads of one arity
  * differ only in this -- `List<T>.Sort(IComparer<T>)` vs `Sort(Comparison<T>)` -- and a call site
@@ -51834,7 +51889,7 @@ static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_i
     }
     int r = run_body(vm, row, args, nargs, result);
     if ((row == 5588 || row == 3589 || row == 14984 || row == 14970 || row == 3917) &&
-        wet_env_flag("WET_IEQ7"))
+        ieq7_cached())
         fprintf(stderr, "[ieq7] row=%u r=%d out.kind=%d out.i=%lld\n", row, r,
                 (int)result->kind, (long long)result->i);
     if (rbind_pushed) gen_pop(vm);
@@ -52403,7 +52458,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
         wet_cil_ins in;
         int sz = wet_cil_decode(vm->buf, vm->len, &body, pc, &in);
         static int ieq8_on = -1;
-        if (ieq8_on < 0) ieq8_on = wet_env_flag("WET_IEQ7") ? 1 : 0;
+        if (ieq8_on < 0) ieq8_on = ieq7_cached();
         if (ieq8_on && (vm->mrow == 5588 || vm->mrow == 14970)) {
             fprintf(stderr, "[ieq8] pc=%u op=0x%02X sz=%d sp=%d", (unsigned)pc,
                     (unsigned)(sz > 0 ? in.op : 0xFF), sz, (int)f.sp);
@@ -54209,6 +54264,34 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                      * candidate before the fallback row is accepted) must not refuse
                      * a call that found its body. */
                     if (cfound && ctarget) vm->error = NULL;
+                    if (ieq7_cached())
+                        fprintf(stderr, "[ov0] %s cfound=%d ctarget=%u crow=%u cprim=%d np=%d p0='%s'\n",
+                                c.name, cfound, ctarget, crow, cprim, (int)c.sig.nparams,
+                                c.sig.nparams > 0 ? c.sig.params[0] : "-");
+                    if (cfound && ctarget && crow && !cprim && c.sig.nparams >= 1 &&
+                        c.sig.params[0][0] == '!') {
+                        /* the callee's parameter is the generic parameter itself: the overload
+                         * must be the one that names the CONSTRAINED type, not `Equals(object)` */
+                        char own9[WET_NET_NAME_MAX];
+                        if (type_full_in(vm, cimg, crow, own9, sizeof own9)) {
+                            const char *dot9 = strrchr(own9, '.');
+                            uint32_t alt9 = 0;
+                            int altimg9 = cimg;
+                            uint32_t cand9 = overload_by_param9(vm, cimg, crow, c.name,
+                                                                (int)c.sig.nparams,
+                                                                dot9 ? dot9 + 1 : own9, &altimg9);
+                            if (ieq7_cached())
+                                fprintf(stderr, "[ov2] want='%s' cand=%u\n",
+                                        dot9 ? dot9 + 1 : own9, cand9);
+                            if (cand9 && (alt9 = cand9)) {
+                                if (ieq7_cached())
+                                    fprintf(stderr, "[ovl] %s row %u -> %u (param=%s)\n",
+                                            c.name, ctarget, alt9, dot9 ? dot9 + 1 : own9);
+                                ctarget = alt9;
+                                cimg = altimg9;
+                            }
+                        }
+                    }
                     if (cfound && ctarget && !strcmp(c.name, "ToString") &&
                         f.sp >= (int)c.sig.nparams + 1) {
                         /* An enum's ToString through the prefix: the bodied form walks
@@ -54330,11 +54413,14 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                          * (unboxed double arg of a bind delegate) is not an object at all:
                          * mint the prim box the constrained type names (crow) around it,
                          * the box ECMA-335 would make for the inherited call. */
-                        if (wet_env_flag("WET_IEQ7"))
+                        if (ieq7_cached())
                             fprintf(stderr, "[cst] %s crow=%u ctarget=%u iid=%d npc0=%d mrow=%u"
-                                            " nargs=%d a0k=%d a1k=%d\n",
+                                            " nargs=%d a0k=%d a1k=%d sig: ret=%s p0=%s p1=%s\n",
                                     c.name, crow, ctarget, iid, npc0, vm->mrow, nargs,
-                                    (int)cargv[0].kind, npc0 ? (int)cargv[1].kind : -1);
+                                    (int)cargv[0].kind, npc0 ? (int)cargv[1].kind : -1,
+                                    c.sig.ret[0] ? c.sig.ret : "-",
+                                    npc0 > 0 && c.sig.params[0][0] ? c.sig.params[0] : "-",
+                                    npc0 > 1 && c.sig.params[1][0] ? c.sig.params[1] : "-");
                         wet_ilv cargv_i[17];
                         wet_ilv *cargv_use = cargv;
                         if (iid >= 2) {
