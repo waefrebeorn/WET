@@ -48228,7 +48228,11 @@ static int dispatch_in_image(wet_ilvm *vm, const call_t *c, uint32_t rtype, int 
     *target_img = img;
         if (img < 0 || img >= vm->nimg || img == vm->cur) {
         wet_rt *rt = rt_get(vm);
-        return rt ? dispatch_method(vm, rt, c, rtype, row, target_img) : 0;
+        int rm9 = rt ? dispatch_method(vm, rt, c, rtype, row, target_img) : 0;
+        if (wet_tr() && rtype <= 8u)
+            fprintf(stderr, "[dm] %s rtype=%u -> %s row=%u timg=%d npar=%d\n", c->name, rtype,
+                    rm9 ? "hit" : "none", (unsigned)*row, *target_img, (int)c->sig.nparams);
+        return rm9;
     }
     int save = vm->cur;
     
@@ -48306,7 +48310,12 @@ static int dispatch_up_chain(wet_ilvm *vm, const call_t *c, uint32_t rtype, int 
             for (uint32_t q = 0; q < np; q++) {
                 char cp[WET_NET_NAME_MAX * 2];
                 sig_type_name(vm, ti, sg.params[q], cp, sizeof cp);
-                if (!sig_shape_same(cp, c->sig.params[q])) { allok = 0; break; }
+                if (!sig_shape_same(cp, c->sig.params[q])) {
+                    if (wet_tr() && !strcmp(c->name, "Equals") && rtype <= 8u)
+                        fprintf(stderr, "[dsp] cand row=%u decl=%u q=%u '%s' vs site '%s'\n",
+                                (unsigned)ms[i].row, (unsigned)t, (unsigned)q, cp, c->sig.params[q]);
+                    allok = 0; break;
+                }
             }
             if (!allok) continue;
             found = ms[i].row;
