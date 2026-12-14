@@ -19251,6 +19251,18 @@ static int i_typedref_toobject(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_
     return 1;
 }
 
+/* MEASURED (no change needed here, and two attempts reverted):
+ *  - this is NOT the handler behind `callvirt Object::GetHashCode` on a boxed struct: with a trace at
+ *    the top of the function a boxed `struct Q{int v,w; override int GetHashCode(){return v;}}` never
+ *    reached it, and the wrong answer (346948977 for v=42, CLR says 42; zts34) came from elsewhere,
+ *    even though `intrin_find("System.Object","GetHashCode",0)` reports a MISS (WET_TRACE_INTRIN).
+ *  - dispatching to the receiver's own override from an intrinsic (`run(vm, own, a, 1, out)`) is NOT
+ *    safe: zzgen248/249 turned into
+ *    "NullReferenceException: ldfld of field row 1693 (slot 7) on a null reference (arg kind=0 ...)",
+ *    because a[0] is the raw cell the call site pushed, which for a managed-pointer receiver is not
+ *    an object reference. Whoever cures this needs the receiver dereferenced the way obj_of()/
+ *    cell_of() do and must prove it with those two fixtures.
+ */
 static int i_obj_hash(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     (void)vm; (void)rt; (void)n;
     memset(out, 0, sizeof *out);
