@@ -42902,6 +42902,18 @@ static int nullable_spec(wet_ilvm *vm, uint32_t token, uint32_t *inner, int16_t 
 /* Does generic record `gi` name `System.Nullable`1`? The row alone cannot say: a record's klass
  * is indexed in the image where it was recorded, which is not always the image the row lives in
  * (measured zts61: row 355 recorded in image 1, named in image 1, box in image 0). */
+/* Does `klass` name a TypeDef row in ANY loaded image? A generic RECORD's klass field is a row
+ * when the record describes a constructed type, but a record minted for a base instantiation
+ * carries a value that is not a row at all -- and such a record cannot be the value of `!n`. */
+static int klass_names_a_row(wet_ilvm *vm, uint32_t klass) {
+    if (!klass || klass > 0x00FFFFFFu) return 0;
+    for (int im = 0; im < vm->nimg; im++) {
+        wet_rt *r = rt_for(vm, im);
+        if (r && klass <= r->ntypes) return 1;
+    }
+    return 0;
+}
+
 static int rec_names_nullable9(wet_ilvm *vm, uint32_t gi) {
     if (gi >= (uint32_t)g_ngrec) return 0;
     uint32_t kl = g_grec[gi].klass;
@@ -54301,9 +54313,59 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                             }
                             if (tr9)
                                 fprintf(stderr, "[constr] %s vtok=0x%08X tbl=0x%02X vimg=%d cur=%d "
-                                        "cellkind=%d npr=%d mrow=%u\n", c.name, vtok, (unsigned)tb[0],
-                                        (int)vimg, (int)vm->cur, (int)cell->kind, npr,
-                                        (unsigned)vm->mrow);
+                                        "cellkind=%d npr=%d mrow=%u gk=%u gn=%d decl=%u\n", c.name, vtok,
+                                        (unsigned)tb[0], (int)vimg, (int)vm->cur, (int)cell->kind, npr,
+                                        (unsigned)vm->mrow,
+                                        ((vtok >> 24) == 0xF0u && (vtok & 0xFFFFFFu) < (uint32_t)g_ngrec)
+                                            ? g_grec[vtok & 0xFFFFFFu].klass : 0u,
+                                        ((vtok >> 24) == 0xF0u && (vtok & 0xFFFFFFu) < (uint32_t)g_ngrec)
+                                            ? g_grec[vtok & 0xFFFFFFu].n : -1,
+                                        (rt->mtype && vm->mrow <= rt->nmethods) ? rt->mtype[vm->mrow] : 0u);
+                            if (tr9 && (vtok >> 24) == 0xF0u && (vtok & 0xFFFFFFu) < (uint32_t)g_ngrec) {
+                                grec_ent *gq = &g_grec[vtok & 0xFFFFFFu];
+                                fprintf(stderr, "[constr]   rec a=[");
+                                for (int q9 = 0; q9 < gq->n && q9 < 8; q9++)
+                                    fprintf(stderr, "%s0x%08X", q9 ? "," : "", gq->a[q9]);
+                                fprintf(stderr, "] aimg=[");
+                                for (int q9 = 0; q9 < gq->n && q9 < 8; q9++)
+                                    fprintf(stderr, "%s%d", q9 ? "," : "", (int)gq->aimg[q9]);
+                                fprintf(stderr, "] kimg=%d mowner=%u\n", (int)gq->kimg,
+                                        (unsigned)gq->mowner);
+                            }
+                            /* A record that cannot NAME a type is not the value of `!n`: it is a
+                             * wrapper describing the constructed type the receiver belongs to, so
+                             * `!n` is its n-th argument (measured zts61: inside
+                             * `Nullable`1::Equals` at row 5588 the frame carried the caller's `!0`
+                             * = `Nullable`1<E>` as a record with a=[0x02000002], n=1 and a klass
+                             * that is not a row, so `constrained. !0` named no TypeDef row, the
+                             * receiver was boxed with row 0, and the following `object::Equals`
+                             * answered by REFERENCE -- False, where `Enum::Equals` compares the
+                             * value and answers True). A record that DOES name a row is the value
+                             * itself (`T = List`1<int>`) and keeps its klass. */
+                            if ((vtok >> 24) == 0xF0u && (vtok & 0x00FFFFFFu) < (uint32_t)g_ngrec) {
+                                grec_ent *gq9 = &g_grec[vtok & 0x00FFFFFFu];
+                                uint32_t idx9 = (tbn > 1) ? (uint32_t)tb[1] : 0u;
+                                /* The discriminator is the CALLEE's declaring type, read in the
+                                 * image whose IL is running (`c->owner`), not the caller's: a record
+                                 * whose klass names exactly that type describes the constructed
+                                 * receiver type, and only then is `!n` its n-th argument. Measured
+                                 * zts61: klass=0x020000E3 is the TypeDef token of `System.Nullable`1`
+                                 * in mscorlib, which is where row 5588 is declared; the same rule
+                                 * must NOT fire at row 14984, where the record is the legitimate
+                                 * value of `!0` of `ObjectEqualityComparer`1`. */
+                                wet_rt *crt9 = rt_for(vm, (int)vm->cur);
+                                uint32_t cdecl9 = (crt9 && crt9->mtype && vm->mrow <= crt9->nmethods)
+                                                      ? crt9->mtype[vm->mrow] : 0u;
+                                if (idx9 < (uint32_t)gq9->n && gq9->a[idx9] && cdecl9 &&
+                                    (gq9->klass >> 24) == 0x02u &&
+                                    (gq9->klass & 0x00FFFFFFu) == cdecl9) {
+                                    vtok = gq9->a[idx9];
+                                    vimg = gq9->aimg[idx9];
+                                    if (tr9)
+                                        fprintf(stderr, "[constr] record !%u (klass %u is not a row) "
+                                                "-> 0x%08X\n", idx9, gq9->klass, vtok);
+                                }
+                            }
                             if ((vtok >> 24) == 0xFFu) {
                                 uint8_t pe = (uint8_t)(vtok & 0xFF);
                                 if (pe == 0x0E || pe == 0x1C || pe == 0x18 || pe == 0x19) {
