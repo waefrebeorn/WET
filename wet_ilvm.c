@@ -14623,6 +14623,16 @@ static uint32_t bound_var_token(wet_ilvm *vm, wet_rt *rt, uint32_t token, int *i
             if (pass == 0) {
                 if (vt != 0x13 || !own_now) continue;
                 if (vm->targ[fr].owner != own_now || vm->targ[fr].owner_img != own_img_now) continue;
+            } else if (vt == 0x13 && own_now && vm->targ[fr].owner &&
+                       vm->targ[fr].owner != own_now) {
+                /* The second pass exists for a frame whose OWNER is not recorded, never for one
+                 * that names another type. Scanning past such a record answers with THAT
+                 * instantiation's argument: inside `EqualityComparer<Nullable<E>>` the only record
+                 * on the stack belonged to `EqualityComparer<int>`, so `x is T` compared against
+                 * Int32 -- measured zts28, where the same instruction read 0xFF000008 on one call
+                 * and 0x02000002 on the next (the previous caller's leftover). An answer about the
+                 * wrong type is worse than no answer: refuse. */
+                continue;
             }
             const int32_t *tn = (vt == 0x13) ? vm->targ[fr].t : vm->gbind[fr].t;
             const int16_t *ti = (vt == 0x13) ? vm->targ[fr].img : vm->gbind[fr].img;
