@@ -51765,6 +51765,20 @@ static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_i
             rbind_pushed = gbind_push_owned(vm, vm->targ[k9].t, vm->targ[k9].img, vm->targ[k9].n,
                                             vm->targ[k9].owner, (int)vm->targ[k9].owner_img);
     }
+    static int ieq6_on = -1;
+    if (ieq6_on < 0) ieq6_on = wet_env_flag("WET_IEQ6") ? 1 : 0;
+    if (ieq6_on && (row == 14984 || row == 5588 || row == 3589 || row == 14990 || row == 14968)) {
+        fprintf(stderr, "[ieq6] row=%u nargs=%d", row, nargs);
+        for (int q9 = 0; q9 < nargs; q9++) {
+            wobj *o9 = obj_of(&args[q9]);
+            fprintf(stderr, " | a%d k=%d i=%lld okind=%d pri=%d row=%u ek=%02X n=%d",
+                    q9, (int)args[q9].kind, (long long)args[q9].i,
+                    o9 ? (int)o9->kind : -1, o9 ? (int)o9->pri : -1,
+                    o9 ? (unsigned)o9->type_row : 0u, o9 ? (unsigned)o9->ek : 0u,
+                    o9 ? o9->n : -1);
+        }
+        fprintf(stderr, "\n");
+    }
     if (row == 14970 && wet_env_flag("WET_IEQ5")) {
         fprintf(stderr, "[ieq5] 14970 nargs=%d", nargs);
         for (int q9 = 0; q9 < nargs; q9++) {
