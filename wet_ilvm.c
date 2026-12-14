@@ -25,6 +25,9 @@
 #include <string.h>
 #include <ctype.h>
 
+/* Per-helper call counters for WET_STAT: indices are documented in the watchdog print. */
+volatile unsigned long wet_g_prof[16];
+
 #define STACKMAX 256   /* operand slots per frame; entry refuses a body declaring more (was 64 with no guard: pushes wrote past the array) */
 #define LOCALMAX 128   /* locals/args per frame; entry refuses beyond (was 32 with locals silently truncated) */
 /* A guard against a body that calls itself forever, not a budget: the binder's resource-string path
@@ -178,16 +181,118 @@ static int method_by_row(wet_ilvm *vm, uint32_t row, wet_netmeta_method *m);
  * the heap only a span larger than it -- a heap allocation per call measured 2x slower on a
  * call-heavy program, which is why the small case stays on the stack. The caller frees `*out`
  * when it is not `small`. */
-static int methods_of(wet_ilvm *vm, const wet_netmeta_type *ty, wet_netmeta_method *small,
-                      wet_netmeta_method **out) {
-    int span = (int)(ty->methods_last - ty->methods_first) + 8;
-    if (span < 256) span = 256;
-    *out = small;
-    if (span > 256) {
-        *out = (wet_netmeta_method *)malloc((size_t)span * sizeof **out);
-        if (!*out) return 0;
+static int img_of_types_ptr(wet_ilvm *vm, const void *ty);
+static int img_switch(wet_ilvm *vm, int idx);
+
+/* Method tables are IMMUTABLE once an image is loaded, and the dispatch path asks for the same
+ * type's table over and over (measured: 311k methods_of() calls for 142k dispatches in the first
+ * 1.8 s of zts9, each re-parsing every MethodDef row of the type and re-copying every name). The
+ * table is cached per (image, TypeDef row) and handed out shared; methods_release() is a no-op for
+ * a cached table, so the existing "free it if it is not the stack buffer" call sites stay correct.
+ * The magic header is what makes release safe: a stack buffer has no header, a cached table does. */
+#define WET_MC_MAGIC 0x4D455448u   /* 'METH' */
+typedef struct { uint32_t magic; int span; } meth_hdr;
+typedef struct { uint64_t key; wet_netmeta_method *ms; int n; const uint8_t *buf; size_t len; } meth_ent;
+static meth_ent *g_mc;
+static int g_mc_n, g_mc_cap;
+
+static void meth_cache_grow(void) {
+    int nc = g_mc_cap ? g_mc_cap * 2 : 1024;
+    meth_ent *na = (meth_ent *)calloc((size_t)nc, sizeof *na);
+    if (!na) return;
+    for (int i = 0; i < g_mc_cap; i++) {
+        if (!g_mc[i].key) continue;
+        int slot = (int)((g_mc[i].key * 11400714819323198485ull) & (uint64_t)(nc - 1));
+        while (na[slot].key) slot = (slot + 1) & (nc - 1);
+        na[slot] = g_mc[i];
     }
-    return wet_netmeta_methods(vm->buf, vm->len, ty, *out, span);
+    free(g_mc);
+    g_mc = na;
+    g_mc_cap = nc;
+}
+
+static void methods_release(void *p) {
+    if (!p) return;
+    meth_hdr *h = (meth_hdr *)p - 1;
+    if (h->magic == WET_MC_MAGIC) return;    /* a cached table: shared, never freed by a caller */
+    free(p);
+}
+
+static int methods_of(wet_ilvm *vm, const wet_netmeta_type *ty, wet_netmeta_method *small,
+                      wet_netmeta_method **out) { wet_g_prof[0]++;
+    (void)small;
+    /* The image is not `vm->cur`: callers pass a `ty` that belongs to ANOTHER image's runtime
+     * (find_in_image switches back before asking). Derive it from the pointer, or a table cached
+     * for one image's row N answers another image's row N -- measured as
+     * "type 'System.RuntimeType' declares 0 method(s) of that name and arity". */
+    int im9 = vm ? vm->cur : 0;
+    { int found9 = img_of_types_ptr(vm, ty); if (found9 >= 0) im9 = found9; }
+    /* The key must identify the whole RANGE, not just the row: dispatch also builds SYNTHETIC
+     * wet_netmeta_type copies on the stack that carry a row but a different first/last, and
+     * keying on the row alone made every one of them share a table (measured: zts9/zzgen243/
+     * zzgen250/252/277 NullReferenceException). img:8 row:20 first:18 last:18. */
+    static int mcoff = -1;
+    if (mcoff < 0) mcoff = getenv("WET_NOMC") != NULL;
+    uint64_t key = ((uint64_t)(uint32_t)(im9 + 1) << 56) |
+                   ((uint64_t)(ty->row & 0xFFFFFu) << 36) |
+                   ((uint64_t)(ty->methods_first & 0x3FFFFu) << 18) |
+                   (uint64_t)(ty->methods_last & 0x3FFFFu);
+    if (g_mc_cap && !mcoff) {
+        int slot = (int)((key * 11400714819323198485ull) & (uint64_t)(g_mc_cap - 1));
+        for (int probe = 0; probe < g_mc_cap; probe++) {
+            meth_ent *e = &g_mc[(slot + probe) & (g_mc_cap - 1)];
+            if (!e->key) break;
+            /* A table is only valid for the buffer it was parsed FROM: callers hand methods_of a
+             * `ty` from another image while a different image is current, and serving that entry
+             * later gave a table of the right TYPE with the wrong names (measured with
+             * WET_MCCHECK: same n, different rows). */
+            if (e->key == key && e->buf == vm->buf && e->len == vm->len) {
+                wet_g_prof[10]++;
+                {   /* WET_MCCHECK: prove a cached table still matches the image bytes. */
+                    static int chk = -1;
+                    if (chk < 0) chk = getenv("WET_MCCHECK") != NULL;
+                    if (chk) {
+                        wet_netmeta_method tmp[256];
+                        wet_netmeta_method *tp = tmp;
+                        int span9 = (int)(ty->methods_last - ty->methods_first) + 8;
+                        int tn = span9 <= 256 ? wet_netmeta_methods(vm->buf, vm->len, ty, tp, span9) : -1;
+                        int bad = (tn < 0 || tn != e->n);
+                        for (int q9 = 0; !bad && q9 < tn; q9++)
+                            if (tp[q9].row != e->ms[q9].row || strcmp(tp[q9].name, e->ms[q9].name)) bad = 1;
+                        if (bad) fprintf(stderr, "[mcheck] MISMATCH type=%s.%s row=%u first=%u last=%u cached_n=%d now_n=%d\n",
+                                         ty->ns, ty->name, ty->row, ty->methods_first, ty->methods_last, e->n, tn);
+                    }
+                }
+                *out = e->ms; return e->n;
+            }
+        }
+        wet_g_prof[11]++;
+    }
+    int span = (int)(ty->methods_last - ty->methods_first) + 8;
+    if (span < 8) span = 8;
+    meth_hdr *h9 = (meth_hdr *)malloc(sizeof *h9 + (size_t)span * sizeof(wet_netmeta_method));
+    if (!h9) { *out = NULL; return 0; }
+    h9->magic = 0;
+    h9->span = span;
+    wet_netmeta_method *ms9 = (wet_netmeta_method *)(h9 + 1);
+    int n9 = wet_netmeta_methods(vm->buf, vm->len, ty, ms9, span);
+    if (n9 < 0) { free(h9); *out = NULL; return 0; }
+    h9->magic = WET_MC_MAGIC;
+    if (!g_mc_cap || g_mc_n * 10 > g_mc_cap * 7) meth_cache_grow();
+    if (g_mc_cap) {
+        int slot = (int)((key * 11400714819323198485ull) & (uint64_t)(g_mc_cap - 1));
+        while (g_mc[slot].key && g_mc[slot].key != key) slot = (slot + 1) & (g_mc_cap - 1);
+        if (!g_mc[slot].key) {
+            g_mc[slot].key = key;
+            g_mc[slot].ms = ms9;
+            g_mc[slot].n = n9;
+            g_mc[slot].buf = vm->buf;
+            g_mc[slot].len = vm->len;
+            g_mc_n++;
+        }
+    }
+    *out = ms9;
+    return n9;
 }
 
 /* ---- runtime: field layout, statics, and a heap ---------------------------------
@@ -4380,7 +4485,7 @@ static wobj *mk_type_token_inst(wet_ilvm *vm, wet_rt *rt, uint32_t row, int img,
 /* The (row, image) a TypeRef names. A name that matches more than one type in an image is
  * refused rather than guessed at -- nested types share their own name with their cousins. */
 static int type_row_of_name(wet_ilvm *vm, const char *tns, const char *tnm, uint32_t *row_out,
-                           int *img_out, char *why, size_t whycap) {
+                           int *img_out, char *why, size_t whycap) { wet_g_prof[1]++;
     /* Per-image (ns,name) hash index: no image switch and no table scan per lookup. The
      * ambiguity rule is unchanged -- hits are counted across every loaded image and only a
      * unique hit answers. */
@@ -5024,7 +5129,7 @@ static int i_rth_numvirtuals(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_il
         wet_netmeta_method *mu9 = mh9 ? mh9 : ms9;
         for (int i9 = 0; i9 < nm9; i9++)
             if ((mu9[i9].flags & 0x40u) && (mu9[i9].flags & 0x0100u)) total9++;
-        if (mh9 && mh9 != ms9) free(mh9);
+        if (mh9 && mh9 != ms9) methods_release(mh9);
         uint32_t etok9 = wet_netmeta_type_extends_token(vm->buf, vm->len, row9);
         if (!etok9) break;
         uint32_t r2v = 0;
@@ -5543,7 +5648,7 @@ static uint32_t owner_type_of_method(wet_ilvm *vm, wet_rt *rt, uint32_t mrow) {
         if (!ms) continue;
         int hit = 0;
         for (int k = 0; k < nmx; k++) if (ms[k].row == mrow) { hit = 1; break; }
-        if (ms != msx) free(ms);
+        if (ms != msx) methods_release(ms);
         if (hit) return t;
     }
     return 0;
@@ -14070,7 +14175,7 @@ static int gm_collect(wet_ilvm *vm, wet_rt *rt, wobj *arr, int img, uint32_t tro
             }
             n++;
         }
-        if (msheap && msheap != ms) free(msheap);
+        if (msheap && msheap != ms) methods_release(msheap);
     }
     if (!declared_only && depth < 15 && trow) {
         uint32_t nrow = wet_netmeta_type_extends(vm->buf, vm->len, trow);
@@ -14245,7 +14350,7 @@ static int i_method_createdelegate(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, 
             int nmx = methods_of(vm, &rt->types[t - 1], msx, &ms);
             if (!ms) continue;
             for (int k = 0; k < nmx; k++) if (ms[k].row == m->type_row) { orow = t; break; }
-            if (ms != msx) free(ms);
+            if (ms != msx) methods_release(ms);
         }
         if (orow) wet_netmeta_token_name(vm->buf, vm->len, 0x02000000u | orow, owner, sizeof owner);
         int npar = -1;
@@ -18631,7 +18736,7 @@ static int enum_collect(wet_ilvm *vm, uint32_t erow, enum_member **out_ms) {
             if (n == cap) {
                 cap *= 2;
                 enum_member *nm2 = (enum_member *)realloc(ms, sizeof(enum_member) * (size_t)cap);
-                if (!nm2) { free(ms); return 0; }
+                if (!nm2) { methods_release(ms); return 0; }
                 ms = nm2;
             }
             memset(&ms[n], 0, sizeof ms[n]);
@@ -18707,7 +18812,7 @@ static int i_enum_getname(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *
         for (size_t q = 0; q < ln && q < WET_NET_NAME_MAX; q++) u[q] = (unsigned char)ms[hit].name[q];
         res = mk_str(vm, rt, u, (int)ln);
     }
-    free(ms);
+    methods_release(ms);
     if (sw) {  img_switch(vm, save); }
     *out = res;
     return 1;
@@ -18737,7 +18842,7 @@ static int i_enum_internalnames(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet
     if (sw) {  img_switch(vm, save); }
     wet_rt *srt = (simg >= 0) ? rt_for(vm, simg) : rt;
     wobj *arr = obj_new_mdarr(vm, srt ? srt : rt, ILV_REF, 8, 1, (const int32_t[]){ nm }, nm);
-    if (!arr) { free(ms); fail(vm, "out of memory"); return 0; }
+    if (!arr) { methods_release(ms); fail(vm, "out of memory"); return 0; }
     arr->etok = (int32_t)stok;
     arr->eimg = (int16_t)simg;
     for (int i = 0; i < nm; i++) {
@@ -18746,7 +18851,7 @@ static int i_enum_internalnames(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet
         for (size_t q = 0; q < ln && q < WET_NET_NAME_MAX; q++) u[q] = (unsigned char)ms[i].name[q];
         arr->v[i] = mk_str(vm, rt, u, (int)ln);
     }
-    free(ms);
+    methods_release(ms);
     *out = ref_of(arr);
     return 1;
 }
@@ -18775,13 +18880,13 @@ static int i_enum_internalvalues(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, we
      * the ldelem.i8 then read each box's pointer bits as the enum value, so every
      * GetValues element became a box of a heap address (test-127 IsDefined false). */
     wobj *arr = obj_new_mdarr(vm, ert ? ert : rt, ILV_I8, 8, 1, (const int32_t[]){ nm }, nm);
-    if (!arr) { free(ms); fail(vm, "out of memory"); return 0; }
+    if (!arr) { methods_release(ms); fail(vm, "out of memory"); return 0; }
     for (int i = 0; i < nm; i++) {
         arr->v[i].kind = ILV_I8;
         arr->v[i].i = (int64_t)(uint64_t)ms[i].val;
         arr->v[i].d = 0;
     }
-    free(ms);
+    methods_release(ms);
     *out = ref_of(arr);
     return 1;
 }
@@ -18804,7 +18909,7 @@ static int i_enum_internalbox(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_i
     enum_member *ms = NULL;
     int nm = enum_collect(vm, erow, &ms);
     uint8_t et9 = nm > 0 ? ms[0].etype : 8;
-    free(ms);
+    methods_release(ms);
     if (sw) {  img_switch(vm, save); }
     uint8_t bek = et9 ? et9 : 8;
     wobj *pb = obj_new(vm, rt, WOBJ_BOX, erow, 1, bek);
@@ -18937,7 +19042,7 @@ static int enum_tostring_from(wet_ilvm *vm, wet_rt *rt, wet_ilv *recv, wet_ilv *
             *out = mk_str(vm, rt, u, (int)ln);
             done = 1;
         }
-        free(ms);
+        methods_release(ms);
     }
     if (sw) {  img_switch(vm, save); }
     if (done) return 1;
@@ -22915,7 +23020,7 @@ static int write_object_tostring(wet_ilvm *vm, wet_rt *rt, wet_ilv v);
 #define FULLNAME_CACHE_N 4096
 static struct { char name[192]; uint32_t row; int img; unsigned long gen; const uint8_t *buf; }
     g_fullname_cache[FULLNAME_CACHE_N];
-static int type_row_by_fullname(wet_ilvm *vm, const char *full, uint32_t *row, int *img) {
+static int type_row_by_fullname(wet_ilvm *vm, const char *full, uint32_t *row, int *img) { wet_g_prof[2]++;
     size_t flen = strlen(full);
     int slot = -1;
     if (flen < sizeof g_fullname_cache[0].name) {
@@ -24531,7 +24636,7 @@ static int method_sig_by_row(wet_ilvm *vm, uint32_t tyrow, uint32_t mrow, wet_si
             wet_sig_parse_method(b, bl, sg))
             got = 1;
     }
-    if (ms && ms != ms_small) free(ms);
+    if (ms && ms != ms_small) methods_release(ms);
     return got;
 }
 
@@ -32908,7 +33013,7 @@ static int call_tostring_override(wet_ilvm *vm, wet_rt *rt, uint32_t type_row, w
             *out = rv;
             return 1;
         }
-        if (ms != ms_small) free(ms);
+        if (ms != ms_small) methods_release(ms);
         t = rt->ext[t];
     }
     return 0;
@@ -34283,7 +34388,7 @@ static void grec_idx9_insert(int gi) {
     }
 }
 
-static int grec_find(uint32_t klass, int16_t kimg, const uint32_t *a, const int16_t *aimg, int n) {
+static int grec_find(uint32_t klass, int16_t kimg, const uint32_t *a, const int16_t *aimg, int n) { wet_g_prof[3]++;
     if (g_grec_idx) {
         uint32_t h = grec_hash9(klass, kimg, a, aimg, n);
         int mask = g_grec_idx_cap - 1;
@@ -42280,7 +42385,7 @@ static int method_by_row(wet_ilvm *vm, uint32_t row, wet_netmeta_method *m) {
         int got = wet_netmeta_methods(vm->buf, vm->len, &types[i], ms, nm);
         for (int k = 0; k < got; k++)
             if (ms[k].row == row) { *m = ms[k]; found = 1; break; }
-        if (ms != small) free(ms);
+        if (ms != small) methods_release(ms);
     }
     wet_g_mbrfull++;
     return found;
@@ -42627,7 +42732,7 @@ static int type_derives_from(wet_ilvm *vm, int img, uint32_t row, const char *ta
 
 static int find_method_in_image_by_name(wet_ilvm *vm, int img, uint32_t tyrow, const char *mname,
                                         int nparams, uint32_t *row_out, int *img_out,
-                                        char *why, size_t whycap) {
+                                        char *why, size_t whycap) { wet_g_prof[4]++;
     if (img < 0 || img >= vm->nimg) return 0;
     int save = vm->cur;
     if (img != save && !img_switch(vm, img)) return 0;
@@ -42651,7 +42756,7 @@ static int find_method_in_image_by_name(wet_ilvm *vm, int img, uint32_t tyrow, c
             if (img_out) *img_out = img;
             found = 1;
         }
-        if (ms != ms_small) free(ms);
+        if (ms != ms_small) methods_release(ms);
     }
     if (!found && why && whycap) snprintf(why, whycap, "type row %u has no '%s' with %d parameter(s)",
                                           (unsigned)tyrow, mname, nparams);
@@ -42660,7 +42765,7 @@ static int find_method_in_image_by_name(wet_ilvm *vm, int img, uint32_t tyrow, c
 }
 
 static int own_method_in_image(wet_ilvm *vm, int idx, uint32_t tyrow, const char *mname,
-                               int nparams, uint32_t *row_out) {
+                               int nparams, uint32_t *row_out) { wet_g_prof[5]++;
     int save = vm->cur;
     if (idx != save) {
         
@@ -42722,7 +42827,7 @@ static int count_types_named_in_image(wet_ilvm *vm, int idx, const char *ns, con
  * `List`1/Enumerator`, a nested type whose metadata Name is just "Enumerator" and which has
  * cousins of the same name in the same image. */
 static int method_on_row_in_image(wet_ilvm *vm, int idx, uint32_t tyrow, const char *mname,
-                                  int nparams, uint32_t *row_out, char *why, size_t whycap) {
+                                  int nparams, uint32_t *row_out, char *why, size_t whycap) { wet_g_prof[6]++;
     int save = vm->cur;
     int found = 0, cands = 0;
     if (idx != save) {
@@ -42763,7 +42868,7 @@ static int method_on_row_in_image(wet_ilvm *vm, int idx, uint32_t tyrow, const c
             cands++;
             *row_out = ms[k].row;
         }
-        if (ms && ms != ms_small) free(ms);
+        if (ms && ms != ms_small) methods_release(ms);
     }
     found = (cands == 1);
     if (cands > 1 && why && whycap)
@@ -44518,7 +44623,7 @@ static int find_loose_in_image(wet_ilvm *vm, int idx, const char *ns, const char
                 *owner = ts[i].row;
                 *row = ms[k].row;
             }
-            if (ms != ms_small) free(ms);
+            if (ms != ms_small) methods_release(ms);
         }
     }
     found = (cands == 1);
@@ -44996,7 +45101,7 @@ static int method_on_typedef(wet_ilvm *vm, wet_rt *rt, uint32_t tyrow, const cha
         *row_out = ms[k].row;
         return 1;
     }
-    if (ms != ms_small) free(ms);
+    if (ms != ms_small) methods_release(ms);
     return 0;
 }
 
@@ -45063,7 +45168,7 @@ static int find_in_image(wet_ilvm *vm, int idx, const char *ns, const char *name
                 *row = ms[k].row;
                 found = 1;
             }
-            if (ms != ms_small) free(ms);
+            if (ms != ms_small) methods_release(ms);
         }
     }
     img_switch(vm, save);
@@ -45112,7 +45217,7 @@ static int find_in_image_mangled(wet_ilvm *vm, int idx, const char *ns, const ch
             *row = ms[k].row;
             found = 1;
         }
-        if (ms != ms_small) free(ms);
+        if (ms != ms_small) methods_release(ms);
     }
     img_switch(vm, save);
     return found;
@@ -45902,7 +46007,7 @@ static int token_key_modellable(wet_ilvm *vm, uint32_t tok, int timg, int depth)
                     wet_sig_parse_method(blob, blen, &sg) && sg.nparams == 1)
                     has_eq = 1;
             }
-            if (ms && ms != ms_small) free(ms);
+            if (ms && ms != ms_small) methods_release(ms);
             if (has_eq) { answer = 0; break; }
         }
         uint32_t ext = (rt && crow <= (uint32_t)rt->ntypes && rt->ext) ? rt->ext[crow] : 0;
@@ -47167,7 +47272,7 @@ static int dispatch_once(wet_ilvm *vm, wet_rt *rt, const call_t *c, uint32_t rty
             *row = ms[k].row;
             return 1;
         }
-        if (ms != ms_small) free(ms);
+        if (ms != ms_small) methods_release(ms);
         /* An EXPLICIT interface implementation is private and its metadata name is MANGLED:
          * `System.Collections.Generic.IEnumerable<System.Int32>.GetEnumerator`. The CLR reaches it
          * through MethodImpl; Roslyn's iterator state machines carry no MethodImpl row at all,
@@ -47303,7 +47408,7 @@ static int dispatch_method(wet_ilvm *vm, wet_rt *rt, const call_t *c, uint32_t r
  * (`using (s)` raised ApplicationException where the CLR incremented a counter). Try the qualified
  * name first; the unqualified search still answers every IMPLICIT implementation, where the public
  * method is the implementation. */
-static uint32_t explicit_iface_impl(wet_ilvm *vm, int timg, uint32_t trow, const call_t *c) {
+static uint32_t explicit_iface_impl(wet_ilvm *vm, int timg, uint32_t trow, const call_t *c) { wet_g_prof[7]++;
     if (!trow || !c->owner || !c->name || !c->name[0]) return 0;
     char iname[WET_NET_NAME_MAX];
     if (!type_full_in(vm, (int)c->img, c->owner, iname, sizeof iname) || !iname[0]) return 0;
@@ -47356,7 +47461,7 @@ static uint32_t explicit_iface_impl(wet_ilvm *vm, int timg, uint32_t trow, const
  * method of this arity answers; two are a refusal, because choosing between them would be a guess.
  * `struct S : IDisposable { void IDisposable.Dispose(){} public void Dispose(){throw ...;} }` is
  * the corpus case: `using (s)` must increment, not throw. */
-static uint32_t explicit_any_impl(wet_ilvm *vm, int timg, uint32_t trow, const char *mname, int np) {
+static uint32_t explicit_any_impl(wet_ilvm *vm, int timg, uint32_t trow, const char *mname, int np) { wet_g_prof[8]++;
     if (!trow || !mname || !mname[0]) return 0;
     int save = vm->cur;
     uint32_t found = 0;
@@ -47391,7 +47496,7 @@ static uint32_t explicit_any_impl(wet_ilvm *vm, int timg, uint32_t trow, const c
                 cands++;
                 found = ms[k].row;
             }
-            if (ms != ms_small) free(ms);
+            if (ms != ms_small) methods_release(ms);
         }
     }
     if (timg != save) {
@@ -47488,8 +47593,20 @@ static int method_owner_kind(wet_ilvm *vm, uint32_t row, int img) {
     if (img != save) {  img_switch(vm, (int16_t)save); }
     return k;
 }
+/* Which image's rt->types[] array holds `ty`? The method-table cache is keyed by image, and
+ * callers hand it a `ty` from another image's runtime. -1 when `ty` is not a types[] element. */
+static int img_of_types_ptr(wet_ilvm *vm, const void *ty) {
+    if (!vm || !ty) return -1;
+    for (int q = 0; q < vm->nimg; q++) {
+        wet_rt *r = rt_for(vm, q);
+        if (!r || !r->types || r->ntypes <= 0) continue;
+        if ((const wet_netmeta_type *)ty >= r->types &&
+            (const wet_netmeta_type *)ty < r->types + r->ntypes) return q;
+    }
+    return -1;
+}
 static int dispatch_in_image(wet_ilvm *vm, const call_t *c, uint32_t rtype, int img,
-                             uint32_t *row, int *target_img) {
+                             uint32_t *row, int *target_img) { wet_g_prof[9]++;
     /* `Type.FindMembers` USED to refuse here, because running mscorlib's own IL returned an element
      * whose GetType printed a single control byte where the reference prints
      * `System.Reflection.RuntimeEventInfo` (test-xml-037). The member objects exist now -- the Event
@@ -48022,7 +48139,7 @@ static int dispatch_method(wet_ilvm *vm, wet_rt *rt, const call_t *c, uint32_t r
                     vm->error = NULL;
                     return 1;
                 }
-                if (ms != ms_small) free(ms);
+                if (ms != ms_small) methods_release(ms);
                 t = rt->ext[t];
             }
         }
@@ -48267,7 +48384,7 @@ static int cctor_run_once(wet_ilvm *vm, wet_rt *rt, uint32_t trow) {
         if (rr != 1) return 0;               /* refused, or threw: the reason is in vm->error */
         return 1;
     }
-    if (ms != ms_small) free(ms);
+    if (ms != ms_small) methods_release(ms);
     return 1;                                /* nothing to run: not an error, and not a flag */
 }
 
@@ -51528,9 +51645,11 @@ static int handle_fits_name(wet_ilvm *vm, const wobj *bo, const char *fq) {
 static void fn9_tally(wet_ilvm *vm9, int img, unsigned row) {
     static uint32_t cnt[65536];
     static uint64_t tot = 0;
+    static uint64_t per_img[16];
     static int on = -1;
     if (on < 0) on = wet_env_flag("WET_FN9") != NULL;
     if (!on) return;
+    if (img >= 0 && img < 16) per_img[img]++;
     if (img == 3 && row < 65536u) cnt[row]++;
     if (++tot % 4000000ull == 0) {
         fprintf(stderr, "[fn9] tally tot=%llu:", (unsigned long long)tot);
@@ -51541,6 +51660,8 @@ static void fn9_tally(wet_ilvm *vm9, int img, unsigned row) {
             fprintf(stderr, " %u=%u", br, best);
             cnt[br] = 0;
         }
+        fprintf(stderr, " | byimg");
+        for (int k9 = 0; k9 < 8; k9++) if (per_img[k9]) fprintf(stderr, " %d=%llu", k9, (unsigned long long)per_img[k9]);
         /* The STACK at the sample, deepest frame first: a per-row histogram says where the
          * instructions are but not what is looping. `stkrow` is indexed by depth and a return
          * needs no pop, so this is the live call path. */
@@ -61234,6 +61355,11 @@ void wet_ilvm_free(wet_ilvm *vm) {
      * while every one passed standalone. */
     free(g_objgen_idx); g_objgen_idx = NULL; g_objgen_idx_cap = 0; g_objgen_idx_n = 0;
     if (g_typename) memset(g_typename, 0, (size_t)g_typename_cap * sizeof *g_typename);
+    /* Cached METHOD TABLES are keyed by (image, TypeDef row): the next program in a batch has a
+     * different image 1, so both the arrays and their keys must go. */
+    for (int i9 = 0; i9 < g_mc_cap; i9++) if (g_mc[i9].key) free(g_mc[i9].ms);
+    if (g_mc) memset(g_mc, 0, (size_t)g_mc_cap * sizeof *g_mc);
+    g_mc_n = 0;
     if (g_gate) memset(g_gate, 0, (size_t)g_gate_cap * sizeof *g_gate);
     g_gate_n = 0;
     g_typename_n = 0;

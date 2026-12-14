@@ -8,6 +8,7 @@
  * Usage: runmain <assembly.exe> [Program] [Main]
  */
 extern volatile unsigned long wet_g_ndisp, wet_g_nenter, wet_g_nins, wet_g_nobj;
+extern volatile unsigned long wet_g_prof[16];
 extern volatile unsigned long wet_g_mbrhit, wet_g_mbrfull;
 extern volatile unsigned long long wet_g_nbytes;
 #include "wet_ilvm.h"
@@ -65,6 +66,10 @@ static DWORD WINAPI watchdog(LPVOID arg) {
             fprintf(stderr, "WETSTAT disp=%lu insns=%lu obj=%lu bytes=%llu\n",
                     wet_g_ndisp, wet_g_nins, wet_g_nobj, wet_g_nbytes);
             fprintf(stderr, "WETMBR hit=%lu full=%lu\n", wet_g_mbrhit, wet_g_mbrfull);
+            fprintf(stderr, "WETPROF methods_of=%lu row_of_name=%lu row_by_fullname=%lu grec_find=%lu "
+                    "find_by_name=%lu own_method=%lu on_row=%lu expl_iface=%lu expl_any=%lu dispatch=%lu\n",
+                    wet_g_prof[0], wet_g_prof[1], wet_g_prof[2], wet_g_prof[3], wet_g_prof[4],
+                    wet_g_prof[5], wet_g_prof[6], wet_g_prof[7], wet_g_prof[8], wet_g_prof[9]);
         }
     }
     fprintf(stderr, "TIMEOUT: still running after %lu ms without finishing; the interpreter is "
