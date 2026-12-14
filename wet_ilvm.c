@@ -19797,6 +19797,38 @@ static int i_obj_equals(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *ou
     return 1;
 }
 
+/* System.Enum::Equals(object): an ENUM compares by TYPE IDENTITY plus the underlying value.
+ * mscorlib declares it InternalCall and this runtime had no intrinsic for the name, so a
+ * `constrained. !0 callvirt Object::Equals` over an enum fell through to Object's handler, which
+ * answers identity only -- a boxed enum was never equal to another box of the same value.
+ * Measured (zts25/zts21): `Nullable<enum>.Equals(object)` False for equal values while
+ * Nullable<int>/Nullable<ulong> answered True, and zzgen241's Assert over EqualityComparer<enum?>
+ * reported a false failure. */
+static int i_enum_equals(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    (void)rt;
+    memset(out, 0, sizeof *out);
+    out->kind = ILV_I4;
+    wobj *x = (n >= 1) ? obj_of(&a[0]) : NULL;
+    wobj *y = (n >= 2) ? obj_of(&a[1]) : NULL;
+    if (x == y) { out->i = 1; return 1; }
+    if (!x || !y) return 1;                      /* a null reference is never equal to a value */
+    if (x->kind != WOBJ_BOX || y->kind != WOBJ_BOX) return 1;
+    if (x->type_row && y->type_row) {
+        /* Both sides name a type: the rows must MATCH (E never equals E2 or ulong even at
+         * the same bits). */
+        if (x->type_row != y->type_row || x->img != y->img) return 1;
+    } else if (x->pri && y->pri) {
+        /* One side is a bare prim box (the constrained receiver minted from the value):
+         * the widths must match. */
+        if (x->pri != y->pri) return 1;
+    } else {
+        return 1;                    /* an enum box never equals a differently-typed box */
+    }
+    if (x->n < 1 || y->n < 1) return 1;
+    out->i = (as_i(&x->v[0]) == as_i(&y->v[0]));
+    return 1;
+}
+
 /* Object.MemberwiseClone / Delegate.Clone: a shallow copy -- same shape, same slots,
  * new object. Delegate.Combine chains through Clone, so this is on every event += path. */
 static int i_obj_clone(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
@@ -40488,6 +40520,7 @@ static const wet_intrin g_intrin[] = {
      3, 1, i_neutral_res_lang_attr, 1},
     /* The same answer through the property that LINQ's iterators ask it through. */
     {"System.Threading.Thread", "get_ManagedThreadId", 0, 0, i_cur_thread_id, 1},
+    {"System.Enum", "Equals", 1, 1, i_enum_equals, 1},
     {"System.Enum", "ToString", 0, 1, i_enum_tostring, 1},
     {"System.Enum", "CompareTo", 1, 1, i_enum_compareto, 1},
     {"System.Enum", "InternalHasFlag", 1, 1, i_enum_hasflag, 0},
@@ -53672,6 +53705,15 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                                         crow = 0;
                                     }
                                 }
+                                /* An ENUM declares no Equals/GetHashCode/ToString/CompareTo of its
+                                 * own: they come from System.Enum, and the virtual walk from a
+                                 * program-image enum row into ANOTHER image's base chain answered
+                                 * Object::Equals instead, so a boxed enum compared with its own
+                                 * value failed by IDENTITY. Measured: zts25/zts21,
+                                 * `Nullable<enum>.Equals(object)` False for equal values while
+                                 * Nullable<int>/Nullable<ulong> answered True, and
+                                 * `EqualityComparer<enum?>.Default.Equals` (zzgen241's Assert)
+                                 * reported a false failure. */
                                 if (crow && crow_img != vm->cur) {
                                     uint32_t crow_save9 = crow;
                                     int npq = (int)c.sig.nparams;
@@ -53726,7 +53768,6 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                                                 if (intrin_find(xfull, c.name, (int)c.sig.nparams) >= 2) {
                                                     c_xrow = xr2;
                                                     c_ximg = xi2;
-                                                    crow = 0;
                                                 }
                                             }
                                         }
@@ -54081,6 +54122,26 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                                             cargv_i[0] = ref_of(pbox);
                                         }
                                     }
+                                }
+                            }
+                            /* An ENUM receiver is a scalar cell too, and Enum.Equals' intrinsic
+                             * compares the box's TYPE ROW with the argument's, so the prim path
+                             * above cannot spell it (the constrained type's name is the enum's,
+                             * not a primitive's). Mint the box from the constrained row in the
+                             * image that row belongs to -- `cimg` is the CALLEE's image here, and
+                             * for a program-image enum it names an unrelated mscorlib type.
+                             * Measured: zts25 `Nullable<enum>.Equals(object)` -- the intrinsic saw
+                             * a null receiver and answered False for equal values while
+                             * Nullable<int>/Nullable<ulong> answered True. */
+                            if (!obj_of(&cargv_i[0]) && crow && crow_img >= 0 &&
+                                crow_img < vm->nimg && cargv_i[0].kind != ILV_VOID &&
+                                cargv_i[0].kind != ILV_REF &&
+                                type_derives_from(vm, crow_img, crow, "System.Enum")) {
+                                wobj *ebox = obj_new(vm, rt, WOBJ_BOX, crow, 1, 0);
+                                if (ebox) {
+                                    ebox->img = (int8_t)crow_img;
+                                    ebox->v[0] = copy_val(vm, rt, cargv_i[0]);
+                                    cargv_i[0] = ref_of(ebox);
                                 }
                             }
                             cargv_use = cargv_i;
@@ -58722,8 +58783,25 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                         if (type_name_of_token(vm, in.token, nw6, sizeof nw6) && nw6[0]) {
                             char *lt6 = strchr(nw6, '<');
                             if (lt6) *lt6 = 0;
-                            fit6 = obj_fits_name(vm, bo, nw6);
                         }
+                        /* A TypeSpec whose generic ARGUMENT is formal (`<>f__AnonymousType0`1<!0>`,
+                         * the shape mscorlib's own generic code casts to, TypeSpec 229 of image 1)
+                         * names no TypeDef, so type_name_of_token answered nothing and the whole
+                         * test refused although the answer is definite. ECMA-335 II.9: a typespec
+                         * that includes generic parameters is FIRST BOUND to the enclosing
+                         * instantiation; the membership test only needs the open definition, which
+                         * is exactly what open_type_of_token resolves (measured: zts13's
+                         * `EqualityComparer<E?>.Default.Equals`, REFUSED castclass 0x1B0000E5). */
+                        if (!nw6[0] && (in.token >> 24) == 0x1Bu) {
+                            uint32_t rw8 = 0;
+                            int iw8 = (int)vm->cur;
+                            if (open_type_of_token(vm, in.token, &rw8, &iw8) && rw8) {
+                                wet_rt *rr8 = rt_for(vm, iw8);
+                                if (rr8 && rw8 <= (uint32_t)rr8->ntypes)
+                                    snprintf(nw6, sizeof nw6, "%s", rr8->types[rw8 - 1].name);
+                            }
+                        }
+                        if (nw6[0]) fit6 = obj_fits_name(vm, bo, nw6);
                         /* mscorlib's own reflection asks `arg as RuntimeType` (RuntimeType.
                          * IsSubclassOf, row 4430, is exactly that instruction), and a type TOKEN is
                          * a RuntimeType instance -- the same rule the generic isinst path applies by
