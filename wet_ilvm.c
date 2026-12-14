@@ -60345,7 +60345,19 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                                                  * let the walk reach the [object,...] frame
                                                  * below, whose default is null. */
                                                 int skip9 = 0;
-                                                if (vm->mrow == 2626 && vm->cur == 2) {
+                                                /* The guard is the METHOD, not (image, row): there are
+                                                 * TWO CallSiteBinder types -- System.Core (image 3) and
+                                                 * System.Dynamic.Runtime (image 2) -- and only the
+                                                 * second one was covered here, so zzgen250's dynamic
+                                                 * array index zeroed an Enumerator again. */
+                                                int isbuyer9 = 0;
+                                                if (vm->mrow == 2626) {
+                                                    wet_netmeta_method mbn9;
+                                                    isbuyer9 = wet_netmeta_method_at(vm->buf, vm->len, vm->mrow,
+                                                                                     &mbn9) &&
+                                                               mbn9.name && !strcmp(mbn9.name, "BindDelegate");
+                                                }
+                                                if (isbuyer9) {
                                                     wet_rt *rk9 = rt_for(vm, ge9->kimg);
                                                     uint32_t krow9 = ge9->klass & 0x00FFFFFFu;
                                                     if (rk9 && krow9 >= 1 && krow9 <= (uint32_t)rk9->ntypes && rk9->isval[krow9]) skip9 = 1;
