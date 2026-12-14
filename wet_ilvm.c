@@ -14551,6 +14551,25 @@ static int pri_of_ecma(uint8_t e) {
     }
 }
 
+/* The PRI_* code for a framework type NAME ("System.Int32"), 0 when it is not a primitive.
+ * A generic ARGUMENT is bound as a TypeDef row while a primitive box carries only its PRI
+ * (type_row 0), so `unbox.any !0` has to turn the row back into an element type to know that
+ * the box IS the value it was asked to produce. */
+static int pri_of_name9(const char *n) {
+    static const struct { const char *n; int p; } m[] = {
+        {"System.Boolean", PRI_BOOL}, {"System.Char", PRI_CHAR},
+        {"System.SByte", PRI_I1},     {"System.Byte", PRI_U1},
+        {"System.Int16", PRI_I2},     {"System.UInt16", PRI_U2},
+        {"System.Int32", PRI_I4},     {"System.UInt32", PRI_U4},
+        {"System.Int64", PRI_I8},     {"System.UInt64", PRI_U8},
+        {"System.Single", PRI_R4},    {"System.Double", PRI_R8},
+    };
+    if (!n || !*n) return 0;
+    for (size_t i = 0; i < sizeof m / sizeof m[0]; i++)
+        if (!strcmp(n, m[i].n)) return m[i].p;
+    return 0;
+}
+
 static uint32_t bound_var_token(wet_ilvm *vm, wet_rt *rt, uint32_t token, int *img_out) {
     *img_out = (int)vm->cur;
     uint32_t vtok = token;
@@ -51746,6 +51765,17 @@ static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_i
             rbind_pushed = gbind_push_owned(vm, vm->targ[k9].t, vm->targ[k9].img, vm->targ[k9].n,
                                             vm->targ[k9].owner, (int)vm->targ[k9].owner_img);
     }
+    if (row == 14970 && wet_env_flag("WET_IEQ5")) {
+        fprintf(stderr, "[ieq5] 14970 nargs=%d", nargs);
+        for (int q9 = 0; q9 < nargs; q9++) {
+            wobj *o9 = obj_of(&args[q9]);
+            fprintf(stderr, " | a%d k=%d i=%lld okind=%d pri=%d row=%u n=%d",
+                    q9, (int)args[q9].kind, (long long)args[q9].i,
+                    o9 ? (int)o9->kind : -1, o9 ? (int)o9->pri : -1,
+                    o9 ? (unsigned)o9->type_row : 0u, o9 ? o9->n : -1);
+        }
+        fprintf(stderr, "\n");
+    }
     int r = run_body(vm, row, args, nargs, result);
     if (rbind_pushed) gen_pop(vm);
     vm->mrow = save_row;
@@ -59029,6 +59059,11 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                             break;
                         }
                     }
+                    if (wet_env_flag("WET_IEQ2") && (int)vm->cur == 1)
+                        fprintf(stderr, "[ieq2] mrow=%u op=0x%02X tok=0x%08X bfit=%d box kind=%d pri=%d row=%u ek=%02X\n",
+                                (unsigned)vm->mrow, (unsigned)op, (unsigned)in.token, bfit,
+                                bo ? (int)bo->kind : -1, bo ? (int)bo->pri : -1,
+                                bo ? (unsigned)bo->type_row : 0u, bo ? (unsigned)bo->ek : 0u);
                     if (op == 0x74) f.st[f.sp - 1] = bv;
                     else if (!bfit) { f.st[f.sp - 1].kind = ILV_REF; f.st[f.sp - 1].i = 0;
                                       f.st[f.sp - 1].d = 0; }
@@ -59738,6 +59773,35 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                     if (btok_v || (b && b->kind == WOBJ_DELEGATE)) {
                         uint8_t bt8 = (uint8_t)(btok_v >> 24);
                         int okv = 0;
+                        /* A type PARAMETER bound to a PRIMITIVE arrives as a TypeDef row (0x02....),
+                         * not as an ECMA marker, so the primitive road below never fired and the
+                         * box was handed back unchanged. Measured on zts28: EqualityComparer<int>'s
+                         * explicit (T)x -- unbox.any !0 -- left BOTH arguments of
+                         * GenericEqualityComparer<int>::Equals as REFs (box pri=7, type_row=0), so the
+                         * body's `x.Equals(y)` took the address of that REF and Int32::Equals(object)
+                         * `ldind.i4`'d a MANAGED-HEAP ADDRESS instead of 1 (it read -686688960, then
+                         * 694093120 on the next run) -- equal ints compared unequal, and
+                         * EqualityComparer<T>.Default.Equal answered False (zts28, zzgen248/249
+                         * "#3: 154 != 154"). */
+                        if (!okv && bt8 == 0x02u && b && b->kind == WOBJ_BOX && b->n > 0) {
+                            int unb8 = 0;
+                            if (b->pri) {
+                                /* a primitive box carries its PRI and no row */
+                                char nb8[2 * WET_NET_NAME_MAX + 2] = "";
+                                if (name_in_image9(vm, btok_v, bimg_v, nb8, sizeof nb8) &&
+                                    pri_of_name9(nb8) == (int)b->pri)
+                                    unb8 = 1;
+                            } else if (b->type_row &&
+                                       (uint32_t)(btok_v & 0x00FFFFFFu) == b->type_row) {
+                                /* a box of the bound row itself (an enum, or a generic struct whose
+                                 * instantiation has no arguments) */
+                                unb8 = 1;
+                            }
+                            if (unb8) {
+                                f.st[f.sp - 1] = copy_val(vm, rt, b->v[0]);
+                                break;
+                            }
+                        }
                         if (bt8 == 0xFFu) {
                             uint8_t pe8 = (uint8_t)(btok_v & 0xFF);
                             if (b->kind == WOBJ_BOX && b->n > 0 && pri_of_ecma(pe8) &&
