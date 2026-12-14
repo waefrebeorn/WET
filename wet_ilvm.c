@@ -51702,7 +51702,21 @@ static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_i
         int k9 = vm->ntarg - 1;
         wet_rt *rrt9 = rt_get(vm);
         uint32_t own9 = (rrt9 && row <= (uint32_t)rrt9->nmethods) ? rrt9->mtype[row] : 0;
-        if (own9 && vm->targ[k9].n > 0 && vm->targ[k9].owner == own9)
+        int fire9 = (own9 && vm->targ[k9].n > 0 && vm->targ[k9].owner == own9);
+        if (!fire9 && own9 && vm->targ[k9].n > 0) {
+            /* The call site names the INTERFACE it dispatched through (trace: frame.owner=1184
+             * IEqualityComparer) while the method is declared on the class (own=1216
+             * EqualityComparer`1), so an owner match can never fire on an interface road. The frame
+             * is still the instantiation `!0` needs when its ARITY equals the declaring type's
+             * parameter count: that is the fact `!0` is resolved against, and a same-arity frame from
+             * an unrelated type is unreachable here because this branch only runs when the callee
+             * had NO type frame at all (ngbind == 0). */
+            wet_netmeta_gparam gp9[16];
+            int ar9 = wet_netmeta_generic_params(vm->img[vm->cur].buf, vm->img[vm->cur].len, 0,
+                                                 own9, gp9, 16);
+            fire9 = (ar9 == vm->targ[k9].n);
+        }
+        if (fire9)
             rbind_pushed = gbind_push_owned(vm, vm->targ[k9].t, vm->targ[k9].img, vm->targ[k9].n,
                                             vm->targ[k9].owner, (int)vm->targ[k9].owner_img);
     }
