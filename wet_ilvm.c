@@ -42902,18 +42902,6 @@ static int nullable_spec(wet_ilvm *vm, uint32_t token, uint32_t *inner, int16_t 
 /* Does generic record `gi` name `System.Nullable`1`? The row alone cannot say: a record's klass
  * is indexed in the image where it was recorded, which is not always the image the row lives in
  * (measured zts61: row 355 recorded in image 1, named in image 1, box in image 0). */
-/* Does `klass` name a TypeDef row in ANY loaded image? A generic RECORD's klass field is a row
- * when the record describes a constructed type, but a record minted for a base instantiation
- * carries a value that is not a row at all -- and such a record cannot be the value of `!n`. */
-static int klass_names_a_row(wet_ilvm *vm, uint32_t klass) {
-    if (!klass || klass > 0x00FFFFFFu) return 0;
-    for (int im = 0; im < vm->nimg; im++) {
-        wet_rt *r = rt_for(vm, im);
-        if (r && klass <= r->ntypes) return 1;
-    }
-    return 0;
-}
-
 static int rec_names_nullable9(wet_ilvm *vm, uint32_t gi) {
     if (gi >= (uint32_t)g_ngrec) return 0;
     uint32_t kl = g_grec[gi].klass;
@@ -54362,8 +54350,8 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                                     vtok = gq9->a[idx9];
                                     vimg = gq9->aimg[idx9];
                                     if (tr9)
-                                        fprintf(stderr, "[constr] record !%u (klass %u is not a row) "
-                                                "-> 0x%08X\n", idx9, gq9->klass, vtok);
+                                        fprintf(stderr, "[constr] record !%u of the callee's "
+                                                "declaring type %u -> 0x%08X\n", idx9, cdecl9, vtok);
                                 }
                             }
                             if ((vtok >> 24) == 0xFFu) {
