@@ -23047,6 +23047,8 @@ static void set_exc_name(wet_ilvm *vm, const char *name);
 /* An intrinsic that needs to RAISE rather than refuse: build the exception object, name it, and
  * return 2, which the call site turns into an eh_throw in the CALLER's frame -- the same route a
  * callee that threw out takes. */
+static int ic_message(wet_ilvm *vm, const wobj *o, uint32_t tok, char *out, size_t cap);
+
 /* An exception object minted at its real size: bodied catch handlers read fields
  * (_message, _innerException, ...) by slot, and a 0-slot mint refused every such
  * read ("made smaller than the field table") the moment binder/framework code
@@ -44010,6 +44012,38 @@ static int type_name_of_token_d(wet_ilvm *vm, uint32_t tok, char *out, size_t ca
     return 0;
 }
 
+/* The desktop's cast failure text names BOTH sides:
+
+     Unable to cast object of type 'E' to type 'System.IEquatable`1[E]'.
+
+   It is built by the jit helper from the two MethodTables (CoreCLR
+ * `CastHelpers.ThrowInvalidCastExceptionInternal`), and each side is rendered in `Type.ToString`
+ * form: square brackets for generic arguments, no assembly qualification, no arity-suffix trimming.
+ * Passing an empty message printed `Unable to cast object of type '' to type ''.` (zts22), which is
+ * what a BAD MethodTable prints in the real runtime -- indistinguishable from a genuine bug, so the
+ * text has to be built here. */
+static int ic_message(wet_ilvm *vm, const wobj *o, uint32_t tok, char *out, size_t cap) {
+    char src[2 * WET_NET_NAME_MAX + 2];
+    char dst[2 * WET_NET_NAME_MAX + 2];
+    src[0] = 0;
+    dst[0] = 0;
+    if (o) {
+        uint32_t stok = 0;
+        int simg = (int)o->img;
+        if (o->type_row) stok = 0x02000000u | o->type_row;
+        else if (o->kind == WOBJ_STR) snprintf(src, sizeof src, "System.String");
+        else if (o->kind == WOBJ_ARR) snprintf(src, sizeof src, "%s[]",
+                                               elem_full_name(o->ek) ? elem_full_name(o->ek) : "System.Object");
+        if (stok) {
+            if (simg < 0 || simg >= vm->nimg) simg = (int)vm->cur;
+            if (!enc_type_name(vm, stok, simg, src, sizeof src)) src[0] = 0;
+        }
+    }
+    if (tok && !enc_type_name(vm, tok, (int)vm->cur, dst, sizeof dst)) dst[0] = 0;
+    snprintf(out, cap, "Unable to cast object of type '%s' to type '%s'.", src, dst);
+    return 1;
+}
+
 /* The kind of slot an array of this element type occupies: -1 when this runtime cannot say, which
  * is a refusal and never a guess. `string[]` and `object[]` are the same kind of array by
  * covariance; `int[]` is not. */
@@ -49637,6 +49671,17 @@ static int raise_bcl(wet_ilvm *vm, wet_rt *rt, frame *f, const char *name, const
         }
         fprintf(stderr, "[raise] %s: %.180s (method=%u %s img=%d pc=%u)\n", name, msg ? msg : "",
                 (unsigned)rr, rn[0] ? rn : "-", ri, (unsigned)*pc);
+    }
+    /* The desktop's exception carries its text in `_message`, and the canned resource string is
+     * only the DEFAULT. A caller-supplied message was kept in `vm->exc_msg` for the unhandled
+     * report but never reached the object, so the printed exception still said
+     * `Unable to cast object of type '' to type ''` while the dump line below it had the real
+     * text (measured zts22). */
+    if (msg && msg[0] && e->type_row) {
+        int em9 = (int)e->img;
+        if (em9 < 0 || em9 >= vm->nimg) em9 = (int)vm->cur;
+        int fm9 = type_field_slot_named(vm, e->type_row, em9, "_message");
+        if (fm9 >= 0 && fm9 < e->n) e->v[fm9] = mk_str_c(vm, rt, msg);
     }
     wet_ilv ex = ref_of(e);
     /* Stamp BEFORE eh_throw unwinds the rings: an escaping exception's trace is the stack at
@@ -58847,6 +58892,8 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                              * on the desktop (the binder's MarshalByRefObject test), not a
                              * refusal. Answerless only when no type was recorded. */
                             if ((bel9->gin > 0 && bel9->gin <= g_nobjgen) || bel9->stok > 0 || bel9->type_row > 0) {
+                                char icm9a[2 * WET_NET_NAME_MAX * 2 + 64];
+                                ic_message(vm, bel9, in.token, icm9a, sizeof icm9a);
                                 if (op == 0x75) {
                                     wet_ilv nv;
                                     memset(&nv, 0, sizeof nv);
@@ -58854,7 +58901,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                                     f.st[f.sp - 1] = nv;
                                     break;
                                 }
-                                int rzc = raise_bcl(vm, rt, &f, "System.InvalidCastException", "",
+                                int rzc = raise_bcl(vm, rt, &f, "System.InvalidCastException", icm9a,
                                                     &pc, &esc);
                                 if (rzc < 0) { ok = 0; break; }
                                 if (rzc == 0) { ok = 3; break; }
@@ -59128,7 +59175,9 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                             /* A definite NO from the variance rule is an InvalidCastException,
                              * catchable like the reference's; only an ANSWERLESS case refuses. */
                             if (vf == 0 && op == 0x74) {
-                                int rzc = raise_bcl(vm, rt, &f, "System.InvalidCastException", "",
+                                char icm9b[2 * WET_NET_NAME_MAX * 2 + 64];
+                                ic_message(vm, bo, in.token, icm9b, sizeof icm9b);
+                                int rzc = raise_bcl(vm, rt, &f, "System.InvalidCastException", icm9b,
                                                     &pc, &esc);
                                 if (rzc < 0) { ok = 0; break; }
                                 if (rzc == 0) { ok = 3; break; }
@@ -59160,7 +59209,9 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                                         named9 = 1;
                                 }
                                 if (named9 && op == 0x74) {
-                                    int rzc = raise_bcl(vm, rt, &f, "System.InvalidCastException", "",
+                                    char icm9c[2 * WET_NET_NAME_MAX * 2 + 64];
+                                    ic_message(vm, bo, in.token, icm9c, sizeof icm9c);
+                                    int rzc = raise_bcl(vm, rt, &f, "System.InvalidCastException", icm9c,
                                                         &pc, &esc);
                                     if (rzc < 0) { ok = 0; break; }
                                     if (rzc == 0) { ok = 3; break; }
@@ -59178,6 +59229,8 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                                 if (wet_netmeta_typespec_blob(vm->buf, vm->len, in.token & 0x00FFFFFFu,
                                                               &cb2, &cl2) &&
                                     cl2 >= 1 && (cb2[0] == 0x1D || cb2[0] == 0x14)) {
+                                    char icm9d[2 * WET_NET_NAME_MAX * 2 + 64];
+                                    ic_message(vm, bo, in.token, icm9d, sizeof icm9d);
                                     if (op == 0x75) {
                                         wet_ilv nv;
                                         memset(&nv, 0, sizeof nv);
@@ -59185,7 +59238,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                                         f.st[f.sp - 1] = nv;
                                         break;
                                     }
-                                    int rzc = raise_bcl(vm, rt, &f, "System.InvalidCastException", "",
+                                    int rzc = raise_bcl(vm, rt, &f, "System.InvalidCastException", icm9d,
                                                         &pc, &esc);
                                     if (rzc < 0) { ok = 0; break; }
                                     if (rzc == 0) { ok = 3; break; }
@@ -59673,14 +59726,10 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                                 f.st[f.sp - 1] = nv;
                                 break;
                             }
-                            char icm[220];
-                            {
-                                char tn[2 * WET_NET_NAME_MAX + 2];
-                                tn[0] = 0;
-                                type_name_of_token(vm, in.token, tn, sizeof tn);
-                                snprintf(icm, sizeof icm, "castclass to '%s' (token 0x%08X): the "
-                                         "value does not fit", tn[0] ? tn : "?", (unsigned)in.token);
-                            }
+                            /* The desktop's text names both sides; a diagnostic here would be
+                             * printed as the exception's Message (zts22). */
+                            char icm[2 * WET_NET_NAME_MAX * 2 + 64];
+                            ic_message(vm, bo, in.token, icm, sizeof icm);
                             int rzc2 = raise_bcl(vm, rt, &f, "System.InvalidCastException", icm,
                                                  &pc, &esc);
                             if (rzc2 < 0) { ok = 0; break; }
@@ -59787,6 +59836,8 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                                 cl6 >= 1 && (cb6[0] == 0x1D || cb6[0] == 0x14))
                                 arr_t6 = 1;
                             if (arr_t6) {
+                                char icm9e[2 * WET_NET_NAME_MAX * 2 + 64];
+                                ic_message(vm, bo, in.token, icm9e, sizeof icm9e);
                                 if (op == 0x75) {
                                     wet_ilv nv7;
                                     memset(&nv7, 0, sizeof nv7);
@@ -59794,7 +59845,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                                     f.st[f.sp - 1] = nv7;
                                     break;
                                 }
-                                int rz7 = raise_bcl(vm, rt, &f, "System.InvalidCastException", "",
+                                int rz7 = raise_bcl(vm, rt, &f, "System.InvalidCastException", icm9e,
                                                     &pc, &esc);
                                 if (rz7 < 0) { ok = 0; break; }
                                 if (rz7 == 0) { ok = 3; break; }
@@ -59924,11 +59975,8 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                         /* The CLR raises this CATCHABLY: `try { (IIn<object>)aString; }` must see
                          * an InvalidCastException, and a refusal is not one. The same call the
                          * unbox.any path makes. */
-                        char icm2[220];
-                        snprintf(icm2, sizeof icm2, "castclass: kind=%d ek=0x%02X row=%u img=%u "
-                                 "token=0x%08X target='%s'", (int)o->kind, (unsigned)o->ek,
-                                 (unsigned)o->type_row, (unsigned)o->img, (unsigned)in.token,
-                                 (r && r <= rt->ntypes) ? rt->types[r - 1].name : "?");
+                        char icm2[2 * WET_NET_NAME_MAX * 2 + 64];
+                        ic_message(vm, o, in.token, icm2, sizeof icm2);
                         int rz = raise_bcl(vm, rt, &f, "System.InvalidCastException", icm2, &pc,
                                            &esc);
                         if (rz < 0) { ok = 0; break; }
@@ -60940,7 +60988,11 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                                                          : "System.InvalidCastException";
                 if (dbgq_WET_UBX) fprintf(stderr, "[ide] B exn=%s pc=%u op=0x%02X tok=0x%08X\n",
                                             exn, (unsigned)pc, (unsigned)in.op, (unsigned)in.token);
-                int rz = raise_bcl(vm, rt, &f, exn, "", &pc, &esc);
+                char icm9f[2 * WET_NET_NAME_MAX * 2 + 64];
+                icm9f[0] = 0;
+                if (!strcmp(exn, "System.InvalidCastException"))
+                    ic_message(vm, b, in.token, icm9f, sizeof icm9f);
+                int rz = raise_bcl(vm, rt, &f, exn, icm9f, &pc, &esc);
                 if (rz < 0) { ok = 0; break; }
                 if (rz == 0) { ok = 3; break; }
                 continue;
