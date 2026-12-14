@@ -10712,6 +10712,13 @@ static int val_equals9(wet_ilvm *vm, wet_rt *rt, const wobj *a, const wobj *b, i
 }
 static int i_valuetype_equals(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     if (n < 2) { fail(vm, "ValueType.Equals with no argument"); return 0; }
+    if (wet_env_flag("WET_IEQ7")) {
+        wobj *z0 = obj_of(&a[0]), *z1 = obj_of(&a[1]);
+        wet_ilv *cc0 = (a[0].kind == ILV_ADDR) ? cell_of(&a[0]) : NULL;
+        fprintf(stderr, "[ieq7] i_valuetype_equals n=%d a0 k=%d o=%d a1 k=%d o=%d cellkind=%d\n",
+                n, (int)a[0].kind, z0 ? (int)z0->kind : -1, (int)a[1].kind, z1 ? (int)z1->kind : -1,
+                cc0 ? (int)cc0->kind : -1);
+    }
     const wobj *self = obj_of(&a[0]);
     if (!self && a[0].kind == ILV_ADDR) { wet_ilv *c = cell_of(&a[0]); self = c ? obj_of(c) : NULL; }
     const wobj *other = obj_of(&a[1]);
@@ -19872,24 +19879,59 @@ static int i_enum_equals(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *o
     (void)rt;
     memset(out, 0, sizeof *out);
     out->kind = ILV_I4;
+    /* System.Enum.Equals is an InternalCall: the definition here is by VALUE. Either side can
+     * arrive in three shapes -- a BOX (an argument, or `box !0`), a bare VALUE cell (a `T` bound
+     * to an enum, not boxed), or an ADDRESS to the value (what `constrained.` hands when the
+     * type is a value type). All three name the same 4- or 8-byte quantity, so each side is
+     * reduced to (object | value slot) before the comparison.
+     * Measured: with only the object shape handled, zts44/zts43/zts41 (EqualityComparer<Ei?>.Default,
+     * Nullable<F>.Equals(F)) answered False where the CLR answers True. */
     wobj *x = (n >= 1) ? obj_of(&a[0]) : NULL;
     wobj *y = (n >= 2) ? obj_of(&a[1]) : NULL;
-    if (x == y) { out->i = 1; return 1; }
-    if (!x || !y) return 1;                      /* a null reference is never equal to a value */
-    if (x->kind != WOBJ_BOX || y->kind != WOBJ_BOX) return 1;
-    if (x->type_row && y->type_row) {
-        /* Both sides name a type: the rows must MATCH (E never equals E2 or ulong even at
-         * the same bits). */
-        if (x->type_row != y->type_row || x->img != y->img) return 1;
-    } else if (x->pri && y->pri) {
-        /* One side is a bare prim box (the constrained receiver minted from the value):
-         * the widths must match. */
-        if (x->pri != y->pri) return 1;
-    } else {
-        return 1;                    /* an enum box never equals a differently-typed box */
+    wet_ilv *xs = NULL;
+    wet_ilv *ys = NULL;
+    if (n >= 1 && !x) {
+        if (a[0].kind == ILV_ADDR) {
+            wet_ilv *c = cell_of(&a[0]);
+            if (c) { x = obj_of(c); if (!x) xs = c; }
+        } else {
+            xs = &a[0];
+        }
     }
-    if (x->n < 1 || y->n < 1) return 1;
-    out->i = (as_i(&x->v[0]) == as_i(&y->v[0]));
+    if (n >= 2 && !y) {
+        if (a[1].kind == ILV_ADDR) {
+            wet_ilv *c = cell_of(&a[1]);
+            if (c) { y = obj_of(c); if (!y) ys = c; }
+        } else {
+            ys = &a[1];
+        }
+    }
+    if (x == y && (x || (!xs && !ys))) { out->i = 1; return 1; }
+    if (!x && !xs) return 1;                      /* a null receiver: an enum is never null-equal */
+    if (!y && !ys) return 1;
+    if (x && y) {
+        if (x->kind != WOBJ_BOX || y->kind != WOBJ_BOX) return 1;
+        if (x->type_row && y->type_row) {
+            /* Both sides name a type: the rows must MATCH (E never equals E2 even at the same
+             * bits). */
+            if (x->type_row != y->type_row || x->img != y->img) return 1;
+        } else if (x->pri && y->pri) {
+            /* both are bare prim boxes: the widths must match */
+            if (x->pri != y->pri) return 1;
+        } else if ((x->pri && y->type_row) || (y->pri && x->type_row)) {
+            /* a named enum against a BARE PRIM BOX is refused even at identical bits: the CLR
+             * compares the underlying TYPE, so `Ei.B.Equals((object)2)` is false. */
+            return 1;
+        }
+    }
+    /* Reduce both sides to a value slot. A box stores its value in v[0]; everything else IS the
+     * value slot (or an address to it, already dereferenced above). */
+    if (!x && !xs) return 1;
+    if (!y && !ys) return 1;
+    wet_ilv xv = x ? ((x->n > 0) ? x->v[0] : (wet_ilv){0}) : *xs;
+    wet_ilv yv = y ? ((y->n > 0) ? y->v[0] : (wet_ilv){0}) : *ys;
+    if (xv.kind != yv.kind) return 1;
+    out->i = (as_i(&xv) == as_i(&yv)) ? 1 : 0;
     return 1;
 }
 
@@ -51791,6 +51833,9 @@ static int run(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_i
         fprintf(stderr, "\n");
     }
     int r = run_body(vm, row, args, nargs, result);
+    if ((row == 5588 || row == 3589 || row == 14984) && wet_env_flag("WET_IEQ7"))
+        fprintf(stderr, "[ieq7] row=%u r=%d out.kind=%d out.i=%lld\n", row, r,
+                (int)result->kind, (long long)result->i);
     if (rbind_pushed) gen_pop(vm);
     vm->mrow = save_row;
     vm->mimg = save_img;
@@ -52356,6 +52401,17 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
         if ((int)f.img != vm->cur) {  img_switch(vm, f.img); }
         wet_cil_ins in;
         int sz = wet_cil_decode(vm->buf, vm->len, &body, pc, &in);
+        static int ieq8_on = -1;
+        if (ieq8_on < 0) ieq8_on = wet_env_flag("WET_IEQ7") ? 1 : 0;
+        if (ieq8_on && vm->mrow == 5588) {
+            fprintf(stderr, "[ieq8] pc=%u op=0x%02X sz=%d sp=%d", (unsigned)pc,
+                    (unsigned)(sz > 0 ? in.op : 0xFF), sz, (int)f.sp);
+            if (f.sp > 0)
+                fprintf(stderr, " top k=%d i=%lld ok=%d", (int)f.st[f.sp - 1].kind,
+                        (long long)f.st[f.sp - 1].i,
+                        obj_of(&f.st[f.sp - 1]) ? (int)obj_of(&f.st[f.sp - 1])->kind : -1);
+            fprintf(stderr, "\n");
+        }
                         if (sz <= 0) { fail(vm, "decode failure"); ok = 0; break; }
         uint32_t next = pc + (uint32_t)sz;
         uint8_t op = in.op;
@@ -54273,6 +54329,9 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                          * (unboxed double arg of a bind delegate) is not an object at all:
                          * mint the prim box the constrained type names (crow) around it,
                          * the box ECMA-335 would make for the inherited call. */
+                        if (wet_env_flag("WET_IEQ7"))
+                            fprintf(stderr, "[cst] %s crow=%u ctarget=%u iid=%d npc0=%d\n",
+                                    c.name, crow, ctarget, iid, npc0);
                         wet_ilv cargv_i[17];
                         wet_ilv *cargv_use = cargv;
                         if (iid >= 2) {
