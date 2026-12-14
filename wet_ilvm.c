@@ -47732,12 +47732,37 @@ static int ret_kind_ok(const wet_sig_method *cand, const call_t *c) {
 typedef struct { wet_ilvm *vm; unsigned long gen; wet_rt *rt; uint32_t row; int cur; char valid; wet_sig_method sg; } sigcache_ent;
 static sigcache_ent g_sigcache[SIGCACHE_N];
 
+/* Does the call NAMED an interface? A call through an interface is served by the receiver's
+ * implementation OF THAT INTERFACE -- often an explicit, mangled-name body -- so the mangled and
+ * loose name passes must stay available for it. A call through a CLASS is a virtual call of a
+ * method the type declares, where those passes must not pre-empt the receiver's override
+ * (measured zts27 vs zts61: same `Equals` arity, opposite answers). */
+static int owner_is_interface(wet_ilvm *vm, const call_t *c) {
+    if (!c->owner) return 0;
+    int save = vm->cur, r = 0;
+    if ((int)c->img != save && !img_switch(vm, (int)c->img)) return 0;
+    wet_netmeta_type tw;
+    memset(&tw, 0, sizeof tw);
+    if (wet_netmeta_type_row(vm->buf, vm->len, c->owner, &tw)) r = (tw.flags & 0x0020u) ? 1 : 0;
+    if ((int)c->img != save) img_switch(vm, save);
+    return r;
+}
+
 static int dispatch_once(wet_ilvm *vm, wet_rt *rt, const call_t *c, uint32_t rtype,
                          uint32_t *row, int *img, int fallback) {
     uint32_t t = rtype, last = 0;
     uint32_t fb_row9 = 0, fb_t9 = 0;   /* first loose-match candidate, for the override rule above */
     int guard = 0;
     int trace = wet_tr();
+    /* Did this type declare a method of the PLAIN name and arity, whatever its parameter spelling?
+     * If so, the mangled explicit-implementation pass below must not answer: the call is a virtual
+     * call of a method the type DOES declare, and the tolerant second pass is where the two
+     * spellings (`Nullable<!0>` of the receiver vs `!0` of the declaring type) are reconciled.
+     * Measured zts27: `NEC`1 : EqualityComparer`1<!0?>` declares `Equals(T?,T?)`, the site spells
+     * `!0`, the strict pass skipped it on spelling, and the mangled-name pass answered with
+     * mscorlib's `System.Collections.IEqualityComparer.Equals`, which then called itself until the
+     * depth guard stopped the run. */
+    int plain_seen = 0;
     if (trace)
         fprintf(stderr, "[dispatch] rtype=%u name='%s' nparams=%u fallback=%d\n", rtype,
                 c->name, c->sig.nparams, fallback);
@@ -47857,6 +47882,7 @@ static int dispatch_once(wet_ilvm *vm, wet_rt *rt, const call_t *c, uint32_t rty
              * signature spells the type argument (int32) where the MethodDef spells the
              * generic parameter (!0), so the same name and arity is accepted as a second
              * pass -- recorded here because it is a real relaxation, not a formality. */
+            if (sg.nparams == c->sig.nparams) plain_seen = 1;
             int same9 = sig_same(&sg, &c->sig);
             if (!same9 && !fb_row9 && ms[k].rva && sg.nparams == c->sig.nparams &&
                 sig_generic_ok(&sg, &c->sig)) { fb_row9 = ms[k].row; fb_t9 = t; }
@@ -47879,6 +47905,9 @@ static int dispatch_once(wet_ilvm *vm, wet_rt *rt, const call_t *c, uint32_t rty
                 fail(vm, "dispatch found the method but it has no IL body (abstract or native)");
                 return 0;
             }
+            if (trace && !strcmp(c->name, "Equals"))
+                fprintf(stderr, "[dp1] t=%u row=%u fallback=%d fb=%u plain=%d\n", t, (unsigned)ms[k].row,
+                        fallback, (unsigned)fb_row9, plain_seen);
             if (fb_row9 && fb_t9 != t && rtype != c->owner) { *row = fb_row9; return 1; }
             *row = ms[k].row;
             return 1;
@@ -47890,7 +47919,7 @@ static int dispatch_once(wet_ilvm *vm, wet_rt *rt, const call_t *c, uint32_t rty
          * only that name. So a method whose name ends in `.` + the asked name, with the SAME
          * signature, is the row the call means -- and the return type is what tells
          * `IEnumerable<int>.GetEnumerator` from `IEnumerable.GetEnumerator`. */
-        for (int loose = 0; loose < 2; loose++)
+        for (int loose = 0; loose < 2 && !(plain_seen && !owner_is_interface(vm, c)); loose++)
         for (int k = 0; k < nm; k++) {
             size_t nl2 = strlen(ms[k].name), cl2 = strlen(c->name);
             if (nl2 <= cl2 + 1 || ms[k].name[nl2 - cl2 - 1] != '.') continue;
@@ -47991,9 +48020,19 @@ static int dispatch_once(wet_ilvm *vm, wet_rt *rt, const call_t *c, uint32_t rty
                 for (int k = 0; k < vm->nimg; k++) {
                     if (k == vm->cur) continue;
                     uint32_t owner = 0, r = 0;
+                    /* The mangled finder is for a body whose metadata name carries the
+                     * interface (`Ns.IFace.Do`) and has no plain sibling. When the RECEIVER'S own
+                     * type declared the plain name and arity, this last-resort road must not take
+                     * the mangled one: the call is a virtual call of that declaration, and the
+                     * tolerant second pass is where the receiver's override is found. Measured
+                     * zts27: `NEC`1` declares `Equals(T?,T?)`, the site spells `!0`, and this
+                     * road answered mscorlib's `System.Collections.IEqualityComparer.Equals`
+                     * (row 14967), which called itself until the depth guard stopped the run. */
                     if (!find_in_image(vm, k, tns, tnm, c->name, &c->sig, &owner, &r,
                                        NULL, 0, NULL) &&
-                        !find_in_image_mangled(vm, k, tns, tnm, c->name, &c->sig, &r)) continue;
+                        ((plain_seen && !owner_is_interface(vm, c)) ||
+                         !find_in_image_mangled(vm, k, tns, tnm, c->name, &c->sig, &r)))
+                        continue;
                     if (trace)
                         fprintf(stderr, "[dispatch]   inherited from image %d '%s.%s'\n", k, tns,
                                 tnm);
