@@ -13927,14 +13927,73 @@ static int i_type_getmethodimpl(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet
         size_t ml = strlen(mn);
         if (ml > wl && mn[ml - wl - 1] == '.' && !strcmp(mn + ml - wl, want)) found = i;
     }
+    /* Remember WHERE the row was found: the search below may continue into a base type, whose
+     * rows live in another image and are not `ms`. */
+    uint32_t found_row = (found >= 0) ? ms[found].row : 0;
+    int found_img = timg;
+    int found_base = 0;
     if (found >= 0 && exact_empty) {
         int pc0 = method_param_count(vm, (uint32_t)ms[found].row, NULL);
         if (pc0 > 0) found = -1;      /* an empty Type[] names the ZERO-parameter overload only */
+        found_row = (found >= 0) ? ms[found].row : 0;
+    }
+    /* A method INHERITED from a base type. `Type.GetMethod` walks the hierarchy unless
+     * BindingFlags.DeclaredOnly (0x02) is set -- the desktop answers
+     * `typeof(ConstantExpression).GetMethod("ToString", Public|Instance)` with
+     * `Expression::ToString`, and this runtime answered null, which made the fixture die of a
+     * NullReferenceException on `.DeclaringType` (zts2, isolated as zts70). */
+    if (found < 0 && !(bf & 0x02u) && npnames == 0 && !exact_empty) {
+        uint32_t brow = trow;
+        int bimg = timg;
+        for (int depth = 0; depth < 16 && found < 0; depth++) {
+            wet_rt *brt9 = rt_for(vm, bimg);
+            if (!brt9 || !brow || brow > (uint32_t)brt9->ntypes) break;
+            int sv9 = vm->cur;
+            if (bimg != sv9 && !img_switch(vm, bimg)) break;
+            uint32_t etok9 = wet_netmeta_type_extends_token(vm->buf, vm->len, brow);
+            uint32_t nt9 = 0;
+            int ni9 = bimg;
+            int ok9 = etok9 && open_type_of_token(vm, etok9, &nt9, &ni9);
+            if (bimg != sv9) img_switch(vm, sv9);
+            if (!ok9) break;
+            brow = nt9;
+            bimg = ni9;
+            wet_rt *brt2 = rt_for(vm, bimg);
+            if (!brt2 || !brow || brow > (uint32_t)brt2->ntypes) break;
+            int sv2 = vm->cur;
+            if (bimg != sv2 && !img_switch(vm, bimg)) break;
+            static wet_netmeta_method bs[2048];
+            int bcap = (int)(brt2->types[brow - 1].methods_last - brt2->types[brow - 1].methods_first) + 2;
+            if (bcap > 2048) bcap = 2048;
+            if (bcap < 1) bcap = 1;
+            int bn = wet_netmeta_methods(vm->buf, vm->len, &brt2->types[brow - 1], bs, bcap);
+            size_t wl9 = strlen(want);
+            for (int i = 0; i < bn && found < 0; i++) {
+                int is_static9 = (bs[i].flags & 0x0010u) != 0;
+                int is_pub9 = (bs[i].flags & 0x0007u) == 0x0006u;
+                if (!is_pub9 && !allow_nonpub) continue;
+                if (only_static && !is_static9) continue;
+                if (only_inst && is_static9) continue;
+                const char *mn9 = bs[i].name;
+                size_t ml9 = strlen(mn9);
+                if (strcmp(mn9, want) &&
+                    !(ml9 > wl9 && mn9[ml9 - wl9 - 1] == '.' && !strcmp(mn9 + ml9 - wl9, want)))
+                    continue;
+                found = 1;                       /* any non-negative value: the row is below */
+                found_row = bs[i].row;
+                found_img = bimg;
+                found_base = 1;
+                if (wet_tr())
+                    fprintf(stderr, "[getm-base] depth=%d img=%d type=%u row=%u '%s'\n", depth,
+                            bimg, (unsigned)brow, (unsigned)bs[i].row, mn9);
+            }
+            if (bimg != sv2) img_switch(vm, sv2);
+        }
     }
     /* No parameter types and SEVERAL overloads: the desktop raises AmbiguousMatchException, and
      * picking the first name match is a wrong answer where a refusal belongs ("Ambiguous match
      * found."). Same name rule as the scan above, including the explicit-implementation form. */
-    if (found >= 0 && npnames == 0 && !exact_empty) {
+    if (found >= 0 && !found_base && npnames == 0 && !exact_empty) {
         int second = -1;
         size_t wl2 = strlen(want);
         for (int i = found + 1; i < nm && second < 0; i++) {
@@ -13965,9 +14024,9 @@ static int i_type_getmethodimpl(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet
         own[0] = 0;
         wet_netmeta_token_name(vm->buf, vm->len, 0x02000000u | trow, own, sizeof own);
         fprintf(stderr, "[getm] type=%s row=%u img=%d want='%s' found row=%u name='%s' npar=%d\n",
-                own, (unsigned)trow, timg, want, (unsigned)ms[found].row, ms[found].name, npnames);
+                own, (unsigned)trow, timg, want, (unsigned)found_row, npnames);
     }
-    wobj *m = mk_row_token(vm, rt, ms[found].row, timg, 0xFD);
+    wobj *m = mk_row_token(vm, rt, found_row, found_img, 0xFD);
     if (!m) { fail(vm, "out of memory"); return 0; }
     /* An array-introduced method (System.Array's, reached through an array receiver) keeps
      * the ARRAY's identity on the handle: ReflectedType answers the array type, not
