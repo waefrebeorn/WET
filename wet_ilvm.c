@@ -2014,6 +2014,9 @@ static int i_str_copyto(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *ou
 static int type_name_of_token(wet_ilvm *vm, uint32_t tok, char *out, size_t cap);
 
 static int type_derives_from(wet_ilvm *vm, int img, uint32_t row, const char *target);
+static int find_method_in_image_by_name(wet_ilvm *vm, int img, uint32_t tyrow, const char *mname,
+                                        int nparams, uint32_t *row_out, int *img_out,
+                                        char *why, size_t whycap);
 static int open_type_of_token(wet_ilvm *vm, uint32_t token, uint32_t *row, int *img);
 
 /* Is this array's ELEMENT a value type? The `params object[]` unwrap needs it: at the IL level a
@@ -5598,6 +5601,23 @@ static int i_type_declaringtype(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet
         return 1;
     }
   dt_not_gparam:
+    /* A SYNTHESIZED array Get/Set method handle (i_type_getmethodimpl, `pri == 2` with no
+     * type_row): the synthetic-IL builder encodes it as a MemberRef on System.Array, so its
+     * declaring type is System.Array. Measured zzgen190/192: the Expression printer asks
+     * DeclaringType for the `value(System.Int32[,]).Get(1, 0)` accessor and was refused. */
+    {
+        wobj *mh9 = obj_of(&a[0]);
+        if (mh9 && mh9->kind == WOBJ_BOX && mh9->ek == WET_EK_METHHANDLE && mh9->pri == 2 && !mh9->type_row) {
+            uint32_t arow9 = 0;
+            int aimg9 = -1;
+            if (type_row_by_fullname(vm, "System.Array", &arow9, &aimg9) && arow9) {
+                wobj *mk9 = mk_type_token(vm, rt, arow9, aimg9);
+                if (!mk9) { fail(vm, "out of memory"); return 0; }
+                *out = ref_of(mk9);
+                return 1;
+            }
+        }
+    }
     /* A PropertyInfo/EventInfo handle: mscorlib's own DeclaringType reads the m_declaringType
      * field the mint filled (RuntimePropertyInfo/RuntimeEventInfo layout, found by name). */
     {
@@ -9607,6 +9627,7 @@ typedef struct {
     int seq;
     int is_real;
     wobj *propsig;   /* property road: the MemberImpl property's Signature object (dtest-051) */
+    int synth;       /* a parameter of a SYNTHESIZED array accessor: the Type lives in v[0] */
 } param_ref;
 static int param_ref_resolve(wet_ilvm *vm, wet_ilv v, param_ref *pr) {
     memset(pr, 0, sizeof *pr);
@@ -9621,6 +9642,16 @@ static int param_ref_resolve(wet_ilvm *vm, wet_ilv v, param_ref *pr) {
     }
     if (!o) return 0;
     pr->obj = o;
+    /* A parameter of a SYNTHESIZED array accessor (System.Array::Get/Set produced by
+     * i_type_getmethodimpl): there is no Param row, so the type is carried in slot 0 and the
+     * box is marked with mowner 0x5A5A. Measured zzgen190/192: CallExpression.ValidateArguments
+     * asks GetParameters()->ParameterType for `value(int[,]).Get(1, 0)` and refused. */
+    if (o->ek == WET_EK_PARAMHANDLE && !o->type_row && o->mowner == 0x5A5A && o->n >= 1) {
+        pr->synth = 1;
+        pr->seq = (int)o->pri;
+        pr->pimg = (int)o->img;
+        return 1;
+    }
         if (o->ek == WET_EK_PARAMHANDLE && o->type_row) {
         pr->prow = o->type_row;
         pr->pimg = (int)o->img;
@@ -9920,6 +9951,11 @@ static int i_param_ptype(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *o
         return 0;
     }
     wobj *pp = pr.gin_box;
+    if (pr.synth) {
+        /* the synthesized parameter carries its own Type object in slot 0 */
+        *out = pr.obj->v[0];
+        return 1;
+    }
     int pgimg = pp ? (int)pp->img : pr.pimg;
     if (pr.is_real) {
         /* The reference override caches its answer in ClassImpl; honour the cache when
@@ -10810,6 +10846,18 @@ static int i_ilg_emit(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out)
     if (n < 3) return 1;
     wet_ilv ov = a[2];
     wobj *oo = obj_of(&ov);
+    /* `Emit(OpCodes.Ldc_I4, value)` where the value arrived BOXED -- the binder's
+     * constant folder hands a boxed enum to an int-typed Emit overload (measured
+     * zzgen154: op=0x20 with a WOBJ_BOX ek=0x08 pri=7 payload, i.e. a boxed
+     * MyEnum). A primitive box is never a token operand, so read its PAYLOAD as the
+     * numeric operand; recording it as a token patch made the synthetic-IL builder
+     * refuse zzgen159/154 with "a recorded operand is a handle shape". */
+    if (ov.kind != ILV_I4 && ov.kind != ILV_I8 && ov.kind != ILV_R8 && oo &&
+        oo->kind == WOBJ_BOX && oo->n >= 1 && oo->ek != WET_EK_TYPEBOX &&
+        oo->ek != WET_EK_METHHANDLE && oo->ek != WET_EK_FLDHANDLE &&
+        oo->ek != WET_EK_PARAMHANDLE && oo->ek != WET_EK_PROPHANDLE &&
+        oo->ek != WET_EK_EVTHANDLE && oo->type_row == 0)
+        ov = oo->v[0];
     if (ov.kind == ILV_I4 || ov.kind == ILV_I8 || ov.kind == ILV_R8) {
         /* A STAGING TOKEN from DynamicScope.GetTokenFor, arriving through the bodied
          * Emit(OpCode, MethodBase) decomposition: rewrite it as the token patch it came
@@ -10863,6 +10911,10 @@ static int i_ilg_emit(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out)
         return 1;
     }
     /* a token operand: method/field/type handle */
+    if (wet_env_flag("WET_FN9") && oo->kind == WOBJ_BOX && oo->ek != WET_EK_TYPEBOX && oo->ek != WET_EK_METHHANDLE && oo->ek != WET_EK_FLDHANDLE)
+        fprintf(stderr, "[fn9] emit-tok op=%04X kind=%d ek=%02X pri=%u tr=%u n=%d\n",
+                (unsigned)op, (int)oo->kind, (unsigned)oo->ek, (unsigned)oo->pri,
+                (unsigned)oo->type_row, (int)oo->n);
     if (!dm_patch_add(d, 1, d->iln, 0, oo)) { fail(vm, "out of memory (IL patches)"); return 0; }
     if (oo->ek == WET_EK_METHHANDLE && n >= 4) {
         wobj *ta9 = obj_of(&a[3]);
@@ -11756,6 +11808,15 @@ static uint32_t synth_token_operand(synthb *b, dynpatch *pt) {
         free(tsig.b);
         return mref ? (0x0A000000u | mref) : 0;
     }
+    if (wet_env_flag("WET_FN9")) {
+        wobj *oo9 = pt->obj;
+        char q9[256] = "?";
+        if (oo9 && oo9->type_row) type_full_in(b->vm, (int)oo9->img, oo9->type_row, q9, sizeof q9);
+        fprintf(stderr, "[fn9] synop kind=%d ek=%02X pri=%u tr=%u img=%d n=%d name=%s\n",
+                oo9 ? (int)oo9->kind : -1, oo9 ? (unsigned)oo9->ek : 0,
+                oo9 ? (unsigned)oo9->pri : 0, oo9 ? (unsigned)oo9->type_row : 0,
+                oo9 ? (int)oo9->img : -1, oo9 ? (int)oo9->n : -1, q9);
+    }
     b->err = "a recorded operand is a handle shape this builder cannot encode";
     return 0;
 }
@@ -12600,6 +12661,16 @@ static int i_method_isstatic(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_il
     (void)rt;
     if (n < 1) { fail(vm, "get_IsStatic with no receiver"); return 0; }
     wobj *m = obj_of(&a[0]);
+    if (m && m->ek == WET_EK_METHHANDLE && m->pri == 2 && !m->type_row) {
+        /* A SYNTHESIZED array Get/Set (i_type_getmethodimpl): there is no MethodDef, so no flags
+         * row to read -- but an array accessor is an instance method by definition (the receiver
+         * is the array). Measured zzgen190: Expression.ArrayIndex(int[,]) -> `.Get(1, 0)` asks
+         * MethodBase.IsStatic on exactly this handle and was refused. */
+        memset(out, 0, sizeof *out);
+        out->kind = ILV_I4;
+        out->i = 0;
+        return 1;
+    }
     if (!m || m->ek != WET_EK_METHHANDLE || !m->type_row) {
         /* A framework-shaped RuntimeMethodInfo COPY (MemberInfoCache's bodied ctor output):
          * unwrap its m_handle slot the way the other MethodBase intrinsics do. */
@@ -12624,6 +12695,14 @@ static int i_method_isstatic(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_il
             out->kind = ILV_I4;
             out->i = d9 ? d9->isstatic : 1;
             return 1;
+        }
+        if (wet_env_flag("WET_FN9")) {
+            char q9[256] = "?";
+            if (m && m->type_row) type_full_in(vm, (int)m->img, m->type_row, q9, sizeof q9);
+            fprintf(stderr, "[fn9] isstatic recv k=%d ob=%d ek=%02X tr=%u img=%d pri=%u n=%d name=%s mrow=%u\n",
+                    (int)a[0].kind, m ? (int)m->kind : -1, m ? (unsigned)m->ek : 0,
+                    m ? (unsigned)m->type_row : 0u, m ? (int)m->img : -1,
+                    m ? (unsigned)m->pri : 0u, m ? (int)m->n : -1, q9, (unsigned)vm->mrow);
         }
         fail(vm, "get_IsStatic on something that is not a method handle");
         return 0;
@@ -14048,6 +14127,10 @@ static int i_type_membertype(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_il
     if (o->ek == WET_EK_METHHANDLE) {                             /* MethodInfo / ConstructorInfo */
         wobj *tt = o;
         wet_netmeta_method m;
+        /* A SYNTHESIZED array accessor (i_type_getmethodimpl: `pri == 2`, no MethodDef row) is a
+         * MethodInfo like any other. Measured zzgen190/192: Expression.ToString visiting a
+         * MethodCallExpression asked for MemberType of `value(int[,]).Get(1, 0)`. */
+        if (!tt->type_row && tt->pri == 2) { out->i = 4; return 1; }  /* MemberTypes.Method */
         int save = vm->cur, sw = ((int)tt->img != save);
         if (sw && !img_switch(vm, (int)tt->img)) { fail(vm, "get_MemberType: cannot switch image"); return 0; }
         int ok = wet_netmeta_method_at(vm->buf, vm->len, tt->type_row, &m);
@@ -15461,6 +15544,39 @@ static int i_member_hassame(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv
 
 static int i_method_getparameters(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     (void)n;
+    /* A SYNTHESIZED array Get/Set handle (i_type_getmethodimpl: `pri == 2`, no type_row): there is
+     * no MethodDef and therefore no Param rows, but the signature is fully known -- Rank Int32
+     * indexes, plus the element for Set. Serve those directly. Measured zzgen190/192:
+     * CallExpression.ValidateArguments calls GetParameters() on `value(int[,]).Get(1, 0)`. */
+    {
+        wobj *mh9 = obj_of(&a[0]);
+        if (mh9 && mh9->kind == WOBJ_BOX && mh9->ek == WET_EK_METHHANDLE && mh9->pri == 2 && !mh9->type_row) {
+            int rank9 = mh9->mowner_img > 0 ? (int)mh9->mowner_img : 1;
+            int cnt9 = rank9 + (mh9->mowner ? 1 : 0);
+            wobj *el9 = (mh9->n >= 1) ? obj_of(&mh9->v[0]) : NULL;
+            uint32_t irow9 = 0;
+            int iimg9 = -1;
+            if (!type_row_by_fullname(vm, "System.Int32", &irow9, &iimg9) || !irow9) {
+                fail(vm, "GetParameters: System.Int32 not found for a synthesized array accessor");
+                return 0;
+            }
+            wobj *i329 = mk_type_token(vm, rt, irow9, iimg9);
+            wobj *arr9 = obj_new(vm, rt, WOBJ_ARR, 0, (uint8_t)(cnt9 > 0 ? cnt9 : 1), ILV_REF);
+            if (!i329 || !arr9) { fail(vm, "out of memory"); return 0; }
+            arr_elem_type(vm, arr9, "System.Reflection", "ParameterInfo");
+            arr9->n = (uint32_t)cnt9;
+            for (int q9 = 0; q9 < cnt9; q9++) {
+                wobj *p9 = obj_new(vm, rt, WOBJ_BOX, 0, 1, WET_EK_PARAMHANDLE);
+                if (!p9) { fail(vm, "out of memory"); return 0; }
+                p9->mowner = 0x5A5A;                 /* marks a synthesized parameter (see param_ref_resolve) */
+                p9->pri = (uint8_t)(q9 + 1);         /* 1-based sequence, like a Param row */
+                p9->v[0] = (q9 < rank9 || !el9) ? ref_of(i329) : ref_of(el9);
+                arr9->v[q9] = ref_of(p9);
+            }
+            *out = ref_of(arr9);
+            return 1;
+        }
+    }
     uint32_t mrow = 0; int mimg = -1; wobj *mbox = NULL;
     if (!method_handle_row_img(vm, a[0], &mrow, &mimg, &mbox, 0)) {
         fail(vm, "GetParameters on a receiver that is not a method this runtime produced");
@@ -17023,6 +17139,54 @@ static int i_signature_getsignature(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n,
             !set_struct_field(vm, sig, trow9, timg9, "m_managedCallingConventionAndArgIteratorFlags",
                               (wet_ilv){ILV_I4, cc9, 0})) {
             fail(vm, "Signature.GetSignature: the Signature object has no slots for the property");
+            return 0;
+        }
+        return 1;
+    }
+    /* A SYNTHESIZED array Get/Set handle (i_type_getmethodimpl: `pri == 2`, no type_row) has no
+     * MethodDef row, so the blob road below cannot read it. Its signature is known exactly:
+     * Get(Int32 x rank) -> element, Set(Int32 x rank, element) -> void. Measured zzgen190/192
+     * (Expression.ArrayIndex(...).Compile() -> CallExpression.ValidateArguments). */
+    if (mem && mem->kind == WOBJ_BOX && mem->ek == WET_EK_METHHANDLE && mem->pri == 2 &&
+        !mem->type_row && mem->mowner_img > 0) {
+        int rank9 = (int)mem->mowner_img;
+        int isset9 = mem->mowner ? 1 : 0;
+        int cnt9 = rank9 + isset9;
+        wobj *el9 = (mem->n >= 1) ? obj_of(&mem->v[0]) : NULL;
+        uint32_t irow9 = 0;
+        int iimg9 = -1;
+        if (!type_row_by_fullname(vm, "System.Int32", &irow9, &iimg9) || !irow9) {
+            fail(vm, "Signature.GetSignature: System.Int32 not found for a synthesized accessor");
+            return 0;
+        }
+        wobj *i329 = mk_type_token(vm, rt, irow9, iimg9);
+        wobj *rv9 = NULL;
+        if (isset9) {
+            uint32_t vrow9 = 0;
+            int vimg9 = -1;
+            if (type_row_by_fullname(vm, "System.Void", &vrow9, &vimg9) && vrow9)
+                rv9 = mk_type_token(vm, rt, vrow9, vimg9);
+        } else {
+            rv9 = el9;
+        }
+        wobj *arr9 = obj_new(vm, rt, WOBJ_ARR, 0, (uint8_t)(cnt9 > 0 ? cnt9 : 1), ILV_REF);
+        if (!i329 || !arr9 || !rv9) { fail(vm, "Signature.GetSignature: out of memory"); return 0; }
+        arr_elem_type(vm, arr9, "System", "RuntimeType");
+        arr9->n = (uint32_t)cnt9;
+        for (int q9 = 0; q9 < cnt9; q9++)
+            arr9->v[q9] = ref_of(q9 < rank9 ? i329 : el9);
+        uint32_t trow9 = 0;
+        int timg9 = 0;
+        if (!type_row_by_fullname(vm, "System.Signature", &trow9, &timg9)) {
+            fail(vm, "Signature.GetSignature: System.Signature is not in mscorlib");
+            return 0;
+        }
+        int cc9 = 0x21;                    /* HASTHIS | DEFAULT: both accessors are instance */
+        if (!set_struct_field(vm, sig, trow9, timg9, "m_arguments", ref_of(arr9)) ||
+            !set_struct_field(vm, sig, trow9, timg9, "m_returnTypeORfieldType", ref_of(rv9)) ||
+            !set_struct_field(vm, sig, trow9, timg9, "m_managedCallingConventionAndArgIteratorFlags",
+                              (wet_ilv){ILV_I4, cc9, 0})) {
+            fail(vm, "Signature.GetSignature: the Signature object has no slots for the accessor");
             return 0;
         }
         return 1;
@@ -20039,6 +20203,27 @@ static int i_method_makegeneric(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet
 
 static int i_method_returntype(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     (void)n;
+    /* A SYNTHESIZED array Get/Set handle (i_type_getmethodimpl: `pri == 2`, no type_row):
+     * Get answers the element type, Set answers void. Measured zzgen190/192 right after
+     * GetParameters was taught the same shape. */
+    {
+        wobj *mh9 = obj_of(&a[0]);
+        if (mh9 && mh9->kind == WOBJ_BOX && mh9->ek == WET_EK_METHHANDLE && mh9->pri == 2 && !mh9->type_row) {
+            if (mh9->mowner) {                       /* Set: void */
+                uint32_t vr9 = 0;
+                int vi9 = (int)vm->cur;
+                if (type_row_by_fullname(vm, "System.Void", &vr9, &vi9) && vr9) {
+                    wobj *vt9 = mk_type_token(vm, rt, vr9, vi9);
+                    if (!vt9) { fail(vm, "out of memory"); return 0; }
+                    *out = ref_of(vt9);
+                    return 1;
+                }
+            } else if (mh9->n >= 1 && obj_of(&mh9->v[0])) {
+                *out = mh9->v[0];                    /* Get: the element type */
+                return 1;
+            }
+        }
+    }
     uint32_t mrow = 0; int mimg = -1; wobj *mbox = NULL;
     if (!method_handle_row_img(vm, a[0], &mrow, &mimg, &mbox, 0)) {
         fail(vm, "get_ReturnType on a receiver that is not a method this runtime produced");
@@ -20293,6 +20478,21 @@ static int i_method_returntype(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_
 
 static int i_method_name(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     (void)n;
+    /* A SYNTHESIZED array accessor (i_type_getmethodimpl: `pri == 2`, no MethodDef row) has no
+     * row to read a name from; mowner distinguishes the setter. Measured zzgen190/192:
+     * ExpressionStringBuilder.VisitMethodCall does `Out(node.Method.Name)` at il_0051. */
+    {
+        wobj *mh9 = obj_of(&a[0]);
+        if (mh9 && mh9->kind == WOBJ_BOX && mh9->ek == WET_EK_METHHANDLE && mh9->pri == 2 &&
+            !mh9->type_row) {
+            const char *nm9 = mh9->mowner ? "Set" : "Get";
+            int64_t u9[8];
+            int l9 = (int)strlen(nm9);
+            for (int i = 0; i < l9; i++) u9[i] = (unsigned char)nm9[i];
+            *out = mk_str(vm, rt, u9, l9);
+            return 1;
+        }
+    }
     uint32_t mrow = 0; int mimg = -1; wobj *mbox = NULL;
     if (!method_handle_row_img(vm, a[0], &mrow, &mimg, &mbox, 0)) return 0;
     wet_netmeta_method md;
@@ -31811,6 +32011,17 @@ static int i_eic_gettypecode(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_il
     if (!b) { fail(vm, "IConvertible.GetTypeCode on a receiver with no type"); return 0; }
     int save = (int)vm->cur;
     uint8_t ek = 0;
+    /* A primitive box carries its primitive in pri. Check that BEFORE type_row: a
+     * `box System.Int32` stamps row 252 (the TypeDef) as well, and the row-first order
+     * then asked enum_underlying_et about Int32, got 0, and refused Enum.IsDefined(type, 5)
+     * (measured zzgen145: k=4 pri=7 tr=252 img=1 ek=00 name=System.Int32). The answer is
+     * the same for an enum box, whose TypeCode is its underlying type's anyway. */
+    if (b->kind == WOBJ_BOX && b->pri >= PRI_BOOL && b->pri <= PRI_U8) {
+        memset(out, 0, sizeof *out);
+        out->kind = ILV_I4;
+        out->i = (int)b->pri + 2;
+        return 1;
+    }
     if (b->type_row) {
         if ((int)b->img != save) {
             if (!img_switch(vm, (int)b->img)) { fail(vm, "IConvertible.GetTypeCode: cannot switch image"); return 0; }
@@ -33357,9 +33568,20 @@ static int type_token_tostring(wet_ilvm *vm, wet_rt *rt, wobj *tt, wet_ilv *out)
     if (tt->pri == 2) {
         /* an SZARRAY token: its row is the ELEMENT type, and both ToString and FullName
          * carry the brackets (`System.String[]`). Measured missing: typeof(string[])
-         * printed "System.String" here while the reference prints "System.String[]". */
+         * printed "System.String" here while the reference prints "System.String[]".
+         * A MULTI-DIMENSIONAL array prints one comma per extra rank: typeof(int[,]) is
+         * "System.Int32[,]" (measured: it printed "System.Int32[]" -- the rank was dropped
+         * on the way out of the Type token, which is what expression trees print for a
+         * parameter's type). */
         size_t fl9 = strlen(full);
-        if (fl9 + 2 < sizeof full) { full[fl9] = '['; full[fl9 + 1] = ']'; full[fl9 + 2] = 0; }
+        int rk9 = (int)tt->rank;
+        if (rk9 < 1) rk9 = 1;
+        if (fl9 + (size_t)rk9 + 2 < sizeof full) {
+            full[fl9++] = '[';
+            for (int k9 = 1; k9 < rk9; k9++) full[fl9++] = ',';
+            full[fl9++] = ']';
+            full[fl9] = 0;
+        }
     }
     if (tt->pri >= 3) {
         size_t fl9 = strlen(full);
@@ -33572,13 +33794,48 @@ static int i_obj_tostring(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *
          * GetType() had stamped the box's type_row (measured: boxed ints in String.Format
          * refused at ldind.i4 inside Int32::ToString). */
         uint32_t orow = 0;
-        if (own_method_in_image(vm, (int)o->img, o->type_row, "ToString", 0, &orow) && orow) {
+        int oimg9 = (int)o->img;
+        /* WALK THE BASE CHAIN, not just the receiver's own TypeDef: a ConstantExpression or a
+         * LambdaExpression declares no ToString, `System.Linq.Expressions.Expression` does, and the
+         * own-type search answered the TYPE NAME ("System.Linq.Expressions.ConstantExpression")
+         * where the desktop prints the expression's text. The walk stops before System.Object --
+         * Object's own body is what this intrinsic stands in for, and running it here would just
+         * re-enter (GetType().ToString()). */
+        {
+            int cur9 = (int)o->img;
+            uint32_t r9 = o->type_row;
+            for (int depth9 = 0; depth9 < 32 && r9 && !orow; depth9++) {
+                if (cur9 < 0 || cur9 >= vm->nimg || !img_switch(vm, cur9)) break;
+                char nm9[2 * WET_NET_NAME_MAX + 2];
+                nm9[0] = 0;
+                if (wet_netmeta_token_name(vm->buf, vm->len, 0x02000000u | r9, nm9, sizeof nm9) &&
+                    !strcmp(nm9, "System.Object"))
+                    break;                       /* Object's own: the answer is the type name */
+                uint32_t hit9 = 0;
+                int himg9 = cur9;
+                if (find_method_in_image_by_name(vm, cur9, r9, "ToString", 0, &hit9, &himg9, NULL, 0) &&
+                    hit9) {
+                    orow = hit9;
+                    oimg9 = himg9;
+                    break;
+                }
+                uint32_t etok9 = wet_netmeta_type_extends_token(vm->buf, vm->len, r9);
+                uint32_t r2 = 0;
+                int i2 = cur9;
+                if (!etok9 || !open_type_of_token(vm, etok9, &r2, &i2)) break;
+                r9 = r2;
+                cur9 = i2;
+            }
+            if ((int)vm->cur != (int)o->img && o->img >= 0 && (int)o->img < vm->nimg)
+                img_switch(vm, (int)o->img);
+        }
+        if (orow) {
             wet_ilv targv[1];
             wet_ilv trv;
             memset(&trv, 0, sizeof trv);
             targv[0] = ref_of(o);
             g_tostr_depth++;
-            int rr = run_in_image(vm, (int)o->img, orow, targv, 1, &trv);
+            int rr = run_in_image(vm, oimg9, orow, targv, 1, &trv);
             g_tostr_depth--;
             if (wet_tr())
                 fprintf(stderr, "[objtostr] tr=%u img=%d own=%u rr=%d\n", (unsigned)o->type_row,
@@ -33756,14 +34013,20 @@ static int i_obj_tostring(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *
     }
     if (o->kind == WOBJ_ARR) {
         /* An ARRAY's ToString is its type's name: `new int[]{4}` is "System.Int32[]", and
-         * `"x" + array` must answer that instead of refusing for a row an array does not have. */
+         * `"x" + array` must answer that instead of refusing for a row an array does not have.
+         * A MULTI-DIMENSIONAL array carries its rank in `rank`: int[,] is "System.Int32[,]"
+         * (measured zts8: a.ToString() answered "System.Int32[]" while
+         * a.GetType().ToString() answered "System.Int32[,]"). */
         char an[2 * WET_NET_NAME_MAX + 8];
         if (!arr_elem_name(vm, o, an, sizeof an)) {
             fail(vm, "ToString of an array whose element type this runtime cannot name");
             return 0;
         }
-        char fullA[2 * WET_NET_NAME_MAX + 12];
-        snprintf(fullA, sizeof fullA, "%s[]", an);
+        int rk9 = o->rank > 0 ? (int)o->rank : 1;
+        char fullA[2 * WET_NET_NAME_MAX + 24];
+        size_t used9 = (size_t)snprintf(fullA, sizeof fullA, "%s[", an);
+        for (int k9 = 1; k9 < rk9 && used9 + 2 < sizeof fullA; k9++) fullA[used9++] = ',';
+        if (used9 + 2 < sizeof fullA) { fullA[used9++] = ']'; fullA[used9] = 0; }
         int64_t uA[2 * WET_NET_NAME_MAX + 12];
         int nA = (int)strlen(fullA);
         for (int k = 0; k < nA; k++) uA[k] = (unsigned char)fullA[k];
@@ -47202,6 +47465,29 @@ static void recv_runtime_type(wet_ilvm *vm, const wobj *o, uint32_t *row, int *i
     }
 }
 
+/* What kind of type declares the method at (row,img)?
+ * 0 = a value type (or unresolvable): its body wants `this` as a byref, which a BOXED receiver
+ *     cannot supply on this road -- the Object intrinsic (i_obj_tostring) knows how to unwrap.
+ * 1 = a reference type that is not System.Object: a genuine override, run it.
+ * 2 = System.Object itself: exactly what the intrinsic table models. */
+static int method_owner_kind(wet_ilvm *vm, uint32_t row, int img) {
+    int save = (int)vm->cur;
+    if (img < 0 || img >= vm->nimg) return 0;
+    if (img != save && !img_switch(vm, (int16_t)img)) return 0;
+    wet_rt *r = rt_get(vm);
+    uint32_t orow = r ? owner_type_of_method(vm, r, row) : 0;
+    int k = 0;
+    if (orow) {
+        char nm[2 * WET_NET_NAME_MAX + 2];
+        nm[0] = 0;
+        if (type_full_in(vm, (int)vm->cur, orow, nm, sizeof nm)) {
+            if (!strcmp(nm, "System.Object")) k = 2;
+            else if (!type_derives_from(vm, (int)vm->cur, orow, "System.ValueType")) k = 1;
+        }
+    }
+    if (img != save) {  img_switch(vm, (int16_t)save); }
+    return k;
+}
 static int dispatch_in_image(wet_ilvm *vm, const call_t *c, uint32_t rtype, int img,
                              uint32_t *row, int *target_img) {
     /* `Type.FindMembers` USED to refuse here, because running mscorlib's own IL returned an element
@@ -50075,6 +50361,21 @@ static int i_field_getattrs(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv
         }
     }
     wobj *b = obj_of(&a[0]);
+    /* A SYNTHESIZED array accessor (i_type_getmethodimpl: no MethodDef row) carries no custom
+     * attributes; the desktop answers an empty array. Measured zzgen190/192: Expression.ToString
+     * asking a MethodCallExpression's method for its attributes. */
+    if (b && b->kind == WOBJ_BOX && b->ek == WET_EK_METHHANDLE && b->pri == 2 && !b->type_row) {
+        int32_t dims0[1] = { 0 };
+        wobj *arr0 = obj_new_mdarr(vm, rt, ILV_REF, 8, 1, dims0, 0);
+        if (!arr0) { fail(vm, "out of memory"); return 0; }
+        /* Typed System.Attribute[]: mscorlib's attribute APIs answer exactly that array type, and
+         * the caller proves it with a castclass to Attribute[] (measured: token 0x1B0001AB in
+         * mscorlib, SZARRAY of TypeDef 173 = System.Attribute). An element-kind-only array failed
+         * that cast with "an array here records only its element kind". */
+        arr_elem_type(vm, arr0, "System", "Attribute");
+        *out = ref_of(arr0);
+        return 1;
+    }
     if (!b || b->kind != WOBJ_BOX || !b->type_row ||
         (b->ek != WET_EK_FLDHANDLE && b->ek != WET_EK_METHHANDLE && b->ek != WET_EK_PROPHANDLE &&
          b->ek != WET_EK_PARAMHANDLE && b->ek != WET_EK_EVTHANDLE)) {
@@ -51221,7 +51522,46 @@ static int handle_fits_name(wet_ilvm *vm, const wobj *bo, const char *fq) {
     return 0;
 }
 
+/* Per-row execution tally for profiling a slow run: `WET_FN9=1` makes run_body count
+ * instructions per (image,row) and dump the hottest rows every 4 million instructions, so a
+ * 30-second "is it spinning or just slow?" question is answered by numbers instead of guesswork. */
+static void fn9_tally(int img, unsigned row) {
+    static uint32_t cnt[65536];
+    static uint64_t tot = 0;
+    static int on = -1;
+    if (on < 0) on = wet_env_flag("WET_FN9") != NULL;
+    if (!on) return;
+    if (img == 3 && row < 65536u) cnt[row]++;
+    if (++tot % 4000000ull == 0) {
+        fprintf(stderr, "[fn9] tally tot=%llu:", (unsigned long long)tot);
+        for (int pass = 0; pass < 8; pass++) {
+            uint32_t best = 0, br = 0;
+            for (uint32_t r = 1; r < 65536u; r++) if (cnt[r] > best) { best = cnt[r]; br = r; }
+            if (!best) break;
+            fprintf(stderr, " %u=%u", br, best);
+            cnt[br] = 0;
+        }
+        fprintf(stderr, "\n");
+    }
+}
 static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, wet_ilv *result) {
+    if (wet_env_flag("WET_FN9_ENTRY")) {
+        /* ENTRY COUNT for a specific (image,row) from WET_FN9_ENTRY=img:row. An instruction
+         * tally shows *what runs*; this shows *how many times a body is entered*, which is
+         * how "slow" is told apart from "started over". */
+        static int w9 = -1, r9 = -1; static long n9 = 0;
+        if (w9 < 0) {
+            const char *e9 = getenv("WET_FN9_ENTRY");
+            w9 = 0; r9 = 0;
+            if (e9 && *e9) { w9 = atoi(e9); const char *c9 = strchr(e9, ':'); r9 = c9 ? atoi(c9 + 1) : 0; }
+        }
+        if (w9 > 0 && (int)vm->cur == w9 && (int)row == r9) {
+            n9++;
+            if (n9 <= 12 || n9 % 500 == 0)
+                fprintf(stderr, "[fn9] entry img%d/row%u count=%ld depth=%d\n",
+                        (int)vm->cur, (unsigned)row, n9, (int)vm->depth);
+        }
+    }
     if (g_op_row == -1) {
         const char *e = getenv("WET_OP_TRACE");
         g_op_row = e && *e ? (int)strtol(e, NULL, 10) : 0;
@@ -52103,6 +52443,72 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                     wobj *par0 = (sym0 && spp0 >= 0 && spp0 < sym0->n) ? obj_of(&sym0->v[spp0]) : NULL;
                     fprintf(stderr, "  pm0sym=%p pm0par=%p sps0=%d\n", (void*)sym0, (void*)par0, sps0);
                 }
+            }
+        }
+        if (wet_env_flag("WET_FN9") && vm->cur == 3 && row == 2327 && pc == 0x2E) {
+            static int kt9 = 0, kf9 = 0;
+            int tv9 = f.sp > 0 ? (int)as_i(&f.st[f.sp - 1]) : -1;
+            if (++kt9 <= 600) fprintf(stderr, "[fn9] keq#%d val=%d\n", kt9, tv9);
+            if (tv9 == 0) kf9++;
+        }
+        fn9_tally((int)vm->cur, row);
+        if (wet_env_flag("WET_FN9") && vm->cur == 3 && row == 1330 && pc == 0) {
+            static int nc9 = 0;
+            if (++nc9 <= 30 || (nc9 % 200) == 0) {
+                wobj *nm9 = obj_of(&f.st[f.sp - 4 + 1]);
+                char tx[128] = "?";
+                if (nm9 && nm9->kind == WOBJ_OBJ && nm9->n > 0) {
+                    wobj *ts9 = obj_of(&nm9->v[0]);
+                    if (ts9 && ts9->kind == WOBJ_STR && ts9->n > 0 && ts9->n < 100) {
+                        for (int k9 = 0; k9 < (int)ts9->n; k9++) tx[k9] = (char)as_i(&ts9->v[k9]);
+                        tx[ts9->n] = 0;
+                    }
+                }
+                fprintf(stderr, "[fn9] gcore#%d '%s' d=%d chain=", nc9, tx, vm->depth);
+                for (int q9 = (int)vm->depth; q9 >= 0 && q9 > (int)vm->depth - 7; q9--)
+                    fprintf(stderr, "%u(%d),", (unsigned)vm->stkrow[q9], (int)vm->stkimg[q9]);
+                fprintf(stderr, "\n");
+            }
+        }
+        if (wet_env_flag("WET_FN9") && vm->cur == 3 && row == 1330 && pc == 9) {
+            static int lc9 = 0;
+            if (++lc9 <= 40) {
+                fprintf(stderr, "[fn9] lgcore sp=%d:", f.sp);
+                for (int q9 = 0; q9 < 4 && q9 < f.sp; q9++) {
+                    wet_ilv sv = f.st[f.sp - 4 + q9];
+                    wobj *so = obj_of(&sv);
+                    if (so && so->kind == WOBJ_STR && so->n > 0 && so->n < 100) {
+                        char tx[128];
+                        for (int k9 = 0; k9 < (int)so->n; k9++) tx[k9] = (char)as_i(&so->v[k9]);
+                        tx[so->n] = 0;
+                        fprintf(stderr, " '%s'", tx);
+                    } else {
+                        fprintf(stderr, " k%d/o%d/tr%u", (int)sv.kind, so ? (int)so->kind : -1,
+                                so ? (unsigned)so->type_row : 0u);
+                    }
+                }
+                fprintf(stderr, "\n");
+            }
+        }
+        if (wet_env_flag("WET_FN9") && vm->cur == 3 && row == 1342 && pc == 0) {
+            static int ls9 = 0;
+            wobj *n9 = obj_of(&f.loc[1]);
+            char t9[128] = "?";
+            if (n9 && n9->kind == WOBJ_STR && n9->n > 0 && n9->n < 100) {
+                for (int k9 = 0; k9 < (int)n9->n; k9++) t9[k9] = (char)as_i(&n9->v[k9]);
+                t9[n9->n] = 0;
+            }
+            if (++ls9 <= 400) {
+                if (ls9 <= 2) {
+                    for (int q9 = 0; q9 < 5 && q9 < f.nloc; q9++) {
+                        wobj *qo = obj_of(&f.loc[q9]);
+                        fprintf(stderr, "[fn9]  arg%d k=%d ok=%d n=%d tr=%u\n", q9, (int)f.loc[q9].kind,
+                                qo ? (int)qo->kind : -1, qo ? (int)qo->n : -1, qo ? (unsigned)qo->type_row : 0u);
+                    }
+                }
+                fprintf(stderr, "[fn9] lsym %s depth=%d caller=%u/%d\n", t9, vm->depth,
+                        vm->depth > 0 ? (unsigned)vm->stkrow[vm->depth - 1] : 0u,
+                        vm->depth > 0 ? (int)vm->stkimg[vm->depth - 1] : 0);
             }
         }
         if (wet_env_flag("WET_PDBG") && vm->cur == 3 && row == 1876 && pc == 0) {
@@ -54299,25 +54705,46 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                     break;
                 }
                 uint32_t ownrow = 0;
+                int ownimg = o ? (int)o->img : -1;
+                /* A derived override can live on a BASE class: ConstantExpression does not declare
+                 * ToString, Expression does, and own_method_in_image (own type only) left
+                 * `Expression.Constant(1).ToString()` running Object's body -- printing
+                 * "System.Linq.Expressions.ConstantExpression" where the desktop prints "1".
+                 * So ask the runtime-type chain (recv_runtime_type + dispatch_in_image, which walks
+                 * images and generic instantiations), and accept the answer unless it is
+                 * System.Object's own body -- that body is exactly what the intrinsic models. */
                 if (c.intrin >= 2 && !strcmp(g_intrin[c.intrin - 2].type, "System.Object") &&
-                    o && o->type_row &&
-                    own_method_in_image(vm, (int)o->img, o->type_row, c.name, (int)c.sig.nparams,
-                                        &ownrow)) {
+                    o && o->type_row) {
+                    /* (a) The receiver's OWN type may own an intrinsic for this name, but a
+                     * boxed int must NOT be re-routed to System.Int32::ToString's entry: that
+                     * intrinsic reads an ILV_I4 and would print the box pointer (measured:
+                     * -978280384 from Expression.Constant(1).ToString()). The Object intrinsic
+                     * (i_obj_tostring) is the one that knows how to unwrap a box. (b) So the only
+                     * thing worth doing here is finding a genuine REFERENCE-type override on the
+                     * runtime-type chain: ConstantExpression does not declare ToString, Expression
+                     * does, and own_method_in_image (own type only) missed it. */
+                    uint32_t prow9 = o->type_row;
+                    int pimg9 = (int)o->img;
+                    uint32_t orow9 = 0;
+                    int oimg9 = (int)o->img;
+                    recv_runtime_type(vm, o, &prow9, &pimg9);
+                    if (dispatch_in_image(vm, &c, prow9, pimg9, &orow9, &oimg9) && orow9 &&
+                        method_owner_kind(vm, orow9, oimg9) != 1)
+                        orow9 = 0;
+                    ownrow = orow9;
+                    if (orow9) { ownimg = oimg9; }
+                    if (vm->error) vm->error = NULL;
+                }
+                if (c.intrin >= 2 && !strcmp(g_intrin[c.intrin - 2].type, "System.Object") &&
+                    o && o->type_row && ownrow) {
                     /* RESOLVE THE OVERRIDE, do not merely switch the intrinsic off: with the
                      * resolved row left at 0 (this call was bound to the intrinsic alone) the run
                      * then executed OBJECT's body, and `Version.ToString()` answered
                      * "System.Version" -- 14 characters of wrong value where the desktop prints
                      * "7.0.0.0" (measured). dispatch_method is the same search a callvirt makes on
                      * the receiver's own type, so the row it returns is the override's. */
-                    uint32_t drow = 0;
-                    int dimg = (int)o->img;
-                    /* dispatch_in_image takes a TYPE ROW and the image it means something in --
-                     * dispatch_method takes an index into that image's runtime type table, and
-                     * handed a row it searched an unrelated type and answered Object::ToString. */
-                    if (!dispatch_in_image(vm, &c, o->type_row, (int)o->img, &drow, &dimg)) {
-                        if (vm->error) vm->error = NULL;
-                        drow = 0;
-                    }
+                    uint32_t drow = ownrow;
+                    int dimg = ownimg;
                     if (drow) {
                         if (wet_tr())
                             fprintf(stderr, "[callvirt] %s -> own row %u in img %d (was row %u)\n",
@@ -54525,6 +54952,59 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                             break;
                         }
                         f.st[f.sp++] = o->v[k2];
+                        break;
+                    }
+                    if ((an == 2 || an == 3) && !strcmp(c.name, "Get")) {
+                        /* Array.Get(int i1, int i2[, int i3]) is InternalCall in .NET 4.0; the
+                         * expression compiler emits it for `value(int[,]).Get(1, 0)` instead of
+                         * ldelem/get_Item. Arguments are the indices in row-major order and the
+                         * answer is the element BOXED, because the declared return is object.
+                         * Measured zzgen190/192: dispatch refused with "type 'System.Array'
+                         * declares 0 method(s) of that name and arity". */
+                        wet_ilv idxs[3];
+                        for (int i2 = 0; i2 < an; i2++) idxs[i2] = f.st[f.sp - an + i2];
+                        f.sp -= 1 + an;   /* indices AND receiver */
+                        int64_t k2 = mdarr_index(vm, o, idxs, an);
+                        if (k2 < 0 || k2 >= o->n) {
+                            fail(vm, "an array index outside its bounds");
+                            ok = 0;
+                            break;
+                        }
+                        wet_ilv gv = o->v[k2];
+                        if (o->ek == ILV_REF && gv.kind != ILV_REF) {
+                            uint8_t pt = (gv.kind == ILV_I4) ? 0x08 : (gv.kind == ILV_I8) ? 0x0A
+                                       : (gv.kind == ILV_R8) ? 0x0D : 0;
+                            if (pt) {
+                                wobj *bx2 = obj_new(vm, rt, WOBJ_BOX, 0, 1, pt);
+                                if (!bx2) { fail(vm, "out of memory"); ok = 0; break; }
+                                bx2->v[0] = gv;
+                                bx2->pri = (uint8_t)pri_of_elem(pt);
+                                gv = ref_of(bx2);
+                            }
+                        }
+                        f.st[f.sp++] = gv;
+                        break;
+                    }
+                    if ((an == 3 || an == 4) && !strcmp(c.name, "Set")) {
+                        /* Array.Set(int i1, int i2[, int i3], object value): the VALUE is last,
+                         * the indices before it. A boxed scalar is unwrapped into the element
+                         * slot, the mirror of Get's boxing. Measured zzgen190/192. */
+                        int ni2 = an - 1;
+                        wet_ilv val = f.st[f.sp - 1];
+                        wet_ilv idxs[3];
+                        for (int i2 = 0; i2 < ni2; i2++) idxs[i2] = f.st[f.sp - 1 - ni2 + i2];
+                        f.sp -= 1 + an;   /* value, indices AND receiver */
+                        int64_t k2 = mdarr_index(vm, o, idxs, ni2);
+                        if (k2 < 0 || k2 >= o->n) {
+                            fail(vm, "an array index outside its bounds");
+                            ok = 0;
+                            break;
+                        }
+                        if (o->ek != ILV_REF) {
+                            wobj *vb = obj_of(&val);
+                            if (vb && vb->kind == WOBJ_BOX && vb->n >= 1) val = vb->v[0];
+                        }
+                        o->v[k2] = val;
                         break;
                     }
                     if ((an == 1 || an == 2) && !strcmp(c.name, "GetValue")) {
@@ -56168,6 +56648,10 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                         break;
                     }
                     wet_ilv sv2 = copy_val(vm, srt, *scell);
+                    if (wet_env_flag("WET_FN9") && in.token == 0x040000AAu)
+                        fprintf(stderr, "[fn9] ldsing scell=%p key=%llu kind=%d row=%u img=%d\n",
+                                (void *)scell, (unsigned long long)skey, (int)scell->kind,
+                                (unsigned)srow, simg);
                     if (sv2.kind == ILV_VOID) sv2.kind = (uint8_t)srt->fkind[srow];
                     if (trace_on())
                         fprintf(stderr, "[ldsfld] tok=0x%08X row=%u decl=%u kind=%d i=%lld d=%g\n", in.token,
@@ -56201,6 +56685,9 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                     ok = 0; break;
                 }
                 *cell = copy_val(vm, rt, f.st[--f.sp]);
+                if (wet_env_flag("WET_FN9") && in.token == 0x040000AAu)
+                    fprintf(stderr, "[fn9] stsing cell=%p key=%llu kind=%d\n", (void *)cell,
+                            (unsigned long long)skey, (int)cell->kind);
                 if (stsw) img_switch(vm, stsave);
                 break;
             }
