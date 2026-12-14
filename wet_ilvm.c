@@ -1119,18 +1119,34 @@ static int targ_push_owned(wet_ilvm *vm, const uint32_t *t, const int16_t *img, 
  * exactly that shape: `<>c__DisplayClass0_0<!!0>` holds the captured `float`, its `box !!0` has no
  * frame to read, ek falls back to the value's widened kind, and 3.1415 printed as
  * 3.1414999961853 (ff2.cs, test-anon-115). Returns 1 when a frame was pushed. */
+static int base_inst_of(wet_ilvm *vm, int kimg, uint32_t krow, uint32_t brow,
+                        const uint32_t *dt, const int16_t *dimg, int dn,
+                        uint32_t *out, int16_t *oimg, int cap);
 static int push_receiver_bindings(wet_ilvm *vm, wet_rt *rt, int body_img, uint32_t body_row,
                                   wobj *recv) {
     if (!recv || !body_row) return 0;
     wet_rt *brt = rt_for(vm, body_img);
     if (!brt || body_row > brt->nmethods) return 0;
     uint32_t brow = brt->mtype[body_row];
-        if (!brow || objgen_klass_of(recv) != brow) return 0;
+    if (!brow) return 0;
     uint32_t ot[8];
     int16_t oi[8];
     int on = objgen_of(recv, ot, oi);
-        if (on <= 0) return 0;
-    return targ_push_owned(vm, ot, oi, on, brow, (int16_t)body_img);
+    if (on <= 0) return 0;
+    uint32_t krow = objgen_klass_of(recv);
+    if (krow == brow)
+        return targ_push_owned(vm, ot, oi, on, brow, (int16_t)body_img);
+    /* The body belongs to a BASE generic type and the receiver is a DERIVED instantiation:
+     * `NullableEqualityComparer<E> : EqualityComparer<E?>`, so the base body's `!0` is the base
+     * TypeSpec with the receiver's arguments substituted (ECMA-335 II.9.3), not the receiver's own
+     * list. Without this the base body ran with no binding at all (measured zts28). */
+    {
+        uint32_t bt[8];
+        int16_t bi[8];
+        int bn = base_inst_of(vm, (int)recv->img, krow, brow, ot, oi, on, bt, bi, 8);
+        if (bn > 0) return targ_push_owned(vm, bt, bi, bn, brow, (int16_t)body_img);
+    }
+    return 0;
 }
 
 
@@ -14599,7 +14615,18 @@ static int elem9_of_pri(int p) {
     }
 }
 
+static uint32_t bound_var_token_x(wet_ilvm *vm, wet_rt *rt, uint32_t token, int *img_out,
+                                 int allow_rec);
 static uint32_t bound_var_token(wet_ilvm *vm, wet_rt *rt, uint32_t token, int *img_out) {
+    return bound_var_token_x(vm, rt, token, img_out, 0);
+}
+
+/* `allow_rec` admits the 0xF0 records (`0xF0000000|index`, a CONSTRUCTED argument such as
+ * `Nullable<E>`). The ordinary callers compare the answer against an object's type ROW, where a
+ * record index is meaningless, so they keep refusing it; a type TEST can resolve the record into
+ * the type it names, which is what `x is T` for T = a constructed argument needs. */
+static uint32_t bound_var_token_x(wet_ilvm *vm, wet_rt *rt, uint32_t token, int *img_out,
+                                 int allow_rec) {
     *img_out = (int)vm->cur;
     uint32_t vtok = token;
     const uint8_t *eb = NULL;
@@ -14645,7 +14672,7 @@ static uint32_t bound_var_token(wet_ilvm *vm, wet_rt *rt, uint32_t token, int *i
              * not a row. Accepting it made `unbox.any !0` on the DLR's own delegate succeed by
              * comparing record 2 against a row and then fail later with ArgumentException inside
              * the delegate it had accepted (measured on test-async-20, which was SAME before). */
-            if (tb3 == 0x01 || tb3 == 0x02 || tb3 == 0xFF) {
+            if (tb3 == 0x01 || tb3 == 0x02 || tb3 == 0xFF || (allow_rec && tb3 == 0xF0)) {
                 *img_out = (tb3 == 0xFF) ? (int)vm->cur : (int)ti[vi];
                                 return tk3;
             }
@@ -34593,6 +34620,167 @@ static uint32_t grec_hash9(uint32_t klass, int16_t kimg, const uint32_t *a, cons
     return h;
 }
 
+/* ---- a base type's instantiation ------------------------------------------------
+ * ECMA-335 II.9.3: a derived type's base instantiation is its base TypeSpec with the derived
+ * type's own generic arguments substituted for the type parameters. `NullableEqualityComparer<T>
+ * : EqualityComparer<T?>` therefore runs `EqualityComparer<T?>`'s body with `!0 = Nullable<E>`
+ * when instantiated with E, and the body's `x is T` asks exactly that.
+ *
+ * Nothing in this file did the substitution, which is why an interface call arriving in a BASE
+ * body from a DERIVED generic receiver had no `!0` at all: push_receiver_bindings demands the
+ * receiver's klass be the body's declaring type, measured zts28
+ * (`((IEqualityComparer)EqualityComparer<E?>.Default).Equals(a,b)` threw ArgumentException where
+ * the CLR answers True, because `x is !0` could not be answered). */
+
+/* A compressed unsigned integer at *p. */
+static int ci_read9(const uint8_t *b, size_t n, size_t *p, uint32_t *out) {
+    if (*p >= n) return 0;
+    uint8_t x = b[(*p)++];
+    if (!(x & 0x80u)) { *out = x; return 1; }
+    if ((x & 0xC0u) == 0x80u) {
+        if (*p >= n) return 0;
+        *out = ((uint32_t)(x & 0x3Fu) << 8) | b[(*p)++];
+        return 1;
+    }
+    if ((x & 0xE0u) == 0xC0u) {
+        if (*p + 3 > n) return 0;
+        *out = ((uint32_t)(x & 0x1Fu) << 24) | ((uint32_t)b[*p] << 16) |
+               ((uint32_t)b[*p + 1] << 8) | b[*p + 2];
+        *p += 3;
+        return 1;
+    }
+    return 0;
+}
+
+/* One type in a TypeSpec/Extends signature, with `!i` already substituted. Answers 1 and a token. */
+static int subst_tok9(wet_ilvm *vm, const uint8_t *b, size_t n, size_t *p, int img,
+                      const uint32_t *dt, const int16_t *di, int dn,
+                      uint32_t *out, int16_t *oim, int depth) {
+    if (depth > 6 || *p >= n) return 0;
+    uint8_t e = b[(*p)++];
+    if (e >= 0x02 && e <= 0x0D) { *out = 0xFF000000u | e; *oim = (int16_t)img; return 1; }
+    if (e == 0x0E || e == 0x1C) {                       /* string, object: named, not a row */
+        return 0;
+    }
+    if (e == 0x13) {                                    /* VAR: the substitution */
+        uint32_t i = 0;
+        if (!ci_read9(b, n, p, &i)) return 0;
+        if ((int)i >= dn || !dt[i]) return 0;
+        *out = dt[i];
+        *oim = di ? di[i] : (int16_t)img;
+        return 1;
+    }
+    if (e == 0x11 || e == 0x12) {                        /* VALUETYPE / CLASS <tok> */
+        uint32_t v = 0;
+        if (!ci_read9(b, n, p, &v)) return 0;
+        uint8_t tag = (uint8_t)(v & 3u);
+        uint32_t row = v >> 2;
+        if (tag == 0) { *out = 0x02000000u | row; *oim = (int16_t)img; return 1; }
+        if (tag == 1) { *out = 0x01000000u | row; *oim = (int16_t)img; return 1; }
+        return 0;                                        /* a nested TypeSpec: not this road */
+    }
+    if (e == 0x1D || e == 0x0F || e == 0x10) {           /* SZARRAY / PTR / BYREF */
+        uint32_t et = 0;
+        int16_t ei = 0;
+        if (!subst_tok9(vm, b, n, p, img, dt, di, dn, &et, &ei, depth + 1)) return 0;
+        uint32_t kl = (e == 0x1D) ? 0x1D000000u : (e == 0x0F) ? 0x0F000000u : 0x10000000u;
+        int r9 = grec_find(kl, ei, &et, &ei, 1);
+        if (r9 < 0) {
+            if (!grec_reserve()) return 0;
+            r9 = g_ngrec++;
+            g_grec[r9].klass = kl;
+            g_grec[r9].kimg = ei;
+            g_grec[r9].n = 1;
+            g_grec[r9].a[0] = et;
+            g_grec[r9].aimg[0] = ei;
+            grec_idx9_insert(r9);
+        }
+        *out = 0xF0000000u | (uint32_t)r9;
+        *oim = ei;
+        return 1;
+    }
+    if (e == 0x15) {                                     /* GENERICINST */
+        uint32_t v = 0, cnt = 0;
+        uint8_t form = 0;
+        if (*p >= n) return 0;
+        form = b[(*p)++];
+        if (form != 0x11 && form != 0x12) return 0;
+        if (!ci_read9(b, n, p, &v)) return 0;
+        if (!ci_read9(b, n, p, &cnt)) return 0;
+        if (!cnt || cnt > 8) return 0;
+        uint32_t kl = 0;
+        uint8_t tag = (uint8_t)(v & 3u);
+        if (tag == 0) kl = 0x02000000u | (v >> 2);
+        else if (tag == 1) kl = 0x01000000u | (v >> 2);
+        else return 0;
+        uint32_t a[8];
+        int16_t ai[8];
+        for (uint32_t k = 0; k < cnt; k++)
+            if (!subst_tok9(vm, b, n, p, img, dt, di, dn, &a[k], &ai[k], depth + 1)) return 0;
+        int r9 = grec_find(kl, (int16_t)img, a, ai, (int)cnt);
+        if (r9 < 0) {
+            if (!grec_reserve()) return 0;
+            r9 = g_ngrec++;
+            g_grec[r9].klass = kl;
+            g_grec[r9].kimg = (int16_t)img;
+            g_grec[r9].n = (int)cnt;
+            for (uint32_t k = 0; k < cnt; k++) { g_grec[r9].a[k] = a[k]; g_grec[r9].aimg[k] = ai[k]; }
+            grec_idx9_insert(r9);
+        }
+        *out = 0xF0000000u | (uint32_t)r9;
+        *oim = (int16_t)img;
+        return 1;
+    }
+    return 0;
+}
+
+/* The instantiation of `brow` as seen from `(kimg,krow)` instantiated with dt/dimg. */
+static int base_inst_of(wet_ilvm *vm, int kimg, uint32_t krow, uint32_t brow,
+                        const uint32_t *dt, const int16_t *dimg, int dn,
+                        uint32_t *out, int16_t *oimg, int cap) {
+    if (!krow || !brow || kimg < 0 || kimg >= vm->nimg) return 0;
+    const uint8_t *buf = vm->img[kimg].buf;
+    size_t len = vm->img[kimg].len;
+    if (!buf || !len) return 0;
+    uint32_t tok = wet_netmeta_type_extends_tok(buf, len, krow);
+    /* The helper answers a BARE row for a TypeSpec in the same image (0x2E2, not 0x1B0002E2),
+     * so the table byte has to be restored before the token means anything. */
+    if (tok && (tok >> 24) == 0u) {
+        const uint8_t *pb = NULL;
+        size_t pn = 0;
+        if (wet_netmeta_typespec_blob(buf, len, tok, &pb, &pn) && pb && pn && pb[0] == 0x15)
+            tok = 0x1B000000u | tok;
+        else
+            tok = 0x02000000u | tok;
+    }
+    if ((tok >> 24) != 0x1Bu) return 0;
+    const uint8_t *b = NULL;
+    size_t n = 0;
+    if (!wet_netmeta_typespec_blob(buf, len, tok & 0x00FFFFFFu, &b, &n) || !b) return 0;
+    size_t p = 0;
+    if (n == 0 || b[p++] != 0x15) return 0;              /* GENERICINST only */
+    if (p >= n) return 0;
+    uint8_t form = b[p++];
+    if (form != 0x11 && form != 0x12) return 0;
+    uint32_t v = 0, cnt = 0;
+    if (!ci_read9(b, n, &p, &v) || !ci_read9(b, n, &p, &cnt)) return 0;
+    uint8_t tag = (uint8_t)(v & 3u);
+    uint32_t brow9;
+    if (tag == 0) brow9 = v >> 2;
+    else if (tag == 1) {
+        uint32_t r9 = 0;
+        int i9 = kimg;
+        if (!type_row_any(vm, 0x01000000u | (v >> 2), &r9, &i9)) return 0;
+        if (i9 != kimg) return 0;
+        brow9 = r9;
+    } else return 0;
+    if (brow9 != brow) return 0;
+    if (!cnt || cnt > (uint32_t)cap || cnt > 8) return 0;
+    for (uint32_t k = 0; k < cnt; k++)
+        if (!subst_tok9(vm, b, n, &p, kimg, dt, dimg, dn, &out[k], &oimg[k], 0)) return 0;
+    return (int)cnt;
+}
+
 static void grec_idx9_insert(int gi) {
     if (!g_grec || gi < 0) return;
     if (!g_grec_idx || (g_grec_idx_n + 1) * 10 > g_grec_idx_cap * 7) {
@@ -42665,6 +42853,52 @@ static int nullable_spec(wet_ilvm *vm, uint32_t token, uint32_t *inner, int16_t 
     *inner = t;
     *inner_img = im;
     return 1;
+}
+
+/* Does a BOX satisfy the type a token names? The three identities a type can have here are a
+ * primitive (`0xFF..EE`), a row (`0x02|row`, `0x01|row` resolved), and a generic RECORD
+ * (`0xF0|index`, a constructed argument such as `Nullable<E>`). A nullable record asks about its
+ * ARGUMENT, because a `Nullable<U>` with a value boxes as a boxed U (ECMA-335 III.4.6). */
+static int box_fits_tok9(wet_ilvm *vm, wobj *bo, uint32_t tok, int16_t img, int depth) {
+    if (!bo || !tok || depth > 4) return 0;
+    uint8_t tb = (uint8_t)(tok >> 24);
+    char bn[2 * WET_NET_NAME_MAX + 2];
+    bn[0] = 0;
+    if (bo->type_row) type_full_in(vm, (int)bo->img, bo->type_row, bn, sizeof bn);
+    if (tb == 0xFFu) {
+        int pv = pri_of_elem((uint8_t)(tok & 0xFFu));
+        if (!pv) return 0;
+        if (!bo->type_row) return pv == (int)bo->pri;
+        const char *pf = prim_full_of_elem(tok & 0xFFu);
+        return pf && bn[0] && !strcmp(bn, pf);
+    }
+    if (tb == 0x02u || tb == 0x01u) {
+        uint32_t row = tok & 0x00FFFFFFu;
+        int im = img;
+        if (tb == 0x01u && !type_row_any(vm, tok, &row, &im)) return 0;
+        if (bo->type_row == row && (int)bo->img == im) return 1;
+        char tn[2 * WET_NET_NAME_MAX + 2];
+        tn[0] = 0;
+        type_full_in(vm, im, row, tn, sizeof tn);
+        return bn[0] && tn[0] && !strcmp(bn, tn);
+    }
+    if (tb == 0xF0u) {
+        uint32_t gi = tok & 0x00FFFFFFu;
+        if (gi >= (uint32_t)g_ngrec) return 0;
+        uint32_t kl = g_grec[gi].klass;
+        int kim = (int)g_grec[gi].kimg;
+        uint32_t krow = 0;
+        if ((kl >> 24) == 0x02u) krow = kl & 0x00FFFFFFu;
+        else if ((kl >> 24) == 0x01u) { if (!type_row_any(vm, kl, &krow, &kim)) return 0; }
+        if (!krow) return 0;
+        char kn[2 * WET_NET_NAME_MAX + 2];
+        kn[0] = 0;
+        if (type_full_in(vm, kim, krow, kn, sizeof kn) && !strcmp(kn, "System.Nullable`1") &&
+            g_grec[gi].n == 1)
+            return box_fits_tok9(vm, bo, g_grec[gi].a[0], g_grec[gi].aimg[0], depth + 1);
+        return bn[0] && kn[0] && !strcmp(bn, kn);
+    }
+    return 0;
 }
 
 /* The type arguments of a GENERICINST TypeSpec: [0x15][VALUETYPE|CLASS][tok][argc][args...].
@@ -57987,6 +58221,18 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                     wet_ilv bv = f.st[f.sp - 1];
                     wobj *bo = obj_of(&bv);
                     int bfit = 0;
+                    /* `x is T` where T is a CONSTRUCTED argument (`Nullable<E>` inside
+                     * `EqualityComparer<T?>` reached from `NullableEqualityComparer<E>`): the
+                     * binding is a generic record, which the row-oriented handler below cannot
+                     * read. Resolve the record and answer here -- the box stays on the stack, so
+                     * `isinst` pushes it and `castclass` leaves it, exactly as the CLR does. */
+                    if (tbl == 0x1B && bo) {
+                        int vi8 = (int)vm->cur;
+                        uint32_t vt8 = bound_var_token_x(vm, rt, in.token, &vi8, 1);
+                        if (vt8 && (vt8 >> 24) == 0xF0u &&
+                            box_fits_tok9(vm, bo, vt8, (int16_t)vi8, 0))
+                            break;
+                    }
                     
                     /* Handle boxes (ek 0xFB..0xFF) carry `pri` as their INSTANTIATION flag --
                      * 1 for a constructed type -- which collides with prim id 1 here and sent
