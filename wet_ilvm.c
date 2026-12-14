@@ -34745,13 +34745,14 @@ static int base_inst_of(wet_ilvm *vm, int kimg, uint32_t krow, uint32_t brow,
     uint32_t tok = wet_netmeta_type_extends_tok(buf, len, krow);
     /* The helper answers a BARE row for a TypeSpec in the same image (0x2E2, not 0x1B0002E2),
      * so the table byte has to be restored before the token means anything. */
+    /* The helper answers the RAW TypeDefOrRefEncoded value, not a token: 0x2E2 is tag 2 (TypeSpec),
+     * row 295, and reading it as row 0x2E2 named a different TypeSpec entirely
+     * (`System.WeakReference`1`) for every derived comparer -- measured zts28, where all three
+     * classes `NullableEqualityComparer`, `EnumEqualityComparer` and `LongEnumEqualityComparer`
+     * appeared to extend the same `WeakReference`1<!0>`. */
     if (tok && (tok >> 24) == 0u) {
-        const uint8_t *pb = NULL;
-        size_t pn = 0;
-        if (wet_netmeta_typespec_blob(buf, len, tok, &pb, &pn) && pb && pn && pb[0] == 0x15)
-            tok = 0x1B000000u | tok;
-        else
-            tok = 0x02000000u | tok;
+        uint32_t tg = tok & 3u, rw = tok >> 2;
+        tok = (tg == 2) ? (0x1B000000u | rw) : (tg == 1) ? (0x01000000u | rw) : (0x02000000u | rw);
     }
     if ((tok >> 24) != 0x1Bu) return 0;
     const uint8_t *b = NULL;
