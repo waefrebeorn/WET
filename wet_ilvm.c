@@ -53698,6 +53698,17 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                             size_t voff = 0;
                             int16_t vimg = (int16_t)vm->cur;
                             uint32_t vtok = decode_type_arg(vm, tb, tbn, &voff, &vimg);
+                            /* MEASURED NON-FIX (reverted): a TYPE parameter bound to a CONSTRUCTED
+                             * type (`T = E?`) arrives here as a generic RECORD (0xF0|index into
+                             * g_grec, trace `[constr] Equals vtok=0xF0000000 ... cellkind=4`), so
+                             * nothing below names a row. Expanding the record into its definition
+                             * row (Nullable`1) plus a targ frame carrying its arguments and letting
+                             * dispatch continue did NOT change the answer: OEC2<E?>.Equals still
+                             * answered False where the CLR answers True (zts31 line 2, and with it
+                             * EqualityComparer<E?>.Default.Equals -- zts20/zts12/zts13/zzgen241).
+                             * The next step is therefore NOT this expansion: measure what
+                             * Nullable`1::Equals actually receives for `this` and for `value` when
+                             * the constrained call comes from a generic body. */
                             /* The RECEIVER, not the top of the stack: callvirt pushes the
                              * receiver first and its arguments after, so `x.Equals(y)` on a
                              * constrained value looks at sp-2, and reading sp-1 found the argument
