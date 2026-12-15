@@ -6491,7 +6491,32 @@ static int i_asm_getcodebase(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_il
             return 0;
         }
     }
-    if (as && ((int)as->pri != 0 || !vm->asm_path[0])) {
+    /* A NON-GUEST IMAGE (mscorlib, System, Microsoft.CSharp) also has a real file: the desktop
+     * builds every AssemblyName through `RuntimeAssembly.GetName(bool)`, which sets
+     * `an.CodeBase = GetCodeBase(copiedName)` -- so refusing here made
+     * `ti.Assembly.GetName().Name` unreachable even though only the NAME was being read (zts54).
+     * The path is not invented: it is the reference runtime directory the host loaded mscorlib
+     * from, and the answer is given only if that file is actually there. */
+    char img_path[512];
+    img_path[0] = 0;
+    if (as && (int)as->pri > 0 && (int)as->pri < vm->nimg) {
+        int k9 = (int)as->pri;
+        char an9[128];
+        an9[0] = 0;
+        if (wet_netmeta_assembly_name(vm->img[k9].buf, vm->img[k9].len, an9, sizeof an9) && an9[0]) {
+            char cand9[512];
+            snprintf(cand9, sizeof cand9,
+                     "C:/Windows/Microsoft.NET/Framework64/v4.0.30319/%s.dll", an9);
+            FILE *fp9 = fopen(cand9, "rb");
+            if (fp9) { fclose(fp9); snprintf(img_path, sizeof img_path, "%s", cand9); }
+        }
+    }
+    const char *path9 = img_path[0] ? img_path : vm->asm_path;
+    if (as && ((int)as->pri != 0 && !img_path[0])) {
+        fail(vm, "CodeBase: this runtime was told no path for that assembly");
+        return 0;
+    }
+    if (!path9[0]) {
         fail(vm, "CodeBase: this runtime was told no path for that assembly");
         return 0;
     }
@@ -6499,7 +6524,7 @@ static int i_asm_getcodebase(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_il
     size_t k = 0;
     const char *pre = "file:///";
     while (*pre && k < sizeof uri - 1) uri[k++] = *pre++;
-    for (const char *q = vm->asm_path; *q && k < sizeof uri - 1; q++)
+    for (const char *q = path9; *q && k < sizeof uri - 1; q++)
         uri[k++] = (*q == '\\') ? '/' : *q;
     uri[k] = 0;
     int64_t u[640];
