@@ -9730,12 +9730,14 @@ static size_t frames_text_m(wet_ilvm *vm, char *txt, size_t cap, int outer) {
     return at;
 }
 
+static int exc_field_slot(wet_ilvm *vm, wobj *o, const char *name);
+
 /* Put `text` INTO the exception's _stackTraceString. Returns 1 when the field took it. */
 static size_t frames_text(wet_ilvm *vm, char *txt, size_t cap) { return frames_text_m(vm, txt, cap, 0); }
 static int set_trace_string(wet_ilvm *vm, wet_ilv exv, const char *text) {
     wobj *o = obj_of(&exv);
     if (!o || o->kind != WOBJ_OBJ || !o->type_row) return 0;
-    int fs = type_field_slot_named(vm, o->type_row, (int)o->img, "_stackTraceString");
+    int fs = exc_field_slot(vm, o, "_stackTraceString");
     if (fs < 0 || fs >= (int)o->n) return 0;
     size_t at = strlen(text);
     if (!at) return 0;
@@ -9758,7 +9760,7 @@ static void stamp_stack(wet_ilvm *vm, wet_ilv exv) {
     static char txt[8192];
     wobj *o = obj_of(&exv);
     if (!o || o->kind != WOBJ_OBJ || !o->type_row) return;
-    int fs = type_field_slot_named(vm, o->type_row, (int)o->img, "_stackTraceString");
+    int fs = exc_field_slot(vm, o, "_stackTraceString");
     if (fs < 0 || fs >= (int)o->n) return;
     if (obj_of(&o->v[fs])) return;                      /* already thrown once */
     if (!frames_text(vm, txt, sizeof txt)) return;
@@ -9776,7 +9778,7 @@ static void append_stack(wet_ilvm *vm, wet_ilv exv) {
     static char txt[8192];
     wobj *o = obj_of(&exv);
     if (!o || o->kind != WOBJ_OBJ || !o->type_row) return;
-    int fs = type_field_slot_named(vm, o->type_row, (int)o->img, "_stackTraceString");
+    int fs = exc_field_slot(vm, o, "_stackTraceString");
     if (fs < 0 || fs >= (int)o->n) return;
     wobj *so = obj_of(&o->v[fs]);
     if (!so || so->kind != WOBJ_STR) { stamp_stack(vm, exv); return; }
@@ -34242,11 +34244,26 @@ static int g_tostr_depth = 0;
  * _message when non-empty, " ---> " + inner + newline + "   --- End of inner exception
  * stack trace ---" when an inner exists, then newline + the captured trace. The trace
  * this runtime captures joins lines with \n; FX's own string carries \r\n, so expand. */
+/* `_message`, `_innerException` and `_stackTraceString` are declared on System.Exception itself.
+ * A derived exception with no fields of its own (Microsoft.CSharp's RuntimeBinderException) has no
+ * such row in its own type table, so every lookup missed: the desktop's Exception.ToString and the
+ * host's unhandled report printed a bare type name with no message and no stack (zts46). Fall back
+ * to System.Exception's row -- the same fallback exc_text_of already used. */
+static int exc_field_slot(wet_ilvm *vm, wobj *o, const char *name) {
+    int s = type_field_slot_named(vm, o->type_row, (int)o->img, name);
+    if (s >= 0) return s;
+    uint32_t er = 0;
+    int ei = (int)vm->cur;
+    if (type_row_by_fullname(vm, "System.Exception", &er, &ei) && er)
+        s = type_field_slot_named(vm, er, ei, name);
+    return s;
+}
+
 static int exc_is_exception(wet_ilvm *vm, wobj *o) {
     if (!o || o->kind != WOBJ_OBJ || !o->type_row) return 0;
-    int fm = type_field_slot_named(vm, o->type_row, (int)o->img, "_message");
+    int fm = exc_field_slot(vm, o, "_message");
     if (fm < 0 || fm >= (int)o->n) return 0;
-    int fi = type_field_slot_named(vm, o->type_row, (int)o->img, "_innerException");
+    int fi = exc_field_slot(vm, o, "_innerException");
     if (fi < 0 || fi >= (int)o->n) return 0;
     return 1;
 }
@@ -34274,25 +34291,26 @@ static int ustr9_putobj(ustr9 *s, wobj *so, int expand_crlf) {
     }
     return 1;
 }
+
 static int exc_tostring_rec(wet_ilvm *vm, wet_rt *rt, wobj *o, int depth, ustr9 *out) {
     if (depth > 16) return 1;
     char cn[WET_NET_NAME_MAX]; cn[0] = 0;
     full_name_of(vm, o, cn, sizeof cn);
     if (!ustr9_puts(out, cn)) return 0;
-    int fm = type_field_slot_named(vm, o->type_row, (int)o->img, "_message");
+    int fm = exc_field_slot(vm, o, "_message");
     wobj *msg = (fm >= 0 && fm < (int)o->n) ? obj_of(&o->v[fm]) : NULL;
     if (msg && msg->kind == WOBJ_STR && msg->n > 0) {
         if (!ustr9_puts(out, ": ")) return 0;
         if (!ustr9_putobj(out, msg, 0)) return 0;
     }
-    int fi = type_field_slot_named(vm, o->type_row, (int)o->img, "_innerException");
+    int fi = exc_field_slot(vm, o, "_innerException");
     wobj *inner = (fi >= 0 && fi < (int)o->n) ? obj_of(&o->v[fi]) : NULL;
     if (inner && exc_is_exception(vm, inner)) {
         if (!ustr9_puts(out, " ---> ")) return 0;
         if (!exc_tostring_rec(vm, rt, inner, depth + 1, out)) return 0;
         if (!ustr9_puts(out, "\r\n   --- End of inner exception stack trace ---")) return 0;
     }
-    int ft = type_field_slot_named(vm, o->type_row, (int)o->img, "_stackTraceString");
+    int ft = exc_field_slot(vm, o, "_stackTraceString");
     wobj *tr = (ft >= 0 && ft < (int)o->n) ? obj_of(&o->v[ft]) : NULL;
     if (tr && tr->kind == WOBJ_STR && tr->n > 0) {
         if (!ustr9_puts(out, "\r\n")) return 0;
@@ -49478,7 +49496,7 @@ static int eh_pick(frame *f) {
 static void trace_truncate_at_frame(wet_ilvm *vm, wet_ilv exv, uint32_t mrow, int mimg) {
     wobj *o = obj_of(&exv);
     if (!o || o->kind != WOBJ_OBJ || !o->type_row || !mrow) return;
-    int fs = type_field_slot_named(vm, o->type_row, (int)o->img, "_stackTraceString");
+    int fs = exc_field_slot(vm, o, "_stackTraceString");
     if (fs < 0 || fs >= (int)o->n) return;
     wobj *so = obj_of(&o->v[fs]);
     if (!so || so->kind != WOBJ_STR || so->n <= 0) return;
