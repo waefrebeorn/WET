@@ -23004,6 +23004,12 @@ static int aq_name_of_object(wet_ilvm *vm, wet_rt *rt, wobj *tt, char *out, size
     return 1;
 }
 
+static void tostr_trim_generic_args(const char *fn, char *out, size_t cap);
+/* 1 while answering `Type.ToString`/`MemberInfo.ToString` for a TYPE receiver. FullName
+ * assembly-qualifies its generic arguments; ToString does not (Microsoft docs). Same code, two
+ * spellings, so the mode travels beside the call rather than duplicating the builder. */
+static int g_type_tostring_mode = 0;
+
 static int i_type_fullname(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
     (void)n;
     wobj *tt = type_token(a[0], 0xFF);
@@ -23049,6 +23055,12 @@ static int i_type_fullname(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv 
         }
         /* Rebuild without the outer assembly suffix: aq_name_of_object on a pri==1 token
          * already returns "[[" form (no suffix appended). */
+        if (g_type_tostring_mode) {
+            /* ToString: namespace-qualified arguments, no assembly (zts52, zts56). */
+            char ts9[4096];
+            tostr_trim_generic_args(full2, ts9, sizeof ts9);
+            snprintf(full2, sizeof full2, "%s", ts9);
+        }
         int len2 = (int)strlen(full2);
         int64_t *u2 = (int64_t *)malloc(sizeof(int64_t) * (size_t)(len2 > 0 ? len2 : 1));
         if (!u2) { fail(vm, "out of memory"); return 0; }
@@ -34116,7 +34128,17 @@ static int type_token_tostring(wet_ilvm *vm, wet_rt *rt, wobj *tt, wet_ilv *out)
         return mk_str_u8(vm, rt, gp.name, out);
     }
     if (!type_full_in(vm, (int)tt->img, tt->type_row, full, sizeof full)) return 0;
-    if (tt->pri == 1 && tt->n >= 2) {
+    /* `type_full_in` answers the FULL name, which for a constructed generic is the
+     * AssemblyQualified form: `X`1[[System.Int32, mscorlib, Version=...]]`. `ToString` qualifies by
+     * namespace, never by assembly (Microsoft docs), so normalise the base before anything is
+     * appended -- otherwise MakeGenericType(...).ToString() printed the FullName text while the
+     * desktop printed `X`1[System.Int32]` (zts52, zts56). */
+    if (strstr(full, "[[")) {
+        char tr9[WET_NET_NAME_MAX * 2];
+        tostr_trim_generic_args(full, tr9, sizeof tr9);
+        snprintf(full, sizeof full, "%s", tr9);
+    }
+    if (tt->pri == 1 && tt->n >= 2 && !strchr(full, '[')) {
         /* Type.ToString() of an instantiation is the OPEN name plus its arguments in brackets:
          * "System.Collections.Generic.List`1[System.Int32]". FullName (assembly-qualified) is a
          * different string and is still refused. */
@@ -39769,6 +39791,7 @@ static int sig_is_prim_elem(wet_ilvm *vm, wet_rt *rt, wobj *o) {
 }
 
 static void sig_render_into(wet_ilvm *vm, wet_rt *rt, wobj *o, char *out, size_t cap);
+static void tostr_trim_generic_args(const char *fn, char *out, size_t cap);
 
 /* The method whose signature is being rendered (`MethodInfo.ToString`): an unbound VAR/MVAR
  * argument token (`List<!!0>`'s `!!0`) still names that method's parameter by NUMBER --
@@ -39874,7 +39897,61 @@ static void sig_render_into(wet_ilvm *vm, wet_rt *rt, wobj *o, char *out, size_t
         strncat(out, "]", cap - strlen(out) - 1);
         return;
     }
+    if (br) { tostr_trim_generic_args(fn, out, cap); return; }
     snprintf(out, cap, "%s", fn);
+}
+
+/* `Type.ToString` on a constructed generic qualifies the type and its arguments "by namespace and
+ * by nested type, but not by assembly" (Microsoft docs, Type.ToString) -- only
+ * `Type.AssemblyQualifiedName`/`FullName` adds `, mscorlib, Version=4.0.0.0, ...`. When a type
+ * object carries no argument tokens (it was built from a NAME, not from a TypeSpec), the renderer
+ * used to fall through to the stored name verbatim, so ToString printed the FullName form:
+ * `System.IEquatable`1[[System.Int32, mscorlib, ...]]` against the desktop's
+ * `System.IEquatable`1[System.Int32]` (zts52, zts56). Convert textually: `X[[a,asm],[b,asm]]`
+ * becomes `X[a, b]`, trimming each argument at the comma outside its own brackets. */
+static void tostr_trim_generic_args(const char *fn, char *out, size_t cap) {
+    const char *br = strstr(fn, "[[");
+    if (!br) { snprintf(out, cap, "%s", fn); return; }
+    size_t base = (size_t)(br - fn);
+    if (base >= cap) base = cap - 1;
+    memcpy(out, fn, base);
+    out[base] = 0;
+    snprintf(out + strlen(out), cap - strlen(out), "[");
+    /* The FullName form brackets EACH argument: `X`1[[A, asm],[B, asm]]`. An argument therefore
+     * ends at the `]` that closes its own bracket group -- a comma inside it belongs to the
+     * ASSEMBLY name, not to the argument list. Reading those commas as separators is what printed
+     * `X`1[System.Int32, mscorlib, Version=4.0.0.0, ...]` (zts56). */
+    const char *p = br + 2;
+    int first = 1;
+    while (*p && *p != ']') {
+        int d = 0;
+        const char *st = p;
+        while (*p) {
+            if (*p == '[') d++;
+            else if (*p == ']') { if (d == 0) break; d--; }
+            p++;
+        }
+        size_t n = (size_t)(p - st);
+        /* keep only the type name: cut at the first comma outside nested brackets */
+        int d2 = 0;
+        for (size_t i = 0; i < n; i++) {
+            if (st[i] == '[') d2++;
+            else if (st[i] == ']') d2--;
+            else if (st[i] == ',' && d2 == 0) { n = i; break; }
+        }
+        while (n > 0 && (st[n - 1] == ' ' || st[n - 1] == '\t')) n--;
+        while (n > 0 && (*st == ' ' || *st == '\t')) { st++; n--; }
+        if (!first) snprintf(out + strlen(out), cap - strlen(out), ", ");
+        char tmp[512];
+        size_t m = n < sizeof tmp - 1 ? n : sizeof tmp - 1;
+        memcpy(tmp, st, m);
+        tmp[m] = 0;
+        snprintf(out + strlen(out), cap - strlen(out), "%s", tmp);
+        first = 0;
+        if (*p == ']' && p[1] == ',') { p += 2; continue; }   /* next argument group */
+        break;
+    }
+    snprintf(out + strlen(out), cap - strlen(out), "]");
 }
 
 static void sig_tostring(wet_ilvm *vm, wet_rt *rt, wobj *o, char *out, size_t cap) {
@@ -40062,7 +40139,24 @@ static int i_member_tostring(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_il
     wobj *mo9 = n >= 1 ? obj_of(&a[0]) : NULL;
     if (mo9 && mo9->ek == WET_EK_METHHANDLE)
         return i_method_tostring(vm, rt, a, n, out);
-    return i_type_fullname(vm, rt, a, n, out);
+    /* A TYPE receiver must answer Type.ToString, not FullName: the desktop prints
+     * `System.IEquatable`1[System.Int32]` here and assembly-qualifies only in FullName. */
+    int sv = g_type_tostring_mode;
+    g_type_tostring_mode = 1;
+    int r9 = i_type_fullname(vm, rt, a, n, out);
+    g_type_tostring_mode = sv;
+    return r9;
+}
+
+/* Type.ToString. Its table entry pointed straight at i_type_fullname, so the ToString spelling and
+ * the FullName spelling were the same string -- and FullName assembly-qualifies the arguments of a
+ * constructed generic. get_FullName keeps i_type_fullname unchanged. */
+static int i_type_tostring(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
+    int sv = g_type_tostring_mode;
+    g_type_tostring_mode = 1;
+    int r9 = i_type_fullname(vm, rt, a, n, out);
+    g_type_tostring_mode = sv;
+    return r9;
 }
 
 static int mk_type_handle_from_name(wet_ilvm *vm, wet_rt *rt, const char *name, wet_ilv *out);
@@ -42411,7 +42505,7 @@ static const wet_intrin g_intrin[] = {
     {"System.Reflection.MethodBase", "ToString", 0, 1, i_method_tostring, 1},
     {"System.Type", "get_Name", 0, 1, i_type_name, 0},
     {"System.Type", "get_FullName", 0, 1, i_type_fullname, 0},
-    {"System.Type", "ToString", 0, 1, i_type_fullname, 0},
+    {"System.Type", "ToString", 0, 1, i_type_tostring, 0},
     {"System.Int32", "ToString", 0, 1, i_i32_tostring, 0},
     {"System.Int32", "ToString", 1, 1, i_num_tostring_fmt, 1},
     {"System.Int32", "Parse", 1, 0, i_i32_parse, 1},
@@ -57718,6 +57812,23 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                     }
                 }
                 if (slot >= ((o->kind == WOBJ_DELEGATE && o->pri > o->n) ? (int)o->pri : o->n)) {
+                    if (o->kind == WOBJ_BOX && o->ek == WET_EK_TYPEBOX) {
+                        /* Framework IL addresses RuntimeType's OWN fields through a Type
+                         * reference (`m_handle` for TypeHandle.Value, `m_cache`, `m_keepalive`).
+                         * Our Type is a token, not a RuntimeType instance, so those slots do not
+                         * exist and this refused (zts54: `ldfld of field slot 3 on an object of
+                         * kind 0xFF with 2 slot(s)`, row 4552 = RuntimeTypeHandle.get_Value).
+                         * The handle is opaque by contract -- the desktop prints a MethodTable
+                         * ADDRESS, which no other runtime can reproduce -- so answer this
+                         * runtime's own handle for the token, the same value TypeHandle.Value
+                         * already reports elsewhere. */
+                        wet_ilv hv;
+                        memset(&hv, 0, sizeof hv);
+                        hv.kind = ILV_I8;
+                        hv.i = (int64_t)(((uint64_t)2 << 32) | (uint64_t)(o->type_row & 0x00FFFFFFu));
+                        f.st[f.sp - 1] = hv;
+                        break;
+                    }
                     char whyf[400];
                     snprintf(whyf, sizeof whyf,
                              "ldfld of field slot %d on an object of kind 0x%02X with %d slot(s): "
