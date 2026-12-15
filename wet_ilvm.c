@@ -9619,6 +9619,8 @@ static size_t frames_text_m(wet_ilvm *vm, char *txt, size_t cap, int outer) {
         if (!mrow) continue;
         char mn[WET_NET_NAME_MAX], tn[WET_NET_NAME_MAX], plist[512];
         mn[0] = tn[0] = plist[0] = 0;
+        char psn[16][WET_SIG_NAME_MAX * 2];
+        int np9 = 0;
         int pa = 0;
         int sw = (mimg != cur);
         if (sw) {
@@ -9677,6 +9679,7 @@ static size_t frames_text_m(wet_ilvm *vm, char *txt, size_t cap, int outer) {
             }
             if (wet_netmeta_method_sig_blob(vm->buf, vm->len, tok, &sb, &sbl) &&
                 wet_sig_parse_method(sb, sbl, &sg)) {
+                np9 = 0;
                 for (uint32_t i = 0; i < sg.nparams && i < 16 && pa < (int)sizeof plist - 80; i++) {
                     char pn[WET_SIG_NAME_MAX * 2];
                     pn[0] = 0;
@@ -9684,6 +9687,7 @@ static size_t frames_text_m(wet_ilvm *vm, char *txt, size_t cap, int outer) {
                     char sn[WET_SIG_NAME_MAX * 2]; sn[0] = 0;
                     trace_short_type(vm, trow, mrow, pn, sn, sizeof sn);
                     if (!sn[0]) continue;
+                    if (np9 < 16) snprintf(psn[np9++], WET_SIG_NAME_MAX * 2, "%s", sn);
                     /* Param rows are in order; index by row offset, Sequence matches i+1
                      * in well-formed metadata, and the FX name comes from that row. */
                     const char *pname = pnm[i];
@@ -9723,8 +9727,21 @@ static size_t frames_text_m(wet_ilvm *vm, char *txt, size_t cap, int outer) {
             if (!img_switch(vm, cur) && wet_env_flag("WET_TRACE"))
                 fprintf(stderr, "[stamp] cannot switch back to image %d\n", cur);
         }
-        at += (size_t)snprintf(txt + at, cap - at, "   at %s.%s(%s)\n", tn[0] ? tn : "?",
-                               mn[0] ? mn : "?", plist);
+        /* The synthesized dynamic call-site target: the desktop names its declaring type
+         * `CallSite` (no namespace) and renders the parameters as `RTDynamicMethod.ToString` does
+         * -- ` , ` between them and a space before the closing paren, because the method has no
+         * parameter names (measured zts46/zts49:
+         * `at CallSite.Target(Closure , CallSite , Object , Int32 , Object , String )`). */
+        if (!strcmp(tn, "System.Object") && !strcmp(mn, "Target") && np9 > 0) {
+            char dp[512];
+            size_t da = 0;
+            for (int q = 0; q < np9 && da < sizeof dp - 40; q++)
+                da += (size_t)snprintf(dp + da, sizeof dp - da, "%s%s", q ? " , " : "", psn[q]);
+            at += (size_t)snprintf(txt + at, cap - at, "   at CallSite.Target(%s )\n", dp);
+        } else {
+            at += (size_t)snprintf(txt + at, cap - at, "   at %s.%s(%s)\n", tn[0] ? tn : "?",
+                                   mn[0] ? mn : "?", plist);
+        }
         if (outer && boundary >= 0 && d <= boundary) outer_done = 1;
     }
     return at;
