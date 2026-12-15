@@ -55923,7 +55923,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                         const objgen *ogG = &g_objgen[o->gin2 - 1];
                         wet_netmeta_gparam vgpG[16];
                         int varityG = wet_netmeta_generic_params(vm->img[vimg].buf, vm->img[vimg].len, 1, vrow, vgpG, 16);
-                        if (varityG > 0 && ogG->n == varityG)
+                        if (varityG == 1 && ogG->n == 1)
                             depushed = gbind_push_owned(vm, ogG->t, ogG->img, ogG->n, o->type_row, (int)o->img);
                     }
                     if (!depushed && !pushed && o->ek != 1 && o->gin > 0) {
