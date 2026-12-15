@@ -36417,7 +36417,7 @@ static int dl_run_now(wet_ilvm *vm, wet_rt *rt, wobj *d, wet_ilv *args, int narg
         uint32_t dot[4];
         int16_t doi[4];
         int don = objgen_of(d, dot, doi);
-        if (don > 1) {
+        if (don > 0) {
             wet_netmeta_gparam vgp9[16];
             int tari9 = wet_netmeta_generic_params(vm->img[vimg].buf, vm->img[vimg].len, 1, vrow, vgp9, 16);
             if (tari9 > 0 && tari9 < don)
@@ -36429,7 +36429,7 @@ static int dl_run_now(wet_ilvm *vm, wet_rt *rt, wobj *d, wet_ilv *args, int narg
                  * the recorded Func type found the bare parameter token (measured dtest-003:
                  * LambdaSignature's ReturnType answered the GP box and ValidateType threw). */
                 depushed2 = gbind_push_owned(vm, dot, doi, don, d->type_row, (int)d->img);
-            else
+            else if (don > 1)
                 depushed2 = gbind_push_owned(vm, dot + 1, doi + 1, don - 1, d->type_row, (int)d->img);
         }
     }
@@ -38850,6 +38850,11 @@ static int i_delegate_createdelegate(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n
      * dtest-046: the inner deferred site was minted as CallSite<Func`4<...Int32...>> and its
      * LambdaSignature.Parameters answered the outer arity, so every deferred bind threw
      * ArgumentException from Requires). dl_run_now pushes this record as the targ frame. */
+    /* `gin` is the METHOD's instantiation, `gin2` the DECLARING TYPE's (see the field comment).
+     * Folding the method's record into gin2 made the invoke treat it as a type frame and then
+     * bind the method's parameters from the DELEGATE TYPE's arguments: CreateDelegate over
+     * `Func<int,string>` of `G<T>(T)` bound T to String (the delegate's return type) instead of
+     * Int32 -- which is also what a DLR dynamic call site sees (measured zts79, zts47, zts49). */
     d->gin2 = mh->gin2 > 0 ? mh->gin2 : mh->gin;
     *out = ref_of(d);
     return 1;
@@ -55907,11 +55912,28 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                      * LambdaSignature's first-argument check throws (measured on
                      * dtest-046/test-async-21 once the image choice lands right). */
                     int depushed = 0;
-                    if (!pushed && o->ek != 1 && o->gin > 0) {
+                    /* A delegate over a CLOSED GENERIC METHOD made by CreateDelegate carries the
+                     * method's instantiation in gin2 (the creation folded it there when the
+                     * declaring type has no instantiation of its own). When that record's length
+                     * IS the target method's arity, it is the method's own argument list -- push it
+                     * as the gbind frame. The d->gin tail heuristic below then must NOT run: for
+                     * `Func<int,string>` over `G<T>(T)` it pushed String (the delegate type's
+                     * second argument) where the method's T is Int32 (measured zts79). */
+                    if (!pushed && o->ek != 1 && o->gin2 > 0 && o->gin2 <= g_nobjgen) {
+                        const objgen *ogG = &g_objgen[o->gin2 - 1];
+                        wet_netmeta_gparam vgpG[16];
+                        int varityG = wet_netmeta_generic_params(vm->img[vimg].buf, vm->img[vimg].len, 1, vrow, vgpG, 16);
+                        if (varityG > 0 && ogG->n == varityG)
+                            depushed = gbind_push_owned(vm, ogG->t, ogG->img, ogG->n, o->type_row, (int)o->img);
+                    }
+                    if (!depushed && !pushed && o->ek != 1 && o->gin > 0) {
                         uint32_t dot[8];
                         int16_t doi[8];
                         int don = objgen_of(o, dot, doi);
-                        if (don > 1) {
+                        /* `> 1` dropped a ONE-parameter record: a delegate over a closed generic
+                         * METHOD with a single type parameter (G<T>(T) -- the shape every DLR
+                         * dynamic call site binds) pushed nothing and `!0` refused as unbound. */
+                        if (don > 0) {
                             size_t vlen = 0;
                             const uint8_t *vbuf = synth_ibuf(vm, vimg, &vlen);
                             wet_netmeta_gparam vgp[16];
@@ -55936,7 +55958,7 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                                  * delegate's TBase instead of its own T. */
                                 depushed = gbind_push_owned(vm, dot + (don - varity), doi + (don - varity), varity,
                                                             o->type_row, (int)o->img);
-                            else if (vm->ngbind == 0)
+                            else if (vm->ngbind == 0 && don > 1)
                                 depushed = gbind_push_owned(vm, dot + 1, doi + 1, don - 1,
                                                             o->type_row, (int)o->img);
                         }
