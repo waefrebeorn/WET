@@ -531,6 +531,45 @@ static void test_compat_aliases(void) {
     wet_app_free(app);
 }
 
+
+static void test_declarative_listview_tabcontrol(void) {
+    const char *src =
+        "wet.applet {\n"
+        "  content = wet.stack {\n"
+        "    children = {\n"
+        "      wet.listview { id = 'lv', columns = {'Name','Size'}, rows = { {'alpha','10'}, {'beta','20'} } },\n"
+        "      wet.tabcontrol { id = 'tc', tabs = {'General','Advanced'}, children = {\n"
+        "        wet.stack { children = { wet.label { text = 'P0' } } },\n"
+        "        wet.stack { children = { wet.label { text = 'P1' } } }\n"
+        "      }\n"
+        "      }\n"
+        "    }\n"
+        "  }\n"
+        "}\n";
+    WetApp *app; WetWua *wl = new_app(&app, 320, 200);
+    if (!wl) { CHECK(0, "wua state created"); return; }
+    const char *e = wet_wua_run(wl, src, "lvtc.wet");
+    CHECK(e == NULL, e ? e : "listview/tabcontrol script ran");
+    WetWidget *lv = wet_app_find(app, "lv");
+    CHECK(lv && wet_listview_ncols(lv) == 2 && wet_listview_nrows(lv) == 2, "listview 2x2 from Wua constructor");
+    CHECK(lv && wet_listview_title(lv, 0) && strcmp(wet_listview_title(lv, 0), "Name") == 0, "listview column title");
+    CHECK(lv && wet_listview_cell(lv, 1, 1) && strcmp(wet_listview_cell(lv, 1, 1), "20") == 0, "listview cell value");
+    CHECK(lv && wet_listview_selected(lv) == -1, "listview starts unselected");
+    WetWidget *tc = wet_app_find(app, "tc");
+    CHECK(tc && wet_tabcontrol_active(tc) == 0, "tabcontrol starts on tab 0");
+    e = wet_wua_run(wl, "wet.find('lv').selected = 1\nwet.find('tc').active = 1\n", "set.wet");
+    CHECK(e == NULL, e ? e : "runtime set ran");
+    CHECK(wet_listview_selected(lv) == 1, "lv.selected = 1 applied");
+    CHECK(wet_tabcontrol_active(tc) == 1, "tc.active = 1 applied");
+    e = wet_wua_run(wl, "local r = wet.find('lv').rows\nwet.nr = #r\nwet.nc = #r[1]\nlocal t = wet.find('tc').tabs\nwet.tt = t[2]\n", "rd.wet");
+    CHECK(e == NULL, e ? e : "proxy read ran");
+    CHECK(wua_int(wl, "wet", "nr") == 2, "rows length read back");
+    CHECK(wua_int(wl, "wet", "nc") == 2, "row width read back");
+    CHECK(strcmp(wua_str(wl, "wet", "tt"), "Advanced") == 0, "tabs[2] read back");
+    wet_wua_free(wl);
+    wet_app_free(app);
+}
+
 int main(void) {
     printf("=== wet wua binding ===\n");
     test_build_from_script();
@@ -544,6 +583,7 @@ int main(void) {
     test_handler_error_is_isolated();
     test_find_returns_live_widget();
     test_declarative_items_and_src();
+    test_declarative_listview_tabcontrol();
     test_constructor_layout_props();
     test_create_props_and_runtime_attach();
     test_listbox_proxy_methods();

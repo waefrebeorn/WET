@@ -13,7 +13,7 @@
 # A WuBuOS build does not use this file: it compiles the framework straight
 # into the kernel and links the real vbe.c instead of hosted/vbe_shim.c.
 
-CC      ?= cc
+CC      ?= gcc
 # -O2, not -O0: the default build is what every measurement in docs/ was taken against, and
 # -O0 made the interpreter several times slower than the code being measured. Override for a
 # debug build: `make CFLAGS="-O0 -g -std=c11 -Wall -Wextra"`.

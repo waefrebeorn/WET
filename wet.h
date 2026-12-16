@@ -159,6 +159,8 @@ typedef enum {
     WET_CLASS_DOCK,
     WET_CLASS_CANVAS,
     WET_CLASS_GRID,
+    WET_CLASS_TABCONTROL,
+    WET_CLASS_LISTVIEW,
     WET_CLASS_CUSTOM
 } WetClassId;
 
@@ -172,6 +174,20 @@ WetWidget *wet_widget_child (const WetWidget *w, int index);
 int        wet_widget_nchildren(const WetWidget *w);
 void       wet_widget_add   (WetWidget *parent, WetWidget *child);
 void       wet_widget_remove(WetWidget *parent, WetWidget *child);
+
+/* listview / tabcontrol accessors (added with those widgets). */
+int  wet_listview_ncols(WetWidget *w);
+int  wet_listview_nrows(WetWidget *w);
+const char *wet_listview_title(WetWidget *w, int c);
+const char *wet_listview_cell(WetWidget *w, int row, int col);
+int  wet_listview_selected(WetWidget *w);
+void wet_listview_set_selected(WetWidget *w, int row);
+void wet_listview_set_table(WetWidget *w, char **flat, int nrows, int ncols, char **titles);
+int  wet_tabcontrol_active(WetWidget *w);
+void wet_tabcontrol_set_active(WetWidget *w, int idx);
+const char *wet_tabcontrol_label(WetWidget *w, int i);   /* tabs[i] or NULL if default */
+void wet_tabcontrol_set_tabs(WetWidget *w, char **labels, int n);
+
 
 const char     *wet_widget_id    (const WetWidget *w);
 WetClassId      wet_widget_class(const WetWidget *w);

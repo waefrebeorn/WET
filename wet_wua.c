@@ -121,6 +121,7 @@ static WetClassId class_from_name(const char *name) {
         {"groupbox", WET_CLASS_GROUPBOX}, {"image", WET_CLASS_IMAGE},
         {"stack", WET_CLASS_STACK},       {"dock", WET_CLASS_DOCK},
         {"canvas", WET_CLASS_CANVAS},     {"grid", WET_CLASS_GRID},
+        {"tabcontrol", WET_CLASS_TABCONTROL}, {"listview", WET_CLASS_LISTVIEW},
         {NULL, 0}
     };
     for (int i = 0; tab[i].n; i++)
@@ -170,7 +171,11 @@ static void set_int_prop(WetWidget *w, const char *key, int v) {
         if (w->cls->id == WET_CLASS_SLIDER) { wet_slider_set_minimum(w, v); return; }
         return;
     }
-    if (strcmp(key, "selected") == 0)  { wet_listbox_set_select(w, v); return; }
+    if (strcmp(key, "selected") == 0)  {
+        if (w->cls->id == WET_CLASS_LISTVIEW) wet_listview_set_selected(w, v);
+        else wet_listbox_set_select(w, v);
+        return;
+    }
     if (strcmp(key, "password") == 0)  { wet_textbox_set_password(w, v != 0); return; }
     if (strcmp(key, "columns") == 0)   { wet_grid_set_columns(w, v); return; }
     if (strcmp(key, "rows") == 0)      { wet_grid_set_rows(w, v); return; }
@@ -221,6 +226,70 @@ static void add_handler(WetWuaCtx *ctx, WetWidget *w, WetEventKind kind,
 /* Apply a constructor table's named properties, listbox items, explicit
  * size and event handlers to a fresh widget.  Shared by build_widget (the
  * wet.<cls>{...} form) and wet.create(cls, id, {...}). */
+
+/* ---- listview / tabcontrol construction helpers (Wua) ---- */
+static wb_lv_table *lv_cols_table(WetWuaCtx *ctx, WetWidget *w) {
+    wb_lv *L = ctx->L; int nc = wet_listview_ncols(w);
+    wb_lv_table *arr = wb_lv_table_new(L, nc > 0 ? nc : 1, 0);
+    for (int c = 0; c < nc; c++) { const char *s = wet_listview_title(w, c);
+        wb_lv_table_set(L, arr, wb_lv_integer(c + 1), s ? str(s) : wb_lv_nil()); }
+    return arr;
+}
+static wb_lv_table *lv_rows_table(WetWuaCtx *ctx, WetWidget *w) {
+    wb_lv *L = ctx->L; int nr = wet_listview_nrows(w), nc = wet_listview_ncols(w);
+    wb_lv_table *arr = wb_lv_table_new(L, nr > 0 ? nr : 1, 0);
+    for (int r = 0; r < nr; r++) {
+        wb_lv_table *row = wb_lv_table_new(L, nc > 0 ? nc : 1, 0);
+        for (int c = 0; c < nc; c++) { const char *s = wet_listview_cell(w, r, c);
+            wb_lv_table_set(L, row, wb_lv_integer(c + 1), s ? str(s) : wb_lv_nil()); }
+        wb_lv_value v; v.t = WB_LV_TABLE; v.as.tab = row;
+        wb_lv_table_set(L, arr, wb_lv_integer(r + 1), v);
+    }
+    return arr;
+}
+static void wua_lv_apply(WetWuaCtx *ctx, WetWidget *w, wb_lv_table *rows_tbl, wb_lv_table *cols_tbl) {
+    wb_lv *L = ctx->L;
+    int ncols = cols_tbl ? (int)wb_lv_table_len(cols_tbl) : 0;
+    int nrows = rows_tbl ? (int)wb_lv_table_len(rows_tbl) : 0;
+    if (ncols <= 0) {
+        for (int i = 1; i <= nrows; i++) {
+            wb_lv_value r = wb_lv_table_get(L, rows_tbl, wb_lv_integer(i));
+            if (r.t == WB_LV_TABLE) { int rl = (int)wb_lv_table_len(r.as.tab); if (rl > ncols) ncols = rl; }
+        }
+    }
+    if (ncols <= 0) ncols = 1;
+    char **flat = calloc((size_t)(nrows > 0 ? nrows : 1) * (size_t)ncols, sizeof(char *));
+    for (int i = 0; i < nrows; i++) {
+        wb_lv_value r = wb_lv_table_get(L, rows_tbl, wb_lv_integer(i + 1));
+        for (int j = 0; j < ncols; j++) {
+            const char *s = "";
+            if (r.t == WB_LV_TABLE) {
+                wb_lv_value c = wb_lv_table_get(L, r.as.tab, wb_lv_integer(j + 1));
+                if (c.t == WB_LV_STR) s = wb_lv_tostring(c);
+            }
+            flat[i * ncols + j] = strdup(s);
+        }
+    }
+    char **titles = calloc((size_t)ncols, sizeof(char *));
+    for (int c = 0; c < ncols; c++) {
+        const char *s = "";
+        if (cols_tbl) { wb_lv_value v = wb_lv_table_get(L, cols_tbl, wb_lv_integer(c + 1));
+            if (v.t == WB_LV_STR) s = wb_lv_tostring(v); }
+        titles[c] = strdup(s);
+    }
+    wet_listview_set_table(w, flat, nrows, ncols, titles);
+}
+static void wua_tc_apply_tabs(WetWuaCtx *ctx, WetWidget *w, wb_lv_table *tabs_tbl) {
+    wb_lv *L = ctx->L;
+    int n = tabs_tbl ? (int)wb_lv_table_len(tabs_tbl) : 0;
+    char **labels = calloc((size_t)(n > 0 ? n : 1), sizeof(char *));
+    for (int i = 0; i < n; i++) {
+        wb_lv_value v = wb_lv_table_get(L, tabs_tbl, wb_lv_integer(i + 1));
+        labels[i] = strdup(v.t == WB_LV_STR ? wb_lv_tostring(v) : "");
+    }
+    wet_tabcontrol_set_tabs(w, labels, n);
+}
+
 static void apply_ctor_table(WetWuaCtx *ctx, WetWidget *w, wb_lv_table *t) {
     wb_lv *L = ctx->L;
     /* Order-independent construction: a script may write {selected=1,
@@ -237,6 +306,21 @@ static void apply_ctor_table(WetWuaCtx *ctx, WetWidget *w, wb_lv_table *t) {
                 if (v.t == WB_LV_STR) wet_listbox_add(w, wb_lv_tostring(v));
             }
         }
+    }
+
+    if (w->cls->id == WET_CLASS_LISTVIEW) {
+        wb_lv_value rv = wb_lv_table_get(L, t, k(L, "rows"));
+        wb_lv_value cv = wb_lv_table_get(L, t, k(L, "columns"));
+        wua_lv_apply(ctx, w,
+                     (rv.t == WB_LV_TABLE) ? rv.as.tab : NULL,
+                     (cv.t == WB_LV_TABLE) ? cv.as.tab : NULL);
+    } else if (w->cls->id == WET_CLASS_TABCONTROL) {
+        wb_lv_value tv = wb_lv_table_get(L, t, k(L, "tabs"));
+        if (tv.t == WB_LV_TABLE) wua_tc_apply_tabs(ctx, w, tv.as.tab);
+        wb_lv_value av = wb_lv_table_get(L, t, k(L, "active"));
+        if (av.t != WB_LV_NIL) { int ok = 0; wet_tabcontrol_set_active(w, (int)wb_lv_tointeger(av, &ok)); }
+        wb_lv_value sv = wb_lv_table_get(L, t, k(L, "select"));
+        if (sv.t != WB_LV_NIL) { int ok = 0; wet_tabcontrol_set_active(w, (int)wb_lv_tointeger(sv, &ok)); }
     }
     {
         wb_lv_value mn = wb_lv_table_get(L, t, k(L, "minimum"));
@@ -542,6 +626,29 @@ static wb_lv_value proxy_index_fn(wb_lv *L, wb_lv_value *args, int n, void *ud) 
     const char *key = wb_lv_tostring(args[1]);
     if (!key) return wb_lv_nil();
 
+
+    if (w->cls->id == WET_CLASS_LISTVIEW) {
+        if (strcmp(key, "columns") == 0) { wb_lv_value o; o.t = WB_LV_TABLE; o.as.tab = lv_cols_table(ctx, w); return o; }
+        if (strcmp(key, "rows") == 0)    { wb_lv_value o; o.t = WB_LV_TABLE; o.as.tab = lv_rows_table(ctx, w); return o; }
+        if (strcmp(key, "selected") == 0) return wb_lv_integer(wet_listview_selected(w));
+        if (strcmp(key, "items") == 0 || strcmp(key, "item") == 0 ||
+            strcmp(key, "add") == 0 || strcmp(key, "remove") == 0 || strcmp(key, "clear") == 0)
+            return wb_lv_nil();
+    } else if (w->cls->id == WET_CLASS_TABCONTROL) {
+        if (strcmp(key, "tabs") == 0) {
+            int n = (int)wet_widget_nchildren(w);
+            wb_lv_table *arr = wb_lv_table_new(L, n > 0 ? n : 1, 0);
+            char buf[64];
+            for (int i = 0; i < n; i++) {
+                const char *l = wet_tabcontrol_label(w, i);
+                if (!l) { snprintf(buf, sizeof buf, "Tab %d", i + 1); l = buf; }
+                wb_lv_table_set(L, arr, wb_lv_integer(i + 1), str(l));
+            }
+            wb_lv_value o; o.t = WB_LV_TABLE; o.as.tab = arr; return o;
+        }
+        if (strcmp(key, "active") == 0 || strcmp(key, "select") == 0)
+            return wb_lv_integer(wet_tabcontrol_active(w));
+    }
     if (strcmp(key, "text") == 0) {
         const char *s = NULL;
         switch (w->cls->id) {
@@ -635,6 +742,29 @@ static wb_lv_value proxy_newindex_fn(wb_lv *L, wb_lv_value *args, int n, void *u
         }
     }
 
+
+    if (w->cls->id == WET_CLASS_LISTVIEW) {
+        if (strcmp(key, "rows") == 0) {
+            if (args[2].t == WB_LV_TABLE) wua_lv_apply(ctx, w, args[2].as.tab, lv_cols_table(ctx, w));
+            return wb_lv_nil();
+        }
+        if (strcmp(key, "columns") == 0) {
+            if (args[2].t == WB_LV_TABLE) wua_lv_apply(ctx, w, lv_rows_table(ctx, w), args[2].as.tab);
+            return wb_lv_nil();
+        }
+        if (strcmp(key, "selected") == 0) { int ok = 0; wet_listview_set_selected(w, (int)wb_lv_tointeger(args[2], &ok)); return wb_lv_nil(); }
+        if (strcmp(key, "items") == 0 || strcmp(key, "item") == 0 ||
+            strcmp(key, "add") == 0 || strcmp(key, "remove") == 0 || strcmp(key, "clear") == 0)
+            return wb_lv_nil();
+    } else if (w->cls->id == WET_CLASS_TABCONTROL) {
+        if (strcmp(key, "tabs") == 0) {
+            if (args[2].t == WB_LV_TABLE) wua_tc_apply_tabs(ctx, w, args[2].as.tab);
+            return wb_lv_nil();
+        }
+        if (strcmp(key, "active") == 0 || strcmp(key, "select") == 0) {
+            int ok = 0; wet_tabcontrol_set_active(w, (int)wb_lv_tointeger(args[2], &ok)); return wb_lv_nil();
+        }
+    }
     if (strcmp(key, "text") == 0) {
         const char *s = (args[2].t == WB_LV_STR) ? wb_lv_tostring(args[2]) : NULL;
         switch (w->cls->id) {
@@ -867,7 +997,7 @@ void wet_wua_register(WetWua *wl) {
     static const char *ctors[] = {
         "label", "button", "textbox", "checkbox", "listbox", "progress",
         "slider", "separator", "groupbox", "image", "stack", "dock",
-        "canvas", "grid", NULL
+        "canvas", "grid", "listview", "tabcontrol", NULL
     };
     for (int i = 0; ctors[i]; i++)
         WET_FN(ctors[i], wet_ctor, (void *)ctors[i]);

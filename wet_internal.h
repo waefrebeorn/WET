@@ -98,6 +98,24 @@ typedef struct {
     int col_gap, row_gap;
 } WetGridPanel;
 
+/* listview: a table. cells are flat nrows*ncols; column 0 is the row label. */
+typedef struct {
+    int ncols;              /* number of columns */
+    char **col_titles;      /* ncols titles (may be NULL) */
+    int *col_widths;        /* ncols pixel widths (0 = auto) */
+    char **cells;           /* flat nrows*ncols cell strings */
+    int nrows;
+    int selected;           /* selected row index, -1 = none */
+    int scroll;             /* first visible row (reserved; no wheel yet) */
+} WetListView;
+
+/* tabcontrol: a strip of tabs over one active page. Children are the pages. */
+typedef struct {
+    char **tabs;            /* optional labels (may be NULL) */
+    int      nlabels;       /* length of tabs */
+    int      active;        /* active page index (into children) */
+} WetTabControl;
+
 typedef struct {
     /* A designer sets an explicit size; the canvas then honours it instead of
      * the control's measured desired size. */

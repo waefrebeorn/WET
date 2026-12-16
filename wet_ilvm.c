@@ -55987,7 +55987,9 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                         int dn0b = dn - np;
                         if (dn0b < 0) dn0b = 0;
                         if (haveb && !dbgq_WET_NO_PBOX) {
-                            static const char *prim_full_b[] = {
+                                                    if (wet_env_flag("WET_DLG"))
+                            fprintf(stderr, "[bxBLK] vrow=%u dn0b=%d donb=%d ogin2=%d\n", vrow, dn0b, donb, (int)o->gin2);
+static const char *prim_full_b[] = {
                                 "System.Double", "System.Single", "System.Int32", "System.Int64",
                                 "System.UInt32", "System.UInt64", "System.Int16", "System.UInt16",
                                 "System.SByte", "System.Byte", "System.Boolean", "System.Char",
@@ -55999,12 +56001,20 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                                 if (cellb->kind != ILV_I4 && cellb->kind != ILV_I8 && cellb->kind != ILV_R8) continue;
                                 const char *pnb = sgb.params[pq];
                                 int refb = 0;
+                                if (wet_env_flag("WET_DLG"))
+                                    fprintf(stderr, "[bxPQ] vrow=%u pq=%d pnb='%s' kind=%d dn0b=%d\n", vrow, pq, pnb, (int)cellb->kind, dn0b);
                                 if (pnb[0] == '!') {
                                     int kk = atoi(pnb + (pnb[1] == '!' ? 2 : 1));
                                     uint32_t tkb = 0;
                                     int tkimg = -1;
                                     if (ogb && kk >= 0 && kk < ogb->n) { tkb = ogb->t[kk]; tkimg = ogb->img[kk]; }
                                     else if (kk >= 0 && kk + 1 < donb) { tkb = dotb[kk + 1]; tkimg = doib[kk + 1]; }
+                                    if (wet_env_flag("WET_DLG"))
+                                        fprintf(stderr, "[bxRK] vrow=%u kk=%d ogbN=%d dot0=%u dot1=%u doib1=%d -> tkb=%u tkimg=%d\n",
+                                                vrow, kk, ogb ? ogb->n : -1,
+                                                (ogb && ogb->n > 0) ? ogb->t[0] : 0u,
+                                                (ogb && ogb->n > 0) ? ogb->img[0] : -1,
+                                                dotb[0], dotb[1], doib[1], tkb, tkimg);
                                     if (tkb) {
                                         if ((tkb >> 24) == 0xFF) {
                                             uint32_t ecb = tkb & 0xFFu;

@@ -539,6 +539,55 @@ static void test_theme_registry(void) {
     }
 }
 
+
+static void test_listview_measure_select(void) {
+    WetApp *app = wet_app_new(300, 200);
+    app->render = &g_rec;
+    WetWidget *lv = wet_widget_new(app, WET_CLASS_LISTVIEW, "lv");
+    char **titles = malloc(2 * sizeof(char *)); titles[0] = strdup("Name"); titles[1] = strdup("Size");
+    char **flat = malloc(4 * sizeof(char *));
+    flat[0] = strdup("alpha"); flat[1] = strdup("10");
+    flat[2] = strdup("beta");  flat[3] = strdup("20");
+    wet_listview_set_table(lv, flat, 2, 2, titles);   /* takes ownership */
+    wet_app_root(app, lv);
+    wet_app_layout(app);
+    CHECK(wet_listview_ncols(lv) == 2 && wet_listview_nrows(lv) == 2, "listview is 2x2");
+    CHECK(lv->desired.w > 0 && lv->desired.h > 0, "listview measures a size");
+    CHECK(wet_listview_selected(lv) == -1, "nothing selected initially");
+    int fh = wet_text_height(), hdr = fh + 2;
+    click(app, lv->rect.x + 5, lv->rect.y + hdr + (1 * fh + fh / 2));
+    CHECK(wet_listview_selected(lv) == 1, "clicking a row selects it");
+    click(app, lv->rect.x + 5, lv->rect.y + 3);
+    CHECK(wet_listview_selected(lv) == 1, "clicking the header does not change selection");
+    wet_app_free(app);
+}
+
+static void test_tabcontrol_switch(void) {
+    WetApp *app = wet_app_new(300, 150);
+    app->render = &g_rec;
+    WetWidget *tc = wet_widget_new(app, WET_CLASS_TABCONTROL, "tc");
+    char **tabs = malloc(2 * sizeof(char *)); tabs[0] = strdup("General"); tabs[1] = strdup("Advanced");
+    wet_tabcontrol_set_tabs(tc, tabs, 2);   /* takes ownership */
+    WetWidget *p0 = wet_widget_new(app, WET_CLASS_STACK, "p0");
+    WetWidget *l0 = wet_widget_new(app, WET_CLASS_LABEL, "l0"); wet_label_set_text(l0, "Page0");
+    wet_widget_add(p0, l0);
+    WetWidget *p1 = wet_widget_new(app, WET_CLASS_STACK, "p1");
+    WetWidget *l1 = wet_widget_new(app, WET_CLASS_LABEL, "l1"); wet_label_set_text(l1, "Page1");
+    wet_widget_add(p1, l1);
+    wet_widget_add(tc, p0); wet_widget_add(tc, p1);
+    wet_app_root(app, tc);
+    wet_app_layout(app);
+    CHECK(wet_tabcontrol_active(tc) == 0, "tab 0 active initially");
+    CHECK(p0->rect.h > 0 && p1->rect.h == 0, "only the active page is arranged");
+    int strip = wet_text_height() + 4;
+    int tw = tc->rect.w / 2;
+    click(app, tc->rect.x + tw + tw / 2, tc->rect.y + strip / 2);
+    wet_app_layout(app);
+    CHECK(wet_tabcontrol_active(tc) == 1, "clicking tab 2 switches active");
+    CHECK(p1->rect.h > 0 && p0->rect.h == 0, "new active page is arranged");
+    wet_app_free(app);
+}
+
 int main(void) {
     printf("=== wet framework ===\n");
     test_label_measure();
@@ -557,6 +606,8 @@ int main(void) {
     test_checkbox_toggles_and_fires_change();
     test_slider_reports_value();
     test_listbox_select();
+    test_listview_measure_select();
+    test_tabcontrol_switch();
     test_textbox_accepts_keys();
     test_textbox_password_masks();
     test_groupbox_reserves_caption_room();
