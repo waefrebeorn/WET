@@ -100,4 +100,6 @@ typedef struct {
 
 /* The uncached parse: fills img and returns 1 on success, 0 with a reason in *why. */
 int net_parse(const uint8_t *b, size_t n, netimg *img, const char **why);
+const netimg *net_load(const uint8_t *b, size_t n, const char **why);
+void net_cache_clear_last(void);
 #endif /* WET_NETMETA_INTERNAL_H */
