@@ -440,10 +440,13 @@ typedef struct {
  * header. Functions here are non-static so the module and the interpreter stay one definition
  * each; the two *_reset hooks are what wet_ilvm_free calls to drop per-VM state that owns
  * heap buffers (a cached method table, the intern pool's object pointers).
- *
- * The image/rt accessors below (img_reserve/img_switch/rt_for/img_of_types_ptr/
- * open_type_of_token) live in wet_ilvm.c with the image loader and are declared here because
- * the layout code switches images to resolve a base in another assembly. */
+ */
+
+/* The image/rt accessors below: img_reserve/img_switch/rt_for/img_of_types_ptr live in
+ * wet_ilvm_loader.c and are declared here because the layout code switches images to resolve
+ * a base in another assembly. open_type_of_token stays in wet_ilvm.c with the image loader --
+ * it is mutually recursive with the static type_row_of_typeref and reads wet_ilvm.c-only state
+ * (the generic record table, decode_type_arg, the on-demand loader, g_allow_asm_load). */
 
 /* Per-image method cache: methods_of hands out a shared table (or a caller-sized stack copy)
  * and methods_release is a no-op for a cached one. */
