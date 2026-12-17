@@ -305,6 +305,15 @@ typedef struct {
     int nfin;
 } frame;
 
+/* The object kinds a wobj can carry. WOBJ_VAL is a CLI value (boxed or unboxed), WOBJ_STR a
+ * string, WOBJ_DELEGATE a (target, method) pair; the interpreter dispatches on `kind` and
+ * keeps the payload in v[]. */
+enum { WOBJ_OBJ = 1, WOBJ_ARR, WOBJ_STR, WOBJ_BOX, WOBJ_VAL, WOBJ_DELEGATE, WOBJ_CMP, WOBJ_DICT };
+/* A delegate is the (target, method) pair and nothing else: the CLR's Delegate::.ctor is
+ * InternalCall, so there is no IL to run and no fields to lay out. `n` holds the MethodDef row,
+ * `img` the image it belongs to, and `v[0]` the target -- null for a static method, which is
+ * also how the call site knows whether to pass `this`. */
+
 /* One heap object. A wobj is allocated from the VM arena (a wb_tagheap block) with a flexible
  * trailing v[]; `kind` selects the layout, `xb` holds explicit-layout struct bytes. */
 typedef struct {
@@ -422,5 +431,71 @@ typedef struct {
     int pg_cap, pg_cnt, pg_indexed;
     rt_mc    *mc;               /* [nmethods+1] per-method parse cache (see rt_mc) */
 } wet_rt;
+
+/* ---- wet_ilvm_core.c: the runtime core -------------------------------------------
+ * The method cache, field layout/inherited slots, explicit-layout scalars, the string
+ * interning pool and the small runtime helpers they share. wet_ilvm.c keeps the interpreter
+ * loop, the BCL type implementations and the reflection surface; it calls these through this
+ * header. Functions here are non-static so the module and the interpreter stay one definition
+ * each; the two *_reset hooks are what wet_ilvm_free calls to drop per-VM state that owns
+ * heap buffers (a cached method table, the intern pool's object pointers).
+ *
+ * The image/rt accessors below (img_reserve/img_switch/rt_for/img_of_types_ptr/
+ * open_type_of_token) live in wet_ilvm.c with the image loader and are declared here because
+ * the layout code switches images to resolve a base in another assembly. */
+
+/* Per-image method cache: methods_of hands out a shared table (or a caller-sized stack copy)
+ * and methods_release is a no-op for a cached one. */
+int methods_of(wet_ilvm *vm, const wet_netmeta_type *ty, wet_netmeta_method *small,
+                wet_netmeta_method **out);
+void methods_release(void *p);
+void methods_cache_reset(void);
+
+/* Field layout: the declared kind/width of a field signature, explicit-layout scalar access,
+ * and the inherited-slot count that places a field in its object. */
+int field_kind_of(wet_ilvm *vm, uint32_t sig_idx);
+int field_width_of(wet_ilvm *vm, uint32_t sig_idx);
+int xb_load(const wobj *o, uint32_t off, int w, uint8_t kind, wet_ilv *out);
+int xb_store(wobj *o, uint32_t off, int w, const wet_ilv *v);
+int is_explicit_layout(wet_ilvm *vm, uint32_t trow);
+int32_t own_slots(wet_ilvm *vm, uint32_t trow);
+int32_t base_slots(wet_ilvm *vm, wet_rt *rt, int img, uint32_t t);
+
+/* The lazily built per-image runtime: rt_get builds (and caches) it, rt_fill is rt_build. */
+int rt_build(wet_ilvm *vm, wet_rt *rt);
+wet_rt *rt_get(wet_ilvm *vm);
+
+/* Type lookup by namespace/name, and the trace switch the layout diagnostics read once. */
+int type_row_of_name(wet_ilvm *vm, const char *tns, const char *tnm, uint32_t *row_out,
+                     int *img_out, char *why, size_t whycap);
+int ts_trace_on(void);
+
+/* String interning: the process-wide literal pool. */
+wobj *intern_lookup(const uint16_t *u, int n);
+void intern_add(wobj *o);
+void intern_pool_reset(void);
+
+/* Runtime helpers the core owns and wet_ilvm.c calls: refusal (the first one wins and is
+ * copied), the WET_* switch cache, the ILV scalar accessors, and the image/rt accessors the
+ * layout code needs to follow a base into another assembly. */
+void fail(wet_ilvm *vm, const char *msg);
+int wet_tr(void);
+int wet_env_flag(const char *name);
+int wet_pdbg(void);
+int wet_pil(void);
+int ieq7_cached(void);
+int64_t as_i(const wet_ilv *v);
+double as_d(const wet_ilv *v);
+int is_real(const wet_ilv *v);
+int img_reserve(wet_ilvm *vm);
+int img_switch(wet_ilvm *vm, int idx);
+wet_rt *rt_for(wet_ilvm *vm, int img);
+int img_of_types_ptr(wet_ilvm *vm, const void *ty);
+int open_type_of_token(wet_ilvm *vm, uint32_t tok, uint32_t *row, int *img);
+
+/* Per-helper call counters (WET_STAT) and the image-generation stamp every pointer-keyed
+ * cache validates against; defined in wet_ilvm.c with the interpreter's own counters. */
+extern volatile unsigned long wet_g_prof[16];
+extern const char *g_rtb_why;
 
 #endif /* WET_ILVM_INTERNAL_H */
