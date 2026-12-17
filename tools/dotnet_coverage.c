@@ -8,7 +8,7 @@
 #include "wet_cil.h"
 #include "wet_netmeta.h"
 #include "wet_sig.h"
-#include "wet_ilvm.h"
+#include "wet_ilvm_internal.h"
 
 #include <stdio.h>
 #include <stdlib.h>

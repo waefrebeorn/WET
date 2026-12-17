@@ -9,7 +9,7 @@
  * every `blt` on negative numbers wrong.
  */
 #include <math.h>
-#include "wet_ilvm.h"
+#include "wet_ilvm_internal.h"
 
 #include "wet_clilayout.h"
 #include "wet_sig.h"

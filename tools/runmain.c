@@ -11,7 +11,7 @@ extern volatile unsigned long wet_g_ndisp, wet_g_nenter, wet_g_nins, wet_g_nobj;
 extern volatile unsigned long wet_g_prof[16];
 extern volatile unsigned long wet_g_mbrhit, wet_g_mbrfull;
 extern volatile unsigned long long wet_g_nbytes;
-#include "wet_ilvm.h"
+#include "wet_ilvm_internal.h"
 #include "wet_netmeta.h"
 #include "wet_sig.h"
 

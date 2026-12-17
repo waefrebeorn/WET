@@ -8,7 +8,7 @@
  * Methods are located by type name and method name rather than by hard-coded rows, so this
  * keeps working across mscorlib builds of the same version.
  */
-#include "wet_ilvm.h"
+#include "wet_ilvm_internal.h"
 #include "wet_netmeta.h"
 #include "wet_sig.h"
 

@@ -9,7 +9,7 @@
  * tools/probe_matrix.py compares this against what the CLR prints for the same methods, which
  * is the whole point: expected values are never written down by hand.
  */
-#include "wet_ilvm.h"
+#include "wet_ilvm_internal.h"
 #include "wet_netmeta.h"
 
 #include <stdio.h>
