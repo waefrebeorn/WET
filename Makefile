@@ -53,7 +53,7 @@ HIVE := externals/wua/thirdparty/wubuhive
 WUA_SRCS := $(wildcard $(WUA)/wb_lv_*.c) $(HIVE)/src/wb_budget.c
 CFLAGS += -I$(HIVE)/include
 
-FRAMEWORK := wet_widget.c wet_layout.c wet_layout_stack.c wet_layout_dock.c \
+FRAMEWORK := wet_widget.c wet_theme.c wet_textmetrics.c wet_layout.c wet_layout_stack.c wet_layout_dock.c \
              wet_layout_canvas.c wet_layout_grid.c wet_layout_common.c \
              wet_render.c wet_controls.c \
              wet_controls_label.c wet_controls_button.c wet_controls_textbox.c \
