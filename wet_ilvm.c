@@ -431,7 +431,7 @@ static void *obj_bytes(wet_ilvm *vm, size_t bytes, size_t align) {
     return q;
 }
 
-static wobj *obj_new(wet_ilvm *vm, wet_rt *rt, int kind, uint32_t type_row, int32_t n,
+wobj *obj_new(wet_ilvm *vm, wet_rt *rt, int kind, uint32_t type_row, int32_t n,
                      uint8_t ek) {
     if (wet_env_flag("WET_PDBG") && type_row == 355 && kind == WOBJ_VAL) {
         fprintf(stderr, "[mint355] cur=%d mrow=%u depth=%d ek=0x%02X chain=", (int)vm->cur, (unsigned)vm->mrow, vm->depth, ek);
@@ -649,7 +649,7 @@ static wobj *obj_new_mdarr(wet_ilvm *vm, wet_rt *rt, uint8_t ek, uint8_t esz, in
 /* The flattened slot of element (i0, i1, ...) in row-major order, or -1 when any index is out
  * of range. ECMA-335 I.8.9.1: the last dimension varies fastest, and every dimension of an
  * array created by `new T[a,b]` has lower bound 0. */
-static int64_t mdarr_index(wet_ilvm *vm, const wobj *a, const wet_ilv *idx, int rank) {
+int64_t mdarr_index(wet_ilvm *vm, const wobj *a, const wet_ilv *idx, int rank) {
     int32_t dims[8];
     if (rank < 1 || rank > 8) { fail(vm, "array access with a rank this interpreter does not model"); return -1; }
     for (int i = 0; i < rank; i++) {
@@ -698,7 +698,7 @@ static int64_t wet_arr_index(wet_ilvm *vm, const wobj *a, const wet_ilv *idx, in
 #define WET_EK_DICTENUM   0xEAu  /* modelled Dictionary enumerator/KVP sentinel (NOT 0xFE: that is PROPHANDLE) */
 #define WET_EK_DICTCOLL   0xEBu  /* modelled Dictionary Key/ValueCollection */
 
-static wet_ilv ref_of(const wobj *o) {
+wet_ilv ref_of(const wobj *o) {
     wet_ilv v;
     v.kind = ILV_REF;
     v.i = (int64_t)(intptr_t)o;
@@ -706,7 +706,7 @@ static wet_ilv ref_of(const wobj *o) {
     return v;
 }
 
-static wobj *obj_of(const wet_ilv *v) {
+wobj *obj_of(const wet_ilv *v) {
     if (v->kind != ILV_REF) return NULL;
     return (wobj *)(intptr_t)v->i;
 }
@@ -715,7 +715,7 @@ static wobj *obj_of(const wet_ilv *v) {
  * fields, array elements, static slots and frame locals are all contiguous wet_ilv storage,
  * so one representation covers every addressable location. A byref to a local stays valid
  * for as long as its frame is: a callee runs while the caller's frame is alive. */
-static wet_ilv addr_of(wet_ilv *cell) {
+wet_ilv addr_of(wet_ilv *cell) {
     wet_ilv v;
     v.kind = ILV_ADDR;
     v.i = (int64_t)(intptr_t)cell;
@@ -928,7 +928,6 @@ static int find_method_in_image_by_name(wet_ilvm *vm, int img, uint32_t tyrow, c
  * wins over an entry in this table.
  */
 
-#define STR_MAX 4096
 
 /* Which CLI primitive a box holds. Declared up here (rather than beside fmt_prim) because the
  * string intrinsics ask for it too. */
@@ -936,7 +935,6 @@ enum { PRI_NONE = 0, PRI_BOOL, PRI_CHAR, PRI_I1, PRI_U1, PRI_I2, PRI_U2, PRI_I4,
        PRI_I8, PRI_U8, PRI_R4, PRI_R8 };
 
 /* Defined with the boxed-primitive helpers below; the string intrinsics need it first. */
-static int intrin_raise(wet_ilvm *vm, wet_rt *rt, const char *name);
 static int intrin_raise_msg(wet_ilvm *vm, wet_rt *rt, const char *name, const char *msg);
 static int obj_fits_name(wet_ilvm *vm, wobj *o, const char *fq);
 static uint32_t typedef_nested_child(wet_ilvm *vm, int img, uint32_t prow, const char *nm);
@@ -1170,7 +1168,7 @@ static int field_var_kind(wet_ilvm *vm, const wobj *o, uint32_t vi, uint32_t dro
     return 0;
 }
 
-static int is_str(const wet_ilv *v) {
+int is_str(const wet_ilv *v) {
     wobj *o = obj_of(v);
     return o && o->kind == WOBJ_STR;
 }
@@ -1182,7 +1180,7 @@ static int str_len(const wet_ilv *v) {
 
 static int u8_units(const char *s, int64_t *u, int cap);
 
-static wet_ilv mk_str(wet_ilvm *vm, wet_rt *rt, const int64_t *u, int n) {
+wet_ilv mk_str(wet_ilvm *vm, wet_rt *rt, const int64_t *u, int n) {
     wet_ilv v;
     memset(&v, 0, sizeof v);
     if (n < 0) n = 0;
@@ -3189,59 +3187,6 @@ static int i_str_join(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out)
     return ok;
 }
 
-/* ---- the runtime's own array members -------------------------------------------------
- * `int32[0...,0...]::Get/Set/.ctor` are InternalCalls on a type with no metadata row, so they
- * are keyed under "<array>". argv[0] is the array (hasthis), then the indices.
- */
-static int i_arr_get(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int nargs, wet_ilv *out) {
-    wobj *arr = obj_of(&a[0]);
-    if (!arr || arr->kind != WOBJ_ARR) return intrin_raise(vm, rt, "System.NullReferenceException");
-    int rank = nargs - 1;              /* argv[0] is the array; the rest are indices */
-    int64_t k = mdarr_index(vm, arr, &a[1], rank);
-    if (k < 0) return intrin_raise(vm, rt, "System.IndexOutOfRangeException");
-    *out = arr->v[k];
-    if (wet_tr())
-        fprintf(stderr, "[arrget] ek=0x%02X rank=%d k=%lld slotkind=%d slotrow=%u\n",
-                (unsigned)arr->ek, rank, (long long)k, (int)out->kind,
-                obj_of(out) ? obj_of(out)->type_row : 0);
-    return 1;
-}
-
-static int i_arr_set(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int nargs, wet_ilv *out) {
-    (void)out;
-    wobj *arr = obj_of(&a[0]);
-    if (!arr || arr->kind != WOBJ_ARR) return intrin_raise(vm, rt, "System.NullReferenceException");
-    int rank = nargs - 2;              /* argv[0] the array, argv[nargs-1] the value */
-    if (rank < 1) { fail(vm, "array Set with no index"); return 0; }
-    int64_t k = mdarr_index(vm, arr, &a[1], rank);
-    if (k < 0) return intrin_raise(vm, rt, "System.IndexOutOfRangeException");
-    arr->v[k] = a[nargs - 1];
-    if (wet_tr())
-        fprintf(stderr, "[arrset] ek=0x%02X rank=%d k=%lld valkind=%d valrow=%u valn=%d\n",
-                (unsigned)arr->ek, rank, (long long)k, (int)arr->v[k].kind,
-                obj_of(&arr->v[k]) ? obj_of(&arr->v[k])->type_row : 0,
-                obj_of(&arr->v[k]) ? obj_of(&arr->v[k])->n : 0);
-    return 1;
-}
-
-static int i_arr_clear(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
-    (void)out;
-    if (n < 3) { fail(vm, "Array.Clear with fewer than three arguments"); return 0; }
-    wobj *arr = obj_of(&a[0]);
-    if (!arr || arr->kind != WOBJ_ARR) { fail(vm, "Array.Clear on something that is not an array"); return 0; }
-    int64_t idx = as_i(&a[1]), len = as_i(&a[2]);
-    if (idx < 0 || len < 0 || idx + len > arr->n) {
-        fail(vm, "Array.Clear range outside the array");
-        return 0;
-    }
-    for (int64_t i = idx; i < idx + len; i++) {
-        memset(&arr->v[i], 0, sizeof arr->v[i]);
-        arr->v[i].kind = ILV_REF;
-    }
-    (void)rt;
-    return 1;
-}
-
 /* System.Array.InternalCreate(void* elementMT, int rank, int* lengths, int* bounds):
  * the EE entry behind every Array.CreateInstance overload. The element type arrives as a
  * packed MethodTable handle (unwrapped like every other type handle), the lengths as a
@@ -3352,128 +3297,10 @@ static int i_arr_copy(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int nargs, wet_ilv *
     return 1;
 }
 
-static int i_arr_rank(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int nargs, wet_ilv *out) {
-    (void)rt; (void)nargs;
-    wobj *arr = obj_of(&a[0]);
-    if (!arr || arr->kind != WOBJ_ARR) { fail(vm, "Rank on a non-array"); return 0; }
-    out->kind = ILV_I4;
-    out->i = (arr->rank > 1) ? arr->rank : 1;
-    return 1;
-}
 
-static int i_arr_getlength(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int nargs, wet_ilv *out) {
-    (void)nargs;
-    wobj *arr = obj_of(&a[0]);
-    if (!arr || arr->kind != WOBJ_ARR) { fail(vm, "GetLength on a non-array"); return 0; }
-    int64_t d = as_i(&a[1]);
-    int rank = (arr->rank > 1) ? arr->rank : 1;
-    if (d < 0 || d >= rank) return intrin_raise(vm, rt, "System.IndexOutOfRangeException");
-    out->kind = ILV_I4;
-    out->i = (arr->dims && rank > 1) ? arr->dims[d] : arr->n;
-    return 1;
-}
-
-static int i_arr_length(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int nargs, wet_ilv *out) {
-    (void)rt; (void)nargs;
-    wobj *arr = obj_of(&a[0]);
-    if (!arr || arr->kind != WOBJ_ARR) { fail(vm, "Length on a non-array"); return 0; }
-    out->kind = ILV_I4;
-    out->i = arr->n;              /* the TOTAL element count, as System.Array.Length is */
-    return 1;
-}
-
-static int i_arr_address(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int nargs, wet_ilv *out) {
-    /* `m[1,2] = 7` on a multi-dimensional array compiles to `::Address(i,j)` followed by
-     * stind.i4, so the address has to exist. It does: an array element IS a wet_ilv slot, which
-     * is exactly what ILV_ADDR points at (see addr_of), so a byref into an array is the same
-     * representation as a byref to a field or a local -- no new value kind and no raw bytes. */
-    wobj *arr = obj_of(&a[0]);
-    if (!arr || arr->kind != WOBJ_ARR) return intrin_raise(vm, rt, "System.NullReferenceException");
-    int rank = nargs - 1;
-    int64_t k = mdarr_index(vm, arr, &a[1], rank);
-    if (k < 0) return intrin_raise(vm, rt, "System.IndexOutOfRangeException");
-    *out = addr_of(&arr->v[k]);
-    return 1;
-}
-
-/* String.FastAllocateString(int): the BCL's own string allocation, `internal static`, called
- * by mscorlib's IL wherever a string is built (FormatHelper's StringBuilder, Exception's
- * message assembly). It is an InternalCall because only the runtime can make a String object,
- * which is exactly what this is; the characters are zero until the caller writes them, as the
- * CLR leaves them. */
-static int i_str_fastalloc(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
-    (void)n;
-    int64_t len = as_i(&a[0]);
-    if (len < 0) return intrin_raise(vm, rt, "System.OutOfMemoryException");
-    if (len > STR_MAX) { fail(vm, "FastAllocateString longer than the intrinsic buffer"); return 0; }
-    wobj *s = obj_new(vm, rt, WOBJ_STR, 0, (int32_t)len, 0);
-    if (!s) { fail(vm, "out of memory"); return 0; }
-    *out = ref_of(s);
-    return 1;
-}
-
-/* ---- System.Environment.GetResourceString ------------------------------------------
- * The BCL builds default exception messages out of mscorlib's embedded .resources stream
- * ("Specified argument was out of the range of valid values."), so a program that throws
- * `new ArgumentOutOfRangeException("x")` refused at GetResourceFromDefault -- an InternalCall
- * with no IL anywhere. The stream is in the image, so the answer is the image's own text.
- *
- * The key is looked up in every loaded image, because the caller may be mscorlib's IL asking
- * about its own resources. A key that is in no image is refused BY NAME rather than answered
- * with an empty string, and a stream that cannot be read is reported as that, not as "missing".
- */
-static int i_env_resstring(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out) {
-    (void)n;
-    if (!is_str(&a[0])) {
-        fail(vm, "Environment.GetResourceString with a non-string key: this intrinsic does not "
-                 "dispatch ToString");
-        return 0;
-    }
-    const wobj *s = obj_of(&a[0]);
-    char key[512];
-    if (s->n < 0 || (size_t)s->n >= sizeof key) {
-        fail(vm, "Environment.GetResourceString with a key longer than 511 characters");
-        return 0;
-    }
-    for (int32_t i = 0; i < s->n; i++) key[i] = (char)(s->v[i].i & 0x7F);
-    key[s->n] = 0;
-    char val[2048];
-    int unreadable = 0;
-    for (int k = 0; k < vm->nimg; k++) {
-        const uint8_t *b = (k == vm->cur) ? vm->buf : vm->img[k].buf;
-        size_t bl = (k == vm->cur) ? vm->len : vm->img[k].len;
-        if (!b) continue;
-        int r = wet_netmeta_resource_string(b, bl, key, val, sizeof val);
-        if (r == 1) {
-            int len = (int)strlen(val);
-            int64_t u[2048];
-            for (int i = 0; i < len; i++) u[i] = (unsigned char)val[i];
-            *out = mk_str(vm, rt, u, len);
-            return 1;
-        }
-        if (wet_env_flag("WET_RSTR"))
-            fprintf(stderr, "[rstr] key='%s' img=%d r=%d\n", key, k, r);
-        if (r < 0) unreadable = 1;
-    }
-    if (unreadable) {
-        fail(vm, "Environment.GetResourceString: a loaded image has a resource stream this "
-                 "reader cannot parse (not a RuntimeResourceSet, or truncated)");
-        return 0;
-    }
-    /* A key that is in no loaded image answers NULL, which is what the reference does: the
-     * intrinsic is the native `Environment.GetResourceString`, whose documented answer for a
-     * missing key is null, and the framework's own callers fall back to the exception type's
-     * default message. MEASURED: mscorlib.resources does not contain "Arg_OutOfMemoryException"
-     * at all (the string is absent from the 353031-byte blob), so a refusal here would refuse a
-     * question the BCL answers with null. */
-    if (wet_env_flag("WET_RSTR"))
-        fprintf(stderr, "[rstr] key='%s' missing in every image -> null\n", key);
-    memset(out, 0, sizeof *out);
-    out->kind = ILV_REF;
-    out->i = 0;
-    return 1;
-}
-
+/* Array.Get/Set/Address/Rank/Length/GetLength/Clear, String.FastAllocateString and
+ * Environment.GetResourceString live in wet_ilvm_intr.c; Copy and InternalCreate stay here
+ * because they need the type-handle unwrapper and the element kind/size walkers. */
 /* ---- System.Type, as far as a program can observe it without reflection ------------
  * `GetType()` is InternalCall in mscorlib, so `e.GetType().Name` refused and a program that
  * prints what it caught stopped there. What such a program uses is a NAME, so the value this
@@ -22530,7 +22357,7 @@ static int intrin_raise_msg(wet_ilvm *vm, wet_rt *rt, const char *name, const ch
     return 2;
 }
 
-static int intrin_raise(wet_ilvm *vm, wet_rt *rt, const char *name) {
+int intrin_raise(wet_ilvm *vm, wet_rt *rt, const char *name) {
     vm->exc_pren = 0;
     wobj *e = exc_mint(vm, rt, name);
     if (!e) { fail(vm, "out of memory while raising an exception"); return 0; }

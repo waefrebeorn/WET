@@ -266,6 +266,7 @@ struct wet_ilvm {
 };
 
 /* ---- shared interpreter types (moved out of wet_ilvm.c so every module shares one definition) ---- */
+#define STR_MAX 4096   /* runtime string buffers: a result longer than this is refused by name */
 #define STACKMAX 256   /* operand slots per frame; entry refuses a body declaring more (was 64 with no guard) */
 #define LOCALMAX 128   /* locals/args per frame; entry refuses beyond (was 32 with locals silently truncated) */
 #define EHMAX 64
@@ -492,6 +493,31 @@ int img_switch(wet_ilvm *vm, int idx);
 wet_rt *rt_for(wet_ilvm *vm, int img);
 int img_of_types_ptr(wet_ilvm *vm, const void *ty);
 int open_type_of_token(wet_ilvm *vm, uint32_t tok, uint32_t *row, int *img);
+
+/* ---- wet_ilvm_intr.c: the runtime's own InternalCall members ---------------------------------
+ * The array members (Get/Set/Address/Rank/Length/GetLength/Clear), String.FastAllocateString
+ * and System.Environment.GetResourceString have no IL anywhere: the BCL calls them natively and
+ * this runtime answers them directly. wet_ilvm.c keeps the interpreter loop, the BCL type
+ * implementations and the reflection surface; those members live in wet_ilvm_intr.c.
+ * The primitives they share stay in wet_ilvm.c, where the interpreter loop uses them. */
+int i_arr_get(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int nargs, wet_ilv *out);
+int i_arr_set(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int nargs, wet_ilv *out);
+int i_arr_clear(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out);
+int i_arr_rank(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int nargs, wet_ilv *out);
+int i_arr_getlength(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int nargs, wet_ilv *out);
+int i_arr_length(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int nargs, wet_ilv *out);
+int i_arr_address(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int nargs, wet_ilv *out);
+int i_str_fastalloc(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out);
+int i_env_resstring(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out);
+/* the object/array primitives wet_ilvm_intr.c calls (defined in wet_ilvm.c) */
+wobj *obj_of(const wet_ilv *v);
+int64_t mdarr_index(wet_ilvm *vm, const wobj *a, const wet_ilv *idx, int rank);
+wet_ilv addr_of(wet_ilv *cell);
+int intrin_raise(wet_ilvm *vm, wet_rt *rt, const char *name);
+wobj *obj_new(wet_ilvm *vm, wet_rt *rt, int kind, uint32_t type_row, int32_t n, uint8_t ek);
+wet_ilv ref_of(const wobj *o);
+wet_ilv mk_str(wet_ilvm *vm, wet_rt *rt, const int64_t *u, int n);
+int is_str(const wet_ilv *v);
 
 /* Per-helper call counters (WET_STAT) and the image-generation stamp every pointer-keyed
  * cache validates against; defined in wet_ilvm.c with the interpreter's own counters. */
