@@ -4253,6 +4253,51 @@ static int full_name_of(wet_ilvm *vm, const wobj *o, char *out, size_t cap) {
  * row printed "Foo`1" where the CLR prints "Foo`1[System.Int32]", which is a wrong value: two
  * different instantiations with one name. The arguments are TOKENS, as `objgen_record` stored them
  * from the call site's TypeSpec, so `enc_type_name` names each one. */
+/* The CLR display name of an OPEN generic type's scope: `Foo`1[T]`, a nested
+ * `Foo`1+Bar`1[T,U]` (enclosing parameters first), and a non-generic nested
+ * type of a generic type (`Foo`1+Node[T]`). An object of an open generic has
+ * no instantiation arguments to print, so the parameter NAMES are the only
+ * thing that distinguishes `Foo`1[T] from `Foo`1[U] -- the CLR prints them,
+ * and so must we. Enclosing-first order is the CLI's. */
+static int open_scope_names(wet_ilvm *vm, uint32_t trow, char *out, size_t cap) {
+    uint32_t chain[16];
+    int n = 0;
+    uint32_t t = trow;
+    while (t && n < 16) {
+        wet_netmeta_type tt;
+        if (!wet_netmeta_type_row(vm->buf, vm->len, t, &tt)) break;
+        chain[n++] = t;
+        t = tt.enclosing;
+    }
+    char names[WET_NET_NAME_MAX * 3];
+    size_t used = 0;
+    names[0] = 0;
+    for (int i = n - 1; i >= 0; i--) {
+        wet_netmeta_gparam gp[16];
+        int ng = wet_netmeta_generic_params(vm->buf, vm->len, 0, chain[i], gp, 16);
+        for (int j = 0; j < ng; j++) {
+            /* A nested type's GenericParam list can already carry the enclosing
+             * scope; dedupe so a nested open type prints [T,U] once, not [T,T,U]. */
+            int seen = 0;
+            for (const char *p = names; p < names + used; ) {
+                const char *comma = memchr(p, ',', names + used - p);
+                size_t len = comma ? (size_t)(comma - p) : (size_t)(names + used - p);
+                if (len == strlen(gp[j].name) && !strncmp(p, gp[j].name, len)) { seen = 1; break; }
+                if (!comma) break;
+                p = comma + 1;
+            }
+            if (seen) continue;
+            int w = snprintf(names + used, sizeof names - used, "%s%s",
+                             used ? "," : "", gp[j].name);
+            if (w < 0 || used + (size_t)w >= sizeof names) return 0;
+            used += (size_t)w;
+        }
+    }
+    if (!used) return 0;
+    snprintf(out, cap, "[%s]", names);
+    return 1;
+}
+
 static const char *prim_full_name_e(uint8_t e);
 
 static int obj_full_name(wet_ilvm *vm, const wobj *o, char *out, size_t cap) {
@@ -4285,7 +4330,14 @@ static int obj_full_name(wet_ilvm *vm, const wobj *o, char *out, size_t cap) {
     uint32_t t[8];
     int16_t im[8];
     int n = objgen_of(o, t, im);
-    if (n <= 0) return 1;
+    if (n <= 0) {
+        /* Open generic (or non-generic): an open generic prints its scope's
+         * parameter names; a non-generic type has none and is unchanged. */
+        char open[WET_NET_NAME_MAX * 3];
+        if (open_scope_names(vm, o->type_row, open, sizeof open))
+            snprintf(out, cap, "%s%s", out, open);
+        return 1;
+    }
     char args[WET_NET_NAME_MAX * 4];
     args[0] = 0;
     for (int i = 0; i < n && i < 4; i++) {
@@ -9757,6 +9809,10 @@ static int set_trace_string(wet_ilvm *vm, wet_ilv exv, const char *text) {
     int fs = exc_field_slot(vm, o, "_stackTraceString");
     if (fs < 0 || fs >= (int)o->n) return 0;
     size_t at = strlen(text);
+    /* The desktop's Exception.StackTrace carries no trailing newline; the captured
+     * frames do. Storing them raw made `e.StackTrace` and `e.ToString()` end in a
+     * stray CR/LF, which the host printed as a blank line after every trace. */
+    while (at > 0 && (text[at - 1] == '\n' || text[at - 1] == '\r')) at--;
     if (!at) return 0;
     int64_t *u = (int64_t *)malloc(at * sizeof(int64_t));
     if (!u) return 0;
@@ -23132,6 +23188,19 @@ static int i_type_fullname(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv 
             return 0;
         }
     }
+    if (g_type_tostring_mode && tt->pri != 1) {
+        /* Type.ToString of an OPEN generic carries the scope's parameter names
+         * ("Foo`1[T]", "Foo`1+Bar`1[T,U]", "Foo`1+Node[T]" for a non-generic
+         * nested type); Type.Name stays the bare open name. FullName of an open
+         * generic is not part of this corpus, so the append is ToString-only. */
+        char open[WET_NET_NAME_MAX * 3];
+        if (open_scope_names(vm, tt->type_row, open, sizeof open)) {
+            size_t fl9 = strlen(full);
+            if (fl9 + strlen(open) < sizeof full) {
+                strcpy(full + fl9, open);
+            }
+        }
+    }
     if (tt->pri == 2) {
         /* The CLR spells a rank-N array `Int32[,]` (commas), not `Int32[]` -- measured on
          * zzgen191 (`ctype=System.Int32[,]`), where answering [] made Expression.Constant
@@ -34334,8 +34403,13 @@ static int exc_tostring_rec(wet_ilvm *vm, wet_rt *rt, wobj *o, int depth, ustr9 
         /* the captured trace ends each frame with \n; FX lines end \r\n and the
          * final frame carries no trailing newline in its string */
         if (!ustr9_putobj(out, tr, 1)) return 0;
-        if (out->n > 0 && out->u[out->n - 1] == '\n') out->n--;
-        if (out->n > 0 && out->u[out->n - 1] == '\r') out->n--;
+        /* The captured trace may carry CRLF or LF endings; drop EVERY trailing
+         * CR/LF so Exception.ToString() ends exactly where the CLR's does (the
+         * host's Console.WriteLine supplies the final newline). Trimming one
+         * pair left a stray CR when the trace was CRLF-terminated, which showed
+         * up as a blank line after each stack trace. */
+        while (out->n > 0 && (out->u[out->n - 1] == '\n' || out->u[out->n - 1] == '\r'))
+            out->n--;
     }
     (void)rt;
     return 1;
