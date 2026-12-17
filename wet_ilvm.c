@@ -44,39 +44,7 @@ volatile unsigned long wet_g_prof[16];
 #define EHMAX 64
 #define FINMAX 64
 
-typedef struct {
-    const uint8_t *buf;
-    size_t len;
-    wet_ilv st[STACKMAX];
-    int sp;
-    wet_ilv loc[LOCALMAX];      /* LOCALS: indices are the LocalVarSig's, not the arguments' */
-    int nloc;
-    wet_ilv arg[LOCALMAX];      /* ARGUMENTS: a separate space (II.12.2.2). Sharing one array
-                                 * made ldloc.0 alias `this` in every instance method that
-                                 * had locals -- which is how a field read came back as a
-                                 * non-array inside a grow loop. */
-    int nargs;
 
-    /* exception handling */
-    wet_cil_eh eh[EHMAX];
-    int neh;
-    uint8_t eh_done[EHMAX];
-    int uw_active;              /* an unwind is in progress */
-    int uw_kind;                /* 0 = leave, 1 = throw */
-    wet_ilv uw_exc;             /* the exception object (throw) */
-    uint32_t uw_target;         /* the leave target */
-    uint32_t uw_from;           /* where the handler search starts */
-    wet_ilv cur_exc;            /* the exception a catch handler received (rethrow) */
-    int has_cur_exc;
-    uint32_t row;               /* the MethodDef row this frame runs: a FILTER body needs it, because
-                                 * it is entered by a second run_body of the SAME method */
-    int16_t img;                /* the image this frame decodes from; a callee road that switches
-                                 * vm->cur and forgets the restore (measured: binder delegate
-                                 * invoke leaving cur in System.Core, so Main's next call resolved
-                                 * its token in the wrong image) is healed at the decode loop top */
-    struct { uint32_t resume, region_off, region_len, hoff, hlen; } fin[FINMAX];
-    int nfin;
-} frame;
 
 /* Growable VM tables: capacity is memory, never a count a program can exhaust. Every table
  * below started life as a fixed array with a refusal at its edge (builders, run queue, raw
@@ -364,42 +332,7 @@ enum { WOBJ_OBJ = 1, WOBJ_ARR, WOBJ_STR, WOBJ_BOX, WOBJ_VAL, WOBJ_DELEGATE, WOBJ
  * `img` the image it belongs to, and `v[0]` the target -- null for a static method, which is
  * also how the call site knows whether to pass `this`. */
 
-typedef struct {
-    uint8_t  kind;
-    uint8_t  ek;        /* array element kind / boxed value kind */
-    uint8_t  pri;       /* for a boxed CLI primitive: which one (0 = not a primitive) */
-    uint8_t  rank;      /* array rank; 0 and 1 both mean one dimension */
-    uint32_t type_row;  /* runtime TypeDef row (0 for a string) */
-    int32_t  n;         /* field slots / array length (TOTAL elements) / character count */
-    int32_t *dims;      /* rank > 1: the element count per dimension, malloc'd */
-    int16_t  img;       /* which loaded image type_row belongs to */
-    uint8_t  esz;       /* array element size in CLR bytes; 0 = not known (see elem_size) */
-    int32_t  etok;      /* array element type TOKEN (0 when the element is a generic variable) */
-    int16_t  eimg;      /* the image etok belongs to */
-    int32_t  stok;      /* ARRAY ONLY: the TypeSpec token the array was CREATED from (0 = none).
-                         * A cast to that same row in that same image is an identity; the SHAPE is
-                         * never read from it, because another row can name the same array type. */
-    int16_t  simg;      /* the image stok belongs to */
-    int16_t  gin;       /* 0 = none; else 1 + the index of this object's instantiation */
-    int16_t  gin2;      /* METHOD handles only: the declaring TYPE's instantiation when gin
-                         * carries the method's own (generic methods reflected from a closed
-                         * type need BOTH dimensions -- DeclaringType closes over gin2 while
-                         * !!vars stay open; see gin_dim_ok9) */
-    uint32_t hid;       /* allocation sequence number: the identity hash. Address-derived
-                         * hashes made Hashtable probe order (hence binder rule-cache outcomes)
-                         * vary run to run with allocator addresses; the CLR's sync-block ids
-                         * are allocation-ordered the same way. */
-    void    *aux;       /* WOBJ_DICT: malloc'd wet_ilv entries (key,value pairs; n = pair count) */
-    uint8_t *xb;        /* explicit-layout storage: the struct's BYTES, NULL for every normal type */
-    uint32_t xn;        /* how many bytes xb holds */
-    uint32_t mowner;    /* OPEN constructed type only (pri == 1): the MethodDef row whose !!params
-                         * its arguments mention (type_token_of_generic_name stamps the ginbox
-                         * method). GetGenericArguments reads it back to answer the declared
-                         * parameter instead of substituting through live frames (dtest-044/062
-                         * binder inference). 0 = none. */
-    int16_t mowner_img;
-    wet_ilv  v[1];
-} wobj;
+
 
 /* ---- string interning ---------------------------------------------------------------
  * The CLR keeps one object per distinct string literal, so reference equality on literals holds
@@ -432,82 +365,11 @@ static void intern_add(wobj *o) {
     g_intern[g_nintern++] = o;
 }
 
-typedef struct {                 /* one generic instantiation's static storage for one type */
-    uint32_t t;                  /* declaring TypeDef row */
-    uint64_t key;                /* instantiation key from field_row_any */
-    wet_ilv *cells;              /* [nstat[t]] */
-} wet_staticblk;
 
-typedef struct {
-    /* Per-method parse cache: run_body re-parsed the method row, body header, EH clauses,
-     * signature and locals blob on EVERY call (binder priming makes millions of tiny calls;
-     * measured in the dtest-008/collectioninit profiles). Metadata is immutable per image,
-     * so each fact is parsed once per (image, row) and copied out. */
-    wet_netmeta_method m; uint8_t have_m;
-    wet_cil_body body; uint8_t have_body, body_ok;
-    wet_cil_eh *eh; int neh; uint8_t have_eh;
-    wet_sig_method *sig; uint8_t have_sig, sig_ok;   /* pointer: inline sig made rt_mc ~800B x 24k methods */
-    int nlocals; uint8_t have_loc;
-    uint8_t lockind[LOCALMAX];   /* typed local-init kinds from the LocalVarSig (dtest-032: an
-                                    untouched REF local must read back as REF null, not I4 0 --
-                                    ldind.ref copied the I4 cell and stelem.ref boxed it, so the
-                                    binder saw a non-null Int32 where FX sees null) */
-} rt_mc;
 
-typedef struct {
-    uint32_t ntypes, nfields, nmethods;
-    wet_netmeta_type *types;    /* [ntypes]           */
-    uint32_t *ext;              /* [ntypes+1] base TypeDef row, 0 when none/external */
-    int32_t  *ninst;            /* [ntypes+1] own instance field count */
-    int32_t  *nstat;            /* [ntypes+1] own static field count */
-    int32_t  *bslot;            /* [ntypes+1] inherited slot base, -1 = not computed */
-    int16_t  *fslot;            /* [nfields+1] slot inside its declaring type */
-    uint32_t *fdecl;            /* [nfields+1] declaring TypeDef row */
-    uint32_t *mtype;            /* [nmethods+1] declaring TypeDef row of a MethodDef: `!T` is
-                                 * relative to the type a method is DECLARED in, so resolving it
-                                 * against whichever generic frame happens to be on top reads the
-                                 * caller's argument. Measured on
-                                 * `OrderedEnumerable<string,string>` sorted inside
-                                 * `Sel<string,int>`: the sorter allocated its `TKey[]` keys as an
-                                 * int[] (esz=4) because the caller's `!1` was int. */
-    uint8_t  *fstatic;          /* [nfields+1] 1 = static */
-    uint64_t *finst;            /* [nfields+1] which generic instantiation owns a static field's
-                                 * cell: 0 = no instantiation has claimed it. The CLI gives each
-                                 * instantiation its own static storage, and this model has one
-                                 * cell per FieldDef, so the first instantiation claims it and a
-                                 * DIFFERENT one refuses instead of sharing state. */
-    uint8_t  *fkind;            /* [nfields+1] ILV_* kind of the declared field type, so an
-                                 * unassigned field reads as a TYPED zero instead of VOID */
-    uint32_t *fsig;
-    int8_t   *isval;            /* [ntypes+1] value type (derives from ValueType/Enum) */
-    uint8_t  *cinited;          /* [ntypes+1] 1 = .cctor has run */
-    uint8_t  *cinit_busy;       /* [ntypes+1] 1 while its .cctor runs (recursion guard) */
-    wet_ilv **statics;          /* [ntypes+1] static storage, allocated on first use */
-    /* Static storage PER GENERIC INSTANTIATION. The CLI gives `Foo<int>` and `Foo<string>` separate
-     * statics -- `Foo<int>.x = 1` must not be visible as `Foo<string>.x` -- and a single cell per
-     * FieldDef cannot say that. A block is keyed by (declaring type, instantiation key), where the
-     * key is the one field_row_any already computes for a generic instantiation and 0 means "the
-     * type itself", whose storage stays in `statics` above. */
-    wet_staticblk *sblk;
-    int nsblk, capsblk;
-    const uint8_t *for_buf;     /* the metadata buffer this runtime was BUILT from. Image slots
-                                 * cache a runtime by index, and a runtime built for one image's
-                                 * buffer has that image's type and field tables: serving it for a
-                                 * different image answered 4 types for a 5.5 MB mscorlib (measured,
-                                 * dtest-005) and every field row in it became a refusal. */
-    wobj    **heap;             /* everything allocated, freed by wet_ilvm_free */
-    int       nheap, capheap;
-    /* Page index over heap arrays/strings, for array_in_heap: an open-addressing table of
-     * (cell-page -> wobj) pairs. array_holding used to scan every heap object per query, and
-     * ldind/stind ask it on EVERY managed-pointer access -- with a 100k-object heap (the binder's
-     * symbol preload) that is a quadratic wall the program never climbs (measured: dtest-031
-     * sampling in array_in_heap at 175 s). Objects and their cell blocks never move after
-     * allocation (flexible array member), so the index stays exact; pg_indexed is the heap
-     * watermark already folded in. Key 0 is the empty sentinel: no cell lives in page 0. */
-    struct { uintptr_t page; wobj *o; } *pg;
-    int pg_cap, pg_cnt, pg_indexed;
-    rt_mc    *mc;               /* [nmethods+1] per-method parse cache (see rt_mc) */
-} wet_rt;
+
+
+
 
 /* The ILV_* kind a field's declared type occupies on the evaluation stack. A field slot starts
  * zeroed, and a zeroed slot whose kind is ILV_VOID makes `call f()` look like it returned
