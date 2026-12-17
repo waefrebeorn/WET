@@ -53,7 +53,13 @@ HIVE := externals/wua/thirdparty/wubuhive
 WUA_SRCS := $(wildcard $(WUA)/wb_lv_*.c) $(HIVE)/src/wb_budget.c
 CFLAGS += -I$(HIVE)/include
 
-FRAMEWORK := wet_widget.c wet_layout.c wet_render.c wet_controls.c \
+FRAMEWORK := wet_widget.c wet_layout.c wet_layout_stack.c wet_layout_dock.c \
+             wet_layout_canvas.c wet_layout_grid.c wet_layout_common.c \
+             wet_render.c wet_controls.c \
+             wet_controls_label.c wet_controls_button.c wet_controls_textbox.c \
+             wet_controls_checkbox.c wet_controls_listbox.c wet_controls_listview.c \
+             wet_controls_progress.c wet_controls_slider.c wet_controls_separator.c \
+             wet_controls_groupbox.c wet_controls_image.c \
              wet_app.c wet_input.c wet_backend_vbe.c
 
 TESTS := build/test_wet$(EXE) build/test_wet_wua$(EXE) build/test_wet_fb$(EXE) \
