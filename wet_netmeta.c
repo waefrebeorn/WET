@@ -20,33 +20,6 @@
 #include <string.h>
 #include "wet_netmeta_internal.h"
 
-/* ---- heap + row readers --------------------------------------------------------- */
-
-static const char *heap_str(const netimg *img, uint32_t idx) {
-    const deftables *d = &img->d;
-    if (!d->str || idx >= d->strsz) return "";
-    const char *s = (const char *)(d->str + idx);
-    size_t maxn = d->strsz - idx;
-    for (size_t i = 0; i < maxn; i++)
-        if (!s[i]) return s;
-    return "";
-}
-
-static uint32_t rd_idx(const uint8_t *tbl, size_t sz, size_t o, int wide, int *ok) {
-    uint32_t v = 0;
-    if (wide) { *ok = rd_u32(tbl, sz, o, &v); return v; }
-    uint32_t t = 0;
-    *ok = rd_u16(tbl, sz, o, &t);
-    return t;
-}
-
-static void copy_name(char *dst, size_t cap, const char *src) {
-    size_t i = 0;
-    if (!src) { dst[0] = 0; return; }
-    while (src[i] && i + 1 < cap) { dst[i] = src[i]; i++; }
-    dst[i] = 0;
-}
-
 /* ---- public API ----------------------------------------------------------------- */
 
 int wet_netmeta_blob(const uint8_t *buf, size_t len, uint32_t idx, const uint8_t **out,

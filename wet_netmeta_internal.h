@@ -102,4 +102,7 @@ typedef struct {
 int net_parse(const uint8_t *b, size_t n, netimg *img, const char **why);
 const netimg *net_load(const uint8_t *b, size_t n, const char **why);
 void net_cache_clear_last(void);
+const char *heap_str(const netimg *img, uint32_t idx);
+uint32_t rd_idx(const uint8_t *tbl, size_t sz, size_t o, int wide, int *ok);
+void copy_name(char *dst, size_t cap, const char *src);
 #endif /* WET_NETMETA_INTERNAL_H */
