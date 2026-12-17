@@ -526,5 +526,6 @@ int is_str(const wet_ilv *v);
  * cache validates against; defined in wet_ilvm.c with the interpreter's own counters. */
 extern volatile unsigned long wet_g_prof[16];
 extern const char *g_rtb_why;
+extern unsigned long wet_cache_gen;   /* bumped by every image load; declared here so the loader entry (wet_ilvm_image.c) can invalidate the pointer-keyed caches */
 
 #endif /* WET_ILVM_INTERNAL_H */

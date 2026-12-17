@@ -6,14 +6,14 @@
  * the swap that makes one image current at a time, and the lookup that maps a wet_netmeta_type
  * pointer back to the image whose runtime owns it.
  *
- * img_seed and wet_ilvm_add_image stay in wet_ilvm.c: img_seed is static to the interpreter's
- * start-up path and wet_ilvm_add_image is the loader entry that also stamps the C# dynamic
- * binder flag and bumps wet_cache_gen. The on-demand assembly loader (asm_load_once), the
- * TypeRef resolver (type_row_of_typeref) and open_type_of_token stay too: they are mutually
- * recursive and reach wet_ilvm.c-only state (loaded_push, g_grec/g_ngrec, the generic record
- * table, g_allow_asm_load, decode_type_arg), so moving any one of them alone would drag its
- * callers' statics along. open_type_of_token is declared here for those callers; its definition
- * stays in wet_ilvm.c.
+ * img_seed and wet_ilvm_add_image live in wet_ilvm_image.c: the loader entry that plants the
+ * first image, appends to this table and stamps the C# dynamic-binder flag. The on-demand
+ * assembly loader (asm_load_once), the TypeRef resolver (type_row_of_typeref) and
+ * open_type_of_token stay in wet_ilvm.c: they are mutually recursive and reach
+ * wet_ilvm.c-only state (loaded_push, g_grec/g_ngrec, the generic record table,
+ * g_allow_asm_load, decode_type_arg), so moving any one of them alone would drag its callers'
+ * statics along. open_type_of_token is declared here for those callers; its definition stays
+ * in wet_ilvm.c.
  */
 #include <stdlib.h>
 #include <string.h>
