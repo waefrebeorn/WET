@@ -54885,6 +54885,24 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                                     }
                                     crow = 0;
                                 } else if ((cprim = pri_of_elem(pe)) != 0) {
+                                    /* constrained. !0 on a primitive whose receiver is
+                                     * really a Nullable<T>: the CLR boxes T (ECMA-335
+                                     * box rule), not the nullable. Nullable<T>.ToString
+                                     * does exactly this with !0=T; boxing the nullable
+                                     * struct printed its address as the number. */
+                                    wobj *so = obj_of(cell);
+                                    if (!so && rslot && rslot->kind == ILV_ADDR)
+                                        so = struct_obj_of(vm, rslot, 0, -1);
+                                    if (so && so->kind == WOBJ_VAL && so->n >= 2) {
+                                        char nn[WET_NET_NAME_MAX];
+                                        if (full_name_of(vm, so, nn, sizeof nn) &&
+                                            !strcmp(nn, "System.Nullable`1")) {
+                                            wet_ilv hv = so->v[0];
+                                            int has = (hv.kind == ILV_I4) ? hv.i :
+                                                      (hv.kind == ILV_I8) ? hv.i : -1;
+                                            if (has) *rslot = so->v[1];
+                                        }
+                                    }
                                     crow = 0;                     /* boxed below, layout is exact */
                                 } else if (cell->kind == ILV_REF || cell->kind == ILV_VOID) {
                                     *rslot = *cell;               /* no binding: the value decides */
