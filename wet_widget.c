@@ -59,6 +59,8 @@ WetWidget *wet_widget_new(WetApp *app, WetClassId cls, const char *id) {
     w->id      = id ? strdup(id) : NULL;
     w->slot.halign = -1;   /* -1 = "not set", so the panel decides */
     w->slot.valign = -1;
+    w->slot.grid_col = -1; /* -1 = auto-flow, so the grid decides */
+    w->slot.grid_row = -1;
 
     if (c->payload_size) {
         w->payload = calloc(1, c->payload_size);

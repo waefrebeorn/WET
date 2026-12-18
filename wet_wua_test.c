@@ -688,6 +688,8 @@ static void test_roundtrip(void) {
     WetWidget *g0 = wet_widget_new(app, WET_CLASS_LABEL, "g0"); wet_label_set_text(g0, "g0"); wet_grid_set_col(g0, 0); wet_grid_set_row(g0, 0); wet_widget_add(g, g0);
     WetWidget *g1 = wet_widget_new(app, WET_CLASS_LABEL, "g1"); wet_label_set_text(g1, "g1"); wet_grid_set_col(g1, 2); wet_grid_set_row(g1, 0); wet_widget_add(g, g1);
     WetWidget *g2 = wet_widget_new(app, WET_CLASS_LABEL, "g2"); wet_label_set_text(g2, "g2"); wet_grid_set_col(g2, 0); wet_grid_set_row(g2, 1); wet_widget_add(g, g2);
+    WetWidget *g3 = wet_widget_new(app, WET_CLASS_LABEL, "g3"); wet_label_set_text(g3, "g3"); wet_widget_add(g, g3);  /* auto-flow: no explicit cell */
+    CHECK(wet_grid_col(g3) == -1 && wet_grid_row(g3) == -1, "grid child with no cell defaults to auto-flow (-1)");
     WetWidget *img = wet_widget_new(app, WET_CLASS_IMAGE, "img");
     wet_image_set_path(img, "test.png");
     wet_widget_add(root, p); wet_widget_add(root, s); wet_widget_add(root, tc); wet_widget_add(root, g); wet_widget_add(root, img);

@@ -317,6 +317,28 @@ static void test_grid_places_cells(void) {
     wet_app_free(app);
 }
 
+static void test_grid_auto_flow(void) {
+    WetApp *app = wet_app_new(300, 200);
+    app->render = &g_rec;
+    WetWidget *g = wet_widget_new(app, WET_CLASS_GRID, "g");
+    wet_grid_set_columns(g, 2);
+    wet_grid_set_rows(g, 2);
+    wet_stack_set_spacing(g, 0);
+    WetWidget *a = wet_widget_new(app, WET_CLASS_LABEL, "a");
+    WetWidget *b = wet_widget_new(app, WET_CLASS_LABEL, "b");
+    wet_label_set_text(a, "A"); wet_label_set_text(b, "B");
+    /* no col/row set: must auto-flow into distinct cells */
+    wet_widget_add(g, a); wet_widget_add(g, b);
+    wet_app_root(app, g);
+    wet_app_layout(app);
+
+    CHECK(wet_grid_col(a) == -1 && wet_grid_row(a) == -1, "auto grid child a slot is -1");
+    CHECK(wet_grid_col(b) == -1 && wet_grid_row(b) == -1, "auto grid child b slot is -1");
+    CHECK(a->rect.x != b->rect.x || a->rect.y != b->rect.y,
+          "auto-flow lays children in distinct cells (not overlapping at 0,0)");
+    wet_app_free(app);
+}
+
 static void test_click_reaches_control(void) {
     WetApp *app = wet_app_new(200, 100);
     app->render = &g_rec;
@@ -791,6 +813,7 @@ static void test_roundtrip(void) {
     WetWidget *g0 = wet_widget_new(app, WET_CLASS_LABEL, "g0"); wet_label_set_text(g0, "g0"); wet_grid_set_col(g0, 0); wet_grid_set_row(g0, 0); wet_widget_add(g, g0);
     WetWidget *g1 = wet_widget_new(app, WET_CLASS_LABEL, "g1"); wet_label_set_text(g1, "g1"); wet_grid_set_col(g1, 2); wet_grid_set_row(g1, 0); wet_widget_add(g, g1);
     WetWidget *g2 = wet_widget_new(app, WET_CLASS_LABEL, "g2"); wet_label_set_text(g2, "g2"); wet_grid_set_col(g2, 0); wet_grid_set_row(g2, 1); wet_widget_add(g, g2);
+    WetWidget *g3 = wet_widget_new(app, WET_CLASS_LABEL, "g3"); wet_label_set_text(g3, "g3"); wet_widget_add(g, g3);  /* auto-flow: no explicit cell */
     WetWidget *img = wet_widget_new(app, WET_CLASS_IMAGE, "img");
     wet_image_set_path(img, "test.png");
     wet_widget_add(root, p); wet_widget_add(root, s); wet_widget_add(root, tc); wet_widget_add(root, g); wet_widget_add(root, img);
@@ -846,6 +869,7 @@ int main(void) {
     test_dock_edges();
     test_canvas_is_absolute();
     test_grid_places_cells();
+    test_grid_auto_flow();
     test_click_reaches_control();
     test_focus_traversal();
     test_timer();

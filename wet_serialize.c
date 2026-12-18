@@ -153,7 +153,7 @@ static void emit_widget(const WetWidget *w, SB *b, int indent) {
 
     /* Canvas children are absolutely positioned: persist left/top and,
      * when explicitly sized, w/h.  Grid children carry an explicit cell
-     * (default 0,0; the <0 auto branch is unreachable via the public API),
+     * (default -1 auto-flow; explicit cells are >= 0 and emitted,
      * so their col/row are persisted too.  Dock children persist their dock. */
     if (w->parent && w->parent->cls->id == WET_CLASS_CANVAS) {
         const WetLayoutSlot *sl = &w->slot;
