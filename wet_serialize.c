@@ -158,6 +158,8 @@ static void emit_widget(const WetWidget *w, SB *b, int indent) {
         if (sl->size_set) sb_printf(b, "w = %d, h = %d, ", sl->size_w, sl->size_h);
     }
 
+    if (w->parent && w->parent->cls->id == WET_CLASS_DOCK && w->slot.dock != WET_DOCK_NONE)
+        sb_printf(b, "dock = %d, ", w->slot.dock);
     if (w->nchildren > 0) { sb_puts(b, " "); emit_children(w, b, indent); }
     sb_puts(b, " }");
 }

@@ -739,6 +739,7 @@ static int tree_eq(const WetWidget *a, const WetWidget *b) {
         if (sa->canvas_left != sb->canvas_left || sa->canvas_top != sb->canvas_top ||
             sa->size_set != sb->size_set || sa->size_w != sb->size_w || sa->size_h != sb->size_h) return 0;
     }
+    if (a->parent && a->parent->cls->id == WET_CLASS_DOCK && a->slot.dock != b->slot.dock) return 0;
     return 1;
 }
 
@@ -792,6 +793,12 @@ static void test_roundtrip(void) {
     wet_canvas_set_left(cl, 12); wet_canvas_set_top(cl, 34); wet_canvas_set_size(cl, 80, 20);
     wet_widget_add(cv, cl);
     wet_widget_add(root, cv);
+    WetWidget *dp = wet_widget_new(app, WET_CLASS_DOCK, "dp");
+    WetWidget *dl = wet_widget_new(app, WET_CLASS_LABEL, "dl");
+    wet_label_set_text(dl, "left dock");
+    wet_dock_set(dl, WET_DOCK_LEFT);
+    wet_widget_add(dp, dl);
+    wet_widget_add(root, dp);
     WetWidget *n = wet_widget_new(app, WET_CLASS_STACK, "n");   /* nested container */
     wet_stack_set_spacing(n, 2);
     wet_stack_set_expand(n, true); wet_stack_set_orient(n, WET_ORIENT_VERTICAL);
