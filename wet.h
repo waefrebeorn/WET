@@ -119,6 +119,12 @@ int         wet_timer_once(WetApp *app, uint32_t delay_ms, WetTimerCb cb, void *
 int         wet_timer_interval(WetApp *app, uint32_t interval_ms, WetTimerCb cb, void *ud);
 void        wet_timer_cancel(WetApp *app, int id);
 void        wet_app_pump(WetApp *app, uint32_t now_ms);
+/* Tree -> .wet (Wua source) / file.  Lossless for the declarative tree
+ * (classes, ids, text, layout, children); Lua event handlers are closures
+ * and are not serialized.  wet_tree_to_string returns a malloc'd string
+ * (caller frees); wet_save_tree writes it to a file. */
+const char *wet_tree_to_string(const WetApp *app);
+int         wet_save_tree(const WetApp *app, const char *path);
 
 /* Resize every time the window does; re-runs the layout pass. */
 void      wet_app_resize(WetApp *app, int width, int height);

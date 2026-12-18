@@ -570,6 +570,67 @@ static void test_declarative_listview_tabcontrol(void) {
     wet_app_free(app);
 }
 
+/* Round trip needs a Wua binding (wet_app_load runs the emitted .wet source
+ * through Lua), so it lives here rather than in the pure-C selftest. */
+static int tree_eq(const WetWidget *a, const WetWidget *b) {
+    if (!a || !b) return a == b;
+    if (a->cls->id != b->cls->id) return 0;
+    if (strcmp(a->id ? a->id : "", b->id ? b->id : "") != 0) return 0;
+    if (a->nchildren != b->nchildren) return 0;
+    const char *ta = NULL, *tb = NULL;
+    switch (a->cls->id) {
+    case WET_CLASS_LABEL:    ta = ((WetLabel*)a->payload)->text;    tb = ((WetLabel*)b->payload)->text; break;
+    case WET_CLASS_BUTTON:   ta = ((WetButton*)a->payload)->text;   tb = ((WetButton*)b->payload)->text; break;
+    case WET_CLASS_TEXTBOX:  ta = ((WetTextBox*)a->payload)->text;  tb = ((WetTextBox*)b->payload)->text; break;
+    case WET_CLASS_CHECKBOX: ta = ((WetCheckBox*)a->payload)->text; tb = ((WetCheckBox*)b->payload)->text; break;
+    case WET_CLASS_GROUPBOX: ta = ((WetGroupBox*)a->payload)->text; tb = ((WetGroupBox*)b->payload)->text; break;
+    default: break;
+    }
+    if (strcmp(ta ? ta : "", tb ? tb : "") != 0) return 0;
+    for (int i = 0; i < a->nchildren; i++)
+        if (!tree_eq(a->children[i], b->children[i])) return 0;
+    return 1;
+}
+
+static void test_roundtrip(void) {
+    WetApp *app; WetWua *wl = new_app(&app, 300, 200);
+    CHECK(wl != NULL, "wua state created for roundtrip");
+    if (!wl) return;
+    WetWidget *root = wet_widget_new(app, WET_CLASS_STACK, "root");
+    wet_stack_set_spacing(root, 6);
+    WetWidget *l = wet_widget_new(app, WET_CLASS_LABEL, "l");
+    wet_label_set_text(l, "Hello");
+    WetWidget *b = wet_widget_new(app, WET_CLASS_BUTTON, "b");
+    wet_button_set_text(b, "Go");
+    WetWidget *t = wet_widget_new(app, WET_CLASS_TEXTBOX, "t");
+    wet_textbox_set_text(t, "abc");
+    WetWidget *c = wet_widget_new(app, WET_CLASS_CHECKBOX, "c");
+    wet_checkbox_set_text(c, "chk");
+    wet_widget_add(root, l); wet_widget_add(root, b); wet_widget_add(root, t); wet_widget_add(root, c);
+    WetWidget *n = wet_widget_new(app, WET_CLASS_STACK, "n");
+    wet_stack_set_spacing(n, 2);
+    WetWidget *l2 = wet_widget_new(app, WET_CLASS_LABEL, "l2");
+    wet_label_set_text(l2, "nested");
+    wet_widget_add(n, l2);
+    wet_widget_add(root, n);
+    wet_app_root(app, root);
+    wet_app_layout(app);
+
+    char *src = wet_tree_to_string(app);
+    CHECK(src != NULL, "tree serializes to .wet source");
+    if (src) {
+        WetApp *app2; WetWua *wl2 = new_app(&app2, 300, 200);
+        if (wl2) {
+            const char *err = wet_app_load(app2, src, "roundtrip");
+            CHECK(err == NULL, "reloaded .wet source parses without error");
+            if (!err)
+                CHECK(tree_eq(app->root, app2->root), "round trip preserves classes/ids/text/children");
+        }
+        free(src);
+    }
+    wet_app_free(app);
+}
+
 int main(void) {
     printf("=== wet wua binding ===\n");
     test_build_from_script();
@@ -588,6 +649,7 @@ int main(void) {
     test_create_props_and_runtime_attach();
     test_listbox_proxy_methods();
     test_compat_aliases();
+    test_roundtrip();
     test_theme_from_script();
     printf("=== wet_wua: %d checks, %d failed ===\n", g_checks, g_fails);
     return g_fails ? 1 : 0;
