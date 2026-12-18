@@ -151,8 +151,9 @@ static void emit_widget(const WetWidget *w, SB *b, int indent) {
     }
 
     /* Canvas children are absolutely positioned: persist left/top and,
-     * when explicitly sized, w/h.  (Grid col/row is omitted -- a grid may
-     * auto-flow, and storing derived cells would be lossy the other way.) */
+     * when explicitly sized, w/h.  Grid children carry an explicit cell
+     * (default 0,0; the <0 auto branch is unreachable via the public API),
+     * so their col/row are persisted too.  Dock children persist their dock. */
     if (w->parent && w->parent->cls->id == WET_CLASS_CANVAS) {
         const WetLayoutSlot *sl = &w->slot;
         sb_printf(b, "left = %d, top = %d, ", sl->canvas_left, sl->canvas_top);
@@ -161,6 +162,11 @@ static void emit_widget(const WetWidget *w, SB *b, int indent) {
 
     if (w->parent && w->parent->cls->id == WET_CLASS_DOCK && w->slot.dock != WET_DOCK_NONE)
         sb_printf(b, "dock = %d, ", w->slot.dock);
+    if (w->parent && w->parent->cls->id == WET_CLASS_GRID) {
+        const WetLayoutSlot *sl = &w->slot;
+        if (sl->grid_col >= 0) sb_printf(b, "col = %d, ", sl->grid_col);
+        if (sl->grid_row >= 0) sb_printf(b, "row = %d, ", sl->grid_row);
+    }
     if (w->nchildren > 0) { sb_puts(b, " "); emit_children(w, b, indent); }
     sb_puts(b, " }");
 }

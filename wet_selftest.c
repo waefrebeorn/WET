@@ -740,6 +740,8 @@ static int tree_eq(const WetWidget *a, const WetWidget *b) {
             sa->size_set != sb->size_set || sa->size_w != sb->size_w || sa->size_h != sb->size_h) return 0;
     }
     if (a->parent && a->parent->cls->id == WET_CLASS_DOCK && a->slot.dock != b->slot.dock) return 0;
+    if (a->parent && a->parent->cls->id == WET_CLASS_GRID &&
+        (a->slot.grid_col != b->slot.grid_col || a->slot.grid_row != b->slot.grid_row)) return 0;
     return 1;
 }
 
@@ -785,6 +787,9 @@ static void test_roundtrip(void) {
     WetWidget *g = wet_widget_new(app, WET_CLASS_GRID, "g");
     wet_grid_set_columns(g, 3); wet_grid_set_rows(g, 2);
     wet_grid_set_col_gap(g, 8); wet_grid_set_row_gap(g, 4);
+    WetWidget *g0 = wet_widget_new(app, WET_CLASS_LABEL, "g0"); wet_label_set_text(g0, "g0"); wet_grid_set_col(g0, 0); wet_grid_set_row(g0, 0); wet_widget_add(g, g0);
+    WetWidget *g1 = wet_widget_new(app, WET_CLASS_LABEL, "g1"); wet_label_set_text(g1, "g1"); wet_grid_set_col(g1, 2); wet_grid_set_row(g1, 0); wet_widget_add(g, g1);
+    WetWidget *g2 = wet_widget_new(app, WET_CLASS_LABEL, "g2"); wet_label_set_text(g2, "g2"); wet_grid_set_col(g2, 0); wet_grid_set_row(g2, 1); wet_widget_add(g, g2);
     WetWidget *img = wet_widget_new(app, WET_CLASS_IMAGE, "img");
     wet_image_set_path(img, "test.png");
     wet_widget_add(root, p); wet_widget_add(root, s); wet_widget_add(root, tc); wet_widget_add(root, g); wet_widget_add(root, img);
