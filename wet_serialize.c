@@ -137,6 +137,7 @@ static void emit_widget(const WetWidget *w, SB *b, int indent) {
                                   sb_puts(b, " }, "); }
                               break; }
     case WET_CLASS_LISTBOX:  { WetListBox *p = (WetListBox *)w->payload;
+                              if (p->selected >= 0) sb_printf(b, "selected = %d, ", p->selected);
                               if (p->nitems > 0) { sb_puts(b, "items = { "); for (int i = 0; i < p->nitems; i++) { if (i) sb_puts(b, ", "); sb_str(b, p->items[i]); } sb_puts(b, " }, "); } break; }
     case WET_CLASS_PROGRESS: { WetProgress *p = (WetProgress *)w->payload;
                               sb_printf(b, "value = %d, minimum = %d, maximum = %d, ", p->value, p->minimum, p->maximum); break; }

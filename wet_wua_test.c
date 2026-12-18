@@ -592,7 +592,7 @@ static int tree_eq(const WetWidget *a, const WetWidget *b) {
        case WET_CLASS_GROUPBOX: ta = ((WetGroupBox*)a->payload)->text; tb = ((WetGroupBox*)b->payload)->text; break;
        case WET_CLASS_LISTBOX: {
            WetListBox *pl = (WetListBox*)a->payload, *ql = (WetListBox*)b->payload;
-           if (pl->nitems != ql->nitems) return 0;
+           if (pl->nitems != ql->nitems || pl->selected != ql->selected) return 0;
            for (int i = 0; i < pl->nitems; i++) if (strcmp(pl->items[i], ql->items[i])) return 0;
            break; }
        case WET_CLASS_LISTVIEW: {
@@ -657,6 +657,7 @@ static void test_roundtrip(void) {
     wet_widget_add(root, l); wet_widget_add(root, b); wet_widget_add(root, t); wet_widget_add(root, c);
     WetWidget *lb = wet_widget_new(app, WET_CLASS_LISTBOX, "lb");
     wet_listbox_add(lb, "one"); wet_listbox_add(lb, "two"); wet_listbox_add(lb, "three");
+    wet_listbox_set_select(lb, 1);
     char **lvflat = calloc(6, sizeof(char*));
     const char *lvdata[6] = { "r0c0", "r0c1", "r0c2", "r1c0", "r1c1", "r1c2" };
     for (int i = 0; i < 6; i++) lvflat[i] = strdup(lvdata[i]);
