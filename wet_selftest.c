@@ -689,6 +689,20 @@ static int tree_eq(const WetWidget *a, const WetWidget *b) {
     case WET_CLASS_TEXTBOX:  ta = ((WetTextBox*)a->payload)->text;  tb = ((WetTextBox*)b->payload)->text; break;
     case WET_CLASS_CHECKBOX: ta = ((WetCheckBox*)a->payload)->text; tb = ((WetCheckBox*)b->payload)->text; break;
     case WET_CLASS_GROUPBOX: ta = ((WetGroupBox*)a->payload)->text; tb = ((WetGroupBox*)b->payload)->text; break;
+    case WET_CLASS_LISTBOX: {
+        WetListBox *pl = (WetListBox*)a->payload, *ql = (WetListBox*)b->payload;
+        if (pl->nitems != ql->nitems) return 0;
+        for (int i = 0; i < pl->nitems; i++) if (strcmp(pl->items[i], ql->items[i])) return 0;
+        break; }
+    case WET_CLASS_LISTVIEW: {
+        WetListView *pv = (WetListView*)a->payload, *qv = (WetListView*)b->payload;
+        if (pv->nrows != qv->nrows || pv->ncols != qv->ncols) return 0;
+        for (int c = 0; c < pv->ncols; c++)
+            if (strcmp((pv->col_titles ? pv->col_titles[c] : ""), (qv->col_titles ? qv->col_titles[c] : ""))) return 0;
+        for (int r = 0; r < pv->nrows; r++)
+            for (int c = 0; c < pv->ncols; c++)
+                if (strcmp((pv->cells ? pv->cells[r*pv->ncols+c] : ""), (qv->cells ? qv->cells[r*qv->ncols+c] : ""))) return 0;
+        break; }
     default: break;
     }
     if (strcmp(ta ? ta : "", tb ? tb : "") != 0) return 0;
@@ -710,6 +724,17 @@ static void test_roundtrip(void) {
     WetWidget *c = wet_widget_new(app, WET_CLASS_CHECKBOX, "c");
     wet_checkbox_set_text(c, "chk");
     wet_widget_add(root, l); wet_widget_add(root, b); wet_widget_add(root, t); wet_widget_add(root, c);
+    WetWidget *lb = wet_widget_new(app, WET_CLASS_LISTBOX, "lb");
+    wet_listbox_add(lb, "one"); wet_listbox_add(lb, "two"); wet_listbox_add(lb, "three");
+    char **lvflat = calloc(6, sizeof(char*));
+    const char *lvdata[6] = { "r0c0", "r0c1", "r0c2", "r1c0", "r1c1", "r1c2" };
+    for (int i = 0; i < 6; i++) lvflat[i] = strdup(lvdata[i]);
+    char **lvtitles = calloc(3, sizeof(char*));
+    const char *lvtd[3] = { "A", "B", "C" };
+    for (int i = 0; i < 3; i++) lvtitles[i] = strdup(lvtd[i]);
+    WetWidget *lv = wet_widget_new(app, WET_CLASS_LISTVIEW, "lv");
+    wet_listview_set_table(lv, lvflat, 2, 3, lvtitles);
+    wet_widget_add(root, lb); wet_widget_add(root, lv);
     WetWidget *n = wet_widget_new(app, WET_CLASS_STACK, "n");   /* nested container */
     wet_stack_set_spacing(n, 2);
     WetWidget *l2 = wet_widget_new(app, WET_CLASS_LABEL, "l2");

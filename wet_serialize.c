@@ -111,7 +111,27 @@ static void emit_widget(const WetWidget *w, SB *b, int indent) {
                               sb_printf(b, "active = %d, ", p->active);
                               if (p->nlabels > 0) { sb_puts(b, "tabs = { "); for (int i = 0; i < p->nlabels; i++) { if (i) sb_puts(b, ", "); sb_str(b, p->tabs[i]); } sb_puts(b, " }, "); } break; }
     case WET_CLASS_LISTVIEW: { WetListView *p = (WetListView *)w->payload;
-                              sb_printf(b, "ncols = %d, ", p->ncols); break; }
+                              /* Emit the constructor form the loader reads
+                               * (rows/columns), not just ncols -- otherwise a
+                               * round-trip drops the table. */
+                              if (p->ncols > 0) { sb_puts(b, "columns = { ");
+                                  for (int c = 0; c < p->ncols; c++) {
+                                      if (c) sb_puts(b, ", ");
+                                      sb_str(b, (p->col_titles && p->col_titles[c]) ? p->col_titles[c] : "");
+                                  }
+                                  sb_puts(b, " }, "); }
+                              if (p->nrows > 0) { sb_puts(b, "rows = { ");
+                                  for (int r = 0; r < p->nrows; r++) {
+                                      if (r) sb_puts(b, ", ");
+                                      sb_puts(b, "{ ");
+                                      for (int c = 0; c < p->ncols; c++) {
+                                          if (c) sb_puts(b, ", ");
+                                          sb_str(b, (p->cells && p->cells[r * p->ncols + c]) ? p->cells[r * p->ncols + c] : "");
+                                      }
+                                      sb_puts(b, " }");
+                                  }
+                                  sb_puts(b, " }, "); }
+                              break; }
     case WET_CLASS_LISTBOX:  { WetListBox *p = (WetListBox *)w->payload;
                               if (p->nitems > 0) { sb_puts(b, "items = { "); for (int i = 0; i < p->nitems; i++) { if (i) sb_puts(b, ", "); sb_str(b, p->items[i]); } sb_puts(b, " }, "); } break; }
     case WET_CLASS_PROGRESS: { WetProgress *p = (WetProgress *)w->payload;
