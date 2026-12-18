@@ -16,6 +16,9 @@
 static void textbox_init(WetWidget *w) {
     WetTextBox *t = (WetTextBox *)w->payload;
     t->text = strdup("");
+    t->caret = 0;
+    t->sel_anchor = -1;
+    t->scroll = 0;
 }
 
 static void textbox_destroy(WetWidget *w) { free(((WetTextBox *)w->payload)->text); }
@@ -33,6 +36,46 @@ static void textbox_measure(WetWidget *w, WetSize avail, WetSize *desired) {
 }
 
 static void textbox_arrange(WetWidget *w, WetRect r) { (void)w; (void)r; }
+
+/* Replace t->text[start,end) with insert; move the caret past the insertion,
+   clear the selection, and fire WET_EVENT_TEXTCHANGED. */
+static void tbox_replace(WetWidget *w, WetTextBox *t, int start, int end, const char *insert) {
+    size_t oldlen = strlen(t->text ? t->text : "");
+    size_t inslen = strlen(insert);
+    if (start < 0) start = 0;
+    if (end > (int)oldlen) end = (int)oldlen;
+    if (start > end) start = end;
+    char *nt = (char *)malloc(oldlen - (size_t)(end - start) + inslen + 1);
+    if (!nt) return;
+    memcpy(nt, t->text ? t->text : "", (size_t)start);
+    memcpy(nt + start, insert, inslen);
+    memcpy(nt + start + inslen, t->text ? t->text + end : "", oldlen - (size_t)end);
+    nt[oldlen - (size_t)(end - start) + inslen] = 0;
+    free(t->text);
+    t->text = nt;
+    t->caret = start + (int)inslen;
+    t->sel_anchor = -1;
+    WetEvent out; memset(&out, 0, sizeof out);
+    out.kind = WET_EVENT_TEXTCHANGED; out.widget = w; out.target = w;
+    wet_dispatch(w->app, w, &out);
+}
+
+static int tbox_sel_start(const WetTextBox *t) {
+    if (t->sel_anchor < 0) return -1;
+    return t->caret < t->sel_anchor ? t->caret : t->sel_anchor;
+}
+static int tbox_sel_len(const WetTextBox *t) {
+    if (t->sel_anchor < 0) return 0;
+    int a = t->caret < t->sel_anchor ? t->caret : t->sel_anchor;
+    int b = t->caret > t->sel_anchor ? t->caret : t->sel_anchor;
+    return b - a;
+}
+/* Prefix width in pixels: x offset of character index idx. */
+static int tbox_offset(const char *s, int idx) {
+    int x = 0; char c[2];
+    for (int i = 0; i < idx && s[i]; i++) { c[0] = s[i]; c[1] = 0; x += wet_text_width(c); }
+    return x;
+}
 
 static void textbox_render(WetWidget *w, WetRender *r) {
     WetTextBox *t = (WetTextBox *)w->payload;
@@ -52,35 +95,84 @@ static void textbox_render(WetWidget *w, WetRender *r) {
         s = masked;
     }
     WetColor c = w->enabled ? th->text : th->text_dim;
-    wet_r_text(r, w->rect, w->rect.x + 4, w->rect.y + 3, s, c);
+    int x0 = w->rect.x + 4, y0 = w->rect.y + 3;
+    int fh = wet_text_height();
+    wet_r_text(r, w->rect, x0, y0, s, c);
+    int sel_start = tbox_sel_start(t);
+    int sel_len = tbox_sel_len(t);
+    if (sel_len > 0 && w->enabled) {
+        int xs = x0 + tbox_offset(s, sel_start);
+        int xe = x0 + tbox_offset(s, sel_start + sel_len);
+        wet_r_fill(r, w->rect, (WetRect){ xs, y0, xe - xs, fh }, th->selection);
+        char *seg = (char *)malloc((size_t)sel_len + 1);
+        if (seg) {
+            memcpy(seg, s + sel_start, (size_t)sel_len);
+            seg[sel_len] = 0;
+            wet_r_text(r, w->rect, xs, y0, seg, th->selection_text);
+            free(seg);
+        }
+    }
+    if (w->focused) {
+        int xc = x0 + tbox_offset(s, t->caret);
+        wet_r_fill(r, w->rect, (WetRect){ xc, y0, 2, fh },
+                   w->enabled ? th->accent : th->text_dim);
+    }
 }
 
 static int textbox_input(WetWidget *w, const void *ev) {
     const WetEvent *e = (const WetEvent *)ev;
     WetTextBox *t = (WetTextBox *)w->payload;
-    if (e->kind == WET_EVENT_KEYDOWN) {
-        if (e->key == '\b') {
-            size_t n = strlen(t->text ? t->text : "");
-            if (n) {
-                char *nt = (char *)malloc(n);
-                if (nt) { memcpy(nt, t->text, n - 1); nt[n - 1] = 0;
-                           free(t->text); t->text = nt; }
-            }
-        } else if (e->key >= 32 && e->key < 127) {
-            size_t n = strlen(t->text ? t->text : "");
-            char *nt = (char *)malloc(n + 2);
-            if (nt) { if (t->text) memcpy(nt, t->text, n);
-                      nt[n] = (char)e->key; nt[n + 1] = 0;
-                      free(t->text); t->text = nt; }
-        } else {
-            return 0;
-        }
-        WetEvent out; memset(&out, 0, sizeof out);
-        out.kind = WET_EVENT_TEXTCHANGED; out.widget = w; out.target = w;
-        wet_dispatch(w->app, w, &out);
+    if (e->kind != WET_EVENT_KEYDOWN) return 0;
+
+    bool shift = (e->mods & WET_MOD_SHIFT) != 0;
+    bool ctrl  = (e->mods & WET_MOD_CTRL) != 0;
+    int sel_start = tbox_sel_start(t);
+    int sel_len = tbox_sel_len(t);
+    int len = (int)strlen(t->text ? t->text : "");
+
+    if (ctrl && (e->key == 'a' || e->key == 'A')) {  /* select all */
+        t->sel_anchor = 0;
+        t->caret = len;
         return 1;
     }
-    return 0;
+    if (ctrl) return 0;  /* Ctrl+C/X/V (clipboard) and other ctrl chords: host's */
+
+    switch (e->key) {
+    case 0x25:  /* Left */
+        if (shift) { if (t->sel_anchor < 0) t->sel_anchor = t->caret; t->caret = t->caret > 0 ? t->caret - 1 : 0; }
+        else if (t->sel_anchor >= 0) { t->caret = tbox_sel_start(t); t->sel_anchor = -1; }
+        else t->caret = t->caret > 0 ? t->caret - 1 : 0;
+        return 1;
+    case 0x27:  /* Right */
+        if (shift) { if (t->sel_anchor < 0) t->sel_anchor = t->caret; t->caret = t->caret < len ? t->caret + 1 : len; }
+        else if (t->sel_anchor >= 0) { t->caret = t->caret > t->sel_anchor ? t->caret : t->sel_anchor; t->sel_anchor = -1; }
+        else t->caret = t->caret < len ? t->caret + 1 : len;
+        return 1;
+    case 0x24:  /* Home */
+        if (shift) { if (t->sel_anchor < 0) t->sel_anchor = t->caret; t->caret = 0; }
+        else { t->caret = 0; t->sel_anchor = -1; }
+        return 1;
+    case 0x23:  /* End */
+        if (shift) { if (t->sel_anchor < 0) t->sel_anchor = t->caret; t->caret = len; }
+        else { t->caret = len; t->sel_anchor = -1; }
+        return 1;
+    case 0x2E:  /* Delete: forward delete (or selection) */
+        if (sel_len > 0) tbox_replace(w, t, sel_start, sel_start + sel_len, "");
+        else if (t->caret < len) tbox_replace(w, t, t->caret, t->caret + 1, "");
+        return 1;
+    case '\b':  /* Backspace: delete before caret (or selection) */
+        if (sel_len > 0) tbox_replace(w, t, sel_start, sel_start + sel_len, "");
+        else if (t->caret > 0) tbox_replace(w, t, t->caret - 1, t->caret, "");
+        return 1;
+    default: break;
+    }
+    if (e->key >= 32 && e->key < 127) {  /* printable insert at caret */
+        char buf[2] = { (char)e->key, 0 };
+        if (sel_len > 0) tbox_replace(w, t, sel_start, sel_start + sel_len, buf);
+        else tbox_replace(w, t, t->caret, t->caret, buf);
+        return 1;
+    }
+    return 0;  /* Tab, Up/Down (multiline), unconsumed */
 }
 
 

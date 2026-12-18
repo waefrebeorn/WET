@@ -417,6 +417,44 @@ static void test_textbox_accepts_keys(void) {
 
     wet_app_key(app, WET_EVENT_KEYDOWN, '\b', 0);
     CHECK(strcmp(wet_textbox_text(t), "a") == 0, "backspace removes the last char");
+
+    /* caret + in-place editing (WPF TextBoxBase model) */
+    wet_textbox_set_text(t, "hello");
+    wet_textbox_set_caret(t, 0);
+    wet_app_key(app, WET_EVENT_KEYDOWN, 0x27, 0);            /* Right -> 1 */
+    CHECK(wet_textbox_caret(t) == 1, "Right moves the caret");
+    wet_app_key(app, WET_EVENT_KEYDOWN, 0x24, 0);            /* Home -> 0 */
+    CHECK(wet_textbox_caret(t) == 0, "Home moves the caret to the start");
+    wet_app_key(app, WET_EVENT_KEYDOWN, 0x23, 0);            /* End -> 5 */
+    CHECK(wet_textbox_caret(t) == 5, "End moves the caret to the end");
+
+    wet_textbox_set_caret(t, 1);
+    wet_app_key(app, WET_EVENT_KEYDOWN, 'X', 0);
+    CHECK(strcmp(wet_textbox_text(t), "hXello") == 0, "typing inserts at the caret");
+    CHECK(wet_textbox_caret(t) == 2, "caret advances past the inserted char");
+
+    wet_textbox_set_caret(t, 0);
+    wet_app_key(app, WET_EVENT_KEYDOWN, 0x2E, 0);            /* Delete removes 'h' */
+    CHECK(strcmp(wet_textbox_text(t), "Xello") == 0, "Delete removes the char at the caret");
+
+    wet_textbox_set_caret(t, 2);
+    wet_app_key(app, WET_EVENT_KEYDOWN, '\b', 0);
+    CHECK(strcmp(wet_textbox_text(t), "Xllo") == 0, "backspace deletes before the caret");
+
+    wet_textbox_set_text(t, "hello");
+    wet_textbox_set_caret(t, 1);
+    wet_app_key(app, WET_EVENT_KEYDOWN, 0x27, WET_MOD_SHIFT);  /* select 'e' */
+    wet_app_key(app, WET_EVENT_KEYDOWN, 0x27, WET_MOD_SHIFT);  /* select 'el' */
+    CHECK(wet_textbox_selection_length(t) == 2, "Shift+Right extends the selection");
+    wet_app_key(app, WET_EVENT_KEYDOWN, 'Z', 0);
+    CHECK(strcmp(wet_textbox_text(t), "hZlo") == 0, "typing replaces the selection");
+    CHECK(wet_textbox_selection_length(t) == 0, "typing clears the selection");
+
+    wet_app_key(app, WET_EVENT_KEYDOWN, 'a', WET_MOD_CTRL);     /* select all */
+    CHECK(wet_textbox_selection_length(t) == 4, "Ctrl+A selects all");
+    wet_app_key(app, WET_EVENT_KEYDOWN, '\b', 0);
+    CHECK(strcmp(wet_textbox_text(t), "") == 0, "backspace on a selection clears it");
+
     wet_app_free(app);
 }
 

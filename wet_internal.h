@@ -34,6 +34,7 @@ typedef struct {
     bool     password;
     bool     multiline;
     int      caret;
+    int      sel_anchor;   /* selection anchor; -1 = no selection */
     int      scroll;
 } WetTextBox;
 

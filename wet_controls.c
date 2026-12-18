@@ -76,12 +76,49 @@ void wet_textbox_set_text(WetWidget *w, const char *text) {
     WetTextBox *t = (WetTextBox *)w->payload;
     free(t->text);
     t->text = strdup(text ? text : "");
+    t->caret = 0;
+    t->sel_anchor = -1;
 }
 bool wet_textbox_password(const WetWidget *w) {
     return (w && w->cls->id == WET_CLASS_TEXTBOX) ? ((WetTextBox *)w->payload)->password : false;
 }
 void wet_textbox_set_password(WetWidget *w, bool on) {
     if (w && w->cls->id == WET_CLASS_TEXTBOX) ((WetTextBox *)w->payload)->password = on;
+}
+
+int wet_textbox_caret(const WetWidget *w) {
+    return (w && w->cls->id == WET_CLASS_TEXTBOX) ? ((WetTextBox *)w->payload)->caret : 0;
+}
+void wet_textbox_set_caret(WetWidget *w, int pos) {
+    if (w && w->cls->id == WET_CLASS_TEXTBOX) {
+        WetTextBox *t = (WetTextBox *)w->payload;
+        int len = (int)strlen(t->text ? t->text : "");
+        if (pos < 0) pos = 0;
+        if (pos > len) pos = len;
+        t->caret = pos;
+        t->sel_anchor = -1;   /* setting the caret collapses any selection */
+    }
+}
+int wet_textbox_selection_start(const WetWidget *w) {
+    if (!w || w->cls->id != WET_CLASS_TEXTBOX) return -1;
+    WetTextBox *t = (WetTextBox *)w->payload;
+    if (t->sel_anchor < 0) return -1;
+    return t->caret < t->sel_anchor ? t->caret : t->sel_anchor;
+}
+int wet_textbox_selection_length(const WetWidget *w) {
+    if (!w || w->cls->id != WET_CLASS_TEXTBOX) return 0;
+    WetTextBox *t = (WetTextBox *)w->payload;
+    if (t->sel_anchor < 0) return 0;
+    int a = t->caret < t->sel_anchor ? t->caret : t->sel_anchor;
+    int b = t->caret > t->sel_anchor ? t->caret : t->sel_anchor;
+    return b - a;
+}
+void wet_textbox_select_all(WetWidget *w) {
+    if (w && w->cls->id == WET_CLASS_TEXTBOX) {
+        WetTextBox *t = (WetTextBox *)w->payload;
+        t->sel_anchor = 0;
+        t->caret = (int)strlen(t->text ? t->text : "");
+    }
 }
 
 const char *wet_checkbox_text(const WetWidget *w) {

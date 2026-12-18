@@ -45,6 +45,12 @@ typedef struct { int w, h; }     WetSize;
 
 #define WET_RECT_EMPTY ((WetRect){0,0,0,0})
 
+/* Keyboard modifier bits passed in WetEvent.mods / wet_app_key(mods).  The host
+   must set these when it delivers key events. */
+#define WET_MOD_SHIFT 0x0001u
+#define WET_MOD_CTRL  0x0002u
+#define WET_MOD_ALT   0x0004u
+
 static inline int wet_rect_right  (WetRect r) { return r.x + r.w; }
 static inline int wet_rect_bottom (WetRect r) { return r.y + r.h; }
 static inline int wet_rect_contains(WetRect r, int px, int py) {
@@ -217,6 +223,11 @@ void        wet_button_set_text(WetWidget *w, const char *text);
 const char *wet_textbox_text (const WetWidget *w);
 void        wet_textbox_set_text(WetWidget *w, const char *text);
 bool        wet_textbox_password(const WetWidget *w);
+int         wet_textbox_caret(const WetWidget *w);
+void        wet_textbox_set_caret(WetWidget *w, int pos);
+int         wet_textbox_selection_start(const WetWidget *w);
+int         wet_textbox_selection_length(const WetWidget *w);
+void        wet_textbox_select_all(WetWidget *w);
 void        wet_textbox_set_password(WetWidget *w, bool on);
 
 const char *wet_checkbox_text(const WetWidget *w);
