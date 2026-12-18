@@ -318,6 +318,9 @@ int  wet_grid_columns(const WetWidget *w);
 int  wet_grid_rows   (const WetWidget *w);
 void wet_grid_set_columns(WetWidget *w, int n);
 void wet_grid_set_rows   (WetWidget *w, int n);
+void wet_grid_set_col_gap(WetWidget *w, int v);
+void wet_grid_set_row_gap(WetWidget *w, int v);
+void        wet_slider_set_step(WetWidget *w, int v);
 
 /* ------------------------------------------------------------ events API */
 

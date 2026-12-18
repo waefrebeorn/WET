@@ -225,6 +225,9 @@ void wet_slider_set_minimum(WetWidget *w, int v) {
 void wet_slider_set_maximum(WetWidget *w, int v) {
     if (w && w->cls->id == WET_CLASS_SLIDER) ((WetSlider *)w->payload)->maximum = v;
 }
+void wet_slider_set_step(WetWidget *w, int v) {
+    if (w && w->cls->id == WET_CLASS_SLIDER) ((WetSlider *)w->payload)->step = v;
+}
 
 const char *wet_groupbox_text(const WetWidget *w) {
     return (w && w->cls->id == WET_CLASS_GROUPBOX) ? ((WetGroupBox *)w->payload)->text : NULL;

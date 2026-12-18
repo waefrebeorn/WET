@@ -581,8 +581,14 @@ static int tree_eq(const WetWidget *a, const WetWidget *b) {
     switch (a->cls->id) {
     case WET_CLASS_LABEL:    ta = ((WetLabel*)a->payload)->text;    tb = ((WetLabel*)b->payload)->text; break;
     case WET_CLASS_BUTTON:   ta = ((WetButton*)a->payload)->text;   tb = ((WetButton*)b->payload)->text; break;
-    case WET_CLASS_TEXTBOX:  ta = ((WetTextBox*)a->payload)->text;  tb = ((WetTextBox*)b->payload)->text; break;
-    case WET_CLASS_CHECKBOX: ta = ((WetCheckBox*)a->payload)->text;    tb = ((WetCheckBox*)b->payload)->text; break;
+    case WET_CLASS_TEXTBOX:  { WetTextBox *pa = (WetTextBox*)a->payload, *pb = (WetTextBox*)b->payload;
+                              ta = pa->text; tb = pb->text;
+                              if (pa->multiline != pb->multiline || pa->password != pb->password) return 0;
+                              break; }
+    case WET_CLASS_CHECKBOX: { WetCheckBox *pa = (WetCheckBox*)a->payload, *pb = (WetCheckBox*)b->payload;
+                              ta = pa->text; tb = pb->text;
+                              if (pa->checked != pb->checked) return 0;
+                              break; }
        case WET_CLASS_GROUPBOX: ta = ((WetGroupBox*)a->payload)->text; tb = ((WetGroupBox*)b->payload)->text; break;
        case WET_CLASS_LISTBOX: {
            WetListBox *pl = (WetListBox*)a->payload, *ql = (WetListBox*)b->payload;
@@ -598,9 +604,29 @@ static int tree_eq(const WetWidget *a, const WetWidget *b) {
                for (int c = 0; c < pv->ncols; c++)
                    if (strcmp((pv->cells ? pv->cells[r*pv->ncols+c] : ""), (qv->cells ? qv->cells[r*qv->ncols+c] : ""))) return 0;
            break; }
-       default: break;
-       }
-    if (strcmp(ta ? ta : "", tb ? tb : "") != 0) return 0;
+       case WET_CLASS_PROGRESS: { WetProgress *pa = (WetProgress*)a->payload, *pb = (WetProgress*)b->payload;
+               if (pa->value != pb->value || pa->minimum != pb->minimum || pa->maximum != pb->maximum) return 0;
+               break; }
+           case WET_CLASS_SLIDER: { WetSlider *pa = (WetSlider*)a->payload, *pb = (WetSlider*)b->payload;
+               if (pa->value != pb->value || pa->minimum != pb->minimum || pa->maximum != pb->maximum || pa->step != pb->step) return 0;
+               break; }
+           case WET_CLASS_SEPARATOR: if (((WetSeparator*)a->payload)->vertical != ((WetSeparator*)b->payload)->vertical) return 0; break;
+           case WET_CLASS_STACK: { WetStack *pa = (WetStack*)a->payload, *pb = (WetStack*)b->payload;
+               if (pa->spacing != pb->spacing || pa->expand != pb->expand) return 0;
+               break; }
+           case WET_CLASS_GRID: { WetGridPanel *pa = (WetGridPanel*)a->payload, *pb = (WetGridPanel*)b->payload;
+               if (pa->cols != pb->cols || pa->rows != pb->rows || pa->col_gap != pb->col_gap || pa->row_gap != pb->row_gap) return 0;
+               break; }
+           case WET_CLASS_TABCONTROL: { WetTabControl *pa = (WetTabControl*)a->payload, *pb = (WetTabControl*)b->payload;
+               if (pa->active != pb->active || pa->nlabels != pb->nlabels) return 0;
+               for (int i = 0; i < pa->nlabels; i++) if (strcmp(pa->tabs[i], pb->tabs[i])) return 0;
+               break; }
+           case WET_CLASS_IMAGE: { const char *xa = ((WetImage*)a->payload)->path, *xb = ((WetImage*)b->payload)->path;
+               if (strcmp(xa ? xa : "", xb ? xb : "")) return 0;
+               break; }
+           default: break;
+           }
+           if (strcmp(ta ? ta : "", tb ? tb : "") != 0) return 0;
     for (int i = 0; i < a->nchildren; i++)
         if (!tree_eq(a->children[i], b->children[i])) return 0;
     return 1;
@@ -632,6 +658,26 @@ static void test_roundtrip(void) {
     WetWidget *lv = wet_widget_new(app, WET_CLASS_LISTVIEW, "lv");
     wet_listview_set_table(lv, lvflat, 2, 3, lvtitles);
     wet_widget_add(root, lb); wet_widget_add(root, lv);
+    WetWidget *p = wet_widget_new(app, WET_CLASS_PROGRESS, "p");
+    wet_progress_set_value(p, 40); wet_progress_set_maximum(p, 100);
+    WetWidget *s = wet_widget_new(app, WET_CLASS_SLIDER, "s");
+    wet_slider_set_value(s, 30); wet_slider_set_minimum(s, 0); wet_slider_set_maximum(s, 100); wet_slider_set_step(s, 5);
+    char **tabs = calloc(2, sizeof(char*)); tabs[0] = strdup("One"); tabs[1] = strdup("Two");
+    WetWidget *tc = wet_widget_new(app, WET_CLASS_TABCONTROL, "tc");
+    wet_tabcontrol_set_tabs(tc, tabs, 2);
+    WetWidget *tcpage = wet_widget_new(app, WET_CLASS_LABEL, "tcpage");
+    wet_label_set_text(tcpage, "page one");
+    wet_widget_add(tc, tcpage);
+    WetWidget *tcpage2 = wet_widget_new(app, WET_CLASS_LABEL, "tcpage2");
+    wet_label_set_text(tcpage2, "page two");
+    wet_widget_add(tc, tcpage2);
+    wet_tabcontrol_set_active(tc, 1);
+    WetWidget *g = wet_widget_new(app, WET_CLASS_GRID, "g");
+    wet_grid_set_columns(g, 3); wet_grid_set_rows(g, 2);
+    wet_grid_set_col_gap(g, 8); wet_grid_set_row_gap(g, 4);
+    WetWidget *img = wet_widget_new(app, WET_CLASS_IMAGE, "img");
+    wet_image_set_path(img, "test.png");
+    wet_widget_add(root, p); wet_widget_add(root, s); wet_widget_add(root, tc); wet_widget_add(root, g); wet_widget_add(root, img);
     WetWidget *n = wet_widget_new(app, WET_CLASS_STACK, "n");
     wet_stack_set_spacing(n, 2);
     WetWidget *l2 = wet_widget_new(app, WET_CLASS_LABEL, "l2");

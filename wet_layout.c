@@ -97,6 +97,13 @@ void wet_grid_set_columns(WetWidget *w, int n) {
 void wet_grid_set_rows(WetWidget *w, int n) {
     if (w && w->cls->id == WET_CLASS_GRID && n > 0) ((WetGridPanel *)w->payload)->rows = n;
 }
+void wet_grid_set_col_gap(WetWidget *w, int v) {
+    if (w && w->cls->id == WET_CLASS_GRID) ((WetGridPanel *)w->payload)->col_gap = v;
+}
+void wet_grid_set_row_gap(WetWidget *w, int v) {
+    if (w && w->cls->id == WET_CLASS_GRID) ((WetGridPanel *)w->payload)->row_gap = v;
+}
+
 
 
 /* -------------------------------------------------------------- Tabcontrol */

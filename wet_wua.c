@@ -142,10 +142,10 @@ static void set_string_prop(WetWuaCtx *ctx, WetWidget *w, const char *key,
         default: return;
         }
     }
-    if (strcmp(key, "src") == 0) {
-        if (w->cls->id == WET_CLASS_IMAGE) wet_image_set_path(w, val);
-        return;
-    }
+    if (strcmp(key, "src") == 0 || strcmp(key, "path") == 0) {
+            if (w->cls->id == WET_CLASS_IMAGE) wet_image_set_path(w, val);
+            return;
+        }
     if (strcmp(key, "orient") == 0) {
         if (val && strcmp(val, "horizontal") == 0) wet_stack_set_orient(w, WET_ORIENT_HORIZONTAL);
         else if (val && strcmp(val, "vertical") == 0) wet_stack_set_orient(w, WET_ORIENT_VERTICAL);
@@ -179,6 +179,10 @@ static void set_int_prop(WetWidget *w, const char *key, int v) {
     if (strcmp(key, "password") == 0)  { wet_textbox_set_password(w, v != 0); return; }
     if (strcmp(key, "columns") == 0)   { wet_grid_set_columns(w, v); return; }
     if (strcmp(key, "rows") == 0)      { wet_grid_set_rows(w, v); return; }
+    if (strcmp(key, "cols") == 0)     { if (w->cls->id == WET_CLASS_GRID) wet_grid_set_columns(w, v); return; }
+    if (strcmp(key, "col_gap") == 0)  { if (w->cls->id == WET_CLASS_GRID) wet_grid_set_col_gap(w, v); return; }
+    if (strcmp(key, "row_gap") == 0)  { if (w->cls->id == WET_CLASS_GRID) wet_grid_set_row_gap(w, v); return; }
+    if (strcmp(key, "step") == 0)     { if (w->cls->id == WET_CLASS_SLIDER) wet_slider_set_step(w, v); return; }
     if (strcmp(key, "dock") == 0) {
         static const WetDock d[] = { WET_DOCK_NONE, WET_DOCK_LEFT, WET_DOCK_TOP,
                                      WET_DOCK_RIGHT, WET_DOCK_BOTTOM, WET_DOCK_FILL };
@@ -332,8 +336,8 @@ static void apply_ctor_table(WetWuaCtx *ctx, WetWidget *w, wb_lv_table *t) {
 
     static const char *props[] = {
         "text", "spacing", "checked", "value", "maximum", "minimum",
-        "selected", "password", "columns", "rows", "dock", "left", "top",
-        "col", "row", "orient", "expand", "wrap", "src", "visible", "enabled", NULL
+        "selected", "password", "columns", "cols", "rows", "col_gap", "row_gap", "step", "dock", "left", "top",
+        "col", "row", "orient", "expand", "wrap", "src", "path", "visible", "enabled", NULL
     };
     for (int i = 0; props[i]; i++) {
         wb_lv_value v = wb_lv_table_get(L, t, k(L, props[i]));
