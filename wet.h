@@ -114,6 +114,11 @@ void      wet_app_free(WetApp *app);
 /* Run the two-pass layout and draw the tree through the app's backend. */
 void      wet_app_layout(WetApp *app);
 void      wet_app_render(WetApp *app);
+typedef void (*WetTimerCb)(void *ud);
+int         wet_timer_once(WetApp *app, uint32_t delay_ms, WetTimerCb cb, void *ud);
+int         wet_timer_interval(WetApp *app, uint32_t interval_ms, WetTimerCb cb, void *ud);
+void        wet_timer_cancel(WetApp *app, int id);
+void        wet_app_pump(WetApp *app, uint32_t now_ms);
 
 /* Resize every time the window does; re-runs the layout pass. */
 void      wet_app_resize(WetApp *app, int width, int height);

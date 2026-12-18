@@ -266,6 +266,16 @@ int wet_dispatch(WetApp *app, WetWidget *w, const WetEvent *ev);
 #define WET_MAX_ID 64
 #define WET_MAX_WIDGETS 512
 
+typedef struct WetTimer {
+    int              id;
+    uint32_t         due;
+    uint32_t         interval;
+    int              repeat;   /* 1 = interval, 0 = one-shot */
+    void           (*cb)(void *ud);
+    void            *ud;
+    struct WetTimer *next;
+} WetTimer;
+
 struct WetApp {
     WetWidget  *root;
     WetWidget  *focus;
@@ -278,6 +288,11 @@ struct WetApp {
     WetWidget **index;
     int         index_n;
     int         index_cap;
+
+    /* Timers (host pumps wet_app_pump(app, now_ms) each frame). */
+    WetTimer   *timers;
+    int         next_timer_id;
+    uint32_t    now_ms;
 
     /* Optional Wua bridge.  NULL for a pure-C applet, so the framework has
      * no hard dependency on the interpreter. */

@@ -39,6 +39,8 @@ void wet_app_free(WetApp *app) {
     wet_widget_free(app->root);
     free(app->index);
     free(app->title);
+    WetTimer *t = app->timers, *next;
+    while (t) { next = t->next; free(t); t = next; }
     free(app);
 }
 
@@ -85,6 +87,46 @@ void wet_app_render(WetApp *app) {
 
 WetWidget *wet_app_find(const WetApp *app, const char *id) {
     return wet_app_lookup((WetApp *)app, id);
+}
+
+/* --- timers (host pumps wet_app_pump(app, now_ms) each frame) --- */
+static WetTimer *timer_add(WetApp *app, uint32_t fire_ms, uint32_t interval, int repeat,
+                          WetTimerCb cb, void *ud) {
+    WetTimer *t = (WetTimer *)calloc(1, sizeof *t);
+    if (!t) return NULL;
+    t->id = ++app->next_timer_id;
+    t->due = fire_ms; t->interval = interval; t->repeat = repeat;
+    t->cb = cb; t->ud = ud;
+    t->next = app->timers; app->timers = t;
+    return t;
+}
+int wet_timer_once(WetApp *app, uint32_t delay_ms, WetTimerCb cb, void *ud) {
+    if (!app || !cb) return -1;
+    return timer_add(app, app->now_ms + delay_ms, delay_ms, 0, cb, ud) ? app->timers->id : -1;
+}
+int wet_timer_interval(WetApp *app, uint32_t interval_ms, WetTimerCb cb, void *ud) {
+    if (!app || !cb) return -1;
+    return timer_add(app, app->now_ms + interval_ms, interval_ms, 1, cb, ud) ? app->timers->id : -1;
+}
+void wet_timer_cancel(WetApp *app, int id) {
+    if (!app) return;
+    WetTimer *t = app->timers, *prev = NULL;
+    while (t) { if (t->id == id) { if (prev) prev->next = t->next; else app->timers = t->next; free(t); return; }
+               prev = t; t = t->next; }
+}
+void wet_app_pump(WetApp *app, uint32_t now_ms) {
+    if (!app) return;
+    app->now_ms = now_ms;
+    WetTimer *t = app->timers, *prev = NULL;
+    while (t) {
+        WetTimer *next = t->next;
+        if (now_ms >= t->due) {
+            t->cb(t->ud);
+            if (t->repeat) { t->due = now_ms + t->interval; prev = t; }
+            else { if (prev) prev->next = next; else app->timers = next; free(t); }
+        } else prev = t;
+        t = next;
+    }
 }
 
 int  wet_app_width(const WetApp *app) { return app ? app->width : 0; }

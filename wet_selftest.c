@@ -654,6 +654,29 @@ static void test_focus_traversal(void) {
     wet_app_free(app);
 }
 
+static int g_fire, g_interval;
+static void on_fire(void *ud) { (void)ud; g_fire++; }
+static void on_interval(void *ud) { (void)ud; g_interval++; }
+static void test_timer(void) {
+    WetApp *app = wet_app_new(200, 100);
+    g_fire = g_interval = 0;
+    int id1 = wet_timer_once(app, 100, on_fire, NULL);
+    int id2 = wet_timer_interval(app, 50, on_interval, NULL);
+    CHECK(id1 > 0 && id2 > 0, "timers created");
+    wet_app_pump(app, 50);                 /* id2 due; id1 not yet */
+    CHECK(g_interval == 1 && g_fire == 0, "interval fires at 50, one-shot waits");
+    wet_app_pump(app, 100);                /* id1 fires+removed; id2 reschedules */
+    CHECK(g_fire == 1 && g_interval == 2, "one-shot fires once; interval reschedules");
+    wet_app_pump(app, 149);
+    CHECK(g_interval == 2, "interval not fired before its next deadline");
+    wet_app_pump(app, 150);
+    CHECK(g_interval == 3, "interval timer repeats");
+    wet_timer_cancel(app, id2);
+    wet_app_pump(app, 400);
+    CHECK(g_interval == 3, "cancelled interval does not fire");
+    wet_app_free(app);
+}
+
 int main(void) {
     printf("=== wet framework ===\n");
     test_label_measure();
@@ -669,6 +692,7 @@ int main(void) {
     test_grid_places_cells();
     test_click_reaches_control();
     test_focus_traversal();
+    test_timer();
     test_click_miss_is_dropped();
     test_checkbox_toggles_and_fires_change();
     test_slider_reports_value();
