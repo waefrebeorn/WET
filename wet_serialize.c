@@ -149,6 +149,15 @@ static void emit_widget(const WetWidget *w, SB *b, int indent) {
     default: break;
     }
 
+    /* Canvas children are absolutely positioned: persist left/top and,
+     * when explicitly sized, w/h.  (Grid col/row is omitted -- a grid may
+     * auto-flow, and storing derived cells would be lossy the other way.) */
+    if (w->parent && w->parent->cls->id == WET_CLASS_CANVAS) {
+        const WetLayoutSlot *sl = &w->slot;
+        sb_printf(b, "left = %d, top = %d, ", sl->canvas_left, sl->canvas_top);
+        if (sl->size_set) sb_printf(b, "w = %d, h = %d, ", sl->size_w, sl->size_h);
+    }
+
     if (w->nchildren > 0) { sb_puts(b, " "); emit_children(w, b, indent); }
     sb_puts(b, " }");
 }

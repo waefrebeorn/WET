@@ -629,6 +629,11 @@ static int tree_eq(const WetWidget *a, const WetWidget *b) {
            if (strcmp(ta ? ta : "", tb ? tb : "") != 0) return 0;
     for (int i = 0; i < a->nchildren; i++)
         if (!tree_eq(a->children[i], b->children[i])) return 0;
+    if (a->parent && a->parent->cls->id == WET_CLASS_CANVAS) {
+        const WetLayoutSlot *sa = &a->slot, *sb = &b->slot;
+        if (sa->canvas_left != sb->canvas_left || sa->canvas_top != sb->canvas_top ||
+            sa->size_set != sb->size_set || sa->size_w != sb->size_w || sa->size_h != sb->size_h) return 0;
+    }
     return 1;
 }
 
@@ -678,6 +683,12 @@ static void test_roundtrip(void) {
     WetWidget *img = wet_widget_new(app, WET_CLASS_IMAGE, "img");
     wet_image_set_path(img, "test.png");
     wet_widget_add(root, p); wet_widget_add(root, s); wet_widget_add(root, tc); wet_widget_add(root, g); wet_widget_add(root, img);
+    WetWidget *cv = wet_widget_new(app, WET_CLASS_CANVAS, "cv");
+    WetWidget *cl = wet_widget_new(app, WET_CLASS_LABEL, "cl");
+    wet_label_set_text(cl, "pinned");
+    wet_canvas_set_left(cl, 12); wet_canvas_set_top(cl, 34); wet_canvas_set_size(cl, 80, 20);
+    wet_widget_add(cv, cl);
+    wet_widget_add(root, cv);
     WetWidget *n = wet_widget_new(app, WET_CLASS_STACK, "n");
     wet_stack_set_spacing(n, 2);
     wet_stack_set_expand(n, true); wet_stack_set_orient(n, WET_ORIENT_VERTICAL);
