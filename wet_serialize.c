@@ -104,7 +104,10 @@ static void emit_widget(const WetWidget *w, SB *b, int indent) {
                               if (p->checked) sb_puts(b, "checked = true, "); break; }
     case WET_CLASS_GROUPBOX: { WetGroupBox *p = (WetGroupBox *)w->payload; emit_text(b, p->text); break; }
     case WET_CLASS_STACK:    { WetStack *p = (WetStack *)w->payload;
-                              sb_printf(b, "spacing = %d, ", p->spacing); break; }
+                              sb_printf(b, "spacing = %d, ", p->spacing);
+                              sb_printf(b, "orient = '%s', ", p->orient == WET_ORIENT_VERTICAL ? "vertical" : "horizontal");
+                              if (p->expand) sb_puts(b, "expand = true, ");
+                              break; }
     case WET_CLASS_GRID:     { WetGridPanel *p = (WetGridPanel *)w->payload;
                               sb_printf(b, "cols = %d, rows = %d, col_gap = %d, row_gap = %d, ", p->cols, p->rows, p->col_gap, p->row_gap); break; }
     case WET_CLASS_TABCONTROL:{ WetTabControl *p = (WetTabControl *)w->payload;

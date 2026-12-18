@@ -717,7 +717,7 @@ static int tree_eq(const WetWidget *a, const WetWidget *b) {
         break; }
     case WET_CLASS_SEPARATOR: if (((WetSeparator*)a->payload)->vertical != ((WetSeparator*)b->payload)->vertical) return 0; break;
     case WET_CLASS_STACK: { WetStack *pa = (WetStack*)a->payload, *pb = (WetStack*)b->payload;
-        if (pa->spacing != pb->spacing || pa->expand != pb->expand) return 0;
+        if (pa->spacing != pb->spacing || pa->expand != pb->expand || pa->orient != pb->orient) return 0;
         break; }
     case WET_CLASS_GRID: { WetGridPanel *pa = (WetGridPanel*)a->payload, *pb = (WetGridPanel*)b->payload;
         if (pa->cols != pb->cols || pa->rows != pb->rows || pa->col_gap != pb->col_gap || pa->row_gap != pb->row_gap) return 0;
@@ -783,6 +783,7 @@ static void test_roundtrip(void) {
     wet_widget_add(root, p); wet_widget_add(root, s); wet_widget_add(root, tc); wet_widget_add(root, g); wet_widget_add(root, img);
     WetWidget *n = wet_widget_new(app, WET_CLASS_STACK, "n");   /* nested container */
     wet_stack_set_spacing(n, 2);
+    wet_stack_set_expand(n, true); wet_stack_set_orient(n, WET_ORIENT_VERTICAL);
     WetWidget *l2 = wet_widget_new(app, WET_CLASS_LABEL, "l2");
     wet_label_set_text(l2, "nested");
     wet_widget_add(n, l2);
