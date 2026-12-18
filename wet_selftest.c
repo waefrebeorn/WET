@@ -702,7 +702,7 @@ static int tree_eq(const WetWidget *a, const WetWidget *b) {
         break; }
     case WET_CLASS_LISTVIEW: {
         WetListView *pv = (WetListView*)a->payload, *qv = (WetListView*)b->payload;
-        if (pv->nrows != qv->nrows || pv->ncols != qv->ncols) return 0;
+        if (pv->nrows != qv->nrows || pv->ncols != qv->ncols || pv->selected != qv->selected) return 0;
         for (int c = 0; c < pv->ncols; c++)
             if (strcmp((pv->col_titles ? pv->col_titles[c] : ""), (qv->col_titles ? qv->col_titles[c] : ""))) return 0;
         for (int r = 0; r < pv->nrows; r++)
@@ -766,6 +766,7 @@ static void test_roundtrip(void) {
     for (int i = 0; i < 3; i++) lvtitles[i] = strdup(lvtd[i]);
     WetWidget *lv = wet_widget_new(app, WET_CLASS_LISTVIEW, "lv");
     wet_listview_set_table(lv, lvflat, 2, 3, lvtitles);
+    wet_listview_set_selected(lv, 1);
     wet_widget_add(root, lb); wet_widget_add(root, lv);
     WetWidget *p = wet_widget_new(app, WET_CLASS_PROGRESS, "p");
     wet_progress_set_value(p, 40); wet_progress_set_maximum(p, 100);

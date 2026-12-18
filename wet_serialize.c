@@ -117,6 +117,7 @@ static void emit_widget(const WetWidget *w, SB *b, int indent) {
                               /* Emit the constructor form the loader reads
                                * (rows/columns), not just ncols -- otherwise a
                                * round-trip drops the table. */
+                              if (p->selected >= 0) sb_printf(b, "selected = %d, ", p->selected);
                               if (p->ncols > 0) { sb_puts(b, "columns = { ");
                                   for (int c = 0; c < p->ncols; c++) {
                                       if (c) sb_puts(b, ", ");
