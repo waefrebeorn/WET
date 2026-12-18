@@ -78,9 +78,48 @@ int wet_app_pointer(WetApp *app, WetEventKind kind, int x, int y, int button) {
     return 1;
 }
 
+/* Focus traversal (Tab / Shift+Tab).  Tab stops are the focusable widgets in
+ * document (pre-order) order; Tab moves forward, Shift+Tab backward, wrapping
+ * at the ends (Cycle).  Consumed here so no control swallows Tab. */
+static bool widget_is_focusable(const WetWidget *w) {
+    if (!w || !w->visible || !w->enabled) return false;
+    switch (w->cls->id) {
+    case WET_CLASS_TEXTBOX: case WET_CLASS_LISTBOX: case WET_CLASS_BUTTON:
+    case WET_CLASS_CHECKBOX: case WET_CLASS_SLIDER:
+        return true;
+    default: return false;
+    }
+}
+static int collect_walk(WetWidget *w, WetWidget **out, int max, int n) {
+    if (!w || n >= max) return n;
+    if (widget_is_focusable(w)) out[n++] = w;
+    for (int i = 0; i < w->nchildren && n < max; i++)
+        n = collect_walk(w->children[i], out, max, n);
+    return n;
+}
+static int collect_tabstops(WetApp *app, WetWidget **out, int max) {
+    return collect_walk(app->root, out, max, 0);
+}
+static void focus_tab(WetApp *app, bool back) {
+    WetWidget *stops[256];
+    int n = collect_tabstops(app, stops, 256);
+    if (n == 0) return;
+    int cur = -1;
+    for (int i = 0; i < n; i++) if (stops[i] == app->focus) { cur = i; break; }
+    int next = (cur < 0) ? 0 : (back ? (cur - 1 + n) % n : (cur + 1) % n);
+    wet_widget_set_focus(app, stops[next]);
+}
+
 /* Route a keyboard event to the focused widget. */
 int wet_app_key(WetApp *app, WetEventKind kind, int key, uint32_t mods) {
-    if (!app || !app->focus) return 0;
+    if (!app) return 0;
+    if (kind == WET_EVENT_KEYDOWN && key == 0x09) {  /* Tab / Shift+Tab: traversal */
+        if (app->focus) focus_tab(app, (mods & WET_MOD_SHIFT) != 0);
+        else { WetWidget *stops[256]; int n = collect_tabstops(app, stops, 256);
+               if (n > 0) wet_widget_set_focus(app, stops[0]); }
+        return 1;
+    }
+    if (!app->focus) return 0;
     WetEvent ev; memset(&ev, 0, sizeof ev);
     ev.kind = kind; ev.widget = app->focus; ev.target = app->focus;
     ev.key = key; ev.mods = mods;

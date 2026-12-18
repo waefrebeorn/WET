@@ -626,6 +626,34 @@ static void test_tabcontrol_switch(void) {
     wet_app_free(app);
 }
 
+static void test_focus_traversal(void) {
+    WetApp *app = wet_app_new(300, 200);
+    app->render = &g_rec;
+    WetWidget *root = wet_widget_new(app, WET_CLASS_STACK, "root");
+    wet_stack_set_spacing(root, 0);
+    WetWidget *b1 = wet_widget_new(app, WET_CLASS_BUTTON, "b1");
+    WetWidget *t1 = wet_widget_new(app, WET_CLASS_TEXTBOX, "t1");
+    WetWidget *c1 = wet_widget_new(app, WET_CLASS_CHECKBOX, "c1");
+    wet_widget_add(root, b1);
+    wet_widget_add(root, t1);
+    wet_widget_add(root, c1);
+    wet_app_root(app, root);
+    wet_app_layout(app);
+
+    wet_widget_set_focus(app, b1);
+    wet_app_key(app, WET_EVENT_KEYDOWN, 0x09, 0);                 /* Tab */
+    CHECK(app->focus == t1, "Tab moves to the next focusable");
+    wet_app_key(app, WET_EVENT_KEYDOWN, 0x09, 0);                 /* Tab */
+    CHECK(app->focus == c1, "Tab moves to the next focusable (2)");
+    wet_app_key(app, WET_EVENT_KEYDOWN, 0x09, 0);                 /* Tab wraps */
+    CHECK(app->focus == b1, "Tab wraps to the first focusable");
+    wet_app_key(app, WET_EVENT_KEYDOWN, 0x09, WET_MOD_SHIFT);     /* Shift+Tab wraps back */
+    CHECK(app->focus == c1, "Shift+Tab moves to the previous focusable (wrap)");
+    wet_app_key(app, WET_EVENT_KEYDOWN, 0x09, WET_MOD_SHIFT);
+    CHECK(app->focus == t1, "Shift+Tab moves to the previous focusable");
+    wet_app_free(app);
+}
+
 int main(void) {
     printf("=== wet framework ===\n");
     test_label_measure();
@@ -640,6 +668,7 @@ int main(void) {
     test_canvas_is_absolute();
     test_grid_places_cells();
     test_click_reaches_control();
+    test_focus_traversal();
     test_click_miss_is_dropped();
     test_checkbox_toggles_and_fires_change();
     test_slider_reports_value();
