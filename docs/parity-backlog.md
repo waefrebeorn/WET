@@ -133,11 +133,9 @@ One program differs (148/149 pass); it is interpreter-side, not a CLR failure.
    `+=`, then the nullable-enum `+=`. The trigger is specific: a STATIC overflow in the
    closure (no dynamic) works; a generic (non-overflow) exception in the closure works; a
    main-body dynamic overflow works; binary `+` instead of `+=` works; non-nullable enum
-   works. So it is the DYNAMIC int addition overflowing inside the closure that leaves the
-   binder in a state the later nullable `+` re-enters and spins on. The dict model is
-   ruled out (WET_NO_DICTMODEL=1 still spins), and it is not the SymbolTable.Lookup
-   fresh-minted-key class of the `dict_key_eq` comment (wet_ilvm.c:18734) in the obvious
-   way — the spin is the binder re-entering its own method resolution.
+   works; and reassigning the overflowed `d` to `MyType` WITHOUT a further `+=` works
+   (zz7) -- so the poison needs a SECOND dynamic `+=` on the reused overflowed `d`
+   (`d = new MyType(5); d += v3;`) before the fresh nullable `+=` hangs. Not fixed.
 
    gdb backtrace of the spinning thread: run_body(1287) -> type_declares9(136,
    "getThisType") -> methods_of -> wet_netmeta_methods -> heap_str, under a ~30-deep
