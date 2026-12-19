@@ -138,6 +138,12 @@ One program differs (148/149 pass); it is interpreter-side, not a CLR failure.
    the `dict_key_eq` comment at wet_ilvm.c:18734 records ("dynamic float += spins"), but
    keyed by something that path does not model. Not fixed.
 
+   gdb backtrace of the spinning thread (WET_NO_DICTMODEL=1 still spins, so it is NOT the
+   dict model): run_body(1287) -> type_declares9(136, "getThisType") -> methods_of ->
+   wet_netmeta_methods -> heap_str, under a ~30-deep run_body/do_call recursion. The
+   closure arithmetic overflow leaves the binder re-entering its own method/type resolution
+   (getThisType) instead of terminating.
+
 ### Fixed 2026-12-19: nested generic instantiation carries the flat argument vector
 
 `gennames.cs` line 14 (`typeof(Foo<int>.Bar<string>).ToString()`) and the instance
