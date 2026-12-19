@@ -1039,6 +1039,7 @@ static int i_timespan_tostring_c(wet_ilvm *vm, wet_rt *rt, wet_ilv recv, const c
 static int i_guid_tostring(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out);
 static int i_num_tostring_fmt(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv *out);
 static int full_name_of(wet_ilvm *vm, const wobj *o, char *out, size_t cap);
+static int obj_full_name(wet_ilvm *vm, const wobj *o, char *out, size_t cap);
 static int arr_elem_name(wet_ilvm *vm, const wobj *arr, char *out, size_t cap);
 static int type_full_in(wet_ilvm *vm, int img, uint32_t row, char *out, size_t cap);
 static const char *elem_full_name(unsigned e);
@@ -3410,6 +3411,13 @@ static int obj_full_name(wet_ilvm *vm, const wobj *o, char *out, size_t cap) {
     uint32_t t[8];
     int16_t im[8];
     int n = objgen_of(o, t, im);
+    if (n <= 0 && o->pri == 1 && o->n >= 2) {
+        /* Slot-form instantiation (pri 1) keeps its arguments in v[] with no gin: read
+         * them so the closed name prints all of them, not just the innermost arity. */
+        n = o->n / 2;
+        if (n > 8) n = 8;
+        for (int i = 0; i < n; i++) { t[i] = (uint32_t)o->v[2 * i].i; im[i] = (int16_t)o->v[2 * i + 1].i; }
+    }
     if (n <= 0) {
         /* Open generic (or non-generic): an open generic prints its scope's
          * parameter names; a non-generic type has none and is unchanged. */
@@ -14281,7 +14289,15 @@ static wobj *type_token_of_tok(wet_ilvm *vm, wet_rt *rt, uint32_t tok, int img) 
             gi[gn] = aim;
             gn++;
         }
-        return mk_type_token_inst(vm, rt, klass & 0x00FFFFFFu, (int)cimg, ga, gi, gn);
+        wobj *tt = mk_type_token_inst(vm, rt, klass & 0x00FFFFFFu, (int)cimg, ga, gi, gn);
+        if (tt) {
+            /* A nested generic TypeSpec is ONE GENERICINST over the INNERMOST class with the
+             * flat concatenation of every enclosing argument (ECMA-335 II.22). The slot-form
+             * Type (pri 1) keeps them in v[]; also record them as its gin so the display name
+             * prints all of them, not just the innermost arity. */
+            tt->gin = (int16_t)objgen_record_class(klass & 0x00FFFFFFu, (int16_t)cimg, ga, gi, gn);
+        }
+        return tt;
     }
     return NULL;
 }
@@ -22237,9 +22253,16 @@ static int i_type_fullname(wet_ilvm *vm, wet_rt *rt, wet_ilv *a, int n, wet_ilv 
         /* Rebuild without the outer assembly suffix: aq_name_of_object on a pri==1 token
          * already returns "[[" form (no suffix appended). */
         if (g_type_tostring_mode) {
-            /* ToString: namespace-qualified arguments, no assembly (zts52, zts56). */
+            /* ToString: namespace-qualified arguments, no assembly (zts52, zts56).
+             * obj_full_name prints the short names with EVERY flat argument of a nested
+             * instantiation; the aq+trim route dropped the second argument of a nested
+             * generic (measured: typeof(Foo<int>.Bar<string>).ToString() printed
+             * "Foo`1+Bar`1[System.Int32]"). Fall back only if it cannot name a part. */
             char ts9[4096];
-            tostr_trim_generic_args(full2, ts9, sizeof ts9);
+            if (obj_full_name(vm, tt, ts9, sizeof ts9))
+                snprintf(full2, sizeof full2, "%s", ts9);
+            else
+                tostr_trim_generic_args(full2, ts9, sizeof ts9);
             snprintf(full2, sizeof full2, "%s", ts9);
         }
         int len2 = (int)strlen(full2);
@@ -56672,6 +56695,36 @@ static const char *prim_full_b[] = {
                 /* The instantiation this object was built from: `!0`/`!1` inside its methods.
                  * The CLASS is recorded with the arguments, because a body reached through a base
                  * class token must be read against the derived instantiation's arguments. */
+                /* A newobj on a NESTED generic constructor names a MemberRef whose parent
+                 * TypeSpec is a single GENERICINST over the INNERMOST class, carrying the flat
+                 * concatenation of every enclosing argument (ECMA-335 II.22: one class, one
+                 * flattened arg list). resolve_call can truncate that list to the innermost
+                 * arity taken from the front, so the instance's gin carried one argument
+                 * instead of three. Rebuild the record from the TypeSpec when it is longer. */
+                if ((in.token >> 24) == 0x0Au) {
+                    uint32_t ptok = 0;
+                    int mr = wet_netmeta_memberref(vm->buf, vm->len, in.token & 0x00FFFFFFu,
+                                                  &ptok, NULL, 0, NULL);
+                    if (mr && (ptok >> 24) == 0x1B) {
+                        const uint8_t *tb = NULL; size_t tn = 0;
+                        if (wet_netmeta_typespec_blob(vm->buf, vm->len, ptok & 0x00FFFFFFu,
+                                                      &tb, &tn) && tn >= 3 && tb[0] == 0x15) {
+                            size_t o = 1;
+                            if (tb[o] == 0x11 || tb[o] == 0x12) o++;
+                            uint32_t coded = 0;
+                            if (rd_cu(tb, tn, &o, &coded) && (coded & 3u) == 0) {
+                                uint32_t ta2[8]; int16_t ti2[8]; int n2 = 0;
+                                if (genericinst_args(vm, tb, tn, ta2, ti2, 8, &n2) && n2 > 0) {
+                                    c.owner = coded >> 2;
+                                    c.img = (int16_t)vm->cur;
+                                    memcpy(c.ta, ta2, sizeof ta2);
+                                    memcpy(c.taimg, ti2, sizeof ti2);
+                                    c.nta = n2;
+                                }
+                            }
+                        }
+                    }
+                }
                 if (c.nta > 0)
                     o->gin = (int16_t)objgen_record_class(c.owner, (int16_t)c.img, c.ta, c.taimg,
                                                           c.nta);
