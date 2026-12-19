@@ -128,12 +128,15 @@ both now pass (`OK` / the CLR hash).
 One program differs (148/149 pass); it is interpreter-side, not a CLR failure.
 
 1. `zzgen159.cs` line 3 — timeout after 30 s (`d2 += (byte)1` on a
-   `MyEnumUlong?`). Minimized to: an `OverflowException` thrown and caught inside a
-   lambda (`checked { dynamic d = 5; d += int.MaxValue; }` in a closure), then a dynamic
-   `MyType` `+=`, then the nullable-enum `+=`. Each pair works in isolation (lambda+enum,
-   MyType+enum, non-overflow lambda+MyType+enum, main-body overflow+MyType+enum); all
-   three together hang. Looks like the binder state left by the exception unwinding through
-   the closure is reused by the MyType addition and the enum `+` then loops. Not fixed.
+   `MyEnumUlong?`). Minimized to: a CHECKED ARITHMETIC OVERFLOW inside a closure
+   (`checked { dynamic d = 5; d += int.MaxValue; }` in a lambda), then a dynamic `MyType`
+   `+=`, then the nullable-enum `+=`. The trigger is specific: binary `+` instead of `+=`
+   works; a generic (non-overflow) exception in the same closure works; a main-body
+   overflow works; a non-overflow lambda works; a non-nullable enum works. So the checked
+   arithmetic overflow inside the closure is what leaves the binder in a state the later
+   nullable `+` spins on — the same SymbolTable.Lookup / fresh-minted-handle cache class
+   the `dict_key_eq` comment at wet_ilvm.c:18734 records ("dynamic float += spins"), but
+   keyed by something that path does not model. Not fixed.
 
 ### Fixed 2026-12-19: nested generic instantiation carries the flat argument vector
 
