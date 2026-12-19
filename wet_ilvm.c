@@ -53843,12 +53843,30 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                                         so = struct_obj_of(vm, rslot, 0, -1);
                                     if (so && so->kind == WOBJ_VAL && so->n >= 2) {
                                         char nn[WET_NET_NAME_MAX];
-                                        if (full_name_of(vm, so, nn, sizeof nn) &&
-                                            !strcmp(nn, "System.Nullable`1")) {
-                                            wet_ilv hv = so->v[0];
-                                            int has = (hv.kind == ILV_I4) ? hv.i :
-                                                      (hv.kind == ILV_I8) ? hv.i : -1;
-                                            if (has) *rslot = so->v[1];
+                                        /* Accept BOTH the open name `System.Nullable`1` and the
+                                         * instantiated `System.Nullable`1[<arg>]`: full_name_of
+                                         * may spell the arguments, and the old exact strcmp
+                                         * rejected the instantiated form, so the unwrap was
+                                         * skipped and the nullable struct got boxed (its
+                                         * address printed as the number). Measured: int?.ToString()
+                                         * printed a pointer before this. */
+                                        if (full_name_of(vm, so, nn, sizeof nn)) {
+                                            int is_null1 = (!strcmp(nn, "System.Nullable`1") ||
+                                                           strncmp(nn, "System.Nullable`1[", 17) == 0);
+                                            if (is_null1) {
+                                                wet_ilv hv = so->v[0];
+                                                int has = (hv.kind == ILV_I4) ? hv.i :
+                                                          (hv.kind == ILV_I8) ? hv.i : -1;
+                                                if (has) {
+                                                    /* ECMA-335 I.8.2.4: boxing a Nullable<T> yields boxed T.
+                                                     * Hand the UNDERLYING int to the 54440 boxing (crow=0/
+                                                     * pri=cprim) so it builds an Int32-typed box and the
+                                                     * ordinary callvirt dispatches to Int32.ToString.
+                                                     * Boxing the original nullable made ToString print
+                                                     * the box address (measured: changing pointer). */
+                                                    *rslot = so->v[1];
+                                                }
+                                            }
                                         }
                                     }
                                     crow = 0;                     /* boxed below, layout is exact */
