@@ -125,15 +125,18 @@ both now pass (`OK` / the CLR hash).
 
 ## Open in the 149-program corpus (`make gatefast`, measured 2026-12-19)
 
-Three programs differ; all three are interpreter-side, none is a CLR failure.
+Two programs differ (147/149 pass); both are interpreter-side, neither is a CLR failure.
 
 1. `gennames.cs` line 14 — `typeof(Foo<int>.Bar<string>).ToString()`.
    The Type object is right: `GetGenericArguments()` is 2 and prints both, and a minimal
    `Foo<T>.Bar<U>` probe prints the closed name correctly. But an *instance*
    `new Foo<int>.Bar<string>()` printed through `Console.WriteLine(o)` / default
    `Object.ToString` prints `Foo`1+Bar`1[System.Int32]` — the object's generic record
-   carries only the outer `int`, not the nested `string`. The newobj/initobj gin record
-   for a nested generic instantiation drops the nested type's own argument.
+   carries only the outer `int`, not the nested `string`. Measured with a two-outer-arg
+   probe: `new Foo<int,string>.Bar<bool>()` prints `[System.Int32]` while its
+   `GetType().GetGenericArguments()` is `[Int32, String, Boolean]` (3). The newobj/initobj
+   gin record for a nested generic instantiation drops the nested type's own argument
+   (and, with two outer args, keeps only the first outer one instead of the flat vector).
 
    Minimal repro:
    ```csharp
@@ -143,13 +146,15 @@ Three programs differ; all three are interpreter-side, none is a CLR failure.
    ```
    CLR: `Foo`1+Bar`1[System.Int32,System.String]`; WET: `Foo`1+Bar`1[System.Int32]`.
 
-2. `nullable.cs` line 4 — `a.ToString()` on an `int?` with a value prints a heap pointer
-   as an int32 (e.g. `-1505874984`), and `(a + 3).ToString()` likewise. The IL is
-   `ldloca a; constrained. <TypeSpec 0x1B GENERICINST Nullable`1<int32>>; callvirt
-   object::ToString`. The constrained path handles the `0x13` MVAR and `0xFF` primitive
-   bindings, but this token is a GENERICINST TypeSpec whose instantiation is
-   `Nullable`1<int32>`; it must box the underlying int32, not the nullable struct.
-   `a.GetValueOrDefault()` and `(object)a` are both correct.
-
-3. `zzgen159.cs` line 3 — timeout after 30 s (dynamic `d2 += (byte)1` on a
+2. `zzgen159.cs` line 3 — timeout after 30 s (dynamic `d2 += (byte)1` on a
    `MyEnumUlong?`). Not yet minimized.
+
+### Fixed 2026-12-19: `nullable.cs` line 4/7
+
+`a.ToString()` on an `int?` printed a heap pointer as the int32. Root cause: the
+`constrained.` token is a GENERICINST TypeSpec that decodes to the primitive itself
+(`cta0=0xFF000008`, `cnta=1`) while the receiver is the `Nullable<int32>` struct; the
+0x15 branch resolved the inherited `Object::ToString` on the struct row and boxed the
+struct. Fixed by routing a primitive constrained type whose receiver is a
+`Nullable<U>` to `U::ToString` on the unwrapped value (ECMA-335 I.8.2.4: boxing a
+nullable yields T). `a.GetValueOrDefault()` and `(object)a` were already correct.

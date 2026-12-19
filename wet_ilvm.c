@@ -3378,6 +3378,7 @@ static int open_scope_names(wet_ilvm *vm, uint32_t trow, char *out, size_t cap) 
 }
 
 static const char *prim_full_name_e(uint8_t e);
+static int constrained_scalar(wet_ilvm *vm, wet_ilv v, wet_ilv *out);
 
 static int obj_full_name(wet_ilvm *vm, const wobj *o, char *out, size_t cap) {
     /* AN ARRAY NAMES ITSELF FROM ITS ELEMENT when no array type row was recorded: `new
@@ -3431,6 +3432,34 @@ static int obj_full_name(wet_ilvm *vm, const wobj *o, char *out, size_t cap) {
     snprintf(both, sizeof both, "%s[%s]", out, args);
     snprintf(out, cap, "%s", both);
     return 1;
+}
+
+/* A constrained primitive call receives T, but the value can sit in a cell, a box,
+ * or a Nullable<T> struct whose slots are cells. Follow those to the scalar to
+ * box or call with; returns 1 when it found one. */
+static int constrained_scalar(wet_ilvm *vm, wet_ilv v, wet_ilv *out) {
+    for (int guard = 0; guard < 8; guard++) {
+        if (v.kind == ILV_I4 || v.kind == ILV_I8 || v.kind == ILV_R8) { *out = v; return 1; }
+        if (v.kind != ILV_REF && v.kind != ILV_ADDR) return 0;
+        wobj *o = obj_of(&v);
+        if (o && o->kind == WOBJ_VAL && o->n >= 2) {
+            char nm[WET_NET_NAME_MAX];
+            if (!full_name_of(vm, o, nm, sizeof nm)) return 0;
+            if (strcmp(nm, "System.Nullable`1") && strncmp(nm, "System.Nullable`1[", 17) != 0) return 0;
+            wet_ilv hv = o->v[0];
+            if (hv.kind == ILV_ADDR) { wet_ilv *c = cell_of(&hv); if (!c) return 0; hv = *c; }
+            if (hv.kind != ILV_I4 || !hv.i) return 0;
+            wet_ilv uv = o->v[1];
+            if (uv.kind == ILV_ADDR) { wet_ilv *c = cell_of(&uv); if (!c) return 0; uv = *c; }
+            *out = uv;
+            return 1;
+        }
+        if (o && o->kind == WOBJ_BOX) { v = o->v[0]; continue; }
+        wet_ilv *c = cell_of(&v);
+        if (!c) return 0;
+        v = *c;
+    }
+    return 0;
 }
 
 /* A type token: the object `GetType()` answers and `ldtoken` pushes. Its row and image name the
@@ -53682,6 +53711,30 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                         }
                         if (tb[0] == 0x15) {
                             genericinst_args(vm, tb, tbn, cta, ctaimg, 4, &cnta);
+                            /* ECMA-335 I.8.2.4: `constrained. Nullable<U>` calls U's method
+                             * on U (boxing a nullable yields T). Flag it; the dispatcher
+                             * below routes to U::ToString with the unwrapped receiver. */
+                            int np_prim = 0;
+                            uint8_t np_pe = 0;
+                            if (cnta >= 1 && (cta[0] >> 24) == 0xFF) {
+                                /* The constrained type is the primitive itself (measured:
+                                 * the TypeSpec decodes to cta0=int32, cnta=1) while the
+                                 * receiver is the Nullable<int32> struct. */
+                                np_prim = 1;
+                                np_pe = (uint8_t)(cta[0] & 0xFF);
+                            } else if (cnta >= 2 && (cta[1] >> 24) == 0xFF) {
+                                uint32_t nrow2 = 0;
+                                int nimg2 = -1;
+                                if (open_type_of_token(vm, cta[0], &nrow2, &nimg2) && nrow2) {
+                                    char gname2[WET_NET_NAME_MAX];
+                                    if (type_full_in(vm, nimg2, nrow2, gname2, sizeof gname2) &&
+                                        (!strcmp(gname2, "System.Nullable`1") ||
+                                         strncmp(gname2, "System.Nullable`1[", 17) == 0)) {
+                                        np_prim = 1;
+                                        np_pe = (uint8_t)(cta[1] & 0xFF);
+                                    }
+                                }
+                            }
                             /* `foreach` over a List<T> constrains its enumerator:
                              * `constrained. List`1/Enumerator<int32> callvirt MoveNext()`. The
                              * enumerator is a generic VALUE type in another image, and its
@@ -53722,6 +53775,23 @@ static int run_body(wet_ilvm *vm, uint32_t row, const wet_ilv *args, int nargs, 
                                          "not a value whose type row names the method to call");
                                 ok = 0;
                                 break;
+                            }
+                            if (np_prim) {
+                                /* Route to U::ToString on the unwrapped U, not the nullable. */
+                                int cpN = pri_of_elem(np_pe);
+                                if (cpN) {
+                                    wet_ilv *rsN = f.sp >= np0 + 1 ? &f.st[f.sp - np0 - 1] : NULL;
+                                    wet_ilv unN;
+                                    if (rsN && constrained_scalar(vm, *rsN, &unN)) {
+                                        *rsN = unN;
+                                        crow = 0;
+                                        cprim = cpN;
+                                        /* Let the primitive box path dispatch, not the
+                                         * inherited Object::ToString the resolution found. */
+                                        c_ximg = -1;
+                                        c_xrow = 0;
+                                    }
+                                }
                             }
                         } else if (tb[0] == 0x13) {
                             /* A TYPE parameter (`!0`) inside a generic TYPE. The instantiation of
