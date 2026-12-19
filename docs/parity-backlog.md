@@ -127,8 +127,13 @@ both now pass (`OK` / the CLR hash).
 
 One program differs (148/149 pass); it is interpreter-side, not a CLR failure.
 
-1. `zzgen159.cs` line 3 — timeout after 30 s (dynamic `d2 += (byte)1` on a
-   `MyEnumUlong?`). Not yet minimized.
+1. `zzgen159.cs` line 3 — timeout after 30 s (`d2 += (byte)1` on a
+   `MyEnumUlong?`). Minimized to: an `OverflowException` thrown and caught inside a
+   lambda (`checked { dynamic d = 5; d += int.MaxValue; }` in a closure), then a dynamic
+   `MyType` `+=`, then the nullable-enum `+=`. Each pair works in isolation (lambda+enum,
+   MyType+enum, non-overflow lambda+MyType+enum, main-body overflow+MyType+enum); all
+   three together hang. Looks like the binder state left by the exception unwinding through
+   the closure is reused by the MyType addition and the enum `+` then loops. Not fixed.
 
 ### Fixed 2026-12-19: nested generic instantiation carries the flat argument vector
 
