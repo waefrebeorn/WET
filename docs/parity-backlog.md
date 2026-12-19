@@ -125,29 +125,23 @@ both now pass (`OK` / the CLR hash).
 
 ## Open in the 149-program corpus (`make gatefast`, measured 2026-12-19)
 
-Two programs differ (147/149 pass); both are interpreter-side, neither is a CLR failure.
+One program differs (148/149 pass); it is interpreter-side, not a CLR failure.
 
-1. `gennames.cs` line 14 — `typeof(Foo<int>.Bar<string>).ToString()`.
-   The Type object is right: `GetGenericArguments()` is 2 and prints both, and a minimal
-   `Foo<T>.Bar<U>` probe prints the closed name correctly. But an *instance*
-   `new Foo<int>.Bar<string>()` printed through `Console.WriteLine(o)` / default
-   `Object.ToString` prints `Foo`1+Bar`1[System.Int32]` — the object's generic record
-   carries only the outer `int`, not the nested `string`. Measured with a two-outer-arg
-   probe: `new Foo<int,string>.Bar<bool>()` prints `[System.Int32]` while its
-   `GetType().GetGenericArguments()` is `[Int32, String, Boolean]` (3). The newobj/initobj
-   gin record for a nested generic instantiation drops the nested type's own argument
-   (and, with two outer args, keeps only the first outer one instead of the flat vector).
-
-   Minimal repro:
-   ```csharp
-   using System;
-   class Foo<T> { public class Bar<U> { public override string ToString() { return GetType().ToString(); } } }
-   class P { static void Main() { Console.WriteLine(new Foo<int>.Bar<string>()); } }
-   ```
-   CLR: `Foo`1+Bar`1[System.Int32,System.String]`; WET: `Foo`1+Bar`1[System.Int32]`.
-
-2. `zzgen159.cs` line 3 — timeout after 30 s (dynamic `d2 += (byte)1` on a
+1. `zzgen159.cs` line 3 — timeout after 30 s (dynamic `d2 += (byte)1` on a
    `MyEnumUlong?`). Not yet minimized.
+
+### Fixed 2026-12-19: nested generic instantiation carries the flat argument vector
+
+`gennames.cs` line 14 (`typeof(Foo<int>.Bar<string>).ToString()`) and the instance
+`new Foo<int>.Bar<string>()` case. A nested generic is ONE GENERICINST over the INNERMOST
+class with the flat concatenation of every enclosing argument (ECMA-335 II.22); the old
+code truncated that list to the innermost arity from the front, so the instance's gin
+carried one argument and ToString printed `Foo`1+Bar`1[System.Int32]`. Fixed by rebuilding
+c.ta/c.nta from the TypeSpec when it is longer (newobj), recording the full flat vector as
+the typeof Type's gin, reading a slot-form Type's v[] args in obj_full_name, and using
+that name for Type.ToString instead of the aq+trim route (which dropped the second
+argument). Verified on the instance, the typeof ToString, and the 149-program corpus
+(148/149; only zzgen159 remains).
 
 ### Fixed 2026-12-19: `nullable.cs` line 4/7
 
