@@ -128,21 +128,22 @@ both now pass (`OK` / the CLR hash).
 One program differs (148/149 pass); it is interpreter-side, not a CLR failure.
 
 1. `zzgen159.cs` line 3 — timeout after 30 s (`d2 += (byte)1` on a
-   `MyEnumUlong?`). Minimized to: a CHECKED ARITHMETIC OVERFLOW inside a closure
+   `MyEnumUlong?`). Minimized to: a DYNAMIC arithmetic overflow inside a closure
    (`checked { dynamic d = 5; d += int.MaxValue; }` in a lambda), then a dynamic `MyType`
-   `+=`, then the nullable-enum `+=`. The trigger is specific: binary `+` instead of `+=`
-   works; a generic (non-overflow) exception in the same closure works; a main-body
-   overflow works; a non-overflow lambda works; a non-nullable enum works. So the checked
-   arithmetic overflow inside the closure is what leaves the binder in a state the later
-   nullable `+` spins on — the same SymbolTable.Lookup / fresh-minted-handle cache class
-   the `dict_key_eq` comment at wet_ilvm.c:18734 records ("dynamic float += spins"), but
-   keyed by something that path does not model. Not fixed.
+   `+=`, then the nullable-enum `+=`. The trigger is specific: a STATIC overflow in the
+   closure (no dynamic) works; a generic (non-overflow) exception in the closure works; a
+   main-body dynamic overflow works; binary `+` instead of `+=` works; non-nullable enum
+   works. So it is the DYNAMIC int addition overflowing inside the closure that leaves the
+   binder in a state the later nullable `+` re-enters and spins on. The dict model is
+   ruled out (WET_NO_DICTMODEL=1 still spins), and it is not the SymbolTable.Lookup
+   fresh-minted-key class of the `dict_key_eq` comment (wet_ilvm.c:18734) in the obvious
+   way — the spin is the binder re-entering its own method resolution.
 
-   gdb backtrace of the spinning thread (WET_NO_DICTMODEL=1 still spins, so it is NOT the
-   dict model): run_body(1287) -> type_declares9(136, "getThisType") -> methods_of ->
-   wet_netmeta_methods -> heap_str, under a ~30-deep run_body/do_call recursion. The
-   closure arithmetic overflow leaves the binder re-entering its own method/type resolution
-   (getThisType) instead of terminating.
+   gdb backtrace of the spinning thread: run_body(1287) -> type_declares9(136,
+   "getThisType") -> methods_of -> wet_netmeta_methods -> heap_str, under a ~30-deep
+   run_body/do_call recursion with repeated binder rows (a cycle, not a finite chain). The
+   closure's dynamic arithmetic overflow leaves the binder's method/type resolution
+   (getThisType) re-entering instead of terminating. Not fixed.
 
 ### Fixed 2026-12-19: nested generic instantiation carries the flat argument vector
 
