@@ -13,7 +13,12 @@
 # A WuBuOS build does not use this file: it compiles the framework straight
 # into the kernel and links the real vbe.c instead of hosted/vbe_shim.c.
 
-CC      ?= gcc
+# `?=` cannot fix a make default: make already has CC=cc, and Windows has no cc.exe.
+ifeq ($(OS),Windows_NT)
+CC := gcc
+else
+CC ?= gcc
+endif
 # -O2, not -O0: the default build is what every measurement in docs/ was taken against, and
 # -O0 made the interpreter several times slower than the code being measured. Override for a
 # debug build: `make CFLAGS="-O0 -g -std=c11 -Wall -Wextra"`.
@@ -60,7 +65,7 @@ FRAMEWORK := wet_widget.c wet_theme.c wet_textmetrics.c wet_layout.c wet_layout_
              wet_controls_checkbox.c wet_controls_listbox.c wet_controls_listview.c \
              wet_controls_progress.c wet_controls_slider.c wet_controls_separator.c \
              wet_controls_groupbox.c wet_controls_image.c \
-             wet_app.c wet_input.c wet_backend_vbe.c
+             wet_serialize.c wet_app.c wet_input.c wet_backend_vbe.c
 
 TESTS := build/test_wet$(EXE) build/test_wet_wua$(EXE) build/test_wet_fb$(EXE) \
          build/test_wet_netmeta$(EXE) build/test_wet_cil$(EXE) build/test_wet_sig$(EXE) build/test_wet_cil_stack$(EXE) build/test_wet_ilvm$(EXE)
