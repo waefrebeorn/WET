@@ -122,3 +122,34 @@ built, A/B'd, and **reverted**: it fixed zero mono hangs (the only mono hang is 
 does not touch) and changed no terminating result — so no mono hang is a `GetHashCode` re-entry.
 The backlog's `test-anon-124.cs` (TIMEOUT) and `gtest-anontype-11.cs` (VALUE) rows are also stale —
 both now pass (`OK` / the CLR hash).
+
+## Open in the 149-program corpus (`make gatefast`, measured 2026-12-19)
+
+Three programs differ; all three are interpreter-side, none is a CLR failure.
+
+1. `gennames.cs` line 14 — `typeof(Foo<int>.Bar<string>).ToString()`.
+   The Type object is right: `GetGenericArguments()` is 2 and prints both, and a minimal
+   `Foo<T>.Bar<U>` probe prints the closed name correctly. But an *instance*
+   `new Foo<int>.Bar<string>()` printed through `Console.WriteLine(o)` / default
+   `Object.ToString` prints `Foo`1+Bar`1[System.Int32]` — the object's generic record
+   carries only the outer `int`, not the nested `string`. The newobj/initobj gin record
+   for a nested generic instantiation drops the nested type's own argument.
+
+   Minimal repro:
+   ```csharp
+   using System;
+   class Foo<T> { public class Bar<U> { public override string ToString() { return GetType().ToString(); } } }
+   class P { static void Main() { Console.WriteLine(new Foo<int>.Bar<string>()); } }
+   ```
+   CLR: `Foo`1+Bar`1[System.Int32,System.String]`; WET: `Foo`1+Bar`1[System.Int32]`.
+
+2. `nullable.cs` line 4 — `a.ToString()` on an `int?` with a value prints a heap pointer
+   as an int32 (e.g. `-1505874984`), and `(a + 3).ToString()` likewise. The IL is
+   `ldloca a; constrained. <TypeSpec 0x1B GENERICINST Nullable`1<int32>>; callvirt
+   object::ToString`. The constrained path handles the `0x13` MVAR and `0xFF` primitive
+   bindings, but this token is a GENERICINST TypeSpec whose instantiation is
+   `Nullable`1<int32>`; it must box the underlying int32, not the nullable struct.
+   `a.GetValueOrDefault()` and `(object)a` are both correct.
+
+3. `zzgen159.cs` line 3 — timeout after 30 s (dynamic `d2 += (byte)1` on a
+   `MyEnumUlong?`). Not yet minimized.
